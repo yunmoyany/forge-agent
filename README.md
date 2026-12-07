@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.9.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.13.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -27,14 +27,14 @@ flowchart TB
     end
 
     subgraph Harness["核心代理底座 (Agent Harness)"]
-        Loop["White-Box Async Loop<br/>(波次并发 / 预算与 Doom-Loop 熔断 / 优雅取消)"]
-        Context["Context Engineering<br/>(冻结 KV-Cache 前缀 / FORGE.md / Spill-to-Disk / 两级压缩)"]
-        Hooks["PreToolUse / PostToolUse Hooks<br/>(DENY > REQUIRE_APPROVAL > ALLOW / Plan-Only 物理只读)"]
-        Approval["HITL ApprovalManager (asyncio.Future) & File Checkpoints (LIFO Rollback)"]
+        Loop["White-Box Async Loop<br/>(波次并发 / 多模式 Stuck Detector / 优雅取消)"]
+        Context["Context Engineering<br/>(AST Repo Map / 冻结 KV-Cache 前缀 / FORGE.md / 两级压缩)"]
+        Hooks["PreToolUse & PostToolUse Hooks<br/>(通配符权限规则 / Plan-Only / 自动语法与自定义校验钩子)"]
+        Approval["HITL Approval (Always Allow) · TodoWrite · File Checkpoints"]
     end
 
     subgraph Ext["工具、扩展与隔离执行层"]
-        Tools["Built-in Tools (read/write/edit/multi_edit/grep/bash) + AST 语法守卫"]
+        Tools["Built-in Tools (read/write/edit/multi_edit/grep/glob_files/repo_map/todo_write/bash)"]
         MCP["Native MCP Client (Stdio & Streamable HTTP) + SKILL.md + Explorer Subagent"]
         Sandbox["LocalSandbox (路径防逃逸) / DockerSandbox (--network=none, cap-drop)"]
     end
@@ -53,27 +53,28 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.9.0）
+## 核心特性（v0.13.0）
 
-- **白盒异步 Agent Loop（波次并发 + 优雅中断 + 全链路 OTel）**
+- **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）；
-  - 支持运行中途 `POST /api/runs/{run_id}/cancel` 优雅终止并无悬挂关闭 SSE（`run_cancelled`）；
-  - 内置 `max_steps`、Token 预算与滑动窗口 **Doom-Loop 死循环自愈**，全类型 Span 100% 导出 OpenTelemetry GenAI 语义规范。
-- **上下文工程 & 真实 KV-Cache 观测**
-  - 会话级**冻结 `[Workspace Context]` 文件树与 `FORGE.md` / `AGENTS.md` 项目记忆前缀**，避免中途创建/编辑文件击穿 Prompt Cache；
-  - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在会话统计、Trace 瀑布图与评测面板实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
-  - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩**，以及工作台手动 `/compact` 压缩。
-- **安全护栏、Plan-Only 模式与事务级回滚**
-  - `PreToolUse` 安全策略自动分类 `ALLOW / DENY / REQUIRE_APPROVAL`，高危写/执行操作通过 `asyncio.Future` 挂起协程并推送至 Web / CLI 人工审批（HITL）后无损恢复；
-  - **Plan-Only 物理只读规划模式**：在 Hook 层强制拦截所有写文件与变更型 Shell 命令，仅允许只读排查与方案输出；
-  - **事务级文件快照（File Checkpoints & LIFO Rollback）**：每次 `write_file` / `edit_file` / `multi_edit` 执行前在 SQLite 持久化变更前快照，支持单文件回滚或整轮 Run 逆序原子撤销；
-  - **智能补丁与原子多处编辑**：`edit_file`（多级容错匹配）与 `multi_edit`（全成功或全回滚的原子多块编辑），修改 `.py` 后零成本执行 `ast.parse` 实时语法守卫。
+  - 支持运行中途 `POST /api/runs/{run_id}/cancel` 优雅终止并无悬挂关闭 SSE（`run_cancelled`），并支持运行中**后续消息自动排队发送**；
+  - 吸收 OpenHands 范式实现多模式 **Stuck Detector**（`repeat_action` / `repeat_error` / `ping_pong`），采用两阶段恢复（自愈纠偏提示 → `status="stuck"` 优雅熔断），全类型 Span 100% 导出 OpenTelemetry GenAI 语义规范。
+- **上下文工程、AST Repo Map & 真实 KV-Cache 观测**
+  - 吸收 Aider 范式内置零原生依赖 **AST Repo Map（`repomap.py`）**：Python `ast` + JS/TS/Go/Rust/Java 结构提取 + `mtime` 缓存 + 跨文件引用排序与 Token 预算截断，提供冻结前缀注入、`repo_map` 工具、`/map` 快捷命令与右侧符号地图面板；
+  - 会话级**冻结 `[Workspace Context]` 文件树、AST Repo Map 与 `FORGE.md` / `AGENTS.md` 项目记忆前缀**，避免中途编辑击穿 Prompt Cache；
+  - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘**、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
+  - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩**、手动 `/compact` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
+- **PreToolUse / PostToolUse 双钩子护栏、细粒度权限规则与事务级回滚**
+  - `PreToolUse` 安全策略自动分类 `ALLOW / DENY / REQUIRE_APPROVAL`，支持 `.forge/permissions.json` **通配符细粒度规则（Always Allow / Deny）** 与审批卡一键「始终允许此类」（危险命令、敏感密钥文件与只读 `Plan Mode` 始终拥有最高强拦截优先级）；
+  - `PostToolUse` 自动校验钩子（`post_hooks.py`）：每次文件变更后零延迟自动校验 **Python AST / JSON / TOML** 语法，并支持 `.forge/hooks.json` 挂载自定义 Shell 校验命令（如 `pytest -q` / `ruff check {path}`），将校验结果直接反馈给模型当轮自愈；
+  - **事务级文件快照（File Checkpoints & LIFO Rollback）** + 工作区 Git Diff `+N/-M` 审阅、单文件撤销与一键 `Git Commit`；
+  - **智能补丁与原子多处编辑**：`edit_file`（多级容错匹配）与 `multi_edit`（全成功或全回滚的原子多块编辑）。
 - **双模式沙箱与自适应复杂度门控**
   - `LocalSandbox` 强制 `resolve_safe_path()` 防目录穿越与软链接逃逸；`DockerSandbox` 启用 `--network=none --cap-drop=ALL --security-opt=no-new-privileges` 及 CPU/内存/PID 限额；
   - 内置 **Adaptive Complexity Gating**：小仓库轻装省 Token，大仓库自动挂载 Skills 与物理只读 **Explorer Subagent**。
-- **标准化扩展与一体化 Web 工作台**
+- **标准化扩展与解耦式 Web 工作台（`/` 与 `/eval`）**
   - 原生实现 JSON-RPC 2.0 **MCP Client（Stdio & Streamable HTTP）** 与 **`SKILL.md` 渐进式按需加载**；
-  - Web 工作台集成对话流、树状会话 **Fork 分叉**、工作区文件浏览/代码搜索、Git & Checkpoint **Workspace Diff 视图**、Markdown 导出、Skills/MCP 管理与评测看板，采用无构建单页部署。
+  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git 变更审阅、Skills 与 MCP 就地管理以及全局设置中心；独立评测工作台解耦部署在 `/eval`。
 - **并发 Mini-SWE-Bench 评测与企业级治理**
   - 内置 **12 道**隔离沙箱 BugFix 评测题，支持 `--concurrency` 并发 A/B 对比评测与 Markdown 报告自动导出；
   - 多模型路由内置指数退避重试、主备 Fallback 与**熔断器（Circuit Breaker）**；内置租户级 RPM/TPM 令牌桶限流（HTTP `429`）与多阶段 `Dockerfile`。
@@ -112,14 +113,18 @@ uv run forge serve --port 8000
 # 使用真实模型（需配置 .env）
 uv run forge run "运行 pytest 找出计算器里的所有 bug 并修复，确保测试全部通过" --workspace examples/buggy_calculator
 
-# 离线零成本体验完整流程（含 HITL 审批演示）
+# 离线零成本体验完整流程（含 HITL 审批演示；支持 --plan 只读规划与 --resume 续聊）
 uv run forge run "修复 bug" --workspace examples/buggy_calculator --provider mock
+
+# 一键环境体检 & 终端查看 AST 符号地图
+uv run forge doctor
+uv run forge map examples/buggy_calculator
 ```
 
 ### 5. 运行自动化测试与并发 Mini-SWE-Bench 评测
 
 ```bash
-# 运行全部 39 项单元测试与端到端集成测试
+# 运行全部 53 项离线单元测试与端到端集成测试
 uv run pytest -v
 
 # 查看 12 道内置 BugFix 评测题与 4 种策略
@@ -136,8 +141,8 @@ uv run forge eval run \
 ### 6. Docker 容器化部署
 
 ```bash
-docker build -t forge-agent:0.9.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:0.9.0
+docker build -t forge-agent:0.13.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:0.13.0
 ```
 
 ---
@@ -161,8 +166,8 @@ docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:0.9.0
 ```text
 forge-agent/
 ├── forge_agent/
-│   ├── core/          # Agent Loop、Context、Hooks、HITL Approval、Checkpoints、Router、RateLimit、OTel、Subagent
-│   ├── tools/         # ToolRegistry 与内置工具（read/write/edit/multi_edit/grep/bash + AST 守卫）
+│   ├── core/          # Agent Loop、Context、AST RepoMap、StuckDetector、Pre/Post Hooks、Permissions、HITL、Checkpoints、Router、OTel
+│   ├── tools/         # ToolRegistry 与内置工具（read/write/edit/multi_edit/grep/repo_map/todo_write/bash）
 │   ├── sandbox/       # LocalSandbox（路径防逃逸）与 DockerSandbox（最小权限隔离）
 │   ├── mcp/           # 原生 JSON-RPC 2.0 MCP Client（Stdio & Streamable HTTP）与生命周期管理
 │   ├── skills/        # SKILL.md 渐进式按需加载引擎
@@ -173,7 +178,7 @@ forge-agent/
 │   └── cli.py         # Typer + Rich 命令行工具
 ├── skills/            # 内置 SKILL.md 技能库
 ├── examples/          # 示例 Buggy 仓库与零依赖参考 stdio MCP Server
-├── tests/             # 39 项单元测试与端到端集成测试
+├── tests/             # 53 项单元测试与端到端集成测试
 └── docs/              # 架构文档与评测报告
 ```
 

@@ -72,6 +72,10 @@ class ApprovalManager:
         self._pending[req.id] = (req, fut)
         return req, fut
 
+    def get_request(self, approval_id: str) -> ApprovalRequest | None:
+        entry = self._pending.get(approval_id)
+        return entry[0] if entry is not None else None
+
     def resolve(self, approval_id: str, approved: bool, comment: str = "") -> bool:
         entry = self._pending.pop(approval_id, None)
         if entry is None:

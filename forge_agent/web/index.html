@@ -6,16 +6,17 @@
   <title>ForgeAgent · AI Agent Harness</title>
   <style>
     :root {
-      /* Claude / ChatGPT Warm Editorial Light Palette */
-      --bg-canvas: #faf9f5;
-      --bg-sidebar: #f3f2ec;
+      /* Crisp Pure White Light Palette */
+      --bg-canvas: #ffffff;
+      --bg-sidebar: #f8f9fa;
       --bg-surface: #ffffff;
-      --bg-subtle: #eeece5;
+      --bg-muted: #f8f9fa;
+      --bg-subtle: #f1f3f5;
       --bg-hover: rgba(24, 24, 27, 0.045);
-      --bg-code: #f6f5f0;
+      --bg-code: #f6f8fa;
 
-      --border: rgba(24, 24, 27, 0.085);
-      --border-strong: rgba(24, 24, 27, 0.15);
+      --border: rgba(24, 24, 27, 0.09);
+      --border-strong: rgba(24, 24, 27, 0.16);
 
       --ink: #18181b;
       --ink-2: #52525b;
@@ -39,7 +40,7 @@
       --violet: #7c3aed;
 
       --shadow-xs: 0 1px 2px rgba(24, 24, 27, 0.04);
-      --shadow-card: 0 2px 12px rgba(24, 24, 27, 0.05), 0 0 0 1px rgba(24, 24, 27, 0.075);
+      --shadow-card: 0 2px 12px rgba(24, 24, 27, 0.06), 0 0 0 1px rgba(24, 24, 27, 0.09);
       --shadow-float: 0 10px 32px rgba(24, 24, 27, 0.11), 0 0 0 1px rgba(24, 24, 27, 0.08);
       --shadow-modal: 0 24px 64px rgba(24, 24, 27, 0.18), 0 0 0 1px rgba(24, 24, 27, 0.08);
 
@@ -67,6 +68,14 @@
     body.sidebar-collapsed.inspector-open { grid-template-columns: 0px minmax(0, 1fr) 380px; }
     body.sidebar-collapsed .sidebar { border-right-color: transparent; }
     body:not(.inspector-open) .inspector { border-left-color: transparent; box-shadow: none; }
+    body.is-subview { grid-template-columns: 260px minmax(0, 1fr) 0px; }
+    body.is-subview.sidebar-collapsed { grid-template-columns: 0px minmax(0, 1fr) 0px; }
+    body.is-subview .inspector { border-left-color: transparent; box-shadow: none; }
+    body.is-subview .topbar { display: none; }
+    body.is-subview.sidebar-collapsed .topbar { display: flex; }
+    body.is-subview #wsSwitcherWrap,
+    body.is-subview .topbar-right { display: none; }
+    body.is-subview.sidebar-collapsed .workspace-view { padding-top: 10px; }
 
     /* Subtle scrollbars */
     ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -239,7 +248,7 @@
       font-weight: 500;
     }
     .sb-nav-btn.active {
-      background: #e9e4da;
+      background: #e9ecef;
       color: var(--ink);
       font-weight: 600;
     }
@@ -301,7 +310,7 @@
       font-size: 12px;
       padding: 6px 10px;
       border-radius: 8px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border);
       color: var(--ink-2);
     }
@@ -318,7 +327,7 @@
       min-height: 0;
       overflow-y: auto;
       background: var(--bg-canvas);
-      padding: 22px 28px 32px;
+      padding: 28px 32px 36px;
     }
     .workspace-view.active {
       display: flex;
@@ -408,7 +417,7 @@
     }
     .split-list {
       border-right: 1px solid var(--border);
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       padding: 10px;
       display: flex;
       flex-direction: column;
@@ -439,7 +448,7 @@
       gap: 4px;
       padding: 10px 18px 0;
       border-bottom: 1px solid var(--border);
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
     }
     .modal-tab {
       border: none;
@@ -457,7 +466,7 @@
     .server-card {
       padding: 12px 14px;
       border-radius: 12px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border);
       display: flex;
       flex-direction: column;
@@ -481,7 +490,7 @@
       gap: 10px;
       padding: 12px 14px;
       border-radius: 12px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border);
     }
     .eval-progress-wrap {
@@ -490,7 +499,7 @@
       gap: 6px;
       padding: 10px 13px;
       border-radius: 11px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border);
     }
     .eval-progress-wrap.show { display: flex; }
@@ -509,7 +518,7 @@
     .eval-card {
       padding: 13px 15px;
       border-radius: 13px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border);
       display: flex;
       flex-direction: column;
@@ -550,7 +559,7 @@
       font-size: 11px;
       color: var(--ink-3);
       font-weight: 600;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
     }
     .sb-section {
       padding: 8px 14px 5px;
@@ -591,7 +600,7 @@
       gap: 6px;
       padding: 10px 12px;
       border-radius: 10px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border);
       font-size: 12px;
     }
@@ -609,6 +618,10 @@
     }
     .session-item:hover { background: rgba(24, 24, 27, 0.055); }
     .session-item.active { background: rgba(24, 24, 27, 0.085); }
+    body.is-subview .session-item.active { background: transparent; }
+    body.is-subview .session-item.active:hover { background: rgba(24, 24, 27, 0.055); }
+    body.is-subview .session-item.active .session-title { font-weight: 450; color: var(--ink-2); }
+    body.is-subview .session-item.active:hover .session-title { color: var(--ink); }
     .session-main {
       min-width: 0;
       flex: 1;
@@ -966,9 +979,9 @@
     .md blockquote {
       margin: 10px 0;
       padding: 4px 14px;
-      border-left: 3px solid var(--warm-border);
+      border-left: 3px solid var(--border-strong);
       color: var(--ink-2);
-      background: rgba(201, 100, 66, 0.04);
+      background: var(--bg-muted);
       border-radius: 0 8px 8px 0;
     }
     .md hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
@@ -1068,7 +1081,7 @@
       transition: background .12s;
     }
     .tool-card summary::-webkit-details-marker { display: none; }
-    .tool-card summary:hover { background: #faf9f5; }
+    .tool-card summary:hover { background: var(--bg-muted); }
     .tool-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .tool-name { font-family: var(--mono); font-weight: 600; font-size: 12px; color: var(--ink); }
     .tool-preview {
@@ -1341,7 +1354,7 @@
       padding: 12px 14px; border-bottom: 1px solid var(--border);
     }
     .kpi {
-      background: var(--bg-canvas); border: 1px solid var(--border);
+      background: var(--bg-muted); border: 1px solid var(--border);
       border-radius: 10px; padding: 9px 11px;
     }
     .kpi-label { font-size: 11px; color: var(--ink-3); }
@@ -1354,7 +1367,7 @@
       display: flex; flex-direction: column; gap: 7px;
     }
     .trace-card {
-      background: var(--bg-canvas); border: 1px solid var(--border);
+      background: var(--bg-muted); border: 1px solid var(--border);
       border-radius: 10px; padding: 9px 11px; cursor: pointer;
       transition: border-color .14s;
     }
@@ -1406,7 +1419,7 @@
     .ext-title { font-size: 12.5px; font-weight: 650; color: var(--ink); display: flex; align-items: center; gap: 6px; }
     .ext-item {
       padding: 10px 12px; border-radius: 11px;
-      background: var(--bg-canvas); border: 1px solid var(--border);
+      background: var(--bg-muted); border: 1px solid var(--border);
       margin-bottom: 7px;
     }
     .ext-item-name {
@@ -1462,7 +1475,7 @@
       position: relative;
     }
     .settings-nav {
-      background: #f7f6f2;
+      background: var(--bg-sidebar);
       border-right: 1px solid var(--border);
       padding: 14px 10px;
       display: flex;
@@ -1474,7 +1487,7 @@
       height: 32px;
       padding: 0 11px 0 30px;
       border-radius: 999px;
-      background: #efede7;
+      background: var(--bg-subtle);
       border: 1px solid transparent;
       font-size: 12.5px;
       color: var(--ink);
@@ -1523,7 +1536,7 @@
       cursor: pointer;
     }
     .settings-nav-item:hover { background: rgba(24, 24, 27, 0.05); color: var(--ink); }
-    .settings-nav-item.active { background: #e8e5dc; color: var(--ink); font-weight: 600; }
+    .settings-nav-item.active { background: #e9ecef; color: var(--ink); font-weight: 600; }
     .settings-nav-item.hidden { display: none; }
     .settings-content-col {
       display: flex;
@@ -1592,7 +1605,7 @@
       gap: 5px;
       transition: all .14s;
     }
-    .mode-card:hover { border-color: var(--border-strong); background: var(--bg-canvas); }
+    .mode-card:hover { border-color: var(--border-strong); background: var(--bg-muted); }
     .mode-card.active {
       border-color: var(--warm);
       background: var(--warm-soft);
@@ -1641,7 +1654,7 @@
       padding: 0 10px;
       font-size: 12.5px;
       border-radius: 8px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border);
     }
     .set-row-ctrl input[type="number"] {
@@ -1651,7 +1664,7 @@
     }
     .pill-switch {
       display: inline-flex;
-      background: #f2f0ea;
+      background: var(--bg-subtle);
       border: 1px solid var(--border);
       border-radius: 999px;
       padding: 2px;
@@ -1679,7 +1692,7 @@
       font-size: 11.5px;
       padding: 3px 8px;
       border-radius: 6px;
-      background: var(--bg-canvas);
+      background: var(--bg-muted);
       border: 1px solid var(--border-strong);
       color: var(--ink);
     }
@@ -1687,7 +1700,7 @@
     .preset-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .preset-btn {
       padding: 8px 6px; font-size: 11.5px;
-      background: var(--bg-canvas); border-color: var(--border); border-radius: 9px;
+      background: var(--bg-muted); border-color: var(--border); border-radius: 9px;
     }
     .preset-btn.active { background: var(--ink); border-color: var(--ink); color: #fff; }
     .test-box {
@@ -1705,6 +1718,552 @@
       background: transparent; border: none; color: var(--ink-3);
     }
     .fork-mini:hover { background: var(--bg-hover); color: var(--ink); }
+
+    /* v0.10.0: Context Pressure Pill, Live Task Checklist Strip, Permission Chips & Repo Map */
+    .ctx-gauge-pill {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #fff;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-2);
+      cursor: pointer;
+    }
+    .ctx-gauge-pill:hover { border-color: var(--border-strong); color: var(--ink); }
+    .ctx-gauge-bar {
+      width: 34px;
+      height: 5px;
+      border-radius: 99px;
+      background: var(--bg-subtle);
+      overflow: hidden;
+    }
+    .ctx-gauge-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 99px;
+      background: var(--emerald);
+      transition: width .2s ease, background .2s ease;
+    }
+    .ctx-gauge-pill.warn .ctx-gauge-fill { background: #d97706; }
+    .ctx-gauge-pill.warn { color: #b45309; border-color: #fde68a; background: #fffbeb; }
+    .ctx-gauge-pill.crit .ctx-gauge-fill { background: var(--rose); }
+    .ctx-gauge-pill.crit { color: var(--rose); border-color: #fecaca; background: var(--rose-soft); }
+
+    .todo-strip {
+      display: none;
+      margin-bottom: 8px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 7px 12px;
+      font-size: 12px;
+      box-shadow: var(--shadow-xs);
+    }
+    .todo-strip summary {
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      user-select: none;
+      color: var(--ink);
+      font-weight: 550;
+    }
+    .todo-strip summary::-webkit-details-marker { display: none; }
+    .todo-items {
+      margin-top: 7px;
+      padding-top: 7px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 132px;
+      overflow-y: auto;
+    }
+    .todo-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .todo-item.completed { color: var(--ink-3); text-decoration: line-through; }
+    .todo-item.in_progress { color: var(--ink); font-weight: 550; }
+    .perm-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .perm-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: var(--bg-muted);
+      color: var(--ink-2);
+    }
+    .perm-chip.allow { background: var(--emerald-soft); border-color: #a7f3d0; color: #065f46; }
+    .perm-chip.deny { background: var(--rose-soft); border-color: #fecaca; color: #991b1b; }
+    .perm-chip button {
+      border: none;
+      background: transparent;
+      color: inherit;
+      padding: 0 2px;
+      height: auto;
+      font-size: 12px;
+      line-height: 1;
+      opacity: .7;
+    }
+    .perm-chip button:hover { opacity: 1; background: transparent; }
+    .repomap-box {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      line-height: 1.5;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 9px;
+      max-height: 200px;
+      overflow: auto;
+      white-space: pre;
+      color: var(--ink-2);
+    }
+    .queue-strip {
+      display: none;
+      margin-bottom: 8px;
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      border-radius: 11px;
+      padding: 6px 11px;
+      font-size: 12px;
+      color: #92400e;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ink);
+    }
+    .diff-stat-add { color: #059669; font-family: var(--mono); font-size: 10.5px; font-weight: 600; }
+    .diff-stat-del { color: #dc2626; font-family: var(--mono); font-size: 10.5px; font-weight: 600; }
+
+    /* v0.12.0: Global Ctrl+K Command Palette & @file Mention Pills */
+    .cmd-palette-shell {
+      width: min(560px, 92vw);
+      background: #fff;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      box-shadow: 0 24px 64px rgba(24, 24, 27, 0.22);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      margin-bottom: 12vh;
+    }
+    .cmd-palette-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 15px;
+      border-bottom: 1px solid var(--border);
+    }
+    .cmd-palette-head input {
+      flex: 1;
+      border: none;
+      outline: none;
+      background: transparent;
+      font-size: 14px;
+      color: var(--ink);
+      padding: 2px 0;
+    }
+    .cmd-palette-head input:focus { box-shadow: none; border: none; }
+    .cmd-palette-list {
+      max-height: 360px;
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .cmd-group-label {
+      padding: 6px 10px 3px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink-3);
+      letter-spacing: .02em;
+    }
+    .cmd-item {
+      width: 100%;
+      border: none;
+      background: transparent;
+      border-radius: 9px;
+      padding: 8px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      text-align: left;
+      cursor: pointer;
+      color: var(--ink);
+      font-size: 13px;
+    }
+    .cmd-item:hover, .cmd-item.active { background: var(--bg-subtle); }
+    .cmd-item-sub {
+      font-size: 11px;
+      color: var(--ink-3);
+      font-family: var(--mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 220px;
+    }
+    .cmd-palette-foot {
+      padding: 7px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-canvas);
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--ink-3);
+    }
+    .mention-chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 6px;
+    }
+    .mention-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(217, 119, 87, 0.11);
+      color: var(--warm);
+      font-family: var(--mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .mention-chip:hover { background: rgba(217, 119, 87, 0.2); }
+
+    /* ==================== CODEX-STYLE SKILLS GALLERY & SLIDE-OVER SHEET ==================== */
+    .skills-shell {
+      width: 100%;
+      max-width: 940px;
+      margin: 0 auto;
+      padding-top: 4px;
+    }
+    .skills-topbar {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 24px;
+    }
+    .skills-title {
+      font-size: 26px;
+      font-weight: 650;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      line-height: 1.2;
+    }
+    .skills-sub {
+      margin-top: 5px;
+      font-size: 13px;
+      color: var(--ink-3);
+    }
+    .skills-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .skills-search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .skills-search-box svg {
+      position: absolute;
+      left: 10px;
+      width: 14px;
+      height: 14px;
+      color: var(--ink-3);
+      pointer-events: none;
+    }
+    .skills-search-box input {
+      width: 185px;
+      height: 34px;
+      padding: 0 12px 0 31px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #fff;
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+    .skills-search-box input:focus {
+      border-color: var(--border-strong);
+      box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.05);
+    }
+    .skills-new-btn {
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 550;
+    }
+    .skills-sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 0 0 12px;
+    }
+    .skills-sec-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-2);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .skills-sec-count {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--ink-3);
+      font-weight: 500;
+    }
+    .skills-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+    @media (max-width: 780px) {
+      .skills-grid { grid-template-columns: 1fr; }
+    }
+    .skill-card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 15px 16px;
+      display: flex;
+      align-items: flex-start;
+      gap: 13px;
+      cursor: pointer;
+      transition: border-color .15s, box-shadow .15s, transform .15s, opacity .15s;
+    }
+    .skill-card:hover {
+      border-color: var(--border-strong);
+      box-shadow: 0 6px 20px rgba(24, 24, 27, 0.05);
+      transform: translateY(-1px);
+    }
+    .skill-card.is-disabled {
+      opacity: .62;
+      background: #fcfbf9;
+    }
+    .skill-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      background: var(--bg-subtle);
+      color: var(--ink-2);
+    }
+    .skill-icon.tone-warm { background: rgba(217, 119, 87, 0.12); color: var(--warm); }
+    .skill-icon.tone-emerald { background: rgba(16, 185, 129, 0.12); color: #059669; }
+    .skill-icon.tone-blue { background: rgba(59, 130, 246, 0.12); color: #2563eb; }
+    .skill-icon.tone-violet { background: rgba(139, 92, 246, 0.12); color: #7c3aed; }
+    .skill-icon.tone-amber { background: rgba(245, 158, 11, 0.14); color: #b45309; }
+    .skill-card-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .skill-card-top {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .skill-card-name {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .skill-src-tag {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      color: var(--ink-3);
+      flex-shrink: 0;
+    }
+    .skill-src-tag.custom {
+      background: rgba(217, 119, 87, 0.11);
+      color: var(--warm);
+    }
+    .skill-card-desc {
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--ink-2);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .skill-card-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .skill-card-tags span {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      color: var(--ink-3);
+    }
+    .skill-card-action {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      padding-top: 2px;
+    }
+    /* Sleek Codex-style iOS Toggle Switch */
+    .codex-switch {
+      position: relative;
+      display: inline-block;
+      width: 34px;
+      height: 20px;
+      cursor: pointer;
+    }
+    .codex-switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+    .codex-slider {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: #d6d3cb;
+      transition: background .18s ease;
+    }
+    .codex-slider::before {
+      content: "";
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      left: 2px;
+      top: 2px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+      transition: transform .18s ease;
+    }
+    .codex-switch input:checked + .codex-slider {
+      background: var(--ink);
+    }
+    .codex-switch input:checked + .codex-slider::before {
+      transform: translateX(14px);
+    }
+    .skill-install-btn {
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 550;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      color: var(--ink);
+    }
+    .skill-install-btn:hover {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #fff;
+    }
+
+    /* Slide-Over Skill Detail & Editor Sheet */
+    .sheet-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(24, 24, 27, 0.24);
+      backdrop-filter: blur(2px);
+      z-index: 1200;
+      justify-content: flex-end;
+    }
+    .sheet-backdrop.open { display: flex; }
+    .skill-sheet {
+      width: min(560px, 94vw);
+      height: 100%;
+      background: #fff;
+      border-left: 1px solid var(--border);
+      box-shadow: -16px 0 48px rgba(24, 24, 27, 0.14);
+      display: flex;
+      flex-direction: column;
+      animation: sheetSlideIn .16s ease-out;
+    }
+    @keyframes sheetSlideIn {
+      from { transform: translateX(24px); opacity: 0.6; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+    .skill-sheet-head {
+      padding: 18px 22px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .skill-sheet-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 22px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .skill-sheet-foot {
+      padding: 12px 22px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-canvas);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .skill-md-card {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
   </style>
 </head>
 <body>
@@ -1756,7 +2315,7 @@
       <span id="sessionCountText" style="font-family:var(--mono)">0</span>
     </div>
     <div class="sb-search-wrap" id="sessionSearchWrap">
-      <input class="sb-search-input" id="sessionSearchInput" placeholder="搜索对话…" />
+      <input class="sb-search-input" id="sessionSearchInput" placeholder="搜索对话… (Ctrl+K)" />
     </div>
 
     <div class="sessions-list" id="sessionsList"></div>
@@ -1769,7 +2328,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.9.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.13.0</span>
       </button>
     </div>
   </aside>
@@ -1811,6 +2370,10 @@
         </div>
       </div>
       <div class="topbar-right">
+        <button class="ctx-gauge-pill" id="contextGaugePill" type="button" title="上下文窗口占用率（点击查看 Trace 或执行压缩）">
+          <span class="ctx-gauge-bar"><span class="ctx-gauge-fill" id="ctxGaugeFill"></span></span>
+          <span id="ctxGaugeLabel">0%</span>
+        </button>
         <button class="icon-btn" id="exportChatBtn" title="导出当前对话为 Markdown (.md)" style="display:none;">
           <svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         </button>
@@ -1843,6 +2406,14 @@
       </section>
 
       <div class="composer-wrap">
+        <div class="queue-strip" id="queueStrip"></div>
+        <details class="todo-strip" id="todoStrip">
+          <summary>
+            <span id="todoStripTitle">任务进度</span>
+            <span class="pill" id="todoStripBadge" style="font-family:var(--mono);font-size:10.5px;">0/0</span>
+          </summary>
+          <div class="todo-items" id="todoStripList"></div>
+        </details>
         <div class="composer">
           <div class="at-popover" id="atMentionPopover"></div>
           <textarea id="promptInput" placeholder="输入研发、排障指令（输入 @ 引用文件 · 输入 / 快捷命令）…"></textarea>
@@ -1895,152 +2466,82 @@
       </div>
     </div>
 
-    <!-- ==================== IN-PLACE VIEW: SKILLS MANAGER ==================== -->
+    <!-- ==================== IN-PLACE VIEW: CODEX-STYLE SKILLS GALLERY ==================== -->
     <section class="workspace-view" id="view-skills">
-      <div class="view-shell">
-        <div class="view-header">
-          <div class="view-title-group">
-            <div class="view-title">Skills 技能库</div>
-            <div class="view-sub">Progressive Disclosure · SKILL.md 按需加载（静态目录保 KV-Cache，调用 load_skill 再注入 SOP）</div>
+      <div class="skills-shell">
+        <div class="skills-topbar">
+          <div>
+            <div class="skills-title">技能</div>
+            <div class="skills-sub">为 ForgeAgent 赋予可复用的工程 SOP，仅在任务匹配时按需加载以保持低 Token 消耗。</div>
           </div>
-          <div class="row" style="gap:8px;">
-            <button onclick="setActiveView('chat')">← 返回对话</button>
+          <div class="skills-controls">
+            <div class="skills-search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+              <input id="skillsSearchInput" placeholder="搜索技能或标签…" autocomplete="off" />
+            </div>
+            <button type="button" class="icon-btn" id="refreshSkillsBtn" title="重新扫描技能目录">
+              <svg class="ico" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+            <button type="button" class="primary skills-new-btn" id="newSkillFormBtn">+ 新建技能</button>
           </div>
         </div>
-        <div class="view-surface">
-          <div class="split-modal">
-            <div class="split-list">
-              <button class="primary" id="newSkillFormBtn" style="width:100%;margin-bottom:6px;">+ 新建自定义 Skill</button>
-              <div id="skillsModalList" style="display:flex;flex-direction:column;gap:3px;"></div>
-            </div>
-            <div class="split-editor">
-              <div class="row">
-                <div style="flex:1">
-                  <label>技能标识 (slug，小写字母/数字/连字符)</label>
-                  <input id="skName" placeholder="例如: sql-tuning 或 security-audit" />
-                </div>
-                <div style="flex:1">
-                  <label>标签 (逗号分隔)</label>
-                  <input id="skTags" placeholder="例如: sql, postgres, performance" />
-                </div>
-              </div>
-              <div>
-                <label>一句话描述（注入静态前缀目录，供模型判断是否激活）</label>
-                <input id="skDesc" placeholder="例如: PostgreSQL 慢查询诊断与索引优化 SOP" />
-              </div>
-              <div style="flex:1;display:flex;flex-direction:column;">
-                <label>完整 SOP 正文（Markdown，仅在模型调用 load_skill 时按需加载）</label>
-                <textarea id="skBody" style="min-height:280px;font-family:var(--mono);font-size:12px;line-height:1.55;" placeholder="# 技能 SOP&#10;&#10;1. 先检查 ...&#10;2. 再执行 ..."></textarea>
-              </div>
-              <div class="test-box" id="skStatusMsg"></div>
-              <div class="row" style="justify-content:space-between;margin-top:4px;">
-                <button class="reject" id="deleteSkillBtn" style="display:none;">删除此自定义 Skill</button>
-                <div class="row" style="margin-left:auto;">
-                  <button class="primary" id="saveSkillBtn">保存 Skill</button>
-                </div>
-              </div>
+
+        <div class="skills-sec-head">
+          <div class="skills-sec-title">
+            <span>已安装</span>
+            <span class="skills-sec-count" id="skillsInstalledMeta">0</span>
+          </div>
+        </div>
+        <div class="skills-grid" id="skillsInstalledGrid"></div>
+
+        <div id="skillsRecommendedWrap">
+          <div class="skills-sec-head">
+            <div class="skills-sec-title">
+              <span>推荐模板</span>
+              <span class="skills-sec-count" id="skillsRecommendedMeta">一键安装至本地 .forge/skills</span>
             </div>
           </div>
+          <div class="skills-grid" id="skillsRecommendedGrid"></div>
         </div>
       </div>
     </section>
 
-    <!-- ==================== IN-PLACE VIEW: MCP PLUGINS MANAGER ==================== -->
+    <!-- ==================== IN-PLACE VIEW: CODEX-STYLE MCP PLUGINS GALLERY ==================== -->
     <section class="workspace-view" id="view-mcp">
-      <div class="view-shell">
-        <div class="view-header">
-          <div class="view-title-group">
-            <div class="view-title">MCP 插件管理</div>
-            <div class="view-sub">原生 JSON-RPC 2.0 协议客户端（Stdio & Streamable HTTP），动态挂载为 mcp__&lt;server&gt;__&lt;tool&gt;</div>
+      <div class="skills-shell">
+        <div class="skills-topbar">
+          <div>
+            <div class="skills-title">MCP 插件</div>
+            <div class="skills-sub">原生 JSON-RPC 2.0 协议客户端（Stdio / Streamable HTTP），按需挂载外部工具。</div>
           </div>
-          <div class="row" style="gap:8px;">
-            <button onclick="setActiveView('chat')">← 返回对话</button>
-          </div>
-        </div>
-        <div class="view-surface">
-          <div class="modal-tabs">
-            <button class="modal-tab active" data-mtab="installed">已接入服务</button>
-            <button class="modal-tab" data-mtab="add">表单添加插件</button>
-            <button class="modal-tab" data-mtab="import">粘贴 JSON 导入</button>
-          </div>
-
-          <!-- Tab 1: Installed -->
-          <div class="mcp-pane active" id="mpane-installed">
-            <div class="row" style="justify-content:space-between;background:var(--bg-canvas);border:1px solid var(--border);border-radius:11px;padding:12px 14px;">
-              <div>
-                <div style="font-weight:600;font-size:13px;">内置示例 MCP：demo-inspector</div>
-                <div style="font-size:12px;color:var(--ink-3);">提供只读工具 repo_metrics 与 dependency_audit，零依赖一键体验标准 stdio MCP</div>
-              </div>
-              <button id="modalDemoMcpBtn" style="flex-shrink:0;">+ 一键挂载</button>
+          <div class="skills-controls">
+            <div class="skills-search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+              <input id="mcpSearchInput" placeholder="搜索服务或工具…" autocomplete="off" />
             </div>
-            <div id="mcpServersCards" style="display:flex;flex-direction:column;gap:8px;"></div>
-          </div>
-
-          <!-- Tab 2: Add via Form -->
-          <div class="mcp-pane" id="mpane-add">
-            <div class="row">
-              <div style="flex:1.2">
-                <label>插件名称 (Server Name)</label>
-                <input id="mcpName" placeholder="例如: github / filesystem / my-api" />
-              </div>
-              <div style="flex:1">
-                <label>传输协议 (Transport)</label>
-                <select id="mcpTransport">
-                  <option value="stdio">stdio（本地命令 / npx / python / uvx）</option>
-                  <option value="http">http（Streamable HTTP 远程服务）</option>
-                </select>
-              </div>
-            </div>
-            <div id="mcpStdioFields" style="display:flex;flex-direction:column;gap:10px;">
-              <div class="row">
-                <div style="flex:0.8">
-                  <label>启动命令 (Command)</label>
-                  <input id="mcpCommand" placeholder="npx / uvx / python" />
-                </div>
-                <div style="flex:1.6">
-                  <label>命令参数 (Args，空格分隔)</label>
-                  <input id="mcpArgs" placeholder="-y @modelcontextprotocol/server-filesystem ." />
-                </div>
-              </div>
-              <div>
-                <label>工作目录 (可选 cwd)</label>
-                <input id="mcpCwd" placeholder="留空默认当前目录" />
-              </div>
-            </div>
-            <div id="mcpHttpFields" style="display:none;flex-direction:column;gap:10px;">
-              <div>
-                <label>远程 MCP Endpoint URL</label>
-                <input id="mcpUrl" placeholder="https://example.com/mcp" />
-              </div>
-              <div>
-                <label>自定义请求头 Headers (可选 JSON)</label>
-                <input id="mcpHeaders" placeholder='{"Authorization": "Bearer sk-..."}' />
-              </div>
-            </div>
-            <div class="test-box" id="mcpAddStatus"></div>
-            <div class="row" style="justify-content:flex-end;">
-              <button class="primary" id="connectCustomMcpBtn">连接并保存插件</button>
-            </div>
-          </div>
-
-          <!-- Tab 3: Paste JSON -->
-          <div class="mcp-pane" id="mpane-import">
-            <label>直接粘贴 Claude Desktop / Cursor 风格的 mcpServers JSON 配置</label>
-            <textarea id="mcpImportJson" style="min-height:240px;font-family:var(--mono);font-size:12px;" placeholder='{
-  "mcpServers": {
-    "demo-inspector": {
-      "transport": "stdio",
-      "command": "python",
-      "args": ["examples/mcp_demo_server.py"]
-    }
-  }
-}'></textarea>
-            <div class="test-box" id="mcpImportStatus"></div>
-            <div class="row" style="justify-content:flex-end;">
-              <button class="primary" id="importMcpJsonBtn">解析并全部连接</button>
-            </div>
+            <button type="button" class="icon-btn" id="refreshMcpBtn" title="刷新 MCP 连接状态">
+              <svg class="ico" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+            <button type="button" class="skills-new-btn" id="openMcpImportBtn" style="background:#fff;border:1px solid var(--border-strong);color:var(--ink);">JSON 导入</button>
+            <button type="button" class="primary skills-new-btn" id="openMcpAddBtn">+ 添加插件</button>
           </div>
         </div>
+
+        <div class="skills-sec-head">
+          <div class="skills-sec-title">
+            <span>已接入服务</span>
+            <span class="skills-sec-count" id="mcpInstalledMeta">0 个服务 · 0 工具</span>
+          </div>
+        </div>
+        <div class="skills-grid" id="mcpServersCards"></div>
+
+        <div class="skills-sec-head">
+          <div class="skills-sec-title">
+            <span>快速接入与常用模板</span>
+            <span class="skills-sec-count">支持一键体验内置示例或预填主流 MCP 配置</span>
+          </div>
+        </div>
+        <div class="skills-grid" id="mcpRecommendedGrid"></div>
       </div>
     </section>
 
@@ -2096,7 +2597,7 @@
     </div>
 
     <div class="tab-pane" id="pane-files" style="padding:10px 12px;gap:10px;overflow-y:auto;">
-      <details id="forgeMemoryDetails" style="border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--bg-canvas);">
+      <details id="forgeMemoryDetails" style="border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--bg-muted);">
         <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);display:flex;align-items:center;justify-content:space-between;list-style:none;">
           <span>项目记忆（FORGE.md）</span>
           <span class="pill" id="forgeMemoryBadge" style="font-size:10px;">未配置</span>
@@ -2109,6 +2610,20 @@
         </div>
       </details>
 
+      <details id="repoMapDetails" style="border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--bg-muted);">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);display:flex;align-items:center;justify-content:space-between;list-style:none;">
+          <span>AST 符号地图（Repo Map）</span>
+          <span class="pill" id="repoMapBadge" style="font-size:10px;font-family:var(--mono);">点击展开</span>
+        </summary>
+        <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+          <div class="row" style="gap:6px;">
+            <input class="sb-search-input" id="repoMapQueryInput" placeholder="按符号或文件名聚焦，回车刷新…" />
+            <button type="button" class="fork-mini" id="repoMapRefreshBtn" style="flex-shrink:0;">刷新</button>
+          </div>
+          <div class="repomap-box" id="repoMapContent">展开以提取工作区 AST 类与函数签名…</div>
+        </div>
+      </details>
+
       <div>
         <div class="sb-section" style="padding:2px 2px 6px;">
           <span>工作区文件（点击预览 · @引用）</span>
@@ -2117,7 +2632,7 @@
         <div class="row" style="gap:6px;margin-bottom:6px;">
           <input class="sb-search-input" id="wsSearchInput" placeholder="过滤文件名，或按 Enter 全文搜代码…" />
         </div>
-        <div id="wsSearchMatches" style="display:none;flex-direction:column;gap:3px;margin-bottom:8px;max-height:170px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:6px;background:var(--bg-canvas);"></div>
+        <div id="wsSearchMatches" style="display:none;flex-direction:column;gap:3px;margin-bottom:8px;max-height:170px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:6px;background:var(--bg-muted);"></div>
         <div id="wsFilesList" style="display:flex;flex-direction:column;gap:2px;max-height:210px;overflow-y:auto;"></div>
       </div>
 
@@ -2136,6 +2651,12 @@
         <div class="row" style="gap:6px;">
           <span class="pill" id="diffSourceBadge" style="font-size:10px;">-</span>
           <button type="button" class="fork-mini" onclick="refreshWorkspaceDiff()">刷新</button>
+        </div>
+      </div>
+      <div id="gitCommitBar" style="display:none;flex-direction:column;gap:6px;padding:8px 9px;border:1px solid var(--border);border-radius:10px;background:var(--bg-muted);">
+        <div class="row" style="gap:6px;">
+          <input class="sb-search-input" id="gitCommitMsgInput" placeholder="输入 Git 提交说明（Commit message）…" />
+          <button type="button" class="primary" id="gitCommitBtn" style="padding:4px 10px;font-size:11.5px;flex-shrink:0;">提交</button>
         </div>
       </div>
       <div id="wsDiffList" style="display:flex;flex-direction:column;gap:8px;">
@@ -2159,7 +2680,7 @@
         <button type="button" class="settings-nav-item" data-stab="models" data-kw="模型 provider api key base url deepseek qwen openai fallback 容灾 temperature">
           <span>模型</span>
         </button>
-        <button type="button" class="settings-nav-item" data-stab="guardrails" data-kw="环境 安全 沙箱 docker local 步数 token 预算 压缩 截断 死循环 护栏">
+        <button type="button" class="settings-nav-item" data-stab="guardrails" data-kw="环境 安全 沙箱 docker local 步数 token 预算 压缩 截断 死循环 护栏 权限 规则 allow deny hook 钩子 校验 lint">
           <span>环境与安全</span>
         </button>
         <button type="button" class="settings-nav-item" data-stab="governance" data-kw="限流 治理 遥测 rpm tpm 配额 otel opentelemetry otlp">
@@ -2414,6 +2935,37 @@
                 <div class="set-row-ctrl"><input id="cfgSubagentSteps" type="number" min="1" max="20" /></div>
               </div>
             </div>
+
+            <div class="set-sec-title">细粒度权限规则（Always Allow / Deny · .forge/permissions.json）</div>
+            <div class="set-card">
+              <div class="set-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                <div class="set-row-desc">支持通配符规则（如 <code style="font-family:var(--mono)">run_bash:pytest*</code>、<code style="font-family:var(--mono)">edit_file:src/*</code>）。拒绝规则优先级高于允许规则，危险命令与敏感文件始终被强拦截。</div>
+                <div class="row" style="gap:6px;">
+                  <select id="permKindSelect" style="width:100px;height:32px;padding:0 8px;font-size:12px;">
+                    <option value="allow">允许 Allow</option>
+                    <option value="deny">禁止 Deny</option>
+                  </select>
+                  <input id="permRuleInput" placeholder="例如: run_bash:npm test* 或 edit_file:src/*" style="flex:1;height:32px;padding:0 10px;font-family:var(--mono);font-size:12px;" />
+                  <button type="button" id="addPermRuleBtn" style="height:32px;padding:0 12px;font-size:12px;">添加规则</button>
+                </div>
+                <div class="perm-chips" id="permRulesList"></div>
+                <div class="row" style="gap:6px;flex-wrap:wrap;" id="permPresetsRow"></div>
+              </div>
+            </div>
+
+            <div class="set-sec-title">PostToolUse 自动校验钩子（.forge/hooks.json）</div>
+            <div class="set-card">
+              <div class="set-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                <div class="set-row-desc">每次修改文件后内置自动运行 <code style="font-family:var(--mono)">Python AST / JSON / TOML</code> 零延迟语法校验，并可挂载自定义检查命令（支持 <code style="font-family:var(--mono)">{path}</code> 占位符）。</div>
+                <div class="row" style="gap:6px;">
+                  <input id="hookNameInput" placeholder="名称，如 Pytest" style="width:128px;height:32px;padding:0 9px;font-size:12px;" />
+                  <input id="hookCmdInput" placeholder="命令，如 python -m pytest -q" style="flex:1;height:32px;padding:0 10px;font-family:var(--mono);font-size:12px;" />
+                  <button type="button" id="addPostHookBtn" style="height:32px;padding:0 12px;font-size:12px;">添加钩子</button>
+                </div>
+                <div class="perm-chips" id="postHooksList"></div>
+                <div class="row" style="gap:6px;flex-wrap:wrap;" id="postHookPresetsRow"></div>
+              </div>
+            </div>
           </div>
 
           <!-- Pane 4: Governance & OpenTelemetry -->
@@ -2464,7 +3016,11 @@
 
             <div class="set-card">
               <div class="set-row">
-                <div class="set-row-info"><div class="set-row-title">发送消息</div><div class="set-row-desc">可在「通用」中切换 Enter 或 Ctrl+Enter。</div></div>
+                <div class="set-row-info"><div class="set-row-title">全局命令面板</div><div class="set-row-desc">快速模糊搜索并跳转任意对话、工作区文件或快捷操作。</div></div>
+                <div class="set-row-ctrl"><span class="kbd-chip">Ctrl+K</span></div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info"><div class="set-row-title">发送消息 / 运行中排队</div><div class="set-row-desc">可在「通用」中切换 Enter 或 Ctrl+Enter；运行中回车自动进入后续队列。</div></div>
                 <div class="set-row-ctrl"><span class="kbd-chip" id="shortcutSendHint">Enter</span></div>
               </div>
               <div class="set-row">
@@ -2501,6 +3057,207 @@
     </div>
   </div>
 
+  <!-- ==================== SLIDE-OVER SHEET: SKILL DETAIL & EDITOR ==================== -->
+  <div class="sheet-backdrop" id="skillSheetBackdrop">
+    <div class="skill-sheet">
+      <div class="skill-sheet-head">
+        <div class="row" style="gap:11px;min-width:0;flex:1;">
+          <div class="skill-icon tone-warm" id="skillSheetIcon"></div>
+          <div style="min-width:0;flex:1;">
+            <div class="row" style="gap:7px;">
+              <span id="skillSheetTitle" style="font-size:16px;font-weight:650;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">技能详情</span>
+              <span class="skill-src-tag" id="skillSheetSrcBadge">内置</span>
+            </div>
+            <div id="skillSheetPath" style="font-family:var(--mono);font-size:11px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;"></div>
+          </div>
+        </div>
+        <button type="button" class="icon-btn" onclick="closeSkillSheet()" title="关闭 (Esc)">
+          <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <!-- Read Mode -->
+      <div class="skill-sheet-body" id="skillSheetReadPane">
+        <div id="skillSheetDesc" style="font-size:13.5px;line-height:1.6;color:var(--ink-2);"></div>
+        <div class="skill-card-tags" id="skillSheetTags"></div>
+        <div class="skill-md-card">
+          <div class="md" id="skillSheetRenderedBody"></div>
+        </div>
+      </div>
+
+      <!-- Edit / Create Mode -->
+      <div class="skill-sheet-body" id="skillSheetEditPane" style="display:none;">
+        <div class="row">
+          <div style="flex:1">
+            <label>技能标识 (slug，小写字母/数字/连字符)</label>
+            <input id="skName" placeholder="例如: sql-tuning 或 security-audit" />
+          </div>
+          <div style="flex:1">
+            <label>标签 (逗号分隔)</label>
+            <input id="skTags" placeholder="例如: sql, postgres, perf" />
+          </div>
+        </div>
+        <div>
+          <label>一句话描述（注入静态前缀目录，供模型按需激活）</label>
+          <input id="skDesc" placeholder="例如: PostgreSQL 慢查询诊断与索引优化 SOP" />
+        </div>
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px;">
+          <div class="row" style="justify-content:space-between;">
+            <label style="margin:0;">SKILL.md 完整 SOP 正文</label>
+            <div class="pill-switch">
+              <button type="button" class="active" id="skModeCodeBtn" onclick="setSkillEditPreview(false)">源码</button>
+              <button type="button" id="skModePreviewBtn" onclick="setSkillEditPreview(true)">预览</button>
+            </div>
+          </div>
+          <textarea id="skBody" style="min-height:280px;flex:1;font-family:var(--mono);font-size:12px;line-height:1.58;" placeholder="# 技能 SOP&#10;&#10;1. 先检查 ...&#10;2. 再执行 ..."></textarea>
+          <div class="skill-md-card" id="skBodyPreviewBox" style="display:none;min-height:280px;overflow-y:auto;">
+            <div class="md" id="skBodyPreviewMd"></div>
+          </div>
+        </div>
+        <div class="test-box" id="skStatusMsg"></div>
+      </div>
+
+      <div class="skill-sheet-foot" id="skillSheetReadFoot">
+        <button type="button" class="reject" id="deleteSkillBtn" style="display:none;">删除技能</button>
+        <div class="row" style="margin-left:auto;gap:8px;">
+          <button type="button" id="editSkillModeBtn">编辑源码</button>
+          <button type="button" class="primary" id="useSkillInChatBtn">在对话中使用</button>
+        </div>
+      </div>
+      <div class="skill-sheet-foot" id="skillSheetEditFoot" style="display:none;">
+        <button type="button" id="cancelSkillEditBtn">取消</button>
+        <button type="button" class="primary" id="saveSkillBtn">保存技能</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SLIDE-OVER SHEET: MCP DETAIL / CONNECT / IMPORT ==================== -->
+  <div class="sheet-backdrop" id="mcpSheetBackdrop">
+    <div class="skill-sheet">
+      <div class="skill-sheet-head">
+        <div class="row" style="gap:11px;min-width:0;flex:1;">
+          <div class="skill-icon tone-blue" id="mcpSheetIcon">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg>
+          </div>
+          <div style="min-width:0;flex:1;">
+            <div class="row" style="gap:7px;">
+              <span id="mcpSheetTitle" style="font-size:16px;font-weight:650;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">添加 MCP 插件</span>
+              <span class="skill-src-tag" id="mcpSheetBadge">stdio</span>
+            </div>
+            <div id="mcpSheetSub" style="font-size:11.5px;color:var(--ink-3);margin-top:2px;">配置本地 stdio 进程或远程 Streamable HTTP 网关</div>
+          </div>
+        </div>
+        <button type="button" class="icon-btn" onclick="closeMcpSheet()" title="关闭 (Esc)">
+          <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <!-- Detail Pane (Connected Server Inspection) -->
+      <div class="skill-sheet-body" id="mcpSheetDetailPane" style="display:none;">
+        <div id="mcpDetailError" class="test-box"></div>
+        <div class="skills-sec-head" style="margin-bottom:4px;">
+          <div class="skills-sec-title"><span>已发现工具</span><span class="skills-sec-count" id="mcpDetailToolsCount">0</span></div>
+        </div>
+        <div id="mcpDetailToolsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+
+      <!-- Connect / Import Pane -->
+      <div class="skill-sheet-body" id="mcpSheetFormPane">
+        <div class="row" style="justify-content:space-between;align-items:center;">
+          <span style="font-size:12px;color:var(--ink-3);">接入方式</span>
+          <div class="pill-switch">
+            <button type="button" class="active" id="mcpModeFormBtn" onclick="setMcpSheetTab('add')">表单配置</button>
+            <button type="button" id="mcpModeJsonBtn" onclick="setMcpSheetTab('import')">JSON 导入</button>
+          </div>
+        </div>
+
+        <div id="mpane-add" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="row">
+            <div style="flex:1.2">
+              <label>插件名称 (Server Name)</label>
+              <input id="mcpName" placeholder="例如: github / filesystem / my-api" />
+            </div>
+            <div style="flex:1">
+              <label>传输协议 (Transport)</label>
+              <select id="mcpTransport">
+                <option value="stdio">stdio（本地命令）</option>
+                <option value="http">http（Streamable HTTP）</option>
+              </select>
+            </div>
+          </div>
+          <div id="mcpStdioFields" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="row">
+              <div style="flex:0.8">
+                <label>启动命令 (Command)</label>
+                <input id="mcpCommand" placeholder="npx / uvx / python" style="font-family:var(--mono);" />
+              </div>
+              <div style="flex:1.6">
+                <label>命令参数 (Args，空格分隔)</label>
+                <input id="mcpArgs" placeholder="-y @modelcontextprotocol/server-filesystem ." style="font-family:var(--mono);" />
+              </div>
+            </div>
+            <div>
+              <label>工作目录 (可选 cwd)</label>
+              <input id="mcpCwd" placeholder="留空默认当前目录" style="font-family:var(--mono);" />
+            </div>
+          </div>
+          <div id="mcpHttpFields" style="display:none;flex-direction:column;gap:10px;">
+            <div>
+              <label>远程 MCP Endpoint URL</label>
+              <input id="mcpUrl" placeholder="https://example.com/mcp" style="font-family:var(--mono);" />
+            </div>
+            <div>
+              <label>自定义请求头 Headers (可选 JSON)</label>
+              <input id="mcpHeaders" placeholder='{"Authorization": "Bearer sk-..."}' style="font-family:var(--mono);" />
+            </div>
+          </div>
+          <div class="test-box" id="mcpAddStatus"></div>
+        </div>
+
+        <div id="mpane-import" style="display:none;flex-direction:column;gap:10px;flex:1;">
+          <label>粘贴 Claude Desktop / Cursor 风格的 mcpServers JSON 配置</label>
+          <textarea id="mcpImportJson" style="min-height:280px;flex:1;font-family:var(--mono);font-size:12px;line-height:1.55;" placeholder='{
+  "mcpServers": {
+    "demo-inspector": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["examples/mcp_demo_server.py"]
+    }
+  }
+}'></textarea>
+          <div class="test-box" id="mcpImportStatus"></div>
+        </div>
+      </div>
+
+      <div class="skill-sheet-foot" id="mcpSheetDetailFoot" style="display:none;">
+        <button type="button" class="reject" id="mcpDetailDisconnectBtn">断开服务</button>
+        <div class="row" style="margin-left:auto;gap:8px;">
+          <button type="button" class="primary" id="mcpDetailUseBtn">在对话中使用</button>
+        </div>
+      </div>
+      <div class="skill-sheet-foot" id="mcpSheetFormFoot">
+        <button type="button" onclick="closeMcpSheet()">取消</button>
+        <button type="button" class="primary" id="connectCustomMcpBtn">连接并保存</button>
+        <button type="button" class="primary" id="importMcpJsonBtn" style="display:none;">解析并连接</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="cmdPaletteModal">
+    <div class="cmd-palette-shell">
+      <div class="cmd-palette-head">
+        <svg class="ico" style="color:var(--ink-3);flex-shrink:0;" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input id="cmdPaletteInput" placeholder="输入命令、对话标题或工作区文件名…" autocomplete="off" />
+        <span class="kbd-chip" style="font-size:10.5px;">Esc</span>
+      </div>
+      <div class="cmd-palette-list" id="cmdPaletteList"></div>
+      <div class="cmd-palette-foot">
+        <span>↑↓ 选择 · Enter 执行</span>
+        <span>ForgeAgent 命令面板</span>
+      </div>
+    </div>
+  </div>
+
   <div class="ctx-menu" id="sessionContextMenu"></div>
   <div class="toast-host" id="toastHost"></div>
 
@@ -2512,11 +3269,16 @@
       messages: [],
       traces: [],
       stats: {},
+      todos: [],
+      queuedPrompts: [],
+      permissions: { allow: [], deny: [], presets: [] },
+      postHooks: { hooks: [], presets: [] },
       pendingApprovals: [],
       llmConfig: null,
       capabilities: null,
       running: false,
       eventSource: null,
+      activeView: 'chat',
       activeInspectorTab: 'trace',
     };
 
@@ -2804,26 +3566,124 @@
         const files = data.files || [];
         if ($('diffSourceBadge')) $('diffSourceBadge').textContent = data.source === 'git' ? 'git diff' : 'checkpoints';
         if ($('diffCountTag')) $('diffCountTag').textContent = files.length ? `(${files.length})` : '';
+        if ($('gitCommitBar')) {
+          $('gitCommitBar').style.display = (data.is_git_repo && files.length > 0) ? 'flex' : 'none';
+        }
         if (!files.length) {
           box.innerHTML = '<div class="empty-subtle">当前工作区干净，暂无未提交或待审阅变更</div>';
           return;
         }
-        box.innerHTML = files.map(f => `
-          <details class="tool-card" style="margin-left:0;" open>
-            <summary style="padding:7px 10px;">
-              <div class="tool-left">
-                <span class="pill ${f.status === 'A' ? 'ok' : 'warn'}" style="font-size:10px;padding:1px 5px;">${esc(f.status)}</span>
-                <span class="tool-name" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;">${esc(f.path)}</span>
-              </div>
-              <div class="tool-right">
-                ${f.checkpoint_id ? `<button type="button" class="fork-mini" onclick="event.preventDefault(); event.stopPropagation(); rollbackCheckpoint('${esc(f.checkpoint_id)}', '${esc(f.path)}')">回滚</button>` : ''}
-              </div>
-            </summary>
-            <div class="tool-content" style="max-height:220px;font-size:11px;">${f.diff ? renderToolOutput(f.diff) : '<span style="color:var(--ink-3)">(无文本行差异或新未跟踪文件)</span>'}</div>
-          </details>
-        `).join('');
+        box.innerHTML = files.map(f => {
+          const statsHtml = (f.added || f.removed)
+            ? `<span class="diff-stat-add">+${f.added || 0}</span><span class="diff-stat-del">-${f.removed || 0}</span>`
+            : '';
+          const actionBtn = f.checkpoint_id
+            ? `<button type="button" class="fork-mini" onclick="event.preventDefault(); event.stopPropagation(); rollbackCheckpoint('${esc(f.checkpoint_id)}', '${esc(f.path)}')">回滚</button>`
+            : (data.is_git_repo && f.status !== '??'
+                ? `<button type="button" class="fork-mini" onclick="event.preventDefault(); event.stopPropagation(); discardGitFile('${esc(f.path)}')">撤销</button>`
+                : '');
+          return `
+            <details class="tool-card" style="margin-left:0;" open>
+              <summary style="padding:7px 10px;">
+                <div class="tool-left">
+                  <span class="pill ${f.status === 'A' || f.status === '??' ? 'ok' : 'warn'}" style="font-size:10px;padding:1px 5px;">${esc(f.status)}</span>
+                  <span class="tool-name" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;">${esc(f.path)}</span>
+                </div>
+                <div class="tool-right" style="gap:5px;">
+                  ${statsHtml}
+                  ${actionBtn}
+                </div>
+              </summary>
+              <div class="tool-content" style="max-height:220px;font-size:11px;">${f.diff ? renderToolOutput(f.diff) : '<span style="color:var(--ink-3)">(无文本行差异或新未跟踪文件)</span>'}</div>
+            </details>
+          `;
+        }).join('');
       } catch (e) {
         box.innerHTML = `<div class="empty-subtle">加载变更失败: ${esc(e.message)}</div>`;
+      }
+    };
+
+    window.discardGitFile = async (relPath) => {
+      if (!confirm(`确认撤销对 "${relPath}" 的未提交 Git 修改吗？`)) return;
+      try {
+        await api('/api/workspace/git/discard', {
+          method: 'POST',
+          body: JSON.stringify({ workspace: currentWorkspacePath(), path: relPath }),
+        });
+        showToast(`已撤销 ${relPath} 的未提交修改`, 'ok');
+        await refreshWorkspaceDiff();
+      } catch (e) {
+        showToast('撤销失败: ' + e.message, 'err');
+      }
+    };
+
+    function renderQueueStrip() {
+      const box = $('queueStrip');
+      if (!box) return;
+      const q = state.queuedPrompts || [];
+      if (!q.length) {
+        box.style.display = 'none';
+        box.innerHTML = '';
+        return;
+      }
+      box.style.display = 'flex';
+      box.innerHTML = `<div style="font-size:11px;font-weight:600;color:#b45309;">后续消息队列（当前步骤结束后自动发送 · ${q.length}）</div>` +
+        q.map((txt, idx) => `
+          <div class="queue-item">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${idx + 1}. ${esc(txt)}</span>
+            <button type="button" class="fork-mini" onclick="removeQueuedPrompt(${idx})" title="取消排队">×</button>
+          </div>
+        `).join('');
+    }
+
+    window.removeQueuedPrompt = (idx) => {
+      state.queuedPrompts.splice(idx, 1);
+      renderQueueStrip();
+    };
+
+    function renderPostHooks() {
+      const list = $('postHooksList');
+      if (!list) return;
+      const data = state.postHooks || { hooks: [], presets: [] };
+      const hooks = data.hooks || [];
+      list.innerHTML = hooks.length
+        ? hooks.map(h => `
+            <span class="perm-chip ${h.enabled ? 'allow' : ''}">
+              <span title="${esc(h.command)}">${h.enabled ? '⚡' : '⏸'} ${esc(h.name)}: ${esc(h.command)}</span>
+              <button type="button" onclick="deletePostHook('${esc(h.id)}')" title="删除钩子">×</button>
+            </span>
+          `).join('')
+        : '<span style="font-size:11.5px;color:var(--ink-3);">已默认开启 Python / JSON / TOML 语法自动校验；可按需添加自定义 Shell 钩子</span>';
+      const row = $('postHookPresetsRow');
+      if (row) {
+        row.innerHTML = (data.presets || []).map(pr => `
+          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" onclick="quickAddPostHook('${esc(pr.name)}', '${esc(pr.command)}', '${esc(pr.matcher)}')">+ ${esc(pr.name)}</button>
+        `).join('');
+      }
+    }
+
+    window.quickAddPostHook = async (name, command, matcher = 'edit_file|write_file|multi_edit') => {
+      try {
+        const res = await api('/api/hooks', {
+          method: 'POST',
+          body: JSON.stringify({ name, command, matcher }),
+        });
+        state.postHooks = { ...state.postHooks, hooks: res.hooks || [] };
+        renderPostHooks();
+        showToast(`已添加 PostToolUse 钩子：${name || command}`, 'ok');
+      } catch (e) {
+        showToast('添加钩子失败: ' + e.message, 'err');
+      }
+    };
+
+    window.deletePostHook = async (hookId) => {
+      try {
+        const res = await api(`/api/hooks/${encodeURIComponent(hookId)}`, { method: 'DELETE' });
+        state.postHooks = { ...state.postHooks, hooks: res.hooks || [] };
+        renderPostHooks();
+        showToast('已删除校验钩子', 'ok');
+      } catch (e) {
+        showToast('删除钩子失败: ' + e.message, 'err');
       }
     };
 
@@ -2873,6 +3733,7 @@
     const SLASH_COMMANDS = [
       { cmd: '/clear', desc: '开启全新空白对话' },
       { cmd: '/compact', desc: '手动压缩当前会话上下文释放窗口' },
+      { cmd: '/map', desc: '查看当前工作区 AST 符号地图（Repo Map）' },
       { cmd: '/files', desc: '打开右侧工作区文件浏览与 FORGE.md' },
       { cmd: '/diff', desc: '打开右侧工作区代码变更 Diff 审阅' },
       { cmd: '/skill', desc: '打开 Skills 技能库' },
@@ -2912,6 +3773,15 @@
         } catch (e) {
           showToast('压缩失败: ' + e.message, 'err');
         }
+        return true;
+      }
+      if (cmd === '/map') {
+        document.body.classList.add('inspector-open');
+        syncDrawerButtons();
+        setInspectorTab('files');
+        const det = $('repoMapDetails');
+        if (det) det.open = true;
+        await refreshRepoMap();
         return true;
       }
       if (cmd === '/files') {
@@ -3062,6 +3932,7 @@
       state.messages = [];
       state.traces = [];
       state.stats = {};
+      state.todos = [];
       state.checkpoints = [];
       state.pendingApprovals = [];
       setRunState(false);
@@ -3070,6 +3941,7 @@
       renderModelTrigger();
       renderSessions();
       renderMessages();
+      renderTodoStrip();
       renderTraces();
       refreshWorkspaceDiff();
       setTimeout(() => $('promptInput')?.focus(), 30);
@@ -3170,10 +4042,11 @@
       const cap = await api('/api/capabilities');
       state.capabilities = cap;
       const skills = cap.skills || [];
+      const enabledCount = skills.filter(s => s.enabled !== false).length;
       const mcpTools = cap.mcp_tools || [];
       const mcpServers = cap.mcp_servers || [];
 
-      $('sbSkillsCount').textContent = String(skills.length);
+      $('sbSkillsCount').textContent = String(enabledCount);
       $('sbMcpCount').textContent = String(mcpTools.length);
 
       const hasDemo = mcpServers.some(s => s.name === 'demo-inspector' && s.status === 'connected');
@@ -3190,6 +4063,8 @@
     window.setActiveView = (viewName = 'chat') => {
       state.activeView = viewName;
       const isChat = viewName === 'chat';
+      document.body.classList.toggle('is-subview', !isChat);
+      if (!isChat) $('wsPopover')?.classList.remove('open');
       const mainStage = $('mainStage');
       if (mainStage) mainStage.style.display = isChat ? '' : 'none';
       ['skills', 'mcp'].forEach(v => {
@@ -3198,66 +4073,281 @@
       });
       $('openSkillsModalBtn')?.classList.toggle('active', viewName === 'skills');
       $('openMcpModalBtn')?.classList.toggle('active', viewName === 'mcp');
-    };
-
-    /* ==================== SKILLS MANAGER VIEW ==================== */
-    let selectedSkillName = null;
-    let skillEditorSeq = 0;
-
-    window.openSkillsModal = async (createNew = false, focusName = null) => {
-      setActiveView('skills');
-      await refreshCapabilities();
-      $('skStatusMsg').className = 'test-box';
-      renderSkillsModalList();
-      if (createNew) {
-        startNewSkillForm();
-      } else {
-        const skills = (state.capabilities && state.capabilities.skills) || [];
-        const target = focusName || (skills[0] && skills[0].name);
-        if (target) await loadSkillIntoEditor(target);
-        else startNewSkillForm();
+      renderContextGauge();
+      if ($('exportChatBtn')) {
+        $('exportChatBtn').style.display = (isChat && state.activeSessionId && state.messages.length > 0) ? 'inline-flex' : 'none';
       }
     };
 
-    function renderSkillsModalList() {
-      const skills = (state.capabilities && state.capabilities.skills) || [];
-      $('skillsModalList').innerHTML = skills.map(s => `
-        <button class="split-item ${s.name === selectedSkillName ? 'active' : ''}" onclick="loadSkillIntoEditor('${esc(s.name)}')">
-          <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;">${esc(s.name)}</span>
-          <span class="pill ${s.editable ? 'warm' : 'ok'}" style="font-size:9.5px;padding:1px 5px;">${s.editable ? '自定义' : '内置'}</span>
-        </button>
-      `).join('');
+    /* ==================== CODEX-STYLE SKILLS GALLERY VIEW ==================== */
+    let selectedSkillDetail = null;
+    let skillsCatalogData = { skills: [], recommended: [] };
+    let skillSheetMode = 'read'; // 'read' | 'edit' | 'create'
+
+    function skillVisualFor(name = '', tags = []) {
+      const hay = (name + ' ' + (tags || []).join(' ')).toLowerCase();
+      if (hay.includes('review') || hay.includes('security') || hay.includes('audit')) {
+        return {
+          tone: 'tone-warm',
+          svg: '<svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+        };
+      }
+      if (hay.includes('debug') || hay.includes('python') || hay.includes('fix')) {
+        return {
+          tone: 'tone-blue',
+          svg: '<svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+        };
+      }
+      if (hay.includes('test') || hay.includes('pytest') || hay.includes('qa')) {
+        return {
+          tone: 'tone-emerald',
+          svg: '<svg class="ico" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>',
+        };
+      }
+      if (hay.includes('git') || hay.includes('commit')) {
+        return {
+          tone: 'tone-amber',
+          svg: '<svg class="ico" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
+        };
+      }
+      if (hay.includes('sql') || hay.includes('db') || hay.includes('database')) {
+        return {
+          tone: 'tone-violet',
+          svg: '<svg class="ico" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>',
+        };
+      }
+      if (hay.includes('refactor') || hay.includes('arch')) {
+        return {
+          tone: 'tone-violet',
+          svg: '<svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+        };
+      }
+      return {
+        tone: 'tone-warm',
+        svg: '<svg class="ico" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>',
+      };
     }
 
-    function startNewSkillForm() {
-      skillEditorSeq += 1;
-      selectedSkillName = null;
-      renderSkillsModalList();
-      $('skName').value = '';
-      $('skName').readOnly = false;
-      $('skTags').value = '';
-      $('skDesc').value = '';
-      $('skBody').value = '# 技能 SOP\n\n1. 先检查...\n2. 执行...\n3. 验证结果并汇总。';
-      $('deleteSkillBtn').style.display = 'none';
-      $('skStatusMsg').className = 'test-box';
-      $('skName').focus();
-    }
-
-    window.loadSkillIntoEditor = async (name) => {
-      const seq = ++skillEditorSeq;
-      selectedSkillName = name;
-      renderSkillsModalList();
-      const data = await api(`/api/skills/${encodeURIComponent(name)}`);
-      if (seq !== skillEditorSeq) return; // stale async response ignored
-      const sk = data.skill;
-      $('skName').value = sk.name;
-      $('skName').readOnly = false;
-      $('skTags').value = (sk.tags || []).join(', ');
-      $('skDesc').value = sk.description || '';
-      $('skBody').value = sk.body || '';
-      $('deleteSkillBtn').style.display = sk.editable ? 'inline-flex' : 'none';
-      $('skStatusMsg').className = 'test-box';
+    window.openSkillsModal = async (createNew = false, focusName = null) => {
+      setActiveView('skills');
+      await refreshSkillsGallery();
+      if (createNew) {
+        startNewSkillForm();
+      } else if (focusName) {
+        await openSkillDetailSheet(focusName);
+      }
     };
+
+    async function refreshSkillsGallery() {
+      const ws = currentWorkspacePath();
+      const [data] = await Promise.all([
+        api(`/api/skills?workspace=${encodeURIComponent(ws)}`),
+        refreshCapabilities(),
+      ]);
+      skillsCatalogData = {
+        skills: data.skills || [],
+        recommended: data.recommended || [],
+      };
+      renderSkillsGallery();
+    }
+
+    function renderSkillsGallery() {
+      const q = ($('skillsSearchInput')?.value || '').trim().toLowerCase();
+      const matchFn = (item) => !q || (
+        (item.name || '') + ' ' + (item.title || '') + ' ' + (item.description || '') + ' ' + (item.tags || []).join(' ')
+      ).toLowerCase().includes(q);
+
+      const installed = (skillsCatalogData.skills || []).filter(matchFn);
+      const recommended = (skillsCatalogData.recommended || []).filter(matchFn);
+      const enabledCount = (skillsCatalogData.skills || []).filter(s => s.enabled !== false).length;
+
+      if ($('skillsInstalledMeta')) {
+        $('skillsInstalledMeta').textContent = `${enabledCount}/${(skillsCatalogData.skills || []).length} 已启用`;
+      }
+
+      const instGrid = $('skillsInstalledGrid');
+      if (instGrid) {
+        instGrid.innerHTML = installed.length
+          ? installed.map(s => {
+              const vis = skillVisualFor(s.name, s.tags);
+              const isEnabled = s.enabled !== false;
+              const tagsHtml = (s.tags || []).slice(0, 4).map(t => `<span>${esc(t)}</span>`).join('');
+              return `
+                <div class="skill-card ${isEnabled ? '' : 'is-disabled'}" onclick="openSkillDetailSheet('${esc(s.name)}')">
+                  <div class="skill-icon ${vis.tone}">${vis.svg}</div>
+                  <div class="skill-card-body">
+                    <div class="skill-card-top">
+                      <span class="skill-card-name">${esc(s.name)}</span>
+                      <span class="skill-src-tag ${s.editable ? 'custom' : ''}">${s.editable ? '自定义' : '内置'}</span>
+                    </div>
+                    <div class="skill-card-desc">${esc(s.description || '')}</div>
+                    ${tagsHtml ? `<div class="skill-card-tags">${tagsHtml}</div>` : ''}
+                  </div>
+                  <div class="skill-card-action" onclick="event.stopPropagation()">
+                    <label class="codex-switch" title="${isEnabled ? '点击停用此技能' : '点击启用此技能'}">
+                      <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleSkillEnabled('${esc(s.name)}', this.checked)" />
+                      <span class="codex-slider"></span>
+                    </label>
+                  </div>
+                </div>
+              `;
+            }).join('')
+          : `<div class="empty-subtle" style="grid-column:1/-1;background:#fff;border:1px dashed var(--border);border-radius:14px;">未找到匹配的已安装技能</div>`;
+      }
+
+      const recWrap = $('skillsRecommendedWrap');
+      const recGrid = $('skillsRecommendedGrid');
+      if (recWrap && recGrid) {
+        if (!recommended.length) {
+          recWrap.style.display = 'none';
+        } else {
+          recWrap.style.display = 'block';
+          recGrid.innerHTML = recommended.map(tpl => {
+            const vis = skillVisualFor(tpl.name, tpl.tags);
+            const tagsHtml = (tpl.tags || []).slice(0, 3).map(t => `<span>${esc(t)}</span>`).join('');
+            return `
+              <div class="skill-card" onclick="previewRecommendedSkill('${esc(tpl.name)}')">
+                <div class="skill-icon ${vis.tone}">${vis.svg}</div>
+                <div class="skill-card-body">
+                  <div class="skill-card-top">
+                    <span class="skill-card-name">${esc(tpl.title || tpl.name)}</span>
+                    <span class="skill-src-tag">${esc(tpl.name)}</span>
+                  </div>
+                  <div class="skill-card-desc">${esc(tpl.description || '')}</div>
+                  ${tagsHtml ? `<div class="skill-card-tags">${tagsHtml}</div>` : ''}
+                </div>
+                <div class="skill-card-action" onclick="event.stopPropagation()">
+                  <button type="button" class="skill-install-btn" onclick="installRecommendedSkill('${esc(tpl.name)}')">+ 安装</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+      }
+    }
+
+    window.toggleSkillEnabled = async (name, enabled) => {
+      try {
+        await api(`/api/skills/${encodeURIComponent(name)}/toggle`, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: Boolean(enabled) }),
+        });
+        await refreshSkillsGallery();
+        showToast(enabled ? `已启用技能 ${name}` : `已停用技能 ${name}`, 'ok');
+      } catch (e) {
+        showToast('切换技能状态失败: ' + e.message, 'err');
+        await refreshSkillsGallery();
+      }
+    };
+
+    window.installRecommendedSkill = async (tplName) => {
+      const tpl = (skillsCatalogData.recommended || []).find(t => t.name === tplName);
+      if (!tpl) return;
+      try {
+        await api('/api/skills', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: tpl.name,
+            description: tpl.description,
+            tags: tpl.tags || [],
+            body: tpl.body,
+          }),
+        });
+        await refreshSkillsGallery();
+        showToast(`已安装技能 "${tpl.name}"，对话中可随时按需激活`, 'ok');
+      } catch (e) {
+        showToast('安装失败: ' + e.message, 'err');
+      }
+    };
+
+    window.previewRecommendedSkill = (tplName) => {
+      const tpl = (skillsCatalogData.recommended || []).find(t => t.name === tplName);
+      if (!tpl) return;
+      selectedSkillDetail = { ...tpl, editable: false, isRecommended: true };
+      const vis = skillVisualFor(tpl.name, tpl.tags);
+      $('skillSheetIcon').className = `skill-icon ${vis.tone}`;
+      $('skillSheetIcon').innerHTML = vis.svg;
+      $('skillSheetTitle').textContent = tpl.title || tpl.name;
+      $('skillSheetSrcBadge').className = 'skill-src-tag';
+      $('skillSheetSrcBadge').textContent = '推荐模板';
+      $('skillSheetPath').textContent = `安装路径: .forge/skills/${tpl.name}/SKILL.md`;
+      $('skillSheetDesc').textContent = tpl.description || '';
+      $('skillSheetTags').innerHTML = (tpl.tags || []).map(t => `<span>${esc(t)}</span>`).join('');
+      $('skillSheetRenderedBody').innerHTML = renderMarkdown(tpl.body || '');
+      $('deleteSkillBtn').style.display = 'none';
+      $('editSkillModeBtn').textContent = '基于模板自定义';
+      $('useSkillInChatBtn').textContent = '+ 一键安装此技能';
+      setSkillSheetMode('read');
+      $('skillSheetBackdrop').classList.add('open');
+    };
+
+    function setSkillSheetMode(mode) {
+      skillSheetMode = mode;
+      const isRead = mode === 'read';
+      $('skillSheetReadPane').style.display = isRead ? 'flex' : 'none';
+      $('skillSheetReadFoot').style.display = isRead ? 'flex' : 'none';
+      $('skillSheetEditPane').style.display = isRead ? 'none' : 'flex';
+      $('skillSheetEditFoot').style.display = isRead ? 'none' : 'flex';
+      if (!isRead) setSkillEditPreview(false);
+    }
+
+    window.setSkillEditPreview = (showPreview) => {
+      $('skModeCodeBtn')?.classList.toggle('active', !showPreview);
+      $('skModePreviewBtn')?.classList.toggle('active', showPreview);
+      $('skBody').style.display = showPreview ? 'none' : 'block';
+      $('skBodyPreviewBox').style.display = showPreview ? 'block' : 'none';
+      if (showPreview) {
+        $('skBodyPreviewMd').innerHTML = renderMarkdown($('skBody').value || '（暂无正文内容）');
+      }
+    };
+
+    window.closeSkillSheet = () => {
+      $('skillSheetBackdrop')?.classList.remove('open');
+    };
+
+    window.openSkillDetailSheet = async (name) => {
+      try {
+        const data = await api(`/api/skills/${encodeURIComponent(name)}?workspace=${encodeURIComponent(currentWorkspacePath())}`);
+        const sk = data.skill;
+        selectedSkillDetail = sk;
+        const vis = skillVisualFor(sk.name, sk.tags);
+        $('skillSheetIcon').className = `skill-icon ${vis.tone}`;
+        $('skillSheetIcon').innerHTML = vis.svg;
+        $('skillSheetTitle').textContent = sk.name;
+        $('skillSheetSrcBadge').className = `skill-src-tag ${sk.editable ? 'custom' : ''}`;
+        $('skillSheetSrcBadge').textContent = sk.editable ? '自定义' : '内置';
+        $('skillSheetPath').textContent = sk.path || '';
+        $('skillSheetDesc').textContent = sk.description || '';
+        $('skillSheetTags').innerHTML = (sk.tags || []).map(t => `<span>${esc(t)}</span>`).join('');
+        $('skillSheetRenderedBody').innerHTML = renderMarkdown(sk.body || '');
+        $('deleteSkillBtn').style.display = sk.editable ? 'inline-flex' : 'none';
+        $('editSkillModeBtn').textContent = sk.editable ? '编辑源码' : '复制为自定义';
+        $('useSkillInChatBtn').textContent = '在对话中使用';
+        setSkillSheetMode('read');
+        $('skillSheetBackdrop').classList.add('open');
+      } catch (e) {
+        showToast('读取技能失败: ' + e.message, 'err');
+      }
+    };
+
+    function startNewSkillForm(prefill = null) {
+      selectedSkillDetail = prefill;
+      const vis = skillVisualFor(prefill?.name || '', prefill?.tags || []);
+      $('skillSheetIcon').className = `skill-icon ${vis.tone}`;
+      $('skillSheetIcon').innerHTML = vis.svg;
+      $('skillSheetTitle').textContent = prefill && prefill.editable ? `编辑技能 · ${prefill.name}` : '新建自定义技能';
+      $('skillSheetSrcBadge').className = 'skill-src-tag custom';
+      $('skillSheetSrcBadge').textContent = '自定义';
+      $('skillSheetPath').textContent = '保存位置: .forge/skills/<slug>/SKILL.md';
+      $('skName').value = prefill ? (prefill.editable || prefill.isRecommended ? prefill.name : `${prefill.name}-custom`) : '';
+      $('skTags').value = prefill ? (prefill.tags || []).join(', ') : '';
+      $('skDesc').value = prefill ? (prefill.description || '') : '';
+      $('skBody').value = prefill ? (prefill.body || '') : '# 技能 SOP\n\n1. 先检查上下文与相关文件。\n2. 按规范执行改动。\n3. 运行测试验证并汇总结果。';
+      $('skStatusMsg').className = 'test-box';
+      setSkillSheetMode(prefill && prefill.editable ? 'edit' : 'create');
+      $('skillSheetBackdrop').classList.add('open');
+      setTimeout(() => $('skName')?.focus(), 40);
+    }
 
     async function saveSkillForm() {
       const box = $('skStatusMsg');
@@ -3276,10 +4366,9 @@
           method: 'POST',
           body: JSON.stringify({ name, description, tags, body }),
         });
-        await refreshCapabilities();
-        await loadSkillIntoEditor(name);
-        box.className = 'test-box show ok';
-        box.textContent = `✓ 已保存技能 "${name}"，下一次对话即可被模型按需加载！`;
+        await refreshSkillsGallery();
+        await openSkillDetailSheet(name);
+        showToast(`已保存技能 "${name}"`, 'ok');
       } catch (e) {
         box.className = 'test-box show err';
         box.textContent = `✕ 保存失败: ${e.message}`;
@@ -3289,80 +4378,281 @@
     }
 
     async function deleteSelectedSkill() {
-      if (!selectedSkillName) return;
-      if (!confirm(`确认删除自定义技能 "${selectedSkillName}" 吗？`)) return;
+      if (!selectedSkillDetail || !selectedSkillDetail.name) return;
+      const target = selectedSkillDetail.name;
+      if (!confirm(`确认删除自定义技能 "${target}" 吗？`)) return;
       try {
-        await api(`/api/skills/${encodeURIComponent(selectedSkillName)}`, { method: 'DELETE' });
-        await refreshCapabilities();
-        startNewSkillForm();
+        await api(`/api/skills/${encodeURIComponent(target)}`, { method: 'DELETE' });
+        closeSkillSheet();
+        await refreshSkillsGallery();
+        showToast(`已删除自定义技能 "${target}"`, 'ok');
       } catch (e) {
         showToast('删除失败: ' + e.message, 'err');
       }
     }
 
-    /* ==================== MCP PLUGINS MANAGER VIEW ==================== */
+    /* ==================== CODEX-STYLE MCP PLUGINS GALLERY VIEW ==================== */
+    let selectedMcpServer = null;
+    const MCP_TEMPLATES = [
+      {
+        id: 'demo-inspector',
+        title: 'demo-inspector',
+        badge: '内置示例',
+        isDemo: true,
+        tone: 'tone-emerald',
+        desc: '零依赖一键体验标准 stdio MCP，提供只读工具 repo_metrics 与 dependency_audit。',
+        tags: ['stdio', 'read-only', '零依赖'],
+        svg: '<svg class="ico" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg>',
+      },
+      {
+        id: 'filesystem',
+        title: 'Filesystem MCP',
+        badge: 'stdio',
+        tone: 'tone-blue',
+        desc: '官方本地目录读写 MCP 服务，适用于挂载额外跨项目目录供智能体检索。',
+        tags: ['stdio', 'npx', 'files'],
+        prefill: { name: 'filesystem', transport: 'stdio', command: 'npx', args: '-y @modelcontextprotocol/server-filesystem .' },
+        svg: '<svg class="ico" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+      },
+      {
+        id: 'github',
+        title: 'GitHub MCP',
+        badge: 'stdio',
+        tone: 'tone-amber',
+        desc: '检索 GitHub Issues、Pull Requests 与代码提交记录，联动代码审查与排障。',
+        tags: ['stdio', 'npx', 'github'],
+        prefill: { name: 'github', transport: 'stdio', command: 'npx', args: '-y @modelcontextprotocol/server-github' },
+        svg: '<svg class="ico" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
+      },
+      {
+        id: 'remote-http',
+        title: 'Streamable HTTP 网关',
+        badge: 'http',
+        tone: 'tone-violet',
+        desc: '接入企业内部或第三方远程 MCP HTTP Endpoint，支持自定义 Authorization 请求头。',
+        tags: ['http', 'remote', 'enterprise'],
+        prefill: { name: 'remote-mcp', transport: 'http', url: 'https://example.com/mcp' },
+        svg: '<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+      },
+    ];
+
     window.openMcpModal = async (tab = 'installed') => {
       setActiveView('mcp');
       await refreshCapabilities();
-      setMcpTab(tab);
-      $('mcpAddStatus').className = 'test-box';
-      $('mcpImportStatus').className = 'test-box';
+      if (tab === 'add' || tab === 'import') {
+        openMcpFormSheet(tab);
+      }
     };
 
-    function setMcpTab(tab) {
-      document.querySelectorAll('.modal-tab').forEach(b => b.classList.toggle('active', b.dataset.mtab === tab));
-      document.querySelectorAll('.mcp-pane').forEach(p => p.classList.toggle('active', p.id === 'mpane-' + tab));
-    }
+    window.closeMcpSheet = () => {
+      $('mcpSheetBackdrop')?.classList.remove('open');
+    };
+
+    window.setMcpSheetTab = (tab) => {
+      const isImport = tab === 'import';
+      $('mcpModeFormBtn')?.classList.toggle('active', !isImport);
+      $('mcpModeJsonBtn')?.classList.toggle('active', isImport);
+      $('mpane-add').style.display = isImport ? 'none' : 'flex';
+      $('mpane-import').style.display = isImport ? 'flex' : 'none';
+      $('connectCustomMcpBtn').style.display = isImport ? 'none' : 'inline-flex';
+      $('importMcpJsonBtn').style.display = isImport ? 'inline-flex' : 'none';
+      $('mcpSheetTitle').textContent = isImport ? 'JSON 批量导入 MCP' : '添加 MCP 插件';
+      $('mcpSheetBadge').textContent = isImport ? 'mcpServers' : ($('mcpTransport')?.value || 'stdio');
+    };
+
+    window.openMcpFormSheet = (tab = 'add', prefill = null) => {
+      selectedMcpServer = null;
+      $('mcpSheetDetailPane').style.display = 'none';
+      $('mcpSheetDetailFoot').style.display = 'none';
+      $('mcpSheetFormPane').style.display = 'flex';
+      $('mcpSheetFormFoot').style.display = 'flex';
+      $('mcpAddStatus').className = 'test-box';
+      $('mcpImportStatus').className = 'test-box';
+      if (prefill) {
+        $('mcpName').value = prefill.name || '';
+        $('mcpTransport').value = prefill.transport || 'stdio';
+        $('mcpCommand').value = prefill.command || '';
+        $('mcpArgs').value = prefill.args || '';
+        $('mcpCwd').value = prefill.cwd || '';
+        $('mcpUrl').value = prefill.url || '';
+        $('mcpHeaders').value = prefill.headers || '';
+      } else if (tab === 'add') {
+        $('mcpName').value = '';
+        $('mcpCommand').value = '';
+        $('mcpArgs').value = '';
+        $('mcpCwd').value = '';
+        $('mcpUrl').value = '';
+        $('mcpHeaders').value = '';
+      }
+      const isHttp = $('mcpTransport').value === 'http';
+      $('mcpStdioFields').style.display = isHttp ? 'none' : 'flex';
+      $('mcpHttpFields').style.display = isHttp ? 'flex' : 'none';
+      setMcpSheetTab(tab);
+      $('mcpSheetBackdrop').classList.add('open');
+    };
+
+    window.openMcpDetailSheet = (serverName) => {
+      const servers = (state.capabilities && state.capabilities.mcp_servers) || [];
+      const s = servers.find(x => x.name === serverName);
+      if (!s) return;
+      selectedMcpServer = s;
+      $('mcpSheetFormPane').style.display = 'none';
+      $('mcpSheetFormFoot').style.display = 'none';
+      $('mcpSheetDetailPane').style.display = 'flex';
+      $('mcpSheetDetailFoot').style.display = 'flex';
+      $('mcpSheetTitle').textContent = s.name;
+      $('mcpSheetBadge').textContent = `${s.transport || 'stdio'} · ${s.status}`;
+      $('mcpSheetSub').textContent = s.status === 'connected' ? '已连接并动态挂载至工具注册表' : '连接异常，请检查服务配置';
+      const errBox = $('mcpDetailError');
+      if (s.error) {
+        errBox.className = 'test-box show err';
+        errBox.textContent = s.error;
+      } else {
+        errBox.className = 'test-box';
+        errBox.textContent = '';
+      }
+      const tools = s.tools || [];
+      $('mcpDetailToolsCount').textContent = `${tools.length} 个工具`;
+      $('mcpDetailToolsList').innerHTML = tools.length
+        ? tools.map(t => `
+            <div class="skill-md-card" style="padding:11px 13px;">
+              <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                <span style="font-family:var(--mono);font-size:12.5px;font-weight:600;color:var(--ink);">mcp__${esc(s.name)}__${esc(t.name)}</span>
+                <span class="pill ${t.read_only ? 'ok' : 'warn'}" style="font-size:10px;">${t.read_only ? '只读自动放行' : '需审批'}</span>
+              </div>
+              <div style="font-size:12px;color:var(--ink-2);line-height:1.5;">${esc(t.description || '无描述')}</div>
+            </div>
+          `).join('')
+        : '<div class="empty-subtle">该服务尚未暴露任何工具</div>';
+      $('mcpSheetBackdrop').classList.add('open');
+    };
 
     function renderMcpServersModalList(servers) {
       const box = $('mcpServersCards');
-      if (!box) return;
-      if (!servers.length) {
-        box.innerHTML = '<div class="empty-subtle">当前没有已连接的 MCP 服务，可一键挂载上方示例或切到「表单添加 / JSON 导入」接入外部插件</div>';
-        return;
+      const recBox = $('mcpRecommendedGrid');
+      const q = ($('mcpSearchInput')?.value || '').trim().toLowerCase();
+      const allServers = servers || [];
+      const totalTools = allServers.reduce((acc, s) => acc + ((s.tools || []).length), 0);
+
+      if ($('mcpInstalledMeta')) {
+        $('mcpInstalledMeta').textContent = `${allServers.length} 个服务 · ${totalTools} 工具`;
       }
-      box.innerHTML = servers.map(s => `
-        <div class="server-card">
-          <div class="row" style="justify-content:space-between;">
-            <div class="row" style="gap:8px;">
-              <span class="dot ${s.status === 'connected' ? '' : 'err'}"></span>
-              <strong style="font-family:var(--mono);font-size:13px;">${esc(s.name)}</strong>
-              <span class="pill">${esc(s.transport)}</span>
-              <span class="pill ${s.status === 'connected' ? 'ok' : 'err'}">${esc(s.status)}</span>
+
+      const filteredServers = allServers.filter(s => {
+        if (!q) return true;
+        const toolNames = (s.tools || []).map(t => t.name + ' ' + (t.description || '')).join(' ');
+        return (s.name + ' ' + (s.transport || '') + ' ' + toolNames).toLowerCase().includes(q);
+      });
+
+      if (box) {
+        if (!filteredServers.length) {
+          box.innerHTML = `<div class="empty-subtle" style="grid-column:1/-1;background:#fff;border:1px dashed var(--border);border-radius:14px;">${
+            allServers.length
+              ? '未找到匹配的已接入 MCP 服务'
+              : '尚未接入任何 MCP 服务 — 可在下方一键挂载内置示例 demo-inspector，或点击右上角「+ 添加插件」'
+          }</div>`;
+        } else {
+          box.innerHTML = filteredServers.map(s => {
+            const ok = s.status === 'connected';
+            const tools = s.tools || [];
+            const toolChips = tools.slice(0, 4).map(t => `<span>${esc(t.name)}</span>`).join('');
+            const moreChip = tools.length > 4 ? `<span>+${tools.length - 4}</span>` : '';
+            return `
+              <div class="skill-card" onclick="openMcpDetailSheet('${esc(s.name)}')">
+                <div class="skill-icon ${ok ? 'tone-emerald' : 'tone-warm'}">
+                  <svg class="ico" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg>
+                </div>
+                <div class="skill-card-body">
+                  <div class="skill-card-top">
+                    <span class="dot ${ok ? '' : 'err'}"></span>
+                    <span class="skill-card-name" style="font-family:var(--mono);">${esc(s.name)}</span>
+                    <span class="skill-src-tag">${esc(s.transport || 'stdio')}</span>
+                  </div>
+                  <div class="skill-card-desc">${
+                    s.error
+                      ? esc(s.error)
+                      : `已连接 · 暴露 ${tools.length} 个工具（点击查看工具契约与权限级别）`
+                  }</div>
+                  ${toolChips ? `<div class="skill-card-tags">${toolChips}${moreChip}</div>` : ''}
+                </div>
+                <div class="skill-card-action" onclick="event.stopPropagation()">
+                  <button type="button" class="skill-install-btn" style="color:var(--rose);border-color:#fecaca;" onclick="disconnectMcp('${esc(s.name)}')">断开</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+      }
+
+      if (recBox) {
+        const hasDemo = allServers.some(s => s.name === 'demo-inspector' && s.status === 'connected');
+        const filteredTpl = MCP_TEMPLATES.filter(t => !q || (t.title + ' ' + t.desc + ' ' + t.tags.join(' ')).toLowerCase().includes(q));
+        recBox.innerHTML = filteredTpl.map(tpl => {
+          const tagsHtml = tpl.tags.map(t => `<span>${esc(t)}</span>`).join('');
+          const actionHtml = tpl.isDemo
+            ? `<label class="codex-switch" title="${hasDemo ? '断开内置示例 MCP' : '一键挂载内置示例 MCP'}">
+                 <input type="checkbox" ${hasDemo ? 'checked' : ''} onchange="toggleDemoMcp(this.checked)" />
+                 <span class="codex-slider"></span>
+               </label>`
+            : `<button type="button" class="skill-install-btn" onclick="openMcpTemplate('${esc(tpl.id)}')">+ 配置</button>`;
+          const cardClick = tpl.isDemo
+            ? (hasDemo ? `openMcpDetailSheet('demo-inspector')` : `toggleDemoMcp(true)`)
+            : `openMcpTemplate('${esc(tpl.id)}')`;
+          return `
+            <div class="skill-card" onclick="${cardClick}">
+              <div class="skill-icon ${tpl.tone}">${tpl.svg}</div>
+              <div class="skill-card-body">
+                <div class="skill-card-top">
+                  <span class="skill-card-name">${esc(tpl.title)}</span>
+                  <span class="skill-src-tag ${tpl.isDemo ? 'custom' : ''}">${esc(tpl.badge)}</span>
+                </div>
+                <div class="skill-card-desc">${esc(tpl.desc)}</div>
+                <div class="skill-card-tags">${tagsHtml}</div>
+              </div>
+              <div class="skill-card-action" onclick="event.stopPropagation()">
+                ${actionHtml}
+              </div>
             </div>
-            <button class="reject" style="padding:4px 9px;font-size:11.5px;" onclick="disconnectMcp('${esc(s.name)}')">断开</button>
-          </div>
-          ${s.error ? `<div style="font-size:12px;color:var(--rose)">${esc(s.error)}</div>` : ''}
-          <div style="display:flex;flex-wrap:wrap;gap:6px;">
-            ${(s.tools || []).map(t => `<span class="pill ${t.read_only ? 'ok' : 'warn'}" title="${esc(t.description)}">${esc(t.name)}</span>`).join('')}
-          </div>
-        </div>
-      `).join('');
+          `;
+        }).join('');
+      }
     }
+
+    window.openMcpTemplate = (tplId) => {
+      const tpl = MCP_TEMPLATES.find(t => t.id === tplId);
+      if (!tpl) return;
+      openMcpFormSheet('add', tpl.prefill || null);
+    };
 
     window.disconnectMcp = async (name) => {
       try {
         await api(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        closeMcpSheet();
         await refreshCapabilities();
+        showToast(`已断开 MCP 服务 "${name}"`, 'ok');
       } catch (e) {
         showToast('断开失败: ' + e.message, 'err');
       }
     };
 
-    async function toggleDemoMcp() {
-      const btn = $('modalDemoMcpBtn');
-      const connected = btn && btn.dataset.connected === '1';
-      if (btn) btn.disabled = true;
+    window.toggleDemoMcp = async (wantConnect = null) => {
+      const servers = (state.capabilities && state.capabilities.mcp_servers) || [];
+      const isConnected = servers.some(s => s.name === 'demo-inspector' && s.status === 'connected');
+      const connect = wantConnect === null ? !isConnected : Boolean(wantConnect);
       try {
-        if (connected) await api('/api/mcp/servers/demo-inspector', { method: 'DELETE' });
-        else await api('/api/mcp/connect-demo', { method: 'POST' });
+        if (!connect) {
+          await api('/api/mcp/servers/demo-inspector', { method: 'DELETE' });
+          showToast('已断开内置示例 MCP', 'ok');
+        } else {
+          await api('/api/mcp/connect-demo', { method: 'POST' });
+          showToast('已一键挂载 demo-inspector (2 个只读工具)', 'ok');
+        }
         await refreshCapabilities();
       } catch (e) {
         showToast('MCP 操作失败: ' + e.message, 'err');
-      } finally {
-        if (btn) btn.disabled = false;
+        await refreshCapabilities();
       }
-    }
+    };
 
     async function connectCustomMcpForm() {
       const box = $('mcpAddStatus');
@@ -3395,9 +4685,8 @@
       try {
         const res = await api('/api/mcp/servers', { method: 'POST', body: JSON.stringify(payload) });
         await refreshCapabilities();
-        box.className = 'test-box show ok';
-        box.textContent = `✓ 已接入 "${res.server}"，发现 ${res.tools.length} 个工具并已持久化保存！`;
-        setMcpTab('installed');
+        closeMcpSheet();
+        showToast(`已接入 "${res.server}"（${res.tools.length} 个工具）`, 'ok');
       } catch (e) {
         box.className = 'test-box show err';
         box.textContent = `✕ 接入失败: ${e.message}`;
@@ -3418,9 +4707,13 @@
         await refreshCapabilities();
         const okCount = (res.connected || []).length;
         const errKeys = Object.keys(res.errors || {});
-        box.className = `test-box show ${errKeys.length && !okCount ? 'err' : 'ok'}`;
-        box.textContent = `成功连接 ${okCount} 个服务${errKeys.length ? '；失败: ' + JSON.stringify(res.errors) : ''}`;
-        if (okCount > 0) setMcpTab('installed');
+        if (okCount > 0 && !errKeys.length) {
+          closeMcpSheet();
+          showToast(`成功批量接入 ${okCount} 个 MCP 服务`, 'ok');
+        } else {
+          box.className = `test-box show ${errKeys.length && !okCount ? 'err' : 'ok'}`;
+          box.textContent = `成功连接 ${okCount} 个服务${errKeys.length ? '；失败: ' + JSON.stringify(res.errors) : ''}`;
+        }
       } catch (e) {
         box.className = 'test-box show err';
         box.textContent = `✕ 导入失败: ${e.message}`;
@@ -3700,6 +4993,7 @@
       state.messages = data.messages || [];
       state.traces = data.traces || [];
       state.stats = data.stats || {};
+      state.todos = data.todos || [];
       state.checkpoints = data.checkpoints || [];
       state.pendingApprovals = data.pending_approvals || [];
 
@@ -3710,6 +5004,7 @@
       renderModelTrigger();
       renderSessions();
       renderMessages();
+      renderTodoStrip();
       renderTraces();
       refreshWorkspaceDiff();
     }
@@ -3756,7 +5051,8 @@
       const hasContent = state.messages.length > 0 || state.pendingApprovals.length > 0;
       setEmptyStage(!hasContent);
       if ($('exportChatBtn')) {
-        $('exportChatBtn').style.display = (state.activeSessionId && state.messages.length > 0) ? 'inline-flex' : 'none';
+        const isChat = (state.activeView || 'chat') === 'chat';
+        $('exportChatBtn').style.display = (isChat && state.activeSessionId && state.messages.length > 0) ? 'inline-flex' : 'none';
       }
       if (!hasContent) {
         $('streamArea').innerHTML = '';
@@ -3794,11 +5090,26 @@
       for (const g of groups) {
         if (g.kind === 'user') {
           const m = g.msg;
+          const rawText = String(m.content || '');
+          const mentioned = [];
+          const mRe = /(?:^|[\s(\["'，。；：])@([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_+-]+(?::\d+(?:-\d+)?)?)/g;
+          let mm;
+          while ((mm = mRe.exec(rawText)) !== null) {
+            if (!mentioned.includes(mm[1])) mentioned.push(mm[1]);
+          }
+          const chipsHtml = mentioned.length
+            ? `<div class="mention-chip-row">${mentioned.slice(0, 6).map(p => {
+                const fileOnly = p.split(':')[0];
+                return `<span class="mention-chip" title="点击在右侧预览 ${esc(fileOnly)}" onclick="document.body.classList.add('inspector-open');syncDrawerButtons();setInspectorTab('files');previewWorkspaceFile('${esc(fileOnly)}')">@${esc(p)}</span>`;
+              }).join('')}</div>`
+            : '';
           parts.push(`
             <div class="turn-user">
-              <div class="md">${renderMarkdown(m.content)}</div>
+              ${chipsHtml}
+              <div class="md">${renderMarkdown(rawText)}</div>
               <div class="turn-user-actions">
                 <span>#${m.seq}</span>
+                <button class="fork-mini" onclick="rewindAndEdit(${m.seq})" title="回溯到此消息并放回输入框重新编辑">编辑重发</button>
                 <button class="fork-mini" onclick="forkAt(${m.seq})">Fork</button>
               </div>
             </div>
@@ -3889,14 +5200,125 @@
           <div class="approval-reason">${esc(apr.reason)}</div>
           ${previewHtml}
           <div class="row">
-            <button class="approve" onclick="decideApproval('${esc(apr.id)}', true)">批准执行</button>
-            <button class="reject" onclick="decideApproval('${esc(apr.id)}', false)">拒绝</button>
+            <button class="approve" onclick="decideApproval('${esc(apr.id)}', true, false)">批准执行</button>
+            <button type="button" onclick="decideApproval('${esc(apr.id)}', true, true)" title="批准本次并记住同类工具/命令规则，后续自动放行">始终允许此类</button>
+            <button class="reject" onclick="decideApproval('${esc(apr.id)}', false, false)">拒绝</button>
           </div>
         </div>
       `;
     }
 
+    function renderContextGauge() {
+      const pill = $('contextGaugePill');
+      if (!pill) return;
+      const s = state.stats || {};
+      const est = Number(s.context_tokens_est || 0);
+      const limit = Number(s.compact_threshold_tokens || 24000);
+      const pct = Number(s.context_pressure_pct || 0);
+      if ((state.activeView || 'chat') !== 'chat' || !state.activeSessionId || est <= 0) {
+        pill.style.display = 'none';
+        return;
+      }
+      pill.style.display = 'inline-flex';
+      pill.classList.remove('warn', 'crit');
+      if (pct >= 85) pill.classList.add('crit');
+      else if (pct >= 60) pill.classList.add('warn');
+      $('ctxGaugeFill').style.width = `${Math.max(4, Math.min(100, pct))}%`;
+      const estLabel = est >= 1000 ? `${(est / 1000).toFixed(1)}k` : `${est}`;
+      const limLabel = limit >= 1000 ? `${Math.round(limit / 1000)}k` : `${limit}`;
+      $('ctxGaugeLabel').textContent = `${pct}% · ${estLabel}/${limLabel}`;
+      const kv = Number(s.cache_hit_rate || 0).toFixed(1);
+      const cost = Number(s.estimated_cost_usd || 0).toFixed(4);
+      pill.title = `上下文占用 ${est.toLocaleString()} / ${limit.toLocaleString()} tok (${pct}%) · KV-Cache ${kv}% · $${cost}（点击压缩或查看 Trace）`;
+    }
+
+    function renderTodoStrip() {
+      const strip = $('todoStrip');
+      if (!strip) return;
+      const todos = state.todos || [];
+      if (!todos.length) {
+        strip.style.display = 'none';
+        return;
+      }
+      const done = todos.filter(t => t.status === 'completed').length;
+      const active = todos.find(t => t.status === 'in_progress');
+      strip.style.display = 'block';
+      $('todoStripTitle').textContent = active ? `正在执行：${active.content}` : `任务清单`;
+      $('todoStripBadge').textContent = `${done}/${todos.length}`;
+      const icon = { pending: '○', in_progress: '◐', completed: '✓' };
+      $('todoStripList').innerHTML = todos.map(t => `
+        <div class="todo-item ${esc(t.status)}">
+          <span style="font-family:var(--mono);width:14px;text-align:center;">${icon[t.status] || '○'}</span>
+          <span>${esc(t.content)}</span>
+        </div>
+      `).join('');
+    }
+
+    async function refreshRepoMap() {
+      const box = $('repoMapContent');
+      if (!box) return;
+      const q = ($('repoMapQueryInput')?.value || '').trim();
+      box.textContent = '正在解析工作区 AST 符号…';
+      try {
+        const res = await api(
+          `/api/workspace/repomap?workspace=${encodeURIComponent(currentWorkspacePath())}&query=${encodeURIComponent(q)}`
+        );
+        if ($('repoMapBadge')) {
+          $('repoMapBadge').textContent = `${res.symbols_count || 0} 符号 · ${res.files_shown || 0}/${res.files_indexed || 0} 文件`;
+        }
+        box.textContent = res.text || '当前工作区未检测到可解析的代码符号（支持 .py / .js / .ts / .go / .rs / .java）。';
+      } catch (e) {
+        box.textContent = '解析失败: ' + e.message;
+      }
+    }
+
+    function renderPermissionRules() {
+      const list = $('permRulesList');
+      if (!list) return;
+      const p = state.permissions || { allow: [], deny: [], presets: [] };
+      const chips = [];
+      for (const r of (p.allow || [])) {
+        chips.push(`<span class="perm-chip allow">✓ ${esc(r)}<button type="button" onclick="removePermissionRule('allow', '${esc(r)}')" title="删除规则">×</button></span>`);
+      }
+      for (const r of (p.deny || [])) {
+        chips.push(`<span class="perm-chip deny">✕ ${esc(r)}<button type="button" onclick="removePermissionRule('deny', '${esc(r)}')" title="删除规则">×</button></span>`);
+      }
+      list.innerHTML = chips.length
+        ? chips.join('')
+        : '<span style="font-size:11.5px;color:var(--ink-3);">暂无自定义规则（可在审批卡片点击“始终允许此类”或在此处添加）</span>';
+
+      const presetsRow = $('permPresetsRow');
+      if (presetsRow) {
+        presetsRow.innerHTML = (p.presets || []).map(pr => `
+          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" onclick="quickAddPermRule('${esc(pr.kind)}', '${esc(pr.rule)}')">+ ${esc(pr.label)}</button>
+        `).join('');
+      }
+    }
+
+    window.quickAddPermRule = async (kind, rule) => {
+      try {
+        const res = await api('/api/permissions', { method: 'POST', body: JSON.stringify({ kind, rule }) });
+        state.permissions = { ...state.permissions, allow: res.allow, deny: res.deny };
+        renderPermissionRules();
+        showToast(`已添加权限规则：${rule}`, 'ok');
+      } catch (e) {
+        showToast('添加规则失败: ' + e.message, 'err');
+      }
+    };
+
+    window.removePermissionRule = async (kind, rule) => {
+      try {
+        const res = await api(`/api/permissions?kind=${encodeURIComponent(kind)}&rule=${encodeURIComponent(rule)}`, { method: 'DELETE' });
+        state.permissions = { ...state.permissions, allow: res.allow, deny: res.deny };
+        renderPermissionRules();
+        showToast(`已移除规则：${rule}`, 'ok');
+      } catch (e) {
+        showToast('移除规则失败: ' + e.message, 'err');
+      }
+    };
+
     function renderTraces() {
+      renderContextGauge();
       const s = state.stats || {};
       $('statTokens').textContent = (s.total_tokens || 0).toLocaleString();
       $('statLatency').textContent = (s.total_latency_ms || 0).toLocaleString() + ' ms';
@@ -3966,8 +5388,12 @@
         return;
       }
       sec.style.display = 'block';
-      const activeCount = cps.filter(c => !c.rolled_back).length;
-      $('cpCountBadge').textContent = `${activeCount} 可回滚`;
+      const activeCps = cps.filter(c => !c.rolled_back);
+      const activeCount = activeCps.length;
+      const latestRunId = activeCps.length ? activeCps[0].run_id : null;
+      $('cpCountBadge').innerHTML = activeCount > 1 && latestRunId
+        ? `${activeCount} 可回滚 <button type="button" class="fork-mini" style="margin-left:4px;color:var(--rose);" onclick="rollbackRun('${esc(latestRunId)}')">整轮回滚</button>`
+        : `${activeCount} 可回滚`;
       box.innerHTML = cps.map(c => `
         <div class="trace-card" style="padding:7px 9px;">
           <div class="trace-top">
@@ -4014,17 +5440,61 @@
       return node;
     }
 
-    window.decideApproval = async (approvalId, approved) => {
+    window.decideApproval = async (approvalId, approved, rememberRule = false) => {
       try {
-        await api(`/api/approvals/${approvalId}`, {
+        const res = await api(`/api/approvals/${approvalId}`, {
           method: 'POST',
-          body: JSON.stringify({ approved, comment: approved ? 'Approved in Web Console' : 'Rejected by reviewer' }),
+          body: JSON.stringify({
+            approved,
+            remember_rule: Boolean(rememberRule),
+            comment: approved ? (rememberRule ? 'Approved & remembered rule in Web Console' : 'Approved in Web Console') : 'Rejected by reviewer',
+          }),
         });
         const card = document.getElementById(`apr-${approvalId}`);
         if (card) card.remove();
         state.pendingApprovals = state.pendingApprovals.filter(a => a.id !== approvalId);
+        if (res && res.saved_rule) {
+          showToast(`已记住自动放行规则：${res.saved_rule}`, 'ok');
+        }
       } catch (e) {
         showToast('审批提交失败: ' + e.message, 'err');
+      }
+    };
+
+    window.rollbackRun = async (runId) => {
+      if (!state.activeSessionId || !runId) return;
+      if (!confirm('确认按逆序回滚该轮次的所有文件修改吗？')) return;
+      try {
+        const res = await api(`/api/sessions/${state.activeSessionId}/runs/${runId}/rollback`, { method: 'POST' });
+        showToast(`已原子回滚本轮 ${res.rolled_back_count || 0} 处文件修改`, 'ok');
+        await refreshActiveObservability();
+        await refreshWorkspaceDiff();
+      } catch (e) {
+        showToast(`整轮回滚失败: ${e.message}`, 'err');
+      }
+    };
+
+    window.rewindAndEdit = async (seq) => {
+      if (!state.activeSessionId || state.running) return;
+      const targetMsg = state.messages.find(m => m.seq === seq && m.role === 'user');
+      if (!targetMsg) return;
+      if (!confirm(`确认回溯到消息 #${seq} 之前，并将该消息放回输入框重新编辑吗？（其后的回复记录将被移除）`)) return;
+      try {
+        await api(`/api/sessions/${state.activeSessionId}/rewind`, {
+          method: 'POST',
+          body: JSON.stringify({ up_to_seq: Math.max(0, seq - 1), rollback_files: false }),
+        });
+        await selectSession(state.activeSessionId);
+        const box = $('promptInput');
+        if (box) {
+          box.value = targetMsg.content || '';
+          box.focus();
+          box.style.height = 'auto';
+          box.style.height = Math.min(180, Math.max(46, box.scrollHeight)) + 'px';
+        }
+        showToast('已回溯该轮对话，修改后可直接发送', 'ok');
+      } catch (e) {
+        showToast('回溯失败: ' + e.message, 'err');
       }
     };
 
@@ -4065,19 +5535,28 @@
       }
     }
 
-    async function sendPrompt() {
-      if (state.running) {
+    async function sendPrompt(explicitText = null) {
+      if (state.running && explicitText === null) {
+        const queued = $('promptInput').value.trim();
+        if (queued) {
+          state.queuedPrompts.push(queued);
+          $('promptInput').value = '';
+          $('promptInput').style.height = '46px';
+          renderQueueStrip();
+          showToast('已加入后续发送队列，本轮结束后自动执行', 'ok');
+          return;
+        }
         await cancelActiveRun();
         return;
       }
-      const text = $('promptInput').value.trim();
+      const text = (explicitText !== null ? String(explicitText) : $('promptInput').value).trim();
       if (!text) return;
       if (text.startsWith('/') && await executeSlashCommand(text)) return;
       closeAtMention();
       if (!state.activeSessionId) {
         await ensureSessionForDraft();
       }
-      $('promptInput').value = '';
+      if (explicitText === null) $('promptInput').value = '';
       setRunState(true, '启动中…');
 
       appendLiveNode(`<div class="turn-user"><div class="md">${renderMarkdown(text)}</div></div>`);
@@ -4220,6 +5699,22 @@
         await refreshActiveObservability();
       });
 
+      es.addEventListener('todo_updated', (ev) => {
+        const d = JSON.parse(ev.data);
+        state.todos = d.payload.todos || [];
+        renderTodoStrip();
+      });
+
+      es.addEventListener('doom_loop_warning', (ev) => {
+        const d = JSON.parse(ev.data);
+        const stage = d.payload.recovery_stage === 'halt' ? '熔断中止' : '自愈纠偏';
+        appendLiveNode(`
+          <div class="event-chip err">
+            <span>Stuck Guard (${esc(d.payload.pattern || 'loop')} · ${stage})：${esc(d.payload.message || '')}</span>
+          </div>
+        `, liveBody);
+      });
+
       es.addEventListener('context_compacted', (ev) => {
         const d = JSON.parse(ev.data);
         appendLiveNode(`
@@ -4229,13 +5724,33 @@
         `, liveBody);
       });
 
-      const finish = async () => {
+      es.addEventListener('post_hook_result', (ev) => {
+        const d = JSON.parse(ev.data);
+        const results = d.payload.results || [];
+        const failed = results.filter(r => !r.passed);
+        if (failed.length) {
+          appendLiveNode(`
+            <div class="event-chip err">
+              <span>PostToolUse 自动校验告警：${esc(failed.map(r => r.message).join(' | '))}</span>
+            </div>
+          `, liveBody);
+        }
+      });
+
+      const finish = async (wasCancelled = false) => {
         es.close();
         state.eventSource = null;
         setThinkingIndicator(null);
         setRunState(false);
         await refreshSessions();
         await selectSession(state.activeSessionId);
+        if (!wasCancelled && state.queuedPrompts.length > 0) {
+          const nextPrompt = state.queuedPrompts.shift();
+          renderQueueStrip();
+          if (nextPrompt) {
+            await sendPrompt(nextPrompt);
+          }
+        }
       };
 
       es.addEventListener('checkpoint_created', async (ev) => {
@@ -4248,15 +5763,15 @@
         await refreshActiveObservability();
       });
 
-      es.addEventListener('run_completed', finish);
+      es.addEventListener('run_completed', () => finish(false));
       es.addEventListener('run_cancelled', () => {
         appendLiveNode(`<div class="event-chip">运行已由用户手动终止</div>`, liveBody);
-        finish();
+        finish(true);
       });
       es.addEventListener('run_failed', (ev) => {
         const d = JSON.parse(ev.data);
         appendLiveNode(`<div class="event-chip err">运行失败：${esc(d.payload.error)}</div>`, liveBody);
-        finish();
+        finish(true);
       });
     }
 
@@ -4342,11 +5857,17 @@
     }
 
     window.openSettingsModal = async (tab = 'general') => {
-      const [cfg, quotas] = await Promise.all([
+      const [cfg, quotas, perms, hooks] = await Promise.all([
         api('/api/config/settings'),
         api('/api/governance/quotas'),
+        api('/api/permissions'),
+        api('/api/hooks'),
       ]);
       state.llmConfig = cfg;
+      state.permissions = perms || { allow: [], deny: [], presets: [] };
+      state.postHooks = hooks || { hooks: [], presets: [] };
+      renderPermissionRules();
+      renderPostHooks();
       const presets = cfg.presets || [];
       $('presetGrid').innerHTML = presets.map(p => `
         <button class="preset-btn" data-preset="${esc(p.id)}" type="button">${esc(p.label)}</button>
@@ -4527,16 +6048,66 @@
     $('openNewSessionBtn').onclick = () => startNewDraftChat();
     $('openSkillsModalBtn').onclick = () => openSkillsModal(false);
     $('openMcpModalBtn').onclick = () => openMcpModal('installed');
-    $('newSkillFormBtn').onclick = startNewSkillForm;
+    $('newSkillFormBtn').onclick = () => startNewSkillForm(null);
+    $('refreshSkillsBtn').onclick = async () => {
+      await refreshSkillsGallery();
+      showToast('已刷新技能目录', 'ok');
+    };
+    $('skillsSearchInput')?.addEventListener('input', () => renderSkillsGallery());
+    $('editSkillModeBtn').onclick = () => startNewSkillForm(selectedSkillDetail);
+    $('cancelSkillEditBtn').onclick = () => {
+      if (selectedSkillDetail && !selectedSkillDetail.isRecommended && skillSheetMode === 'edit') {
+        setSkillSheetMode('read');
+      } else {
+        closeSkillSheet();
+      }
+    };
+    $('useSkillInChatBtn').onclick = async () => {
+      if (!selectedSkillDetail) return;
+      if (selectedSkillDetail.isRecommended) {
+        await installRecommendedSkill(selectedSkillDetail.name);
+        closeSkillSheet();
+        return;
+      }
+      const name = selectedSkillDetail.name;
+      closeSkillSheet();
+      setActiveView('chat');
+      const box = $('promptInput');
+      if (box) {
+        box.value = `请先调用 load_skill("${name}") 并严格按该技能 SOP 执行：`;
+        box.focus();
+      }
+    };
+    $('skillSheetBackdrop').onclick = (e) => { if (e.target === $('skillSheetBackdrop')) closeSkillSheet(); };
     $('saveSkillBtn').onclick = saveSkillForm;
     $('deleteSkillBtn').onclick = deleteSelectedSkill;
-    document.querySelectorAll('.modal-tab').forEach(btn => {
-      btn.onclick = () => setMcpTab(btn.dataset.mtab);
+    $('openMcpAddBtn').onclick = () => openMcpFormSheet('add');
+    $('openMcpImportBtn').onclick = () => openMcpFormSheet('import');
+    $('refreshMcpBtn').onclick = async () => {
+      await refreshCapabilities();
+      showToast('已刷新 MCP 服务状态', 'ok');
+    };
+    $('mcpSearchInput')?.addEventListener('input', () => {
+      renderMcpServersModalList((state.capabilities && state.capabilities.mcp_servers) || []);
     });
+    $('mcpSheetBackdrop').onclick = (e) => { if (e.target === $('mcpSheetBackdrop')) closeMcpSheet(); };
+    $('mcpDetailDisconnectBtn').onclick = () => { if (selectedMcpServer) disconnectMcp(selectedMcpServer.name); };
+    $('mcpDetailUseBtn').onclick = () => {
+      if (!selectedMcpServer) return;
+      const sName = selectedMcpServer.name;
+      closeMcpSheet();
+      setActiveView('chat');
+      const box = $('promptInput');
+      if (box) {
+        box.value = `请调用 MCP 插件 ${sName} 提供的工具协助分析当前工作区：`;
+        box.focus();
+      }
+    };
     $('mcpTransport').onchange = () => {
       const isHttp = $('mcpTransport').value === 'http';
       $('mcpStdioFields').style.display = isHttp ? 'none' : 'flex';
       $('mcpHttpFields').style.display = isHttp ? 'flex' : 'none';
+      if ($('mcpSheetBadge')) $('mcpSheetBadge').textContent = $('mcpTransport').value;
     };
     $('connectCustomMcpBtn').onclick = connectCustomMcpForm;
     $('importMcpJsonBtn').onclick = importMcpJsonSubmit;
@@ -4604,16 +6175,76 @@
         const firstHit = document.querySelector('.settings-pane.active .set-row.search-hit');
         if (firstHit) firstHit.scrollIntoView({ block: 'center', behavior: 'smooth' });
       } else {
-        setSettingsTab('general');
+        const curActive = document.querySelector('.settings-nav-item.active[data-stab]')?.dataset.stab;
+        setSettingsTab(curActive || state.lastSettingsTab || 'general');
       }
     });
     document.querySelectorAll('[data-stab]').forEach(btn => {
-      btn.onclick = () => setSettingsTab(btn.dataset.stab);
+      btn.onclick = () => {
+        state.lastSettingsTab = btn.dataset.stab;
+        setSettingsTab(btn.dataset.stab);
+      };
     });
     $('cfgProvider').onchange = syncModalFields;
     $('testModelBtn').onclick = testModelConfig;
     $('saveSettingsBtn').onclick = saveAllSettings;
-    $('sendBtn').onclick = sendPrompt;
+    $('addPermRuleBtn').onclick = () => {
+      const rule = ($('permRuleInput')?.value || '').trim();
+      const kind = $('permKindSelect')?.value || 'allow';
+      if (!rule) return;
+      $('permRuleInput').value = '';
+      quickAddPermRule(kind, rule);
+    };
+    $('addPostHookBtn').onclick = () => {
+      const cmd = ($('hookCmdInput')?.value || '').trim();
+      const name = ($('hookNameInput')?.value || '').trim();
+      if (!cmd) return;
+      $('hookCmdInput').value = '';
+      $('hookNameInput').value = '';
+      quickAddPostHook(name || cmd.slice(0, 24), cmd);
+    };
+    $('hookCmdInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); $('addPostHookBtn').click(); }
+    });
+    $('gitCommitBtn').onclick = async () => {
+      const msg = ($('gitCommitMsgInput')?.value || '').trim();
+      if (!msg) { showToast('请先输入 Git Commit 提交说明', 'err'); return; }
+      try {
+        await api('/api/workspace/git/commit', {
+          method: 'POST',
+          body: JSON.stringify({ workspace: currentWorkspacePath(), message: msg }),
+        });
+        $('gitCommitMsgInput').value = '';
+        showToast('已完成 Git Commit 提交', 'ok');
+        await refreshWorkspaceDiff();
+      } catch (e) {
+        showToast('Git 提交失败: ' + e.message, 'err');
+      }
+    };
+    $('sendBtn').onclick = () => {
+      if (state.running) cancelActiveRun();
+      else sendPrompt();
+    };
+    $('permRuleInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); $('addPermRuleBtn').click(); }
+    });
+    $('repoMapDetails')?.addEventListener('toggle', () => {
+      if ($('repoMapDetails').open) refreshRepoMap();
+    });
+    $('repoMapRefreshBtn').onclick = refreshRepoMap;
+    $('repoMapQueryInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); refreshRepoMap(); }
+    });
+    $('contextGaugePill').onclick = () => {
+      const pct = Number((state.stats || {}).context_pressure_pct || 0);
+      if (pct >= 60) {
+        executeSlashCommand('/compact');
+      } else {
+        document.body.classList.add('inspector-open');
+        syncDrawerButtons();
+        setInspectorTab('trace');
+      }
+    };
     $('hitlCheckbox').onchange = () => $('hitlPill').classList.toggle('on', $('hitlCheckbox').checked);
     $('explorerCheckbox').onchange = () => $('explorerPill').classList.toggle('on', $('explorerCheckbox').checked);
     $('planModeCheckbox').onchange = () => $('planModePill').classList.toggle('on', $('planModeCheckbox').checked);
@@ -4626,8 +6257,6 @@
     $('wsSearchInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); runWorkspaceCodeSearch(); }
     });
-
-    $('modalDemoMcpBtn').onclick = toggleDemoMcp;
 
     $('copyOtelBtn').onclick = async () => {
       try {
@@ -4701,9 +6330,108 @@
       }
     });
 
+    /* ==================== GLOBAL CTRL+K COMMAND PALETTE ==================== */
+    let cmdItems = [];
+    let cmdIdx = 0;
+
+    function buildCommandPaletteItems(query) {
+      const q = (query || '').trim().toLowerCase();
+      const actions = [
+        { group: '快捷操作', label: '新建空白对话', sub: '/clear', run: () => startNewDraftChat() },
+        { group: '快捷操作', label: '打开 AST 符号地图（Repo Map）', sub: '/map', run: () => executeSlashCommand('/map') },
+        { group: '快捷操作', label: '打开工作区变更审阅（Diff）', sub: '/diff', run: () => executeSlashCommand('/diff') },
+        { group: '快捷操作', label: '打开工作区文件与 FORGE.md', sub: '/files', run: () => executeSlashCommand('/files') },
+        { group: '快捷操作', label: '手动压缩当前对话上下文', sub: '/compact', run: () => executeSlashCommand('/compact') },
+        { group: '快捷操作', label: '切换只读规划模式（Plan Mode）', sub: 'plan_only', run: () => { const cb = $('planModeCheckbox'); if (cb) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); showToast(cb.checked ? '已开启只读规划模式' : '已关闭只读规划模式', 'ok'); } } },
+        { group: '快捷操作', label: '打开 Skills 技能库', sub: '/skill', run: () => openSkillsModal(false) },
+        { group: '快捷操作', label: '打开 MCP 插件管理', sub: '/mcp', run: () => openMcpModal('installed') },
+        { group: '快捷操作', label: '打开全局设置中心', sub: '/settings', run: () => openSettingsModal('general') },
+        { group: '快捷操作', label: '打开独立评测工作台', sub: '/eval', run: () => window.open('/eval', '_blank') },
+      ];
+      const sessItems = (state.sessions || []).slice(0, 20).map(s => ({
+        group: s.is_archived ? '已归档对话' : '最近对话',
+        label: s.title || s.id,
+        sub: `${s.model || ''} · ${formatRelTime(s.updated_at)}`,
+        run: () => selectSession(s.id),
+      }));
+      const fileItems = (state.workspaceFiles || []).slice(0, 40).map(f => ({
+        group: '工作区文件',
+        label: f.path,
+        sub: '预览文件',
+        run: () => {
+          document.body.classList.add('inspector-open');
+          syncDrawerButtons();
+          setInspectorTab('files');
+          previewWorkspaceFile(f.path);
+        },
+      }));
+      const all = [...actions, ...sessItems, ...fileItems];
+      if (!q) return [...actions.slice(0, 6), ...sessItems.slice(0, 5), ...fileItems.slice(0, 4)];
+      return all.filter(it => (it.label + ' ' + it.sub + ' ' + it.group).toLowerCase().includes(q)).slice(0, 18);
+    }
+
+    function renderCommandPalette() {
+      const box = $('cmdPaletteList');
+      if (!box) return;
+      cmdItems = buildCommandPaletteItems($('cmdPaletteInput')?.value || '');
+      if (!cmdItems.length) {
+        box.innerHTML = '<div class="empty-subtle" style="padding:20px;">未找到匹配的命令、对话或文件</div>';
+        return;
+      }
+      cmdIdx = Math.max(0, Math.min(cmdIdx, cmdItems.length - 1));
+      let lastGroup = '';
+      const html = [];
+      cmdItems.forEach((it, idx) => {
+        if (it.group !== lastGroup) {
+          html.push(`<div class="cmd-group-label">${esc(it.group)}</div>`);
+          lastGroup = it.group;
+        }
+        html.push(`
+          <button type="button" class="cmd-item ${idx === cmdIdx ? 'active' : ''}" onmousedown="event.preventDefault(); runCmdPaletteIdx(${idx})">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.label)}</span>
+            <span class="cmd-item-sub">${esc(it.sub)}</span>
+          </button>
+        `);
+      });
+      box.innerHTML = html.join('');
+    }
+
+    window.openCommandPalette = () => {
+      const modal = $('cmdPaletteModal');
+      if (!modal) return;
+      modal.classList.add('open');
+      cmdIdx = 0;
+      const inp = $('cmdPaletteInput');
+      if (inp) { inp.value = ''; inp.focus(); }
+      renderCommandPalette();
+    };
+
+    window.runCmdPaletteIdx = (idx) => {
+      const item = cmdItems[idx];
+      $('cmdPaletteModal')?.classList.remove('open');
+      if (item && typeof item.run === 'function') item.run();
+    };
+
+    $('cmdPaletteInput')?.addEventListener('input', () => { cmdIdx = 0; renderCommandPalette(); });
+    $('cmdPaletteInput')?.addEventListener('keydown', (e) => {
+      if (!cmdItems.length) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); cmdIdx = (cmdIdx + 1) % cmdItems.length; renderCommandPalette(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); cmdIdx = (cmdIdx - 1 + cmdItems.length) % cmdItems.length; renderCommandPalette(); }
+      else if (e.key === 'Enter') { e.preventDefault(); runCmdPaletteIdx(cmdIdx); }
+    });
+
     document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        const modal = $('cmdPaletteModal');
+        if (modal && modal.classList.contains('open')) modal.classList.remove('open');
+        else openCommandPalette();
+        return;
+      }
       if (e.key === 'Escape') {
         document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+        closeSkillSheet();
+        closeMcpSheet();
         closeModelPopover();
         closeWsPopover();
         closeSessionContextMenu();

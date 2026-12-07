@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import platform
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -13,17 +15,21 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from forge_agent import __version__
 from forge_agent.config import get_settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
+from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
+from forge_agent.core.post_hooks import PostHookStore
+from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.eval.report import format_markdown_report
 from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
 from forge_agent.eval.tasks import BENCHMARK_TASKS
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox import create_sandbox
-from forge_agent.skills.loader import SkillRegistry, default_skill_dirs
+from forge_agent.skills.loader import SkillRegistry, default_skill_dirs, load_disabled_skills
 from forge_agent.storage.store import SessionStore
 
 app = typer.Typer(help="ForgeAgent — Observable, Sandboxed, HITL-Safe AI Agent Harness")
@@ -51,11 +57,13 @@ def run(
     sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
     mcp_config: str | None = typer.Option(None, "--mcp-config", help="Path to mcp_servers.json"),
     no_explorer: bool = typer.Option(False, "--no-explorer", help="Disable read-only Explorer Subagent"),
+    plan: bool = typer.Option(False, "--plan", help="Read-only Plan Mode (blocks all file edits and mutating commands)"),
+    resume: str | None = typer.Option(None, "--resume", "-r", help="Resume an existing session ID"),
     auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
 ) -> None:
     """Run an agent session interactively in the terminal."""
     asyncio.run(
-        _run_async(prompt, workspace, provider, model, sandbox, mcp_config, not no_explorer, auto_approve)
+        _run_async(prompt, workspace, provider, model, sandbox, mcp_config, not no_explorer, plan, resume, auto_approve)
     )
 
 
@@ -67,23 +75,38 @@ async def _run_async(
     sandbox_mode: str | None,
     mcp_config: str | None,
     enable_explorer: bool,
+    plan_only: bool,
+    resume_session_id: str | None,
     auto_approve: bool,
 ) -> None:
     cfg = get_settings()
     llm_cfg = RuntimeLLMConfig(cfg)
-    chosen_provider = provider or llm_cfg.provider
-    chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
-    chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
-
-    ws_path = Path(workspace).resolve()
     store = SessionStore(cfg.resolved_db_path())
-    session = store.create_session(
-        workspace=str(ws_path),
-        title=f"CLI: {prompt[:36]}",
-        sandbox_mode=chosen_sandbox,
-        provider=chosen_provider,
-        model=chosen_model,
-    )
+    perm_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
+
+    if resume_session_id:
+        existing = store.get_session(resume_session_id)
+        if not existing:
+            console.print(f"[red]Session '{resume_session_id}' not found.[/red]")
+            raise typer.Exit(code=1)
+        session = existing
+        ws_path = Path(session["workspace"]).resolve()
+        chosen_provider = provider or session["provider"]
+        chosen_model = model or session["model"]
+        chosen_sandbox = sandbox_mode or session["sandbox_mode"]
+        console.print(f"[cyan]Resuming session:[/cyan] {session['id']} ({session['title']})")
+    else:
+        chosen_provider = provider or llm_cfg.provider
+        chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
+        chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
+        ws_path = Path(workspace).resolve()
+        session = store.create_session(
+            workspace=str(ws_path),
+            title=f"CLI: {prompt[:36]}",
+            sandbox_mode=chosen_sandbox,
+            provider=chosen_provider,
+            model=chosen_model,
+        )
 
     llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
 
@@ -106,12 +129,15 @@ async def _run_async(
             store=store,
             approvals=ApprovalManager(),
             require_approval_for_edits=not auto_approve,
+            plan_only=plan_only,
             mcp_manager=mcp_manager,
             enable_explorer=enable_explorer,
+            permission_store=perm_store,
         )
+        mode_tag = " | [yellow]PLAN-ONLY[/yellow]" if plan_only else ""
         console.print(
-            f"[dim]Capabilities: skills={len(skill_registry.list_skills())} | "
-            f"mcp_tools={len(mcp_manager.list_tools())} | explorer={enable_explorer}[/dim]"
+            f"[dim]Session={session['id']} | skills={len(skill_registry.list_skills())} | "
+            f"mcp_tools={len(mcp_manager.list_tools())} | explorer={enable_explorer}[/dim]{mode_tag}"
         )
 
         async def on_event(ev: AgentEvent) -> None:
@@ -140,31 +166,53 @@ async def _run_async(
                     f"(steps={ev.payload.get('steps')}, isolated_msgs={ev.payload.get('isolated_messages')}, "
                     f"tokens={ev.payload.get('total_tokens')})"
                 )
+            elif ev.type == EventType.TODO_UPDATED:
+                todos = ev.payload.get("todos") or []
+                done = sum(1 for t in todos if t.get("status") == "completed")
+                console.print(f"[cyan]📋 Todo Checklist updated:[/cyan] {done}/{len(todos)} completed")
+            elif ev.type == EventType.POST_HOOK_RESULT:
+                if not ev.payload.get("passed", True):
+                    failed = [r["message"] for r in (ev.payload.get("results") or []) if not r.get("passed")]
+                    console.print(f"[yellow]⚠ PostToolUse Verify Warning:[/yellow] {' | '.join(failed)}")
+            elif ev.type == EventType.DOOM_LOOP_WARNING:
+                console.print(
+                    f"[bold red]🛑 Stuck Guard ({ev.payload.get('pattern', 'loop')} · "
+                    f"{ev.payload.get('recovery_stage', 'nudge')}):[/bold red] {ev.payload.get('message', '')}"
+                )
             elif ev.type == EventType.TOOL_RESULT:
                 status = ev.payload.get("status", "ok")
                 color = "red" if ev.payload.get("is_error") else "green"
                 preview = str(ev.payload.get("output", ""))[:600]
                 console.print(Panel(preview, title=f"Tool Result [{status}]", border_style=color))
             elif ev.type == EventType.RUN_COMPLETED:
+                kv = ev.payload.get("cache_hit_rate", 0.0)
+                cost = ev.payload.get("estimated_cost_usd", 0.0)
                 console.print(
                     f"\n[bold green]Done[/bold green] status={ev.payload['status']} "
-                    f"steps={ev.payload['steps']} total_tokens={ev.payload['total_tokens']}"
+                    f"steps={ev.payload['steps']} total_tokens={ev.payload['total_tokens']} "
+                    f"kv_cache={kv}% cost=${cost:.4f}"
                 )
 
         async def resolve_cli_approval(req: dict[str, Any]) -> ApprovalResult:
             if auto_approve:
                 return ApprovalResult(approved=True, comment="auto-approved")
+            derived = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
             console.print(
                 Panel(
                     f"[bold yellow]Tool:[/bold yellow] {req['tool_name']}\n"
                     f"[bold yellow]Reason:[/bold yellow] {req['reason']}\n"
+                    f"[bold yellow]Always-Allow Rule:[/bold yellow] {derived}\n"
                     f"[bold yellow]Args:[/bold yellow] {json.dumps(req['arguments'], ensure_ascii=False, indent=2)}",
                     title="HITL Approval Required",
                     border_style="yellow",
                 )
             )
-            ans = typer.confirm("Approve this tool execution?", default=True)
-            return ApprovalResult(approved=ans, comment="CLI interactive decision")
+            choice = typer.prompt("Decision [y=Approve / a=Always Allow / n=Reject]", default="y").strip().lower()
+            if choice in {"a", "always"}:
+                perm_store.add_rule("allow", derived)
+                console.print(f"[green]Saved permission rule:[/green] {derived}")
+                return ApprovalResult(approved=True, comment=f"Always allowed ({derived})")
+            return ApprovalResult(approved=choice in {"y", "yes"}, comment="CLI interactive decision")
 
         await harness.run(
             session_id=session["id"],
@@ -208,19 +256,79 @@ def skills(
     """List discovered SKILL.md manifests (Progressive Disclosure catalog)."""
     cfg = get_settings()
     ws_path = Path(workspace).resolve() if workspace else None
+    disabled = load_disabled_skills(cfg.resolved_db_path().parent / "disabled_skills.json")
     reg = SkillRegistry(
         default_skill_dirs(
             workspace_root=ws_path,
             extra_dirs=cfg.parsed_skills_dirs(),
             user_skills_dir=cfg.resolved_db_path().parent / "skills",
-        )
+        ),
+        disabled_skills=disabled,
     )
     table = Table(title="ForgeAgent Progressive Skills")
     table.add_column("Name", style="green")
+    table.add_column("Status")
     table.add_column("Tags", style="cyan")
     table.add_column("Description")
-    for s in reg.list_skills():
-        table.add_row(s.name, ", ".join(s.tags), s.description)
+    for s in reg.list_skills(include_disabled=True):
+        st = "[green]enabled[/green]" if reg.is_enabled(s.name) else "[dim]disabled[/dim]"
+        table.add_row(s.name, st, ", ".join(s.tags), s.description)
+    console.print(table)
+
+
+@app.command("map")
+def repo_map_cmd(
+    workspace: str = typer.Argument("examples/buggy_calculator", help="Workspace directory to inspect"),
+    query: str = typer.Option("", "--query", "-q", help="Optional symbol or filename focus query"),
+    max_files: int = typer.Option(24, "--max-files", help="Max ranked files to show"),
+) -> None:
+    """Print the Aider-inspired AST Repo Map for a workspace."""
+    ws = Path(workspace).resolve()
+    res = build_repo_map(ws, query=query, max_files=max_files, max_chars=4000)
+    header = f"AST Repo Map · {ws.name} ({res.symbols_count} symbols · {res.files_shown}/{res.files_indexed} files)"
+    console.print(Panel(res.text or "(no code symbols indexed)", title=header, border_style="cyan"))
+
+
+@app.command()
+def doctor(
+    workspace: str = typer.Option("examples/buggy_calculator", "--workspace", "-w"),
+) -> None:
+    """Run a quick environment & Harness configuration health check (offline)."""
+    cfg = get_settings()
+    llm_cfg = RuntimeLLMConfig(cfg)
+    db_path = cfg.resolved_db_path()
+    store = SessionStore(db_path)
+    ws = Path(workspace).resolve()
+    disabled = load_disabled_skills(db_path.parent / "disabled_skills.json")
+    reg = SkillRegistry(
+        default_skill_dirs(workspace_root=ws, extra_dirs=cfg.parsed_skills_dirs(), user_skills_dir=db_path.parent / "skills"),
+        disabled_skills=disabled,
+    )
+    perms = PermissionRuleStore(db_path.parent / "permissions.json").load()
+    hooks = PostHookStore(db_path.parent / "hooks.json").load()
+    has_docker = shutil.which("docker") is not None
+    has_forge_md = (ws / "FORGE.md").is_file() or (ws / "AGENTS.md").is_file()
+
+    table = Table(title=f"ForgeAgent Doctor (v{__version__})")
+    table.add_column("Check", style="cyan")
+    table.add_column("Status")
+    table.add_column("Details")
+    table.add_row("Runtime", "[green]OK[/green]", f"Python {platform.python_version()} · {platform.system()}")
+    table.add_row(
+        "LLM Config",
+        "[green]OK[/green]" if (llm_cfg.provider == "mock" or llm_cfg.effective_api_key()) else "[yellow]WARN[/yellow]",
+        f"provider={llm_cfg.provider} · model={llm_cfg.model} · key={'configured' if llm_cfg.effective_api_key() else 'empty'}",
+    )
+    table.add_row("SQLite Store", "[green]OK[/green]", f"{db_path} ({len(store.list_sessions(include_archived=True))} sessions)")
+    table.add_row(
+        "Skills Catalog",
+        "[green]OK[/green]",
+        f"{len(reg.list_skills())}/{len(reg.list_skills(include_disabled=True))} enabled",
+    )
+    table.add_row("Permissions", "[green]OK[/green]", f"{len(perms.allow)} allow · {len(perms.deny)} deny rules")
+    table.add_row("PostToolUse Hooks", "[green]OK[/green]", f"3 builtin syntax + {len(hooks)} custom shell hooks")
+    table.add_row("Workspace Memory", "[green]FOUND[/green]" if has_forge_md else "[dim]NONE[/dim]", f"{ws}")
+    table.add_row("Docker Sandbox", "[green]AVAILABLE[/green]" if has_docker else "[dim]NOT INSTALLED[/dim]", cfg.forge_docker_image)
     console.print(table)
 
 

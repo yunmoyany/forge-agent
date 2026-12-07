@@ -25,7 +25,10 @@ from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import SecurityPolicyHook
+from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
+from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.ratelimit import TenantRateLimiter
+from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.eval.report import format_markdown_report
@@ -34,7 +37,12 @@ from forge_agent.eval.tasks import BENCHMARK_TASKS
 from forge_agent.mcp.client import MCPServerConfig
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox import create_sandbox, resolve_safe_path
-from forge_agent.skills.loader import SkillRegistry, default_skill_dirs
+from forge_agent.skills.loader import (
+    SkillRegistry,
+    default_skill_dirs,
+    load_disabled_skills,
+    save_disabled_skills,
+)
 from forge_agent.storage.store import SessionStore
 
 
@@ -60,6 +68,11 @@ class ForkSessionRequest(BaseModel):
     title: str | None = None
 
 
+class RewindSessionRequest(BaseModel):
+    up_to_seq: int = Field(ge=0)
+    rollback_files: bool = False
+
+
 class StartRunRequest(BaseModel):
     prompt: str = Field(min_length=1)
     require_approval_for_edits: bool = True
@@ -70,6 +83,33 @@ class StartRunRequest(BaseModel):
 class ApprovalDecisionRequest(BaseModel):
     approved: bool
     comment: str = ""
+    remember_rule: bool = False
+
+
+class PermissionRuleRequest(BaseModel):
+    kind: Literal["allow", "deny"] = "allow"
+    rule: str = Field(min_length=1, max_length=200)
+
+
+class CreatePostHookRequest(BaseModel):
+    name: str = Field(default="", max_length=80)
+    matcher: str = Field(default="edit_file|write_file|multi_edit", max_length=120)
+    command: str = Field(min_length=1, max_length=300)
+    timeout: int = Field(default=15, ge=2, le=60)
+
+
+class TogglePostHookRequest(BaseModel):
+    enabled: bool
+
+
+class WorkspaceGitCommitRequest(BaseModel):
+    workspace: str = Field(default="examples/buggy_calculator")
+    message: str = Field(min_length=1, max_length=300)
+
+
+class WorkspaceGitDiscardRequest(BaseModel):
+    workspace: str = Field(default="examples/buggy_calculator")
+    path: str = Field(min_length=1, max_length=400)
 
 
 class ConnectMCPServerRequest(BaseModel):
@@ -130,6 +170,10 @@ class SaveSkillRequest(BaseModel):
     description: str = Field(min_length=1, max_length=300)
     tags: list[str] = Field(default_factory=list)
     body: str = Field(min_length=1)
+
+
+class ToggleSkillRequest(BaseModel):
+    enabled: bool
 
 
 class ImportMCPJsonRequest(BaseModel):
@@ -238,6 +282,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store = SessionStore(cfg.resolved_db_path())
     approvals = ApprovalManager()
     mcp_manager = MCPManager()
+    permission_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
+    post_hook_store = PostHookStore(cfg.resolved_db_path().parent / "hooks.json")
     llm_config = RuntimeLLMConfig(cfg)
     eval_runner = EvalRunner(cfg, llm_config=llm_config)
     rate_limiter = TenantRateLimiter(
@@ -264,6 +310,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     user_skills_dir = data_dir / "skills"
     user_mcp_path = data_dir / "mcp_servers.json"
 
+    disabled_skills_path = cfg.resolved_db_path().parent / "disabled_skills.json"
+
+    _RECOMMENDED_SKILLS: list[dict[str, Any]] = [
+        {
+            "name": "git-commit-hygiene",
+            "title": "Git 提交规范",
+            "description": "审阅 git diff 并生成符合 Conventional Commits 规范的原子提交说明与变更摘要。",
+            "tags": ["git", "workflow", "review"],
+            "icon": "git",
+            "body": "# Git Commit Hygiene SOP\n\n1. 先通过 `run_bash` 执行 `git status` 与 `git diff` 检查所有变更文件。\n2. 确认未误提交密钥（`.env`）、临时日志或无关格式化改动。\n3. 按 `feat|fix|refactor|test|docs(scope): summary` 格式总结核心变更原因与验证结果。",
+        },
+        {
+            "name": "api-security-audit",
+            "title": "API 安全审计",
+            "description": "针对后端路由系统排查注入、越权、路径穿越、SSRF 与敏感信息泄露风险。",
+            "tags": ["security", "api", "audit"],
+            "icon": "shield",
+            "body": "# API Security Audit Checklist\n\n1. **输入校验与注入**：检查所有 SQL / Shell / 路径参数是否经过严格白名单与转义。\n2. **鉴权与越权**：确认资源读写接口校验租户与归属权。\n3. **密钥与错误脱敏**：严禁在响应体或日志中暴露 API Key、堆栈路径或 `.env` 内容。\n4. 按 `[HIGH]` / `[MEDIUM]` / `[LOW]` 分级输出文件行号与最小修复补丁。",
+        },
+        {
+            "name": "sql-perf-tuning",
+            "title": "SQL 慢查询优化",
+            "description": "诊断 N+1 查询、缺失复合索引与全表扫描瓶颈，给出可执行索引与改写方案。",
+            "tags": ["sql", "database", "perf"],
+            "icon": "db",
+            "body": "# SQL Performance Tuning SOP\n\n1. 定位循环内查询（N+1）及未使用索引的 `WHERE` / `ORDER BY` / `JOIN` 条件。\n2. 结合表数据量与最左前缀原则设计最小复合索引。\n3. 给出重写后的查询语句与回归验证建议。",
+        },
+        {
+            "name": "refactor-architect",
+            "title": "安全增量重构",
+            "description": "在测试保护下分步拆解长函数、消除重复逻辑并保持对外接口 100% 向后兼容。",
+            "tags": ["refactor", "architecture", "clean-code"],
+            "icon": "layers",
+            "body": "# Safe Incremental Refactoring SOP\n\n1. 重构前先运行现有测试确保基线全绿；若关键路径缺测试，先补齐行为锁定测试。\n2. 每次只做一个原子重构步骤（提取函数/模块/接口），保持公共签名兼容。\n3. 每步修改后立即复跑 `pytest` 验证零回归。",
+        },
+    ]
+
     def _build_skill_registry(workspace: str | None = None) -> SkillRegistry:
         ws_path = Path(workspace).resolve() if workspace else None
         return SkillRegistry(
@@ -271,7 +354,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 workspace_root=ws_path,
                 extra_dirs=cfg.parsed_skills_dirs(),
                 user_skills_dir=user_skills_dir,
-            )
+            ),
+            disabled_skills=load_disabled_skills(disabled_skills_path),
         )
 
     def _is_user_skill(skill_file: Path) -> bool:
@@ -389,10 +473,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/capabilities")
     async def capabilities(workspace: str | None = None) -> dict[str, Any]:
         skills = _build_skill_registry(workspace)
+        all_skills = skills.list_skills(include_disabled=True)
         return {
             "skills": [
-                {**s.to_dict(), "editable": _is_user_skill(s.skill_file)}
-                for s in skills.list_skills()
+                {
+                    **s.to_dict(),
+                    "editable": _is_user_skill(s.skill_file),
+                    "enabled": skills.is_enabled(s.name),
+                }
+                for s in all_skills
             ],
             "mcp_servers": mcp_manager.status_summary(),
             "mcp_tools": [
@@ -411,12 +500,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/skills")
     async def list_skills(workspace: str | None = None) -> dict[str, Any]:
         skills = _build_skill_registry(workspace)
+        all_skills = skills.list_skills(include_disabled=True)
+        installed_names = {s.name for s in all_skills}
         return {
             "skills": [
-                {**s.to_dict(), "editable": _is_user_skill(s.skill_file)}
-                for s in skills.list_skills()
-            ]
+                {
+                    **s.to_dict(),
+                    "editable": _is_user_skill(s.skill_file),
+                    "enabled": skills.is_enabled(s.name),
+                }
+                for s in all_skills
+            ],
+            "recommended": [
+                tpl for tpl in _RECOMMENDED_SKILLS if tpl["name"] not in installed_names
+            ],
         }
+
+    @app.patch("/api/skills/{name}/toggle")
+    async def toggle_skill(name: str, req: ToggleSkillRequest) -> dict[str, Any]:
+        slug = name.strip().lower()
+        disabled = load_disabled_skills(disabled_skills_path)
+        if req.enabled:
+            disabled.discard(slug)
+        else:
+            disabled.add(slug)
+        save_disabled_skills(disabled_skills_path, disabled)
+        return {"name": slug, "enabled": req.enabled}
 
     @app.get("/api/skills/{name}")
     async def get_skill_detail(name: str, workspace: str | None = None) -> dict[str, Any]:
@@ -429,6 +538,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "skill": {
                 **meta.to_dict(),
                 "editable": _is_user_skill(meta.skill_file),
+                "enabled": skills.is_enabled(meta.name),
                 "body": body,
                 "resources": extras,
             }
@@ -597,11 +707,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
+        all_msgs = store.get_messages(session_id, include_compacted=True)
+        active_msgs = [m for m in all_msgs if not m.get("is_compacted")]
+        stats = store.get_session_stats(session_id)
+        ctx_est = ContextManager.estimate_tokens(
+            [{"role": m["role"], "content": m.get("content", "")} for m in active_msgs]
+        )
+        stats["context_tokens_est"] = ctx_est if active_msgs else 0
+        stats["compact_threshold_tokens"] = cfg.forge_compact_threshold_tokens
+        stats["context_pressure_pct"] = (
+            min(100, round((stats["context_tokens_est"] / max(1, cfg.forge_compact_threshold_tokens)) * 100))
+            if active_msgs
+            else 0
+        )
         return {
             "session": session,
-            "messages": store.get_messages(session_id, include_compacted=True),
+            "messages": all_msgs,
             "traces": store.get_traces(session_id),
-            "stats": store.get_session_stats(session_id),
+            "stats": stats,
+            "todos": session.get("todos", []),
             "checkpoints": store.list_checkpoints(session_id, include_content=False),
             "pending_approvals": approvals.list_pending(session_id=session_id),
         }
@@ -800,6 +924,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if cur_file:
                         diff_by_file[cur_file] = "".join(cur_lines)
 
+                    def _diff_counts(dtext: str) -> tuple[int, int]:
+                        added = 0
+                        removed = 0
+                        for ln in dtext.splitlines():
+                            if ln.startswith("+") and not ln.startswith("+++"):
+                                added += 1
+                            elif ln.startswith("-") and not ln.startswith("---"):
+                                removed += 1
+                        return added, removed
+
                     changed: list[dict[str, Any]] = []
                     for row in st_out.decode("utf-8", errors="replace").splitlines():
                         if len(row) < 4:
@@ -808,15 +942,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         rel_p = row[3:].strip().strip('"')
                         if any(pat.search(rel_p) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
                             continue
+                        d_str = diff_by_file.get(rel_p, "")
+                        add_n, del_n = _diff_counts(d_str)
                         changed.append(
                             {
                                 "path": rel_p,
                                 "status": status_code,
-                                "diff": diff_by_file.get(rel_p, ""),
+                                "diff": d_str,
+                                "added": add_n,
+                                "removed": del_n,
                                 "checkpoint_id": None,
                             }
                         )
-                    return {"workspace": str(ws), "source": "git", "files": changed}
+                    return {"workspace": str(ws), "source": "git", "is_git_repo": True, "files": changed}
             except (FileNotFoundError, asyncio.TimeoutError, OSError):
                 pass
 
@@ -856,15 +994,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         n=2,
                     )
                 )
+                add_n = sum(1 for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+                del_n = sum(1 for ln in diff_text.splitlines() if ln.startswith("-") and not ln.startswith("---"))
                 files_out.append(
                     {
                         "path": rel_p,
                         "status": "A" if not cp["existed"] else "M",
                         "diff": diff_text,
+                        "added": add_n,
+                        "removed": del_n,
                         "checkpoint_id": latest_cp_id.get(rel_p),
                     }
                 )
-        return {"workspace": str(ws), "source": "checkpoints", "files": files_out}
+        return {"workspace": str(ws), "source": "checkpoints", "is_git_repo": False, "files": files_out}
+
+    @app.post("/api/workspace/git/commit")
+    async def commit_workspace_git(req: WorkspaceGitCommitRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        if not ws.exists():
+            raise HTTPException(status_code=404, detail="Workspace not found.")
+        chk = await asyncio.create_subprocess_exec(
+            "git", "rev-parse", "--is-inside-work-tree",
+            cwd=str(ws),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        chk_out, _ = await asyncio.wait_for(chk.communicate(), timeout=5.0)
+        if chk.returncode != 0 or chk_out.decode("utf-8", errors="replace").strip() != "true":
+            raise HTTPException(status_code=400, detail="当前工作区不是 Git 仓库，无法执行提交。")
+
+        add_p = await asyncio.create_subprocess_exec(
+            "git", "add", "-A",
+            cwd=str(ws),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, add_err = await asyncio.wait_for(add_p.communicate(), timeout=8.0)
+        if add_p.returncode != 0:
+            raise HTTPException(status_code=400, detail=add_err.decode("utf-8", errors="replace").strip() or "git add failed")
+
+        cm_p = await asyncio.create_subprocess_exec(
+            "git", "commit", "-m", req.message.strip(),
+            cwd=str(ws),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        cm_out, cm_err = await asyncio.wait_for(cm_p.communicate(), timeout=10.0)
+        if cm_p.returncode != 0:
+            detail = (cm_err.decode("utf-8", errors="replace") or cm_out.decode("utf-8", errors="replace")).strip()
+            raise HTTPException(status_code=400, detail=detail or "git commit failed")
+        return {"status": "committed", "output": cm_out.decode("utf-8", errors="replace").strip()}
+
+    @app.post("/api/workspace/git/discard")
+    async def discard_workspace_git_file(req: WorkspaceGitDiscardRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        try:
+            target = resolve_safe_path(ws, req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        rel = target.relative_to(ws.resolve()).as_posix()
+        proc = await asyncio.create_subprocess_exec(
+            "git", "checkout", "--", rel,
+            cwd=str(ws),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        if proc.returncode != 0:
+            raise HTTPException(status_code=400, detail=err.decode("utf-8", errors="replace").strip() or "git checkout failed")
+        return {"status": "discarded", "path": rel}
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session_now(session_id: str) -> dict[str, Any]:
@@ -1027,6 +1225,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         return {"run_id": run_id, "rolled_back_count": len(rolled), "results": rolled}
 
+    @app.post("/api/sessions/{session_id}/rewind")
+    async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        info = store.rewind_session(session_id, up_to_seq=req.up_to_seq)
+        rolled_files: list[dict[str, Any]] = []
+        if req.rollback_files:
+            cutoff_ts = info.get("cutoff_timestamp")
+            cps = store.list_checkpoints(session_id, include_content=False)
+            # Roll back active checkpoints created at/after cutoff in LIFO order (list_checkpoints is newest-first)
+            for cp in cps:
+                if cp["rolled_back"]:
+                    continue
+                if req.up_to_seq == 0 or (cutoff_ts and str(cp["created_at"]) >= str(cutoff_ts)):
+                    try:
+                        rolled_files.append(
+                            rollback_checkpoint(store, Path(session["workspace"]), cp["id"])
+                        )
+                    except (ValueError, PermissionError):
+                        continue
+        return {**info, "rolled_back_files": rolled_files}
+
     @app.post("/api/sessions/{session_id}/fork")
     async def fork_session(session_id: str, req: ForkSessionRequest) -> dict[str, Any]:
         up_to = req.up_to_seq
@@ -1082,6 +1303,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mcp_manager=mcp_manager,
             enable_explorer=req.enable_explorer,
             telemetry_exporter=telemetry,
+            permission_store=permission_store,
+            post_hook_store=post_hook_store,
         )
 
         run_id = f"run_{uuid.uuid4().hex[:10]}"
@@ -1147,12 +1370,109 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def resolve_approval(
         approval_id: str, req: ApprovalDecisionRequest
     ) -> dict[str, Any]:
+        pending_req = approvals.get_request(approval_id)
+        saved_rule = ""
+        if pending_req is not None and req.approved and req.remember_rule:
+            saved_rule = derive_permission_rule(pending_req.tool_name, pending_req.arguments)
+            permission_store.add_rule("allow", saved_rule)
         ok = approvals.resolve(approval_id, approved=req.approved, comment=req.comment)
         if not ok:
             raise HTTPException(
                 status_code=404, detail="Approval request not found or already resolved"
             )
-        return {"approval_id": approval_id, "approved": req.approved, "status": "resolved"}
+        return {
+            "approval_id": approval_id,
+            "approved": req.approved,
+            "status": "resolved",
+            "saved_rule": saved_rule,
+        }
+
+    @app.get("/api/permissions")
+    async def get_permissions() -> dict[str, Any]:
+        rules = permission_store.load()
+        return {
+            "allow": rules.allow,
+            "deny": rules.deny,
+            "presets": [
+                {"label": "允许所有 pytest", "kind": "allow", "rule": "run_bash:pytest*"},
+                {"label": "允许 npm/pnpm 测试", "kind": "allow", "rule": "run_bash:npm test*"},
+                {"label": "允许修改 src/ 文件", "kind": "allow", "rule": "edit_file:src/*"},
+                {"label": "禁止 git push", "kind": "deny", "rule": "run_bash:git push*"},
+            ],
+        }
+
+    @app.post("/api/permissions")
+    async def add_permission_rule(req: PermissionRuleRequest) -> dict[str, Any]:
+        try:
+            rules = permission_store.add_rule(req.kind, req.rule)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"allow": rules.allow, "deny": rules.deny, "added": req.rule.strip()}
+
+    @app.delete("/api/permissions")
+    async def delete_permission_rule(kind: str = "allow", rule: str = "") -> dict[str, Any]:
+        if not rule.strip():
+            raise HTTPException(status_code=400, detail="Query param 'rule' is required.")
+        rules = permission_store.remove_rule(kind, rule)
+        return {"allow": rules.allow, "deny": rules.deny, "removed": rule.strip()}
+
+    @app.get("/api/hooks")
+    async def list_post_hooks() -> dict[str, Any]:
+        return {
+            "hooks": [h.to_dict() for h in post_hook_store.load()],
+            "builtin": ["syntax:python (ast)", "syntax:json", "syntax:toml"],
+            "presets": [
+                {"name": "Pytest 快速回归", "matcher": "edit_file|write_file|multi_edit", "command": "python -m pytest -q"},
+                {"name": "Ruff 静态检查", "matcher": "edit_file|write_file|multi_edit", "command": "ruff check {path}"},
+            ],
+        }
+
+    @app.post("/api/hooks")
+    async def create_post_hook(req: CreatePostHookRequest) -> dict[str, Any]:
+        try:
+            hooks = post_hook_store.add_hook(
+                name=req.name,
+                matcher=req.matcher,
+                command=req.command,
+                timeout=req.timeout,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"hooks": [h.to_dict() for h in hooks]}
+
+    @app.patch("/api/hooks/{hook_id}")
+    async def toggle_post_hook(hook_id: str, req: TogglePostHookRequest) -> dict[str, Any]:
+        hooks = post_hook_store.toggle_hook(hook_id, enabled=req.enabled)
+        return {"hooks": [h.to_dict() for h in hooks]}
+
+    @app.delete("/api/hooks/{hook_id}")
+    async def delete_post_hook(hook_id: str) -> dict[str, Any]:
+        hooks = post_hook_store.remove_hook(hook_id)
+        return {"hooks": [h.to_dict() for h in hooks]}
+
+    @app.get("/api/workspace/repomap")
+    async def get_workspace_repomap(
+        workspace: str = "examples/buggy_calculator",
+        query: str = "",
+        max_files: int = 24,
+        max_chars: int = 3600,
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        res = build_repo_map(
+            ws,
+            query=query,
+            max_files=min(50, max(1, max_files)),
+            max_chars=min(8000, max(400, max_chars)),
+        )
+        return {
+            "workspace": str(ws),
+            "text": res.text,
+            "files_indexed": res.files_indexed,
+            "files_shown": res.files_shown,
+            "symbols_count": res.symbols_count,
+            "truncated": res.truncated,
+            "entries": res.entries,
+        }
 
     # ==================== PHASE 3: MINI-SWE-BENCH EVALUATION ====================
     @app.get("/api/eval/tasks")

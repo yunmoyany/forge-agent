@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import ast
 import difflib
+import fnmatch
 import re
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.events import AgentEvent, EventType
+from forge_agent.core.repomap import build_repo_map
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
 
@@ -323,6 +326,52 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     )
 
 
+async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    """Fast cross-platform workspace glob file finder (ignores .git/.venv/node_modules)."""
+    pattern = str(args.get("pattern", "**/*")).strip() or "**/*"
+    subpath = str(args.get("path", ".")).strip() or "."
+    max_results = min(200, max(1, int(args.get("max_results", 80))))
+
+    base = resolve_safe_path(ctx.workspace_root, subpath)
+    if not base.exists():
+        return ToolExecutionResult(output=f"Error: path '{subpath}' does not exist.", is_error=True)
+
+    root = ctx.workspace_root.resolve()
+    matches: list[str] = []
+    # Normalize simple filename globs like "*.py" to match recursively under base
+    match_full = "/" in pattern or "\\" in pattern or "**" in pattern
+    norm_pat = pattern.replace("\\", "/")
+
+    for p in sorted(base.rglob("*")):
+        rel_from_root = p.relative_to(root)
+        if any(part in IGNORED_DIRS for part in rel_from_root.parts):
+            continue
+        if not p.is_file():
+            continue
+        rel_str = rel_from_root.as_posix()
+        rel_from_base = p.relative_to(base.resolve()).as_posix()
+        matched = (
+            p.match(norm_pat) or fnmatch.fnmatchcase(rel_from_base, norm_pat)
+            if match_full
+            else fnmatch.fnmatchcase(p.name, norm_pat)
+        )
+        if matched:
+            matches.append(rel_str)
+            if len(matches) >= max_results:
+                break
+
+    if not matches:
+        return ToolExecutionResult(
+            output=f"No files matched pattern '{pattern}' under '{subpath}'.",
+            metadata={"match_count": 0},
+        )
+    suffix = f"\n... (capped at {max_results} results)" if len(matches) >= max_results else ""
+    return ToolExecutionResult(
+        output="\n".join(matches) + suffix,
+        metadata={"match_count": len(matches), "pattern": pattern},
+    )
+
+
 async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     command = str(args.get("command", "")).strip()
     timeout = min(120, max(1, int(args.get("timeout", 30))))
@@ -344,6 +393,97 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
             "duration_ms": res.duration_ms,
             "sandbox_mode": ctx.sandbox.mode,
         },
+    )
+
+
+async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    query = str(args.get("query", "")).strip()
+    max_files = min(40, max(1, int(args.get("max_files", 20))))
+    max_chars = min(6000, max(400, int(args.get("max_chars", 2800))))
+    res = build_repo_map(ctx.workspace_root, query=query, max_files=max_files, max_chars=max_chars)
+    if not res.text:
+        return ToolExecutionResult(
+            output="No code symbols indexed in this workspace.",
+            metadata={"files_indexed": res.files_indexed, "symbols_count": 0},
+        )
+    header = (
+        f"[AST Repo Map] files_shown={res.files_shown}/{res.files_indexed} "
+        f"symbols={res.symbols_count}"
+        + (f" query='{query}'" if query else "")
+    )
+    return ToolExecutionResult(
+        output=f"{header}\n{res.text}",
+        metadata={
+            "files_indexed": res.files_indexed,
+            "files_shown": res.files_shown,
+            "symbols_count": res.symbols_count,
+            "truncated": res.truncated,
+        },
+    )
+
+
+def build_todo_write_tool(store: Any) -> Tool:
+    """Build a session-scoped persistent task checklist tool (Claude Code / Goose TodoWrite pattern)."""
+
+    async def _todo_write(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+        raw_todos = args.get("todos")
+        if not isinstance(raw_todos, list):
+            return ToolExecutionResult(
+                output="Error: 'todos' must be an array of {id, content, status} items.",
+                is_error=True,
+            )
+        saved = store.set_todos(ctx.session_id, raw_todos)
+        if ctx.emit_event is not None:
+            await ctx.emit_event(
+                AgentEvent(
+                    type=EventType.TODO_UPDATED,
+                    session_id=ctx.session_id,
+                    run_id=ctx.run_id,
+                    step=ctx.step,
+                    payload={"todos": saved},
+                )
+            )
+        done = sum(1 for t in saved if t["status"] == "completed")
+        lines = [f"Task checklist updated ({done}/{len(saved)} completed):"]
+        icon = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+        for t in saved:
+            lines.append(f"  {icon.get(t['status'], '[ ]')} {t['content']}")
+        return ToolExecutionResult(
+            output="\n".join(lines),
+            metadata={"total": len(saved), "completed": done, "todos": saved},
+        )
+
+    return Tool(
+        name="todo_write",
+        description=(
+            "Create or update the structured task checklist for this session to track multi-step work "
+            "(persisted across turns and context compactions)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "todos": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "description": "Short unique task id."},
+                            "content": {"type": "string", "description": "Concise task description."},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"],
+                                "description": "Current task status.",
+                            },
+                        },
+                        "required": ["content", "status"],
+                    },
+                    "description": "Full updated checklist of tasks.",
+                }
+            },
+            "required": ["todos"],
+        },
+        handler=_todo_write,
+        read_only=True,
     )
 
 
@@ -440,6 +580,44 @@ def build_default_registry() -> ToolRegistry:
                 "required": ["pattern"],
             },
             handler=_grep_search,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="repo_map",
+            description=(
+                "Generate a compact AST structural map (classes, methods, function signatures) "
+                "of the workspace ranked by cross-file references and optional query focus."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional symbol/file keywords to zoom in on."},
+                    "max_files": {"type": "integer", "description": "Max files to include (default 20)."},
+                },
+            },
+            handler=_repo_map,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="glob_files",
+            description=(
+                "Find files in the workspace matching a glob pattern (e.g. '*.py', 'src/**/*.ts'), "
+                "cross-platform and automatically skipping .git/.venv/node_modules."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob pattern such as '*.py' or 'tests/**/test_*.py'."},
+                    "path": {"type": "string", "description": "Optional starting directory (default '.')."},
+                    "max_results": {"type": "integer", "description": "Max files to return (default 80, max 200)."},
+                },
+                "required": ["pattern"],
+            },
+            handler=_glob_files,
             read_only=True,
         )
     )
