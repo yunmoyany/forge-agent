@@ -1,0 +1,732 @@
+"""Transparent, event-driven Agent Harness loop (no black-box framework)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from forge_agent.core.approval import ApprovalManager, ApprovalResult
+from forge_agent.core.checkpoints import capture_pre_edit_snapshot
+from forge_agent.core.context import ContextManager
+from forge_agent.core.events import AgentEvent, EventType
+from forge_agent.core.hooks import HookAction, HookEngine
+from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
+from forge_agent.core.telemetry import OTelSpanExporter
+from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.storage.store import SessionStore
+from forge_agent.tools.registry import ToolContext, ToolRegistry
+
+EventCallback = Callable[[AgentEvent], Awaitable[None]]
+ApprovalResolver = Callable[[dict[str, Any]], Awaitable[ApprovalResult]]
+
+
+@dataclass(slots=True)
+class RunResult:
+    run_id: str
+    session_id: str
+    status: str  # completed | failed | budget_exceeded | max_steps_exceeded
+    final_answer: str
+    steps: int
+    total_tokens: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
+class AgentHarness:
+    """Core observable Agent execution engine."""
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        tools: ToolRegistry,
+        sandbox: SandboxBackend,
+        store: SessionStore,
+        hooks: HookEngine | None = None,
+        context_manager: ContextManager | None = None,
+        approval_manager: ApprovalManager | None = None,
+        telemetry_exporter: OTelSpanExporter | None = None,
+        max_steps: int = 20,
+        max_token_budget: int = 64000,
+        doom_loop_threshold: int = 3,
+    ) -> None:
+        self.llm = llm
+        self.tools = tools
+        self.sandbox = sandbox
+        self.store = store
+        self.hooks = hooks or HookEngine()
+        self.context = context_manager or ContextManager()
+        self.approvals = approval_manager or ApprovalManager()
+        self.telemetry = telemetry_exporter
+        self.max_steps = max_steps
+        self.max_token_budget = max_token_budget
+        self.doom_loop_threshold = doom_loop_threshold
+
+    def _record_trace(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        step: int,
+        kind: str,
+        name: str,
+        status: str,
+        latency_ms: int = 0,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self.store.add_trace(
+            session_id=session_id,
+            run_id=run_id,
+            step=step,
+            kind=kind,
+            name=name,
+            status=status,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            metadata=metadata,
+        )
+        if self.telemetry is not None:
+            self.telemetry.export_span(
+                session_id=session_id,
+                run_id=run_id,
+                step=step,
+                kind=kind,
+                name=name,
+                status=status,
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                metadata=metadata,
+            )
+
+    async def run(
+        self,
+        session_id: str,
+        user_input: str,
+        on_event: EventCallback | None = None,
+        inline_approval_resolver: ApprovalResolver | None = None,
+        run_id: str | None = None,
+    ) -> RunResult:
+        run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
+        workspace_root: Path = self.sandbox.workspace_root
+
+        async def emit(event_type: EventType, step: int, payload: dict[str, Any]) -> None:
+            if on_event is not None:
+                await on_event(
+                    AgentEvent(
+                        type=event_type,
+                        session_id=session_id,
+                        run_id=run_id,
+                        step=step,
+                        payload=payload,
+                    )
+                )
+
+        # Persist user message
+        self.store.append_message(session_id=session_id, role="user", content=user_input)
+        await emit(
+            EventType.RUN_STARTED,
+            0,
+            {
+                "user_input": user_input,
+                "model": self.llm.model,
+                "sandbox_mode": self.sandbox.mode,
+                "tools": self.tools.list_names(),
+            },
+        )
+
+        total_tokens = 0
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_cached_tokens = 0
+        total_cost_usd = 0.0
+        last_prompt_tokens = 0
+        final_answer = ""
+        recent_signatures: list[str] = []
+        tool_schemas = self.tools.to_openai_schemas()
+
+        def _cache_hit_rate(cached: int, prompt: int) -> float:
+            return round((cached / prompt) * 100.0, 1) if prompt > 0 else 0.0
+
+        try:
+            for step in range(1, self.max_steps + 1):
+                await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
+
+                # 1. Context Engineering: check if compaction is needed before calling LLM
+                compaction_info = self.context.maybe_compact(
+                    store=self.store,
+                    session_id=session_id,
+                    workspace_root=workspace_root,
+                    sandbox_mode=self.sandbox.mode,
+                    observed_prompt_tokens=last_prompt_tokens or None,
+                )
+                if compaction_info is not None:
+                    self._record_trace(
+                        session_id=session_id,
+                        run_id=run_id,
+                        step=step,
+                        kind="compaction",
+                        name="context_compaction",
+                        status="ok",
+                        metadata=compaction_info,
+                    )
+                    await emit(EventType.CONTEXT_COMPACTED, step, compaction_info)
+
+                # 2. Assemble KV-cache-friendly prompt messages
+                stored_msgs = self.store.get_messages(session_id, include_compacted=False)
+                llm_messages = self.context.to_openai_messages(
+                    stored_msgs, workspace_root=workspace_root, sandbox_mode=self.sandbox.mode
+                )
+
+                # 3. Call LLM with token streaming
+                async def on_delta(chunk: str) -> None:
+                    await emit(EventType.LLM_DELTA, step, {"delta": chunk})
+
+                llm_resp = await self.llm.complete(
+                    messages=llm_messages, tools=tool_schemas, on_delta=on_delta
+                )
+                step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
+                total_tokens += step_tokens
+                total_prompt_tokens += llm_resp.prompt_tokens
+                total_completion_tokens += llm_resp.completion_tokens
+                total_cached_tokens += llm_resp.cached_tokens
+                last_prompt_tokens = llm_resp.prompt_tokens
+                step_cost = estimate_llm_cost_usd(
+                    llm_resp.model,
+                    llm_resp.prompt_tokens,
+                    llm_resp.completion_tokens,
+                    llm_resp.cached_tokens,
+                )
+                total_cost_usd = round(total_cost_usd + step_cost, 6)
+                step_cache_rate = _cache_hit_rate(llm_resp.cached_tokens, llm_resp.prompt_tokens)
+
+                self._record_trace(
+                    session_id=session_id,
+                    run_id=run_id,
+                    step=step,
+                    kind="llm",
+                    name=llm_resp.model,
+                    status="ok",
+                    latency_ms=llm_resp.latency_ms,
+                    prompt_tokens=llm_resp.prompt_tokens,
+                    completion_tokens=llm_resp.completion_tokens,
+                    metadata={
+                        "finish_reason": llm_resp.finish_reason,
+                        "tool_call_count": len(llm_resp.tool_calls),
+                        "cached_tokens": llm_resp.cached_tokens,
+                        "cache_hit_rate": step_cache_rate,
+                        "cost_usd": step_cost,
+                    },
+                )
+                await emit(
+                    EventType.LLM_COMPLETED,
+                    step,
+                    {
+                        "content": llm_resp.content,
+                        "tool_calls": [tc.to_openai_dict() for tc in llm_resp.tool_calls],
+                        "prompt_tokens": llm_resp.prompt_tokens,
+                        "completion_tokens": llm_resp.completion_tokens,
+                        "cached_tokens": llm_resp.cached_tokens,
+                        "cache_hit_rate": step_cache_rate,
+                        "cost_usd": step_cost,
+                        "latency_ms": llm_resp.latency_ms,
+                    },
+                )
+
+                # Persist assistant turn
+                self.store.append_message(
+                    session_id=session_id,
+                    role="assistant",
+                    content=llm_resp.content,
+                    tool_calls=[tc.to_openai_dict() for tc in llm_resp.tool_calls] or None,
+                )
+
+                # 4. Termination check: no tool calls -> task complete!
+                if not llm_resp.tool_calls:
+                    final_answer = llm_resp.content
+                    run_cache_rate = _cache_hit_rate(total_cached_tokens, total_prompt_tokens)
+                    await emit(
+                        EventType.RUN_COMPLETED,
+                        step,
+                        {
+                            "status": "completed",
+                            "final_answer": final_answer,
+                            "steps": step,
+                            "total_tokens": total_tokens,
+                            "prompt_tokens": total_prompt_tokens,
+                            "completion_tokens": total_completion_tokens,
+                            "cached_tokens": total_cached_tokens,
+                            "cache_hit_rate": run_cache_rate,
+                            "estimated_cost_usd": total_cost_usd,
+                        },
+                    )
+                    return RunResult(
+                        run_id=run_id,
+                        session_id=session_id,
+                        status="completed",
+                        final_answer=final_answer,
+                        steps=step,
+                        total_tokens=total_tokens,
+                        prompt_tokens=total_prompt_tokens,
+                        completion_tokens=total_completion_tokens,
+                        cached_tokens=total_cached_tokens,
+                        estimated_cost_usd=total_cost_usd,
+                    )
+
+                # 5. Budget guardrail
+                if total_tokens > self.max_token_budget:
+                    msg = f"Stopped: token budget exceeded ({total_tokens} > {self.max_token_budget})."
+                    await emit(
+                        EventType.RUN_COMPLETED,
+                        step,
+                        {
+                            "status": "budget_exceeded",
+                            "final_answer": msg,
+                            "steps": step,
+                            "total_tokens": total_tokens,
+                            "prompt_tokens": total_prompt_tokens,
+                            "completion_tokens": total_completion_tokens,
+                            "cached_tokens": total_cached_tokens,
+                            "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
+                            "estimated_cost_usd": total_cost_usd,
+                        },
+                    )
+                    return RunResult(
+                        run_id=run_id,
+                        session_id=session_id,
+                        status="budget_exceeded",
+                        final_answer=msg,
+                        steps=step,
+                        total_tokens=total_tokens,
+                        prompt_tokens=total_prompt_tokens,
+                        completion_tokens=total_completion_tokens,
+                        cached_tokens=total_cached_tokens,
+                        estimated_cost_usd=total_cost_usd,
+                    )
+
+                # 6. Process tool calls via Segment-Level Wave Parallel Execution:
+                # Contiguous ALLOW-ed read-only tool calls run concurrently via asyncio.gather even in
+                # mixed read+write turns, while preserving deterministic tool-result order, uniform
+                # Doom-Loop checks, HOOK_DECISION events, and OTel span parity.
+                tool_ctx = ToolContext(
+                    workspace_root=workspace_root,
+                    sandbox=self.sandbox,
+                    session_id=session_id,
+                    run_id=run_id,
+                    step=step,
+                    emit_event=on_event,
+                )
+                read_only_set = self.tools.read_only_names()
+
+                async def _record_tool_execution(
+                    tc_item: Any,
+                    exec_res: Any,
+                    t_ms: int,
+                    parallel_batch_size: int = 1,
+                ) -> None:
+                    clipped_output, spill_meta = self.context.truncate_or_spill(
+                        exec_res.output, workspace_root=workspace_root, tool_call_id=tc_item.id
+                    )
+                    trace_meta: dict[str, Any] = {
+                        **exec_res.metadata,
+                        **spill_meta,
+                        "arguments": tc_item.arguments,
+                    }
+                    if parallel_batch_size > 1:
+                        trace_meta["parallel_batch"] = parallel_batch_size
+
+                    span_kind = (
+                        "subagent" if tc_item.name == "delegate_explore"
+                        else "skill" if tc_item.name == "load_skill"
+                        else "mcp" if tc_item.name.startswith("mcp__")
+                        else "tool"
+                    )
+                    span_prompt_tokens = (
+                        int(exec_res.metadata.get("subagent_tokens", 0))
+                        if span_kind == "subagent"
+                        else 0
+                    )
+                    if span_kind == "skill" and not exec_res.is_error:
+                        await emit(
+                            EventType.SKILL_LOADED,
+                            step,
+                            {
+                                "skill_name": exec_res.metadata.get("skill_name", ""),
+                                "skill_chars": exec_res.metadata.get("skill_chars", 0),
+                                "skill_resources": exec_res.metadata.get("skill_resources", []),
+                            },
+                        )
+                    self._record_trace(
+                        session_id=session_id,
+                        run_id=run_id,
+                        step=step,
+                        kind=span_kind,
+                        name=tc_item.name,
+                        status="error" if exec_res.is_error else "ok",
+                        latency_ms=t_ms,
+                        prompt_tokens=span_prompt_tokens,
+                        completion_tokens=0,
+                        metadata=trace_meta,
+                    )
+                    self.store.append_message(
+                        session_id=session_id,
+                        role="tool",
+                        content=clipped_output,
+                        tool_call_id=tc_item.id,
+                        name=tc_item.name,
+                    )
+                    await emit(
+                        EventType.TOOL_RESULT,
+                        step,
+                        {
+                            "tool_call_id": tc_item.id,
+                            "name": tc_item.name,
+                            "is_error": exec_res.is_error,
+                            "output": clipped_output,
+                            "latency_ms": t_ms,
+                            "metadata": trace_meta,
+                            "status": "error" if exec_res.is_error else "ok",
+                        },
+                    )
+
+                async def _flush_readonly_wave(wave: list[Any]) -> None:
+                    if not wave:
+                        return
+                    if len(wave) == 1:
+                        tc_only = wave[0]
+                        t0 = time.perf_counter()
+                        res_only = await self.tools.execute(tc_only.name, tc_only.arguments, tool_ctx)
+                        await _record_tool_execution(
+                            tc_only, res_only, int((time.perf_counter() - t0) * 1000), parallel_batch_size=1
+                        )
+                        return
+
+                    async def _exec_one(tc_item: Any) -> tuple[Any, Any, int]:
+                        t0 = time.perf_counter()
+                        res_item = await self.tools.execute(tc_item.name, tc_item.arguments, tool_ctx)
+                        return tc_item, res_item, int((time.perf_counter() - t0) * 1000)
+
+                    batch_results = await asyncio.gather(*(_exec_one(tc_i) for tc_i in wave))
+                    for tc_i, res_i, t_ms in batch_results:
+                        await _record_tool_execution(
+                            tc_i, res_i, t_ms, parallel_batch_size=len(wave)
+                        )
+
+                pending_readonly_wave: list[Any] = []
+
+                for tc in llm_resp.tool_calls:
+                    # Doom-loop detection signature
+                    sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False)}"
+                    recent_signatures.append(sig)
+                    repeat_count = recent_signatures[-self.doom_loop_threshold :].count(sig)
+                    is_doom_loop = (
+                        len(recent_signatures) >= self.doom_loop_threshold
+                        and repeat_count >= self.doom_loop_threshold
+                    )
+                    decision = self.hooks.evaluate_pre_tool(tc.name, tc.arguments)
+
+                    # Fast-path: queue contiguous ALLOW-ed non-doom-loop read-only calls into a parallel wave
+                    if (
+                        not is_doom_loop
+                        and tc.name in read_only_set
+                        and decision.action == HookAction.ALLOW
+                    ):
+                        await emit(
+                            EventType.TOOL_CALL_REQUESTED,
+                            step,
+                            {"tool_call_id": tc.id, "name": tc.name, "arguments": tc.arguments},
+                        )
+                        await emit(
+                            EventType.HOOK_DECISION,
+                            step,
+                            {
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "action": decision.action.value,
+                                "reason": decision.reason,
+                                "risk_level": decision.risk_level,
+                            },
+                        )
+                        pending_readonly_wave.append(tc)
+                        continue
+
+                    # Barrier: flush any queued read-only wave before executing a sequential/mutating call
+                    if pending_readonly_wave:
+                        await _flush_readonly_wave(pending_readonly_wave)
+                        pending_readonly_wave.clear()
+
+                    await emit(
+                        EventType.TOOL_CALL_REQUESTED,
+                        step,
+                        {"tool_call_id": tc.id, "name": tc.name, "arguments": tc.arguments},
+                    )
+
+                    if is_doom_loop:
+                        warn = (
+                            f"Doom-loop detected: tool '{tc.name}' called {repeat_count} times "
+                            f"with identical arguments. Try a different approach or summarize what is blocking you."
+                        )
+                        await emit(EventType.DOOM_LOOP_WARNING, step, {"message": warn, "tool": tc.name})
+                        self.store.append_message(
+                            session_id=session_id,
+                            role="tool",
+                            content=warn,
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                        )
+                        continue
+
+                    # PreToolUse security hook
+                    await emit(
+                        EventType.HOOK_DECISION,
+                        step,
+                        {
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "action": decision.action.value,
+                            "reason": decision.reason,
+                            "risk_level": decision.risk_level,
+                        },
+                    )
+
+                    if decision.action == HookAction.DENY:
+                        denied_out = f"Denied by security policy: {decision.reason}"
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="tool",
+                            name=tc.name,
+                            status="denied",
+                            metadata={"reason": decision.reason, "arguments": tc.arguments},
+                        )
+                        self.store.append_message(
+                            session_id=session_id,
+                            role="tool",
+                            content=denied_out,
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                        )
+                        await emit(
+                            EventType.TOOL_RESULT,
+                            step,
+                            {
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "is_error": True,
+                                "output": denied_out,
+                                "status": "denied",
+                            },
+                        )
+                        continue
+
+                    if decision.action == HookAction.REQUIRE_APPROVAL:
+                        apr_start = time.perf_counter()
+                        req, fut = self.approvals.create_request(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            reason=decision.reason,
+                            risk_level=decision.risk_level,
+                        )
+                        await emit(EventType.APPROVAL_REQUIRED, step, req.to_dict())
+
+                        if inline_approval_resolver is not None:
+                            res = await inline_approval_resolver(req.to_dict())
+                            self.approvals.resolve(req.id, res.approved, res.comment)
+                        else:
+                            res = await fut
+
+                        apr_ms = int((time.perf_counter() - apr_start) * 1000)
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="approval",
+                            name=tc.name,
+                            status="approved" if res.approved else "rejected",
+                            latency_ms=apr_ms,
+                            metadata={"approval_id": req.id, "comment": res.comment},
+                        )
+                        await emit(
+                            EventType.APPROVAL_RESOLVED,
+                            step,
+                            {
+                                "approval_id": req.id,
+                                "tool_name": tc.name,
+                                "approved": res.approved,
+                                "comment": res.comment,
+                            },
+                        )
+
+                        if not res.approved:
+                            rej_out = f"Rejected by user: {res.comment or 'Operation not permitted.'}"
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="tool",
+                                content=rej_out,
+                                tool_call_id=tc.id,
+                                name=tc.name,
+                            )
+                            await emit(
+                                EventType.TOOL_RESULT,
+                                step,
+                                {
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "is_error": True,
+                                    "output": rej_out,
+                                    "status": "rejected",
+                                },
+                            )
+                            continue
+
+                    # Execute sequential / mutating tool (with pre-edit transactional checkpoint capture!)
+                    pre_snapshot: tuple[bool, str | None] | None = None
+                    edit_rel_path = ""
+                    if tc.name in {"edit_file", "write_file", "multi_edit"}:
+                        edit_rel_path = str(tc.arguments.get("path", "")).strip()
+                        pre_snapshot = capture_pre_edit_snapshot(workspace_root, edit_rel_path)
+
+                    t_start = time.perf_counter()
+                    exec_res = await self.tools.execute(tc.name, tc.arguments, tool_ctx)
+                    t_ms = int((time.perf_counter() - t_start) * 1000)
+
+                    if pre_snapshot is not None and not exec_res.is_error and edit_rel_path:
+                        existed, before_content = pre_snapshot
+                        cp = self.store.record_file_checkpoint(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            tool_name=tc.name,
+                            rel_path=edit_rel_path,
+                            existed=existed,
+                            before_content=before_content,
+                            diff_text=str(exec_res.metadata.get("diff", "")),
+                        )
+                        exec_res.metadata["checkpoint_id"] = cp["id"]
+                        await emit(
+                            EventType.CHECKPOINT_CREATED,
+                            step,
+                            {
+                                "checkpoint_id": cp["id"],
+                                "rel_path": edit_rel_path,
+                                "tool_name": tc.name,
+                                "existed": existed,
+                            },
+                        )
+
+                    await _record_tool_execution(tc, exec_res, t_ms, parallel_batch_size=1)
+
+                # Flush any trailing read-only wave
+                if pending_readonly_wave:
+                    await _flush_readonly_wave(pending_readonly_wave)
+                    pending_readonly_wave.clear()
+
+            # Max steps reached
+            msg = f"Stopped: reached maximum step limit ({self.max_steps})."
+            await emit(
+                EventType.RUN_COMPLETED,
+                self.max_steps,
+                {
+                    "status": "max_steps_exceeded",
+                    "final_answer": msg,
+                    "steps": self.max_steps,
+                    "total_tokens": total_tokens,
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": total_completion_tokens,
+                    "cached_tokens": total_cached_tokens,
+                    "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
+                    "estimated_cost_usd": total_cost_usd,
+                },
+            )
+            return RunResult(
+                run_id=run_id,
+                session_id=session_id,
+                status="max_steps_exceeded",
+                final_answer=msg,
+                steps=self.max_steps,
+                total_tokens=total_tokens,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                cached_tokens=total_cached_tokens,
+                estimated_cost_usd=total_cost_usd,
+            )
+        except asyncio.CancelledError:
+            self.approvals.cancel_for_run(run_id)
+            await emit(
+                EventType.RUN_CANCELLED,
+                0,
+                {
+                    "status": "cancelled",
+                    "final_answer": "Run cancelled by user.",
+                    "total_tokens": total_tokens,
+                },
+            )
+            return RunResult(
+                run_id=run_id,
+                session_id=session_id,
+                status="cancelled",
+                final_answer="Run cancelled by user.",
+                steps=0,
+                total_tokens=total_tokens,
+            )
+        except asyncio.CancelledError:
+            self.approvals.cancel_for_run(run_id)
+            self._record_trace(
+                session_id=session_id,
+                run_id=run_id,
+                step=0,
+                kind="run",
+                name="run_cancelled",
+                status="cancelled",
+                metadata={"reason": "Cancelled by user"},
+            )
+            # Use asyncio.shield-safe clean terminal emission so SSE clients disconnect immediately
+            await emit(
+                EventType.RUN_CANCELLED,
+                0,
+                {
+                    "status": "cancelled",
+                    "reason": "Run cancelled by user.",
+                    "total_tokens": total_tokens,
+                },
+            )
+            return RunResult(
+                run_id=run_id,
+                session_id=session_id,
+                status="cancelled",
+                final_answer="Run cancelled by user.",
+                steps=0,
+                total_tokens=total_tokens,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                cached_tokens=total_cached_tokens,
+                estimated_cost_usd=total_cost_usd,
+            )
+        except Exception as exc:
+            self.approvals.cancel_for_run(run_id)
+            await emit(EventType.RUN_FAILED, 0, {"error": f"{type(exc).__name__}: {exc}"})
+            return RunResult(
+                run_id=run_id,
+                session_id=session_id,
+                status="failed",
+                final_answer=f"Run failed: {exc}",
+                steps=0,
+                total_tokens=total_tokens,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                cached_tokens=total_cached_tokens,
+                estimated_cost_usd=total_cost_usd,
+            )

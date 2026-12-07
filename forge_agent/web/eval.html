@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ForgeAgent Eval Studio — Mini-SWE-Bench 评测控制台</title>
+  <style>
+    :root {
+      --bg-canvas: #faf9f6;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f1eee7;
+      --border: #e6e2d8;
+      --border-strong: #d5cfc2;
+      --ink: #18181b;
+      --ink-2: #52525b;
+      --ink-3: #8c887e;
+      --warm: #d97757;
+      --warm-soft: #fdf2ed;
+      --ok: #0f766e;
+      --ok-soft: #e6f5f2;
+      --warn: #b45309;
+      --warn-soft: #fef3c7;
+      --err: #be123c;
+      --err-soft: #ffe4e6;
+      --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: var(--sans);
+      background: var(--bg-canvas);
+      color: var(--ink);
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      height: 56px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 650;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+    }
+    .brand-spark {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: var(--warm);
+      color: #fff;
+      display: grid;
+      place-items: center;
+    }
+    .badge-lab {
+      font-size: 11px;
+      font-family: var(--mono);
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--warm-soft);
+      color: var(--warm);
+      font-weight: 600;
+    }
+    .row { display: flex; align-items: center; gap: 8px; }
+    .container {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 26px 28px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .hero-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+    h1 {
+      font-size: 22px;
+      font-weight: 650;
+      letter-spacing: -0.025em;
+    }
+    .subtitle {
+      margin-top: 4px;
+      font-size: 13px;
+      color: var(--ink-3);
+    }
+    button, select, a.btn {
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      background: #fff;
+      color: var(--ink);
+      padding: 7px 13px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background .15s, border-color .15s;
+    }
+    button:hover, a.btn:hover { background: var(--bg-subtle); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: var(--ink);
+      color: #fff;
+      border-color: var(--ink);
+    }
+    button.primary:hover { background: #2d2d33; }
+    .surface {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      box-shadow: 0 1px 3px rgba(24, 24, 27, 0.04);
+    }
+    .controls {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .opt-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-2);
+      border: 1px solid var(--border);
+      background: #fff;
+      cursor: pointer;
+      user-select: none;
+      transition: all .15s;
+    }
+    .opt-pill input { display: none; }
+    .opt-pill:hover { background: var(--bg-subtle); }
+    .opt-pill.on {
+      background: var(--bg-subtle);
+      color: var(--ink);
+      border-color: var(--border-strong);
+      font-weight: 600;
+    }
+    .progress-wrap {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .progress-wrap.show { display: flex; }
+    .progress-bg {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--warm);
+      transition: width .25s ease;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 15px 16px;
+      background: var(--bg-canvas);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card.winner {
+      border-color: rgba(217, 119, 87, 0.5);
+      background: linear-gradient(180deg, #fffaf7 0%, #faf9f6 100%);
+    }
+    .big-num {
+      font-size: 26px;
+      font-weight: 700;
+      font-family: var(--mono);
+      letter-spacing: -0.02em;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .metrics .lbl {
+      font-family: var(--sans);
+      font-size: 10.5px;
+      color: var(--ink-3);
+      margin-bottom: 2px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      font-family: var(--mono);
+      background: var(--bg-subtle);
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+    .pill.ok { color: var(--ok); background: var(--ok-soft); }
+    .pill.warn { color: var(--warn); background: var(--warn-soft); }
+    .pill.err { color: var(--err); background: var(--err-soft); }
+    .table-wrap {
+      display: none;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th, td {
+      padding: 10px 13px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th {
+      background: var(--bg-canvas);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-3);
+    }
+    tr:last-child td { border-bottom: none; }
+    .empty-subtle {
+      text-align: center;
+      color: var(--ink-3);
+      font-size: 13px;
+      padding: 28px 16px;
+      grid-column: 1 / -1;
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: var(--ink);
+      color: #fff;
+      font-size: 12.5px;
+      padding: 9px 14px;
+      border-radius: 10px;
+      opacity: 0;
+      transform: translateY(8px);
+      transition: all .2s;
+      pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-spark">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+      </div>
+      <span>ForgeAgent</span>
+      <span class="badge-lab">Eval Studio</span>
+    </div>
+    <div class="row">
+      <span class="pill" id="versionBadge">v0.7.0</span>
+      <a class="btn" href="/">← 返回用户工作台</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="hero-head">
+      <div>
+        <h1>Mini-SWE-Bench 自动化评测与策略对比</h1>
+        <p class="subtitle">独立研发评测控制台（与用户对话工作台完全解耦）· 隔离沙箱 + 客观 pytest 判题 + 真实 KV-Cache 与成本统计</p>
+      </div>
+      <div class="row" style="flex-wrap:wrap;">
+        <span style="font-size:12px;color:var(--ink-3);font-weight:500;">历史记录</span>
+        <select id="evalHistorySelect">
+          <option value="">历史评测记录…</option>
+        </select>
+        <button id="copyEvalMdBtn" disabled>复制 Markdown 报告</button>
+      </div>
+    </div>
+
+    <section class="surface">
+      <div class="controls">
+        <div class="row" style="flex-wrap:wrap;">
+          <label class="opt-pill on"><input type="checkbox" value="baseline_react" class="evalStratChk" checked />Baseline ReAct</label>
+          <label class="opt-pill"><input type="checkbox" value="compact_guided" class="evalStratChk" />Skills + Compaction</label>
+          <label class="opt-pill on"><input type="checkbox" value="full_harness" class="evalStratChk" checked />Full Harness</label>
+          <label class="opt-pill on"><input type="checkbox" value="adaptive_harness" class="evalStratChk" checked />Adaptive Harness</label>
+        </div>
+        <div class="row" style="flex-wrap:wrap;">
+          <select id="evalScopeSelect">
+            <option value="quick">快速对比 (4 题：含 18 文件大仓库)</option>
+            <option value="deep">深度压力集 (6 题：跨文件 + 微服务 + 大日志)</option>
+            <option value="hard">仅 Hard 难题 (4 题)</option>
+            <option value="all">全量题库 (12 题)</option>
+          </select>
+          <select id="evalProviderSelect">
+            <option value="mock">mock (离线免费验证)</option>
+            <option value="openai">openai (当前真实模型)</option>
+          </select>
+          <select id="evalConcurrencySelect">
+            <option value="3">3 路并发</option>
+            <option value="1">1 路串行</option>
+            <option value="5">5 路并发</option>
+          </select>
+          <button class="primary" id="startEvalBtn">开始 A/B 评测</button>
+        </div>
+      </div>
+
+      <div class="progress-wrap" id="evalProgressWrap">
+        <div class="row" style="justify-content:space-between;font-size:12px;font-family:var(--mono);">
+          <span id="evalProgressText" style="color:var(--ink-2)">准备运行…</span>
+          <span id="evalProgressPct" style="color:var(--ink-3)">0%</span>
+        </div>
+        <div class="progress-bg"><div class="progress-fill" id="evalProgressFill"></div></div>
+      </div>
+
+      <div class="cards" id="evalSummaryCards">
+        <div class="empty-subtle">点击「开始 A/B 评测」或在右上角选择历史评测记录查看量化报告</div>
+      </div>
+
+      <div class="table-wrap" id="evalMatrixWrap">
+        <table id="evalMatrixTable"></table>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    let currentEvalMarkdown = '';
+    let evalEventSource = null;
+
+    function showToast(msg) {
+      const t = $('toast');
+      t.textContent = msg;
+      t.classList.add('show');
+      setTimeout(() => t.classList.remove('show'), 2200);
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(err.detail || res.statusText);
+      }
+      return res.json();
+    }
+
+    async function loadHistory(selectFirst = true) {
+      const [health, runsRes] = await Promise.all([api('/api/health'), api('/api/eval/runs')]);
+      $('versionBadge').textContent = 'v' + health.version;
+      const runs = runsRes.runs || [];
+      const sel = $('evalHistorySelect');
+      sel.innerHTML = `<option value="">历史评测记录 (${runs.length})</option>` +
+        runs.map(r => `<option value="${esc(r.eval_id)}">${esc(r.eval_id)} · ${esc(r.model)} (${r.task_count}题)</option>`).join('');
+      if (selectFirst && runs.length > 0) {
+        sel.value = runs[0].eval_id;
+        await loadEvalRunDetail(runs[0].eval_id);
+      }
+    }
+
+    async function loadEvalRunDetail(evalId) {
+      if (!evalId) return;
+      const data = await api(`/api/eval/runs/${encodeURIComponent(evalId)}`);
+      currentEvalMarkdown = data.markdown || '';
+      $('copyEvalMdBtn').disabled = !currentEvalMarkdown;
+      renderEvalSummary(data.run);
+    }
+
+    function renderEvalSummary(summary) {
+      const aggs = summary.aggregates || [];
+      const outcomes = summary.outcomes || [];
+      const strategies = summary.strategies || [];
+      const taskIds = summary.task_ids || [];
+      if (!aggs.length) return;
+
+      const baseline = aggs.find(a => a.strategy_id === 'baseline_react') || aggs[0];
+      const baseTok = Number(baseline.avg_tokens || 0);
+      const bestPass = Math.max(...aggs.map(a => Number(a.pass_at_1 || 0)));
+
+      $('evalSummaryCards').innerHTML = aggs.map(a => {
+        let deltaPill = '<span class="pill">baseline</span>';
+        if (baseTok > 0 && a.strategy_id !== baseline.strategy_id) {
+          const pct = ((Number(a.avg_tokens) - baseTok) / baseTok) * 100;
+          const cls = pct <= 0 ? 'ok' : 'warn';
+          deltaPill = `<span class="pill ${cls}">Token ${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
+        }
+        const isWinner = Number(a.pass_at_1) === bestPass && a.strategy_id !== 'baseline_react';
+        const hasKv = a.avg_cache_hit_rate !== undefined && a.avg_cache_hit_rate !== null && (Number(a.avg_cache_hit_rate) > 0 || Number(a.total_cost_usd || 0) > 0);
+        const kvDisplay = hasKv ? `${Number(a.avg_cache_hit_rate).toFixed(1)}%` : 'N/A';
+        const costDisplay = hasKv ? `$${Number(a.total_cost_usd || 0).toFixed(4)}` : 'N/A';
+        return `
+          <div class="card ${isWinner ? 'winner' : ''}">
+            <div class="row" style="justify-content:space-between;">
+              <strong style="font-size:13.5px;">${esc(a.label)}</strong>
+              ${deltaPill}
+            </div>
+            <div class="row" style="align-items:baseline;gap:8px;">
+              <span class="big-num">${a.pass_at_1}%</span>
+              <span style="font-size:12px;color:var(--ink-3);font-family:var(--mono)">Pass@1 (${a.passed_tasks}/${a.total_tasks})</span>
+            </div>
+            <div class="metrics">
+              <div><div class="lbl">Avg Steps</div><strong>${a.avg_steps}</strong></div>
+              <div><div class="lbl">Avg Tokens</div><strong>${Math.round(a.avg_tokens)}</strong></div>
+              <div><div class="lbl">Avg Latency</div><strong>${Math.round(a.avg_latency_ms)}ms</strong></div>
+              <div><div class="lbl">KV-Cache</div><strong style="color:${hasKv ? 'var(--ok)' : 'var(--ink-3)'}">${kvDisplay}</strong></div>
+              <div><div class="lbl">Est. Cost</div><strong style="color:${hasKv ? 'var(--ink)' : 'var(--ink-3)'}">${costDisplay}</strong></div>
+              <div><div class="lbl">Sub / Skill</div><strong>${a.total_subagent_calls || 0} / ${a.total_skills_loaded || 0}</strong></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      const lookup = {};
+      const metaByTask = {};
+      const stratLabels = {};
+      for (const a of aggs) stratLabels[a.strategy_id] = a.label;
+      for (const o of outcomes) {
+        lookup[`${o.task_id}::${o.strategy_id}`] = o;
+        metaByTask[o.task_id] = o;
+      }
+
+      const head = `<thead><tr><th>题目 ID</th><th>难度</th><th>分类</th>${strategies.map(s => `<th>${esc(stratLabels[s] || s)}</th>`).join('')}</tr></thead>`;
+      const body = taskIds.map(tid => {
+        const m = metaByTask[tid] || {};
+        const cols = strategies.map(sid => {
+          const o = lookup[`${tid}::${sid}`];
+          if (!o) return '<td>-</td>';
+          const kvTag = Number(o.cache_hit_rate || 0) > 0 ? ` · ${Math.round(o.cache_hit_rate)}%kv` : '';
+          return `<td><span class="pill ${o.passed ? 'ok' : 'err'}">${o.passed ? 'PASS' : 'FAIL'}</span> <span style="font-family:var(--mono);font-size:11.5px;color:var(--ink-3)">${o.steps}s · ${o.total_tokens}t${kvTag}</span></td>`;
+        }).join('');
+        return `<tr><td style="font-family:var(--mono);font-weight:500;">${esc(tid)}</td><td><span class="pill">${esc(m.difficulty || '-')}</span></td><td>${esc(m.category || '-')}</td>${cols}</tr>`;
+      }).join('');
+
+      $('evalMatrixTable').innerHTML = head + '<tbody>' + body + '</tbody>';
+      $('evalMatrixWrap').style.display = 'block';
+    }
+
+    async function startEvalBenchmark() {
+      const checked = Array.from(document.querySelectorAll('.evalStratChk:checked')).map(el => el.value);
+      if (!checked.length) { showToast('请至少选择一个评测策略'); return; }
+
+      const scope = $('evalScopeSelect').value;
+      let task_ids = null;
+      if (scope === 'quick') {
+        task_ids = ['bug-01-calculator', 'bug-04-lru-cache', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
+      } else if (scope === 'deep') {
+        task_ids = ['bug-01-calculator', 'bug-04-lru-cache', 'bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
+      } else if (scope === 'hard') {
+        task_ids = ['bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
+      }
+
+      const provider = $('evalProviderSelect').value;
+      const max_concurrency = Number($('evalConcurrencySelect').value || 3);
+      $('startEvalBtn').disabled = true;
+      $('evalProgressWrap').classList.add('show');
+      $('evalProgressFill').style.width = '4%';
+      $('evalProgressPct').textContent = '0%';
+      $('evalProgressText').textContent = '正在初始化隔离评测沙箱…';
+
+      try {
+        const res = await api('/api/eval/runs', {
+          method: 'POST',
+          body: JSON.stringify({ strategies: checked, task_ids, provider, max_concurrency }),
+        });
+        if (evalEventSource) evalEventSource.close();
+        const es = new EventSource(`/api/eval/runs/${res.eval_id}/events`);
+        evalEventSource = es;
+
+        es.addEventListener('task_started', (ev) => {
+          const d = JSON.parse(ev.data);
+          $('evalProgressText').textContent = `[${d.completed}/${d.total}] 运行 ${d.strategy_id} · ${d.task_id}`;
+        });
+        es.addEventListener('task_completed', (ev) => {
+          const d = JSON.parse(ev.data);
+          const pct = Math.round((d.completed / Math.max(1, d.total)) * 100);
+          $('evalProgressFill').style.width = pct + '%';
+          $('evalProgressPct').textContent = pct + '%';
+          const o = d.outcome;
+          $('evalProgressText').textContent = `[${d.completed}/${d.total}] ${o.passed ? 'PASS' : 'FAIL'} · ${o.strategy_id} · ${o.task_id} (${o.steps}步 / ${o.total_tokens} tok)`;
+        });
+        es.addEventListener('eval_completed', async (ev) => {
+          const d = JSON.parse(ev.data);
+          es.close();
+          evalEventSource = null;
+          $('startEvalBtn').disabled = false;
+          $('evalProgressFill').style.width = '100%';
+          $('evalProgressPct').textContent = '100%';
+          $('evalProgressText').textContent = `评测完成 (${d.eval_id})`;
+          await loadHistory(false);
+          $('evalHistorySelect').value = d.eval_id;
+          await loadEvalRunDetail(d.eval_id);
+          showToast('评测完成，已更新报表');
+        });
+        es.addEventListener('eval_failed', (ev) => {
+          const d = JSON.parse(ev.data);
+          es.close();
+          evalEventSource = null;
+          $('startEvalBtn').disabled = false;
+          $('evalProgressText').textContent = `评测失败: ${d.error}`;
+          showToast('评测失败: ' + d.error);
+        });
+      } catch (e) {
+        $('startEvalBtn').disabled = false;
+        $('evalProgressText').textContent = `启动失败: ${e.message}`;
+        showToast('启动失败: ' + e.message);
+      }
+    }
+
+    document.querySelectorAll('.evalStratChk').forEach(chk => {
+      chk.onchange = () => chk.parentElement.classList.toggle('on', chk.checked);
+    });
+    $('startEvalBtn').onclick = startEvalBenchmark;
+    $('evalHistorySelect').onchange = () => loadEvalRunDetail($('evalHistorySelect').value);
+    $('copyEvalMdBtn').onclick = async () => {
+      if (!currentEvalMarkdown) return;
+      await navigator.clipboard.writeText(currentEvalMarkdown);
+      showToast('已复制 Markdown 评测报告');
+    };
+
+    loadHistory(true).catch(e => showToast('加载失败: ' + e.message));
+  </script>
+</body>
+</html>

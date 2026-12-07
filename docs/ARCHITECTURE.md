@@ -1,0 +1,172 @@
+# ForgeAgent 架构设计文档
+
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.9.0`）。  
+> **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
+
+---
+
+## 1. 整体分层架构
+
+```mermaid
+flowchart TB
+    subgraph UI["交互层 (Interfaces)"]
+        Web["Observable Web Workbench<br/>(SSE 流式 / HITL 审批 / Trace 瀑布图 / 会话分叉 / Diff & 回滚 / 评测)"]
+        CLI["Terminal CLI<br/>(forge run / serve / eval / skills / sessions)"]
+    end
+
+    subgraph API["服务与治理层 (FastAPI + SSE)"]
+        Rest["REST API<br/>Sessions / Runs / Cancel / Fork / Approvals / Checkpoints / Workspace"]
+        SSE["Replay-Buffered SSE Event Stream<br/>(Typed AgentEvent)"]
+        Gov["Governance<br/>(Tenant RPM/TPM 令牌桶限流 + ModelRouter 熔断与 Fallback)"]
+    end
+
+    subgraph Harness["核心代理底座 (Agent Harness)"]
+        Loop["AgentHarness Loop<br/>(波次并发 / 预算控制 / 死循环熔断 / 优雅取消)"]
+        Context["Context Manager<br/>(冻结 KV-Cache 前缀 / FORGE.md / 输出落盘 / 两级压缩)"]
+        Hooks["Hook Engine<br/>(PreToolUse / PostToolUse / Plan-Only 物理只读)"]
+        Approval["Approval Manager & Checkpoints<br/>(asyncio.Future HITL 挂起恢复 / LIFO 文件回滚)"]
+        LLM["LLM Adapter<br/>(OpenAI-Compatible Async Streaming / Mock / Cache Usage 解析)"]
+    end
+
+    subgraph Execution["工具、扩展与隔离执行层"]
+        Registry["Tool Registry & Dispatch Map<br/>(read / write / edit / multi_edit / grep / bash / MCP / Skills / Explorer)"]
+        Local["LocalSandbox<br/>(路径逃逸防护 + 超时与编码治理)"]
+        Docker["DockerSandbox<br/>(--network=none / cap-drop=ALL / CPU & RAM & PID 限额)"]
+    end
+
+    subgraph Persist["持久化、可观测与评测"]
+        SQLite["SQLite SessionStore<br/>(Sessions / Messages 树 / Traces / Approvals / Checkpoints)"]
+        OTel["OTelSpanExporter<br/>(OpenTelemetry GenAI JSONL / OTLP HTTP)"]
+        Eval["Mini-SWE-Bench EvalRunner<br/>(12 题并发沙箱评测与多策略 A/B 对比)"]
+    end
+
+    Web <--> Rest
+    Web <-- SSE --> SSE
+    CLI <--> Loop
+    Rest <--> Gov
+    Gov <--> Loop
+    Loop --> SSE
+    Loop <--> LLM
+    Loop <--> Context
+    Loop <--> Hooks
+    Hooks <--> Approval
+    Loop <--> Registry
+    Registry --> Local
+    Registry --> Docker
+    Loop <--> SQLite
+    Loop --> OTel
+    Eval --> Loop
+```
+
+---
+
+## 2. 核心工程设计
+
+### 2.1 透明可控的异步 Agent Loop（波次并发与可靠性兜底）
+- **核心循环**：`组装上下文 → 流式调用 LLM → 无 tool_calls 则完成 → 段级波次调度（连续只读工具 asyncio.gather 并发，变更/审批工具保序）→ PreToolUse Hook →（高危操作挂起等待 HITL 审批）→ 编辑前快照 → 执行 Tool → PostToolUse + 输出截断 → 写 Trace/OTel & 持久化 → 下一轮`。
+- **可靠性兜底**：
+  1. `max_steps` 步数上限与 `max_total_tokens` 预算熔断；
+  2. **Doom-Loop 检测**：对 `(tool_name, normalized_args)` 做滑动窗口签名统计，连续重复调用时自动注入反思提示（Reflection Nudge）迫使模型切换路径；
+  3. **优雅取消**：支持 `POST /api/runs/{run_id}/cancel` 随时中断运行，安全释放协程并发送 `run_cancelled` 结束 SSE 流。
+
+### 2.2 上下文工程与真实 KV-Cache 优化
+1. **会话级冻结静态前缀**：`SYSTEM_PROMPT`、工具 Schema、按字母排序的 `SKILL.md` L1 目录、`[Workspace Context]` 首次文件树快照以及自动发现的 `FORGE.md` / `AGENTS.md` 项目记忆固定在静态前缀，运行中途写文件不会改动前缀字节，避免 Prompt Cache 击穿。
+2. **真实缓存命中与成本观测**：直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `prompt_tokens_details.cached_tokens`，贯穿 Trace Span、会话统计与评测报告。
+3. **工具大输出截断落盘（Spill-to-Disk）**：当 `run_bash` 或 `grep_search` 输出超过阈值（默认 4,000 字符），完整原文自动写入 `.forge/tool_outputs/<call_id>.txt`，上下文仅保留首尾预览与路径，引导模型通过 `read_file(start_line, end_line)` 按需精读。
+4. **压力门控两级压缩（Two-Tier Compaction）与手动 `/compact`**：仅在估算上下文达到预算阈值 60% 时启动 Tier-1 过期工具输出裁剪（避免短任务提前破坏前缀缓存）；达到 100% 阈值或用户手动触发 `/compact` 时，在安全消息边界执行 Tier-2 结构化工程状态摘要。
+
+### 2.3 安全策略、HITL、Plan-Only 与事务回滚
+- **双层隔离**：
+  - `LocalSandbox`：强制 `resolve_safe_path()` 校验，禁止路径穿越（`..`、软链接或同前缀兄弟目录逃逸），子进程自动继承虚拟环境 `PATH` 并设 `PYTHONUTF8=1`、`PYTHONDONTWRITEBYTECODE=1`。
+  - `DockerSandbox`：基于容器隔离执行命令，启用 `--network=none --cap-drop=ALL --security-opt=no-new-privileges --memory=512m --cpus=1 --pids-limit=128`。
+- **PreToolUse 安全分类器（`DENY > REQUIRE_APPROVAL > ALLOW`）**：
+  - `DENY`：直接拦截毁灭性命令（如 `rm -rf /`）及敏感凭证文件（`.env`、私钥）；开启 **Plan-Only 模式**后物理拦截所有写文件与变更型 Shell 命令。
+  - `REQUIRE_APPROVAL`：存在副作用的操作挂起当前协程（`asyncio.Future`），通过 SSE 推送审批卡片至 Web/CLI，用户 Approve/Reject 后原状态无损恢复。
+  - `ALLOW`：只读工具（`read_file`、`grep_search`、MCP `readOnlyHint` 工具）及白名单安全命令自动放行。
+- **事务级文件快照（File Checkpoints & LIFO Rollback）**：每次写/编辑前在 SQLite 保存文件变更前快照（含新建文件标记），支持单文件回滚或整轮 Run 逆序（LIFO）原子撤销。
+
+### 2.4 智能补丁与标准化扩展（MCP / Skills / Explorer Subagent）
+- **高杠杆内置工具**：`read_file`、`write_file`、`edit_file`（精确 → CRLF/LF 归一化 → 去尾空白块三级容错匹配）、`multi_edit`（多块原子编辑，任一不匹配全量中止）、`grep_search`、`run_bash`；所有 `.py` 编辑后自动执行 `ast.parse` 零成本语法校验。
+- **原生 MCP Client**：完整实现 JSON-RPC 2.0 握手协议，支持 `Stdio` 与 `Streamable HTTP`（含 `Mcp-Session-Id` 与 SSE 响应解析），远程工具动态挂载到 `ToolRegistry`，主循环零改动。
+- **`SKILL.md` 渐进式按需加载**：L1 仅注入极简目录，L2 由 `load_skill` 按需加载正文，降低常驻上下文开销。
+- **物理只读 Explorer Subagent & 自适应门控**：子代理在物理上仅注册只读工具且运行在隔离上下文中；`Adaptive Complexity Gating` 按仓库文件规模决定是否挂载扩展，避免小仓库冷启动开销。
+
+### 2.5 可观测性、树状会话与企业级治理
+- **Replay-Buffered SSE & Trace 瀑布图**：`POST /runs` 产生的事件写入带重放缓冲的 Fan-Out 通道，消除前端建连竞态丢消息问题；每个 Span 落盘 SQLite 并同步导出 OpenTelemetry GenAI 规范（JSONL / OTLP HTTP）。
+- **树状会话与工作区工作台**：支持任意历史消息节点一键 **Fork 分叉**、工作区文件树与全文搜索、Git & Checkpoint 双源 Diff 对比、Markdown 会话导出。
+- **高可用与限流治理**：`ModelRouterClient` 内置指数退避重试、主备 Fallback 与**熔断器（Circuit Breaker）**；`TenantRateLimiter` 基于单调时钟双令牌桶实现租户级 RPM/TPM 限流（HTTP `429` + `Retry-After`）。
+
+---
+
+## 3. 版本演进路线
+
+| 版本 / 阶段 | 状态 | 核心交付 |
+| :--- | :---: | :--- |
+| **v0.1–v0.2 (Phase 1)** | ✅ 已完成 | 自研异步 Agent Loop、基础内置工具、Local/Docker 双沙箱、Hooks + `asyncio.Future` HITL 审批、Spill-to-Disk + Compaction、SQLite 树状会话与 Fork、FastAPI SSE + Web 控制台 + CLI |
+| **v0.3 (Phase 2)** | ✅ 已完成 | 原生 JSON-RPC 2.0 **MCP Client**（Stdio & Streamable HTTP）、**`SKILL.md` 渐进式按需技能**、物理只读 **Explorer Subagent** |
+| **v0.4 (Phase 3)** | ✅ 已完成 | **12 题 Mini-SWE-Bench 自动化评测框架**、多策略同台 A/B 对比（`baseline_react` / `compact_guided` / `full_harness` / `adaptive_harness`）、客观 `pytest` 判题与 Markdown 报告生成 |
+| **v0.5 (Phase 4)** | ✅ 已完成 | 多模型路由与自动 Fallback、租户级 RPM/TPM 令牌桶限流（HTTP `429`）、OpenTelemetry GenAI Span 导出、只读工具并发与 OS/文件树上下文注入 |
+| **v0.6** | ✅ 已完成 | 会话级冻结 `[Workspace Context]` KV-Cache 前缀、真实缓存命中与美元成本观测、60% 压力门控两级压缩、段级波次并发、智能 `edit_file` + AST 语法守卫、生产级自适应复杂度门控、多阶段 `Dockerfile` |
+| **v0.7** | ✅ 已完成 | SQLite 事务级文件快照（File Checkpoints）与 LIFO 一键回滚、运行中途优雅取消（`run_cancelled`）、ModelRouter 熔断器（Circuit Breaker）、Docker 最小权限加固 |
+| **v0.8** | ✅ 已完成 | `FORGE.md` / `AGENTS.md` 项目记忆自动发现与前缀冻结、原子多块编辑 `multi_edit`、工作区文件浏览与会话 Markdown 导出 API |
+| **v0.9（当前）** | ✅ 已完成 | **Plan-Only 物理只读规划模式**、手动 `/compact` 压缩、Git & Checkpoint 双源 **Workspace Diff** 视图与工作区代码搜索、**39 项**全绿自动化测试 |
+
+---
+
+## 4. 目录结构说明
+
+```text
+forge-agent/
+├── docs/
+│   ├── ARCHITECTURE.md           # 系统架构设计文档
+│   └── BENCHMARK_REPORT.md       # 真实大模型 Mini-SWE-Bench 评测报告
+├── skills/                       # 内置 SKILL.md 渐进式技能库 (python-debugging / code-review / test-writing)
+├── mcp_servers.example.json      # 标准 MCP Server 配置示例
+├── forge_agent/
+│   ├── config.py                 # 环境变量与运行配置 (Pydantic Settings)
+│   ├── core/
+│   │   ├── events.py             # 类型化 AgentEvent 定义
+│   │   ├── llm.py                # OpenAI 兼容异步流式客户端 + Mock + KV-Cache/成本统计
+│   │   ├── router.py             # 多模型路由、重试、Fallback 与熔断器 (Circuit Breaker)
+│   │   ├── ratelimit.py          # 租户级单调时钟 RPM/TPM 双令牌桶限流器
+│   │   ├── runtime_config.py     # 运行时 LLM 配置持久化与热重载
+│   │   ├── context.py            # 冻结前缀 / FORGE.md / Spill-to-Disk / 两级压缩
+│   │   ├── hooks.py              # PreToolUse 安全策略引擎 (含 Plan-Only & MCP readOnlyHint)
+│   │   ├── approval.py           # 异步 HITL 审批挂起与恢复管理器
+│   │   ├── checkpoints.py        # 文件变更前快照采集与 LIFO 事务回滚
+│   │   ├── telemetry.py          # OpenTelemetry GenAI Span 导出器 (JSONL / OTLP HTTP)
+│   │   ├── subagent.py           # 物理只读 Explorer Subagent (上下文隔离)
+│   │   ├── factory.py            # 运行时装配工厂与自适应复杂度门控
+│   │   └── loop.py               # 核心 AgentHarness 主循环 (波次并发 / 熔断 / 优雅取消)
+│   ├── skills/
+│   │   └── loader.py             # SKILL.md YAML 前置元数据发现 + load_skill 按需加载
+│   ├── mcp/
+│   │   ├── client.py             # 标准 JSON-RPC 2.0 MCP Client (Stdio & Streamable HTTP)
+│   │   └── manager.py            # 多 MCP Server 生命周期管理与 ToolRegistry 动态挂载
+│   ├── eval/
+│   │   ├── tasks.py              # 12 道内置 Mini-SWE-Bench BugFix 评测题库
+│   │   ├── runner.py             # 并发多策略隔离沙箱评测引擎与客观 pytest 判题器
+│   │   ├── mock_llm.py           # 离线零成本确定性评测模拟器
+│   │   └── report.py             # Markdown 策略对比报告生成器
+│   ├── tools/
+│   │   ├── registry.py           # Tool 协议与 Dispatch Map
+│   │   └── builtin.py            # read / write / edit / multi_edit / grep / bash + AST 语法守卫
+│   ├── sandbox/
+│   │   ├── base.py               # SandboxBackend 抽象与路径穿越防护
+│   │   ├── local.py              # 本地受限工作区沙箱
+│   │   └── docker_sandbox.py     # 最小权限加固 Docker 隔离沙箱
+│   ├── storage/
+│   │   └── store.py              # SQLite 会话、消息树、Fork、Traces、Approvals 与 Checkpoints
+│   ├── api/
+│   │   └── server.py             # FastAPI REST + Replay-Buffered SSE + 工作区与治理接口
+│   ├── web/
+│   │   ├── index.html            # 零构建单页可观测 Web 工作台
+│   │   └── eval.html             # 独立评测看板视图
+│   └── cli.py                    # 命令行入口 (forge run / serve / eval / skills / sessions)
+├── examples/
+│   ├── buggy_calculator/         # 内置带 Bug 的演示仓库
+│   └── mcp_demo_server.py        # 零依赖参考 stdio MCP Server
+├── tests/                        # 39 项单元测试与端到端集成测试
+├── Dockerfile                    # 多阶段生产容器镜像定义
+└── .github/workflows/ci.yml      # GitHub Actions 持续集成测试流水线
+```

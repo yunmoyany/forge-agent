@@ -1,0 +1,570 @@
+"""SQLite persistence layer for sessions, message history, branching, and trace spans."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class SessionStore:
+    """Lightweight SQLite store supporting session branching and full trace observability."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    sandbox_mode TEXT NOT NULL DEFAULT 'local',
+                    provider TEXT NOT NULL DEFAULT 'openai',
+                    model TEXT NOT NULL DEFAULT 'deepseek-chat',
+                    parent_session_id TEXT,
+                    forked_from_seq INTEGER,
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_archived INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL DEFAULT '',
+                    tool_calls_json TEXT,
+                    tool_call_id TEXT,
+                    name TEXT,
+                    is_compacted INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_session_seq
+                    ON messages(session_id, seq);
+
+                CREATE TABLE IF NOT EXISTS traces (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_traces_session
+                    ON traces(session_id, id);
+
+                CREATE TABLE IF NOT EXISTS file_checkpoints (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    existed INTEGER NOT NULL DEFAULT 1,
+                    before_content TEXT,
+                    diff_text TEXT NOT NULL DEFAULT '',
+                    rolled_back INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    rolled_back_at TEXT,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_session
+                    ON file_checkpoints(session_id, created_at);
+                """
+            )
+            # Safe schema migration for existing SQLite databases
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "is_pinned" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
+            if "is_archived" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
+
+    def create_session(
+        self,
+        workspace: str,
+        title: str | None = None,
+        sandbox_mode: str = "local",
+        provider: str = "openai",
+        model: str = "deepseek-chat",
+        parent_session_id: str | None = None,
+        forked_from_seq: int | None = None,
+    ) -> dict[str, Any]:
+        session_id = uuid.uuid4().hex[:12]
+        now = _utc_now()
+        resolved_workspace = str(Path(workspace).resolve())
+        session_title = title or f"Session {session_id[:6]}"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, title, workspace, sandbox_mode, provider, model,
+                    parent_session_id, forked_from_seq, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    session_title,
+                    resolved_workspace,
+                    sandbox_mode,
+                    provider,
+                    model,
+                    parent_session_id,
+                    forked_from_seq,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_session(session_id)  # type: ignore[return-value]
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["is_pinned"] = bool(d.get("is_pinned", 0))
+        d["is_archived"] = bool(d.get("is_archived", 0))
+        return d
+
+    def update_session(
+        self,
+        session_id: str,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        sandbox_mode: str | None = None,
+        title: str | None = None,
+        is_pinned: bool | None = None,
+        is_archived: bool | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_session(session_id)
+        if not existing:
+            return None
+        new_provider = provider if provider is not None else existing["provider"]
+        new_model = model if model is not None else existing["model"]
+        new_sandbox = sandbox_mode if sandbox_mode is not None else existing["sandbox_mode"]
+        new_title = title if title is not None else existing["title"]
+        new_archived = int(is_archived) if is_archived is not None else int(bool(existing.get("is_archived", False)))
+        new_pinned = int(is_pinned) if is_pinned is not None else int(bool(existing.get("is_pinned", False)))
+        if new_archived:
+            new_pinned = 0
+        # Toggling pin/archive alone should preserve chronological ordering among peers
+        metadata_only = (
+            provider is None
+            and model is None
+            and sandbox_mode is None
+            and title is None
+        )
+        new_updated = existing["updated_at"] if metadata_only else _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET provider = ?, model = ?, sandbox_mode = ?, title = ?, is_pinned = ?, is_archived = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_provider, new_model, new_sandbox, new_title, new_pinned, new_archived, new_updated, session_id),
+            )
+        return self.get_session(session_id)
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            return cur.rowcount > 0
+
+    def list_sessions(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_archived else "WHERE s.is_archived = 0"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count,
+                       (SELECT COALESCE(SUM(t.prompt_tokens + t.completion_tokens), 0)
+                        FROM traces t WHERE t.session_id = s.id) AS total_tokens
+                FROM sessions s
+                {where}
+                ORDER BY s.is_archived ASC, s.is_pinned DESC, s.updated_at DESC
+                """
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["is_pinned"] = bool(d.get("is_pinned", 0))
+            d["is_archived"] = bool(d.get("is_archived", 0))
+            out.append(d)
+        return out
+
+    def append_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        tool_call_id: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            next_seq = int(row["max_seq"]) + 1
+            cur = conn.execute(
+                """
+                INSERT INTO messages (
+                    session_id, seq, role, content, tool_calls_json,
+                    tool_call_id, name, is_compacted, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    session_id,
+                    next_seq,
+                    role,
+                    content,
+                    tool_calls_json,
+                    tool_call_id,
+                    name,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+            msg_id = cur.lastrowid
+        return {
+            "id": msg_id,
+            "session_id": session_id,
+            "seq": next_seq,
+            "role": role,
+            "content": content,
+            "tool_calls": tool_calls,
+            "tool_call_id": tool_call_id,
+            "name": name,
+            "is_compacted": False,
+            "created_at": now,
+        }
+
+    def get_messages(
+        self, session_id: str, include_compacted: bool = True
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM messages WHERE session_id = ?"
+        if not include_compacted:
+            query += " AND is_compacted = 0"
+        query += " ORDER BY seq ASC"
+        with self._connect() as conn:
+            rows = conn.execute(query, (session_id,)).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            raw_tc = item.pop("tool_calls_json", None)
+            item["tool_calls"] = json.loads(raw_tc) if raw_tc else None
+            item["is_compacted"] = bool(item["is_compacted"])
+            result.append(item)
+        return result
+
+    def mark_messages_compacted(self, session_id: str, seqs: list[int]) -> None:
+        if not seqs:
+            return
+        placeholders = ",".join("?" for _ in seqs)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE messages SET is_compacted = 1 WHERE session_id = ? AND seq IN ({placeholders})",
+                [session_id, *seqs],
+            )
+
+    def fork_session(
+        self,
+        source_session_id: str,
+        up_to_seq: int,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        """Branch a session from a specific message sequence number (time-travel debugging)."""
+        source = self.get_session(source_session_id)
+        if not source:
+            raise KeyError(f"Session '{source_session_id}' not found.")
+
+        new_title = title or f"{source['title']} (fork@{up_to_seq})"
+        new_session = self.create_session(
+            workspace=source["workspace"],
+            title=new_title,
+            sandbox_mode=source["sandbox_mode"],
+            provider=source["provider"],
+            model=source["model"],
+            parent_session_id=source_session_id,
+            forked_from_seq=up_to_seq,
+        )
+        new_id = new_session["id"]
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT seq, role, content, tool_calls_json, tool_call_id, name, is_compacted, created_at
+                FROM messages
+                WHERE session_id = ? AND seq <= ?
+                ORDER BY seq ASC
+                """,
+                (source_session_id, up_to_seq),
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        session_id, seq, role, content, tool_calls_json,
+                        tool_call_id, name, is_compacted, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id,
+                        row["seq"],
+                        row["role"],
+                        row["content"],
+                        row["tool_calls_json"],
+                        row["tool_call_id"],
+                        row["name"],
+                        row["is_compacted"],
+                        row["created_at"],
+                    ),
+                )
+        return new_session
+
+    def add_trace(
+        self,
+        session_id: str,
+        run_id: str,
+        step: int,
+        kind: str,
+        name: str,
+        status: str,
+        latency_ms: int = 0,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        meta_json = json.dumps(metadata or {}, ensure_ascii=False)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO traces (
+                    session_id, run_id, step, kind, name, status,
+                    latency_ms, prompt_tokens, completion_tokens, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    run_id,
+                    step,
+                    kind,
+                    name,
+                    status,
+                    latency_ms,
+                    prompt_tokens,
+                    completion_tokens,
+                    meta_json,
+                    now,
+                ),
+            )
+            trace_id = cur.lastrowid
+        return {
+            "id": trace_id,
+            "session_id": session_id,
+            "run_id": run_id,
+            "step": step,
+            "kind": kind,
+            "name": name,
+            "status": status,
+            "latency_ms": latency_ms,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "metadata": metadata or {},
+            "created_at": now,
+        }
+
+    def get_traces(self, session_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM traces WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        traces: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
+            traces.append(item)
+        return traces
+
+    def get_session_stats(self, session_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_spans,
+                    COALESCE(SUM(CASE WHEN kind = 'llm' THEN 1 ELSE 0 END), 0) AS llm_calls,
+                    COALESCE(SUM(CASE WHEN kind = 'tool' THEN 1 ELSE 0 END), 0) AS tool_calls,
+                    COALESCE(SUM(CASE WHEN kind = 'compaction' THEN 1 ELSE 0 END), 0) AS compactions,
+                    COALESCE(SUM(latency_ms), 0) AS total_latency_ms,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+                FROM traces
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            meta_rows = conn.execute(
+                "SELECT metadata_json FROM traces WHERE session_id = ? AND kind = 'llm'",
+                (session_id,),
+            ).fetchall()
+            cp_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM file_checkpoints WHERE session_id = ? AND rolled_back = 0",
+                (session_id,),
+            ).fetchone()
+        stats = dict(row) if row else {}
+        prompt_tokens = int(stats.get("prompt_tokens", 0))
+        completion_tokens = int(stats.get("completion_tokens", 0))
+        stats["total_tokens"] = prompt_tokens + completion_tokens
+
+        cached_tokens = 0
+        total_cost_usd = 0.0
+        for mr in meta_rows:
+            try:
+                md = json.loads(mr["metadata_json"] or "{}")
+            except json.JSONDecodeError:
+                md = {}
+            cached_tokens += int(md.get("cached_tokens", 0) or 0)
+            total_cost_usd += float(md.get("cost_usd", 0.0) or 0.0)
+        stats["cached_tokens"] = cached_tokens
+        stats["cache_hit_rate"] = (
+            round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens > 0 else 0.0
+        )
+        stats["estimated_cost_usd"] = round(total_cost_usd, 6)
+        stats["checkpoints_count"] = int(cp_row["cnt"]) if cp_row else 0
+        return stats
+
+    # ==================== v0.7: TRANSACTIONAL FILE CHECKPOINTS ====================
+    def record_file_checkpoint(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        step: int,
+        tool_name: str,
+        rel_path: str,
+        existed: bool,
+        before_content: str | None,
+        diff_text: str = "",
+    ) -> dict[str, Any]:
+        cp_id = f"cp_{uuid.uuid4().hex[:10]}"
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO file_checkpoints (
+                    id, session_id, run_id, step, tool_name, rel_path,
+                    existed, before_content, diff_text, rolled_back, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    cp_id,
+                    session_id,
+                    run_id,
+                    step,
+                    tool_name,
+                    rel_path,
+                    1 if existed else 0,
+                    before_content,
+                    diff_text,
+                    now,
+                ),
+            )
+        return self.get_checkpoint(cp_id)  # type: ignore[return-value]
+
+    def get_checkpoint(self, checkpoint_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM file_checkpoints WHERE id = ?",
+                (checkpoint_id,),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["existed"] = bool(item["existed"])
+        item["rolled_back"] = bool(item["rolled_back"])
+        return item
+
+    def list_checkpoints(
+        self,
+        session_id: str,
+        run_id: str | None = None,
+        include_content: bool = False,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM file_checkpoints WHERE session_id = ?"
+        params: list[Any] = [session_id]
+        if run_id is not None:
+            query += " AND run_id = ?"
+            params.append(run_id)
+        query += " ORDER BY rowid DESC"
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["existed"] = bool(item["existed"])
+            item["rolled_back"] = bool(item["rolled_back"])
+            if not include_content:
+                item.pop("before_content", None)
+            out.append(item)
+        return out
+
+    def mark_checkpoint_rolled_back(self, checkpoint_id: str) -> dict[str, Any] | None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE file_checkpoints SET rolled_back = 1, rolled_back_at = ? WHERE id = ?",
+                (now, checkpoint_id),
+            )
+        return self.get_checkpoint(checkpoint_id)

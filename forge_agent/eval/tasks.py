@@ -1,0 +1,812 @@
+"""Curated Mini-SWE-Bench suite: 10 self-contained Python software engineering BugFix tasks.
+
+Each task ships an isolated workspace (`files`) containing buggy source code plus a visible
+test suite, and an objective `pytest` verification command so Pass@1 is graded strictly by
+real test execution inside a fresh temporary sandbox.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkTask:
+    id: str
+    title: str
+    category: str
+    difficulty: str  # easy | medium | hard
+    prompt: str
+    files: dict[str, str]
+    test_command: str = "python -m pytest -q"
+    # Reference patch used by deterministic offline benchmark mock (never exposed to real LLMs!)
+    reference_edits: list[dict[str, str]] = field(default_factory=list)
+
+    def to_public_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "category": self.category,
+            "difficulty": self.difficulty,
+            "prompt": self.prompt,
+            "files": sorted(self.files.keys()),
+            "test_command": self.test_command,
+        }
+
+
+BENCHMARK_TASKS: list[BenchmarkTask] = [
+    BenchmarkTask(
+        id="bug-01-calculator",
+        title="Pricing & Safe Division Guard",
+        category="boundary",
+        difficulty="easy",
+        prompt="Run pytest, diagnose all bugs in calculator.py, apply minimal fixes, and verify all tests pass.",
+        files={
+            "calculator.py": (
+                "def safe_divide(a: float, b: float) -> float:\n"
+                "    return a / b\n\n\n"
+                "def apply_discount(price: float, discount_rate: float) -> float:\n"
+                "    if discount_rate < 0 or discount_rate > 1:\n"
+                "        raise ValueError('discount_rate must be between 0 and 1')\n"
+                "    return round(price * discount_rate, 2)\n"
+            ),
+            "test_calculator.py": (
+                "import pytest\n"
+                "from calculator import safe_divide, apply_discount\n\n"
+                "def test_safe_divide_zero():\n"
+                "    with pytest.raises(ValueError, match='Cannot divide by zero'):\n"
+                "        safe_divide(10, 0)\n\n"
+                "def test_apply_discount():\n"
+                "    assert apply_discount(100.0, 0.2) == 80.0\n"
+                "    assert apply_discount(50.0, 0.0) == 50.0\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "calculator.py",
+                "old_text": (
+                    "def safe_divide(a: float, b: float) -> float:\n"
+                    "    return a / b\n\n\n"
+                    "def apply_discount(price: float, discount_rate: float) -> float:\n"
+                    "    if discount_rate < 0 or discount_rate > 1:\n"
+                    "        raise ValueError('discount_rate must be between 0 and 1')\n"
+                    "    return round(price * discount_rate, 2)"
+                ),
+                "new_text": (
+                    "def safe_divide(a: float, b: float) -> float:\n"
+                    "    if b == 0:\n"
+                    "        raise ValueError('Cannot divide by zero')\n"
+                    "    return a / b\n\n\n"
+                    "def apply_discount(price: float, discount_rate: float) -> float:\n"
+                    "    if discount_rate < 0 or discount_rate > 1:\n"
+                    "        raise ValueError('discount_rate must be between 0 and 1')\n"
+                    "    return round(price * (1 - discount_rate), 2)"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-02-pagination",
+        title="Off-by-One Pagination Slicer",
+        category="logic",
+        difficulty="easy",
+        prompt="Fix the pagination slicing and total_pages calculation bugs in paginator.py so pytest passes.",
+        files={
+            "paginator.py": (
+                "def paginate(items: list, page: int, page_size: int) -> dict:\n"
+                "    if page < 1 or page_size < 1:\n"
+                "        raise ValueError('page and page_size must be >= 1')\n"
+                "    start = page * page_size\n"
+                "    end = start + page_size\n"
+                "    total_pages = len(items) // page_size\n"
+                "    return {'items': items[start:end], 'page': page, 'total_pages': total_pages}\n"
+            ),
+            "test_paginator.py": (
+                "from paginator import paginate\n\n"
+                "def test_first_and_last_page():\n"
+                "    data = [1, 2, 3, 4, 5]\n"
+                "    p1 = paginate(data, page=1, page_size=2)\n"
+                "    assert p1['items'] == [1, 2]\n"
+                "    assert p1['total_pages'] == 3\n"
+                "    p3 = paginate(data, page=3, page_size=2)\n"
+                "    assert p3['items'] == [5]\n\n"
+                "def test_empty_items():\n"
+                "    p = paginate([], page=1, page_size=10)\n"
+                "    assert p['items'] == []\n"
+                "    assert p['total_pages'] == 0\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "paginator.py",
+                "old_text": (
+                    "    start = page * page_size\n"
+                    "    end = start + page_size\n"
+                    "    total_pages = len(items) // page_size"
+                ),
+                "new_text": (
+                    "    start = (page - 1) * page_size\n"
+                    "    end = start + page_size\n"
+                    "    total_pages = (len(items) + page_size - 1) // page_size if items else 0"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-03-mutable-default",
+        title="Mutable Default State Leakage",
+        category="state",
+        difficulty="easy",
+        prompt="Diagnose why separate Cart instances share items and fix cart.py so all tests pass.",
+        files={
+            "cart.py": (
+                "class ShoppingCart:\n"
+                "    def __init__(self, items: list[tuple[str, float]] = []):\n"
+                "        self.items = items\n\n"
+                "    def add(self, name: str, price: float) -> None:\n"
+                "        self.items.append((name, price))\n\n"
+                "    def total(self) -> float:\n"
+                "        return round(sum(p for _, p in self.items), 2)\n"
+            ),
+            "test_cart.py": (
+                "from cart import ShoppingCart\n\n"
+                "def test_carts_are_isolated():\n"
+                "    c1 = ShoppingCart()\n"
+                "    c1.add('apple', 1.5)\n"
+                "    c2 = ShoppingCart()\n"
+                "    assert c2.items == []\n"
+                "    assert c2.total() == 0.0\n\n"
+                "def test_external_list_not_mutated():\n"
+                "    seed = [('book', 10.0)]\n"
+                "    c = ShoppingCart(seed)\n"
+                "    c.add('pen', 2.0)\n"
+                "    assert len(seed) == 1\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "cart.py",
+                "old_text": (
+                    "    def __init__(self, items: list[tuple[str, float]] = []):\n"
+                    "        self.items = items"
+                ),
+                "new_text": (
+                    "    def __init__(self, items: list[tuple[str, float]] | None = None):\n"
+                    "        self.items = list(items) if items is not None else []"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-04-lru-cache",
+        title="LRU Cache Recency Update Bug",
+        category="data_structure",
+        difficulty="medium",
+        prompt="Fix the LRU eviction order bug in lru.py so recently accessed keys are never evicted prematurely.",
+        files={
+            "lru.py": (
+                "from collections import OrderedDict\n\n"
+                "class LRUCache:\n"
+                "    def __init__(self, capacity: int):\n"
+                "        self.capacity = capacity\n"
+                "        self._data: OrderedDict[str, object] = OrderedDict()\n\n"
+                "    def get(self, key: str, default=None):\n"
+                "        if key not in self._data:\n"
+                "            return default\n"
+                "        return self._data[key]\n\n"
+                "    def put(self, key: str, value: object) -> None:\n"
+                "        self._data[key] = value\n"
+                "        if len(self._data) > self.capacity:\n"
+                "            self._data.popitem(last=True)\n"
+            ),
+            "test_lru.py": (
+                "from lru import LRUCache\n\n"
+                "def test_lru_evicts_least_recently_used():\n"
+                "    cache = LRUCache(2)\n"
+                "    cache.put('a', 1)\n"
+                "    cache.put('b', 2)\n"
+                "    assert cache.get('a') == 1  # 'a' is now MRU, 'b' is LRU\n"
+                "    cache.put('c', 3)           # should evict 'b'\n"
+                "    assert cache.get('b') is None\n"
+                "    assert cache.get('a') == 1\n"
+                "    assert cache.get('c') == 3\n\n"
+                "def test_put_existing_refreshes_recency():\n"
+                "    cache = LRUCache(2)\n"
+                "    cache.put('a', 1)\n"
+                "    cache.put('b', 2)\n"
+                "    cache.put('a', 10)\n"
+                "    cache.put('c', 3)\n"
+                "    assert cache.get('a') == 10\n"
+                "    assert cache.get('b') is None\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "lru.py",
+                "old_text": (
+                    "    def get(self, key: str, default=None):\n"
+                    "        if key not in self._data:\n"
+                    "            return default\n"
+                    "        return self._data[key]\n\n"
+                    "    def put(self, key: str, value: object) -> None:\n"
+                    "        self._data[key] = value\n"
+                    "        if len(self._data) > self.capacity:\n"
+                    "            self._data.popitem(last=True)"
+                ),
+                "new_text": (
+                    "    def get(self, key: str, default=None):\n"
+                    "        if key not in self._data:\n"
+                    "            return default\n"
+                    "        self._data.move_to_end(key)\n"
+                    "        return self._data[key]\n\n"
+                    "    def put(self, key: str, value: object) -> None:\n"
+                    "        self._data[key] = value\n"
+                    "        self._data.move_to_end(key)\n"
+                    "        if len(self._data) > self.capacity:\n"
+                    "            self._data.popitem(last=False)"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-05-token-bucket",
+        title="Token Bucket Rate Limiter Refill Cap",
+        category="rate_limit",
+        difficulty="medium",
+        prompt="Fix token refill overflow and negative cost handling in rate_limiter.py.",
+        files={
+            "rate_limiter.py": (
+                "class TokenBucket:\n"
+                "    def __init__(self, capacity: float, refill_per_sec: float, now: float = 0.0):\n"
+                "        self.capacity = capacity\n"
+                "        self.refill_per_sec = refill_per_sec\n"
+                "        self.tokens = capacity\n"
+                "        self.last_ts = now\n\n"
+                "    def allow(self, cost: float, now: float) -> bool:\n"
+                "        elapsed = now - self.last_ts\n"
+                "        self.tokens = self.tokens + elapsed * self.refill_per_sec\n"
+                "        self.last_ts = now\n"
+                "        if self.tokens >= cost:\n"
+                "            self.tokens -= cost\n"
+                "            return True\n"
+                "        return False\n"
+            ),
+            "test_rate_limiter.py": (
+                "import pytest\n"
+                "from rate_limiter import TokenBucket\n\n"
+                "def test_refill_capped_at_capacity():\n"
+                "    tb = TokenBucket(capacity=5.0, refill_per_sec=2.0, now=0.0)\n"
+                "    assert tb.allow(3.0, now=0.0) is True\n"
+                "    assert tb.allow(5.0, now=100.0) is True\n"
+                "    assert tb.allow(1.0, now=100.0) is False  # must not accumulate > capacity\n\n"
+                "def test_clock_skew_and_invalid_cost():\n"
+                "    tb = TokenBucket(capacity=5.0, refill_per_sec=1.0, now=10.0)\n"
+                "    assert tb.allow(2.0, now=8.0) is True  # backward clock must not subtract tokens\n"
+                "    assert tb.tokens == 3.0\n"
+                "    with pytest.raises(ValueError):\n"
+                "        tb.allow(-1.0, now=11.0)\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "rate_limiter.py",
+                "old_text": (
+                    "    def allow(self, cost: float, now: float) -> bool:\n"
+                    "        elapsed = now - self.last_ts\n"
+                    "        self.tokens = self.tokens + elapsed * self.refill_per_sec\n"
+                    "        self.last_ts = now"
+                ),
+                "new_text": (
+                    "    def allow(self, cost: float, now: float) -> bool:\n"
+                    "        if cost < 0:\n"
+                    "            raise ValueError('cost must be non-negative')\n"
+                    "        elapsed = max(0.0, now - self.last_ts)\n"
+                    "        self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_sec)\n"
+                    "        self.last_ts = max(self.last_ts, now)"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-06-path-guard",
+        title="Prefix-Collision Path Traversal Vulnerability",
+        category="security",
+        difficulty="medium",
+        prompt="Fix the subtle path prefix security bug in path_guard.py so sibling directories like /workspace_evil are rejected.",
+        files={
+            "path_guard.py": (
+                "from pathlib import Path\n\n"
+                "def is_within_workspace(workspace: Path, candidate: Path) -> bool:\n"
+                "    ws = str(workspace.resolve())\n"
+                "    target = str(candidate.resolve())\n"
+                "    return target.startswith(ws)\n"
+            ),
+            "test_path_guard.py": (
+                "from pathlib import Path\n"
+                "from path_guard import is_within_workspace\n\n"
+                "def test_blocks_sibling_prefix_bypass(tmp_path: Path):\n"
+                "    ws = tmp_path / 'repo'\n"
+                "    evil = tmp_path / 'repo_evil'\n"
+                "    ws.mkdir()\n"
+                "    evil.mkdir()\n"
+                "    assert is_within_workspace(ws, ws / 'src' / 'a.py') is True\n"
+                "    assert is_within_workspace(ws, evil / 'secret.txt') is False\n"
+                "    assert is_within_workspace(ws, ws / '..' / 'repo_evil' / 'x') is False\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "path_guard.py",
+                "old_text": (
+                    "def is_within_workspace(workspace: Path, candidate: Path) -> bool:\n"
+                    "    ws = str(workspace.resolve())\n"
+                    "    target = str(candidate.resolve())\n"
+                    "    return target.startswith(ws)"
+                ),
+                "new_text": (
+                    "def is_within_workspace(workspace: Path, candidate: Path) -> bool:\n"
+                    "    ws = workspace.resolve()\n"
+                    "    target = candidate.resolve()\n"
+                    "    try:\n"
+                    "        target.relative_to(ws)\n"
+                    "        return True\n"
+                    "    except ValueError:\n"
+                    "        return False"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-07-merge-intervals",
+        title="Unsorted & Touching Interval Merger",
+        category="algorithm",
+        difficulty="medium",
+        prompt="Fix interval sorting and boundary merging bugs in intervals.py.",
+        files={
+            "intervals.py": (
+                "def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:\n"
+                "    if not intervals:\n"
+                "        return []\n"
+                "    merged = [intervals[0]]\n"
+                "    for start, end in intervals[1:]:\n"
+                "        prev_start, prev_end = merged[-1]\n"
+                "        if start < prev_end:\n"
+                "            merged[-1] = (prev_start, end)\n"
+                "        else:\n"
+                "            merged.append((start, end))\n"
+                "    return merged\n"
+            ),
+            "test_intervals.py": (
+                "from intervals import merge_intervals\n\n"
+                "def test_unsorted_touching_and_nested():\n"
+                "    assert merge_intervals([(5, 8), (1, 5), (2, 4)]) == [(1, 8)]\n"
+                "    assert merge_intervals([(1, 10), (2, 3), (4, 5)]) == [(1, 10)]\n"
+                "    assert merge_intervals([]) == []\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "intervals.py",
+                "old_text": (
+                    "    merged = [intervals[0]]\n"
+                    "    for start, end in intervals[1:]:\n"
+                    "        prev_start, prev_end = merged[-1]\n"
+                    "        if start < prev_end:\n"
+                    "            merged[-1] = (prev_start, end)"
+                ),
+                "new_text": (
+                    "    ordered = sorted(intervals, key=lambda x: (x[0], x[1]))\n"
+                    "    merged = [ordered[0]]\n"
+                    "    for start, end in ordered[1:]:\n"
+                    "        prev_start, prev_end = merged[-1]\n"
+                    "        if start <= prev_end:\n"
+                    "            merged[-1] = (prev_start, max(prev_end, end))"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-08-retry-backoff",
+        title="Exponential Backoff Retry Ceiling & Exception Filter",
+        category="resilience",
+        difficulty="medium",
+        prompt="Fix retry attempt counting, max_delay clamping, and non-retryable exception propagation in retry.py.",
+        files={
+            "retry.py": (
+                "from typing import Callable, TypeVar\n\n"
+                "T = TypeVar('T')\n\n"
+                "def execute_with_retry(\n"
+                "    fn: Callable[[], T],\n"
+                "    max_attempts: int = 3,\n"
+                "    base_delay: float = 1.0,\n"
+                "    max_delay: float = 5.0,\n"
+                "    retry_on: tuple[type[Exception], ...] = (RuntimeError,),\n"
+                "    sleep_fn: Callable[[float], None] = lambda _d: None,\n"
+                ") -> T:\n"
+                "    for attempt in range(max_attempts):\n"
+                "        try:\n"
+                "            return fn()\n"
+                "        except Exception:\n"
+                "            if attempt == max_attempts - 1:\n"
+                "                raise\n"
+                "            sleep_fn(base_delay * (2 ** attempt))\n"
+                "    raise RuntimeError('unreachable')\n"
+            ),
+            "test_retry.py": (
+                "import pytest\n"
+                "from retry import execute_with_retry\n\n"
+                "def test_backoff_clamped_and_succeeds():\n"
+                "    delays = []\n"
+                "    calls = {'n': 0}\n"
+                "    def flaky():\n"
+                "        calls['n'] += 1\n"
+                "        if calls['n'] < 4:\n"
+                "            raise RuntimeError('transient')\n"
+                "        return 'ok'\n"
+                "    res = execute_with_retry(flaky, max_attempts=4, base_delay=2.0, max_delay=5.0, sleep_fn=delays.append)\n"
+                "    assert res == 'ok'\n"
+                "    assert delays == [2.0, 4.0, 5.0]\n\n"
+                "def test_non_retryable_propagates_immediately():\n"
+                "    calls = {'n': 0}\n"
+                "    def bad():\n"
+                "        calls['n'] += 1\n"
+                "        raise ValueError('fatal')\n"
+                "    with pytest.raises(ValueError):\n"
+                "        execute_with_retry(bad, max_attempts=3, retry_on=(RuntimeError,))\n"
+                "    assert calls['n'] == 1\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "retry.py",
+                "old_text": (
+                    "        except Exception:\n"
+                    "            if attempt == max_attempts - 1:\n"
+                    "                raise\n"
+                    "            sleep_fn(base_delay * (2 ** attempt))"
+                ),
+                "new_text": (
+                    "        except retry_on:\n"
+                    "            if attempt == max_attempts - 1:\n"
+                    "                raise\n"
+                    "            sleep_fn(min(max_delay, base_delay * (2 ** attempt)))"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-09-multifile-ledger",
+        title="Multi-File Ledger Rounding & Currency Aggregation",
+        category="multi_file",
+        difficulty="hard",
+        prompt=(
+            "This multi-file billing project fails pytest. Explore the modules (consider using delegate_explore "
+            "or grep_search) to trace where currency conversion and rounding break, fix the root cause, and verify."
+        ),
+        files={
+            "rates.py": (
+                "RATES_TO_USD = {\n"
+                "    'USD': 1.0,\n"
+                "    'EUR': 1.1,\n"
+                "    'CNY': 0.14,\n"
+                "}\n\n"
+                "def to_usd(amount: float, currency: str) -> float:\n"
+                "    code = currency.upper()\n"
+                "    if code not in RATES_TO_USD:\n"
+                "        raise ValueError(f'Unsupported currency: {currency}')\n"
+                "    return amount / RATES_TO_USD[code]\n"
+            ),
+            "ledger.py": (
+                "from rates import to_usd\n\n"
+                "def summarize_usd(entries: list[dict]) -> dict:\n"
+                "    total = 0.0\n"
+                "    by_account: dict[str, float] = {}\n"
+                "    for e in entries:\n"
+                "        usd = to_usd(float(e['amount']), str(e['currency']))\n"
+                "        acc = str(e['account'])\n"
+                "        by_account[acc] = round(by_account.get(acc, 0.0) + usd, 2)\n"
+                "        total += usd\n"
+                "    return {'total_usd': round(total, 2), 'by_account': by_account}\n"
+            ),
+            "test_ledger.py": (
+                "from ledger import summarize_usd\n\n"
+                "def test_multi_currency_summary():\n"
+                "    entries = [\n"
+                "        {'account': 'eng', 'amount': 100, 'currency': 'EUR'},\n"
+                "        {'account': 'eng', 'amount': 100, 'currency': 'CNY'},\n"
+                "        {'account': 'ops', 'amount': 50, 'currency': 'USD'},\n"
+                "    ]\n"
+                "    res = summarize_usd(entries)\n"
+                "    assert res['by_account']['eng'] == 124.0\n"
+                "    assert res['by_account']['ops'] == 50.0\n"
+                "    assert res['total_usd'] == 174.0\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "rates.py",
+                "old_text": "    return amount / RATES_TO_USD[code]",
+                "new_text": "    return amount * RATES_TO_USD[code]",
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-10-event-dedup",
+        title="Multi-File Async Event Window Deduplicator",
+        category="multi_file",
+        difficulty="hard",
+        prompt=(
+            "Investigate why duplicate webhook events slip through or valid events expire wrongly across "
+            "storage.py and processor.py. Fix the root cause and verify with pytest."
+        ),
+        files={
+            "storage.py": (
+                "class WindowStore:\n"
+                "    def __init__(self, ttl_sec: float):\n"
+                "        self.ttl_sec = ttl_sec\n"
+                "        self._seen: dict[str, float] = {}\n\n"
+                "    def is_duplicate(self, event_id: str, now: float) -> bool:\n"
+                "        ts = self._seen.get(event_id)\n"
+                "        if ts is not None and (now - ts) > self.ttl_sec:\n"
+                "            return True\n"
+                "        self._seen[event_id] = now\n"
+                "        return False\n"
+            ),
+            "processor.py": (
+                "from storage import WindowStore\n\n"
+                "class EventProcessor:\n"
+                "    def __init__(self, ttl_sec: float = 60.0):\n"
+                "        self.store = WindowStore(ttl_sec)\n"
+                "        self.accepted: list[str] = []\n\n"
+                "    def ingest(self, event_id: str, now: float) -> bool:\n"
+                "        if self.store.is_duplicate(event_id, now):\n"
+                "            return False\n"
+                "        self.accepted.append(event_id)\n"
+                "        return True\n"
+            ),
+            "test_processor.py": (
+                "from processor import EventProcessor\n\n"
+                "def test_dedup_within_ttl_and_accept_after_expiry():\n"
+                "    p = EventProcessor(ttl_sec=10.0)\n"
+                "    assert p.ingest('evt-1', now=100.0) is True\n"
+                "    assert p.ingest('evt-1', now=105.0) is False  # duplicate inside 10s window\n"
+                "    assert p.ingest('evt-1', now=111.0) is True   # expired after 10s, accept again\n"
+                "    assert p.accepted == ['evt-1', 'evt-1']\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "storage.py",
+                "old_text": "        if ts is not None and (now - ts) > self.ttl_sec:\n            return True",
+                "new_text": "        if ts is not None and (now - ts) <= self.ttl_sec:\n            return True",
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-11-microservice-order",
+        title="18-File Microservice Order Coupon Stacking Bug",
+        category="large_repo",
+        difficulty="hard",
+        prompt=(
+            "This 18-file order-processing microservice fails pytest in tests/test_checkout.py. "
+            "Use grep_search or delegate_explore to locate the exact discount/tax calculation bug across modules, "
+            "apply the minimal fix, and verify all tests pass."
+        ),
+        files={
+            "models/__init__.py": "",
+            "models/product.py": (
+                "from dataclasses import dataclass\n\n"
+                "@dataclass\n"
+                "class Product:\n"
+                "    sku: str\n"
+                "    name: str\n"
+                "    unit_price: float\n"
+            ),
+            "models/order.py": (
+                "from dataclasses import dataclass, field\n"
+                "from models.product import Product\n\n"
+                "@dataclass\n"
+                "class LineItem:\n"
+                "    product: Product\n"
+                "    qty: int\n\n"
+                "    def subtotal(self) -> float:\n"
+                "        return round(self.product.unit_price * self.qty, 2)\n\n"
+                "@dataclass\n"
+                "class Order:\n"
+                "    order_id: str\n"
+                "    region: str\n"
+                "    items: list[LineItem] = field(default_factory=list)\n"
+                "    coupons: list[str] = field(default_factory=list)\n"
+            ),
+            "models/customer.py": (
+                "from dataclasses import dataclass\n\n"
+                "@dataclass\n"
+                "class Customer:\n"
+                "    user_id: str\n"
+                "    tier: str = 'standard'\n"
+            ),
+            "config/__init__.py": "",
+            "config/regions.py": (
+                "TAX_RATES = {'US': 0.08, 'EU': 0.20, 'JP': 0.10, 'ZERO': 0.0}\n\n"
+                "def get_tax_rate(region: str) -> float:\n"
+                "    return TAX_RATES.get(region.upper(), 0.08)\n"
+            ),
+            "config/coupons.py": (
+                "COUPON_TABLE = {\n"
+                "    'SAVE10': ('percent', 0.10),\n"
+                "    'SAVE20': ('percent', 0.20),\n"
+                "    'FLAT15': ('fixed', 15.0),\n"
+                "}\n"
+            ),
+            "utils/__init__.py": "",
+            "utils/currency.py": (
+                "def round_money(value: float) -> float:\n"
+                "    return round(float(value) + 1e-9, 2)\n"
+            ),
+            "utils/audit.py": (
+                "def format_audit_event(order_id: str, total: float) -> str:\n"
+                "    return f'order={order_id} total={total:.2f}'\n"
+            ),
+            "utils/validators.py": (
+                "def validate_qty(qty: int) -> None:\n"
+                "    if qty <= 0:\n"
+                "        raise ValueError('qty must be positive')\n"
+            ),
+            "services/__init__.py": "",
+            "services/inventory.py": (
+                "class InventoryClient:\n"
+                "    def reserve(self, sku: str, qty: int) -> bool:\n"
+                "        return qty > 0 and bool(sku)\n"
+            ),
+            "services/notifications.py": (
+                "class Notifier:\n"
+                "    def send_receipt(self, user_id: str, summary: str) -> bool:\n"
+                "        return bool(user_id and summary)\n"
+            ),
+            "services/pricing.py": (
+                "from config.coupons import COUPON_TABLE\n"
+                "from utils.currency import round_money\n\n"
+                "def apply_coupons(subtotal: float, coupons: list[str]) -> float:\n"
+                "    amount = subtotal\n"
+                "    for code in coupons:\n"
+                "        spec = COUPON_TABLE.get(code.upper())\n"
+                "        if not spec:\n"
+                "            continue\n"
+                "        kind, val = spec\n"
+                "        if kind == 'percent':\n"
+                "            amount = amount - (subtotal * val)\n"
+                "        elif kind == 'fixed':\n"
+                "            amount = amount - val\n"
+                "    return round_money(amount)\n"
+            ),
+            "services/tax.py": (
+                "from config.regions import get_tax_rate\n"
+                "from utils.currency import round_money\n\n"
+                "def compute_tax(taxable_amount: float, region: str) -> float:\n"
+                "    return round_money(taxable_amount * get_tax_rate(region))\n"
+            ),
+            "services/checkout.py": (
+                "from models.order import Order\n"
+                "from services.pricing import apply_coupons\n"
+                "from services.tax import compute_tax\n"
+                "from utils.currency import round_money\n\n"
+                "def calculate_checkout(order: Order) -> dict:\n"
+                "    raw_subtotal = round_money(sum(i.subtotal() for i in order.items))\n"
+                "    discounted = apply_coupons(raw_subtotal, order.coupons)\n"
+                "    tax = compute_tax(discounted, order.region)\n"
+                "    grand_total = round_money(discounted + tax)\n"
+                "    return {\n"
+                "        'subtotal': raw_subtotal,\n"
+                "        'discounted': discounted,\n"
+                "        'tax': tax,\n"
+                "        'total': grand_total,\n"
+                "    }\n"
+            ),
+            "tests/test_checkout.py": (
+                "from models.order import LineItem, Order\n"
+                "from models.product import Product\n"
+                "from services.checkout import calculate_checkout\n\n"
+                "def test_compound_percent_coupons_and_floor_at_zero():\n"
+                "    # $100 -> SAVE10 ($90) -> SAVE20 compounded ($72), NOT 100 - 10 - 20 = $70\n"
+                "    p = Product(sku='KB-1', name='Keyboard', unit_price=50.0)\n"
+                "    order = Order(order_id='o-1', region='ZERO', items=[LineItem(p, 2)], coupons=['SAVE10', 'SAVE20'])\n"
+                "    res = calculate_checkout(order)\n"
+                "    assert res['discounted'] == 72.0\n"
+                "    assert res['total'] == 72.0\n\n"
+                "def test_fixed_coupon_never_goes_negative():\n"
+                "    p = Product(sku='USB-1', name='Cable', unit_price=10.0)\n"
+                "    order = Order(order_id='o-2', region='US', items=[LineItem(p, 1)], coupons=['FLAT15'])\n"
+                "    res = calculate_checkout(order)\n"
+                "    assert res['discounted'] == 0.0\n"
+                "    assert res['tax'] == 0.0\n"
+                "    assert res['total'] == 0.0\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "services/pricing.py",
+                "old_text": (
+                    "        if kind == 'percent':\n"
+                    "            amount = amount - (subtotal * val)\n"
+                    "        elif kind == 'fixed':\n"
+                    "            amount = amount - val\n"
+                    "    return round_money(amount)"
+                ),
+                "new_text": (
+                    "        if kind == 'percent':\n"
+                    "            amount = amount * (1.0 - val)\n"
+                    "        elif kind == 'fixed':\n"
+                    "            amount = amount - val\n"
+                    "    return round_money(max(0.0, amount))"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-12-noisy-pipeline-spill",
+        title="Large Log Spill-to-Disk Parser Failure",
+        category="context_spill",
+        difficulty="hard",
+        prompt=(
+            "Running pytest prints massive diagnostic logs (which may spill to .forge/tool_outputs/). "
+            "Diagnose the CSV metric aggregation bug in pipeline.py and verify pytest passes."
+        ),
+        files={
+            "pipeline.py": (
+                "def aggregate_metrics(rows: list[str]) -> dict[str, int]:\n"
+                "    totals: dict[str, int] = {}\n"
+                "    for raw in rows:\n"
+                "        line = raw.strip()\n"
+                "        if not line or line.startswith('#'):\n"
+                "            continue\n"
+                "        parts = line.split(',')\n"
+                "        if len(parts) != 2:\n"
+                "            continue\n"
+                "        key, val = parts[0].strip(), int(parts[1].strip())\n"
+                "        totals[key] = val\n"
+                "    return totals\n"
+            ),
+            "test_pipeline.py": (
+                "from pipeline import aggregate_metrics\n\n"
+                "def test_aggregate_sums_duplicate_keys_and_ignores_invalid():\n"
+                "    # Emit realistic noisy batch log (>6000 chars) to exercise tool output truncation / spill-to-disk\n"
+                "    for idx in range(120):\n"
+                "        print(f'[PIPELINE-DEBUG] batch_chunk={idx:03d} status=processed payload=' + 'x' * 48)\n"
+                "    rows = [\n"
+                "        '# comment',\n"
+                "        'api.ok, 10',\n"
+                "        'api.ok, 15',\n"
+                "        'api.err, 2',\n"
+                "        'bad_number, not_an_int',\n"
+                "        'api.err, 3',\n"
+                "    ]\n"
+                "    res = aggregate_metrics(rows)\n"
+                "    assert res == {'api.ok': 25, 'api.err': 5}\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "pipeline.py",
+                "old_text": (
+                    "        key, val = parts[0].strip(), int(parts[1].strip())\n"
+                    "        totals[key] = val"
+                ),
+                "new_text": (
+                    "        key = parts[0].strip()\n"
+                    "        try:\n"
+                    "            val = int(parts[1].strip())\n"
+                    "        except ValueError:\n"
+                    "            continue\n"
+                    "        totals[key] = totals.get(key, 0) + val"
+                ),
+            }
+        ],
+    ),
+]
+
+
+def get_tasks(task_ids: list[str] | None = None) -> list[BenchmarkTask]:
+    if not task_ids:
+        return list(BENCHMARK_TASKS)
+    wanted = set(task_ids)
+    return [t for t in BENCHMARK_TASKS if t.id in wanted]
