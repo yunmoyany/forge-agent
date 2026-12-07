@@ -1,0 +1,89 @@
+"""Tool abstraction and dispatch registry (OpenAI Function Calling schema generator)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from forge_agent.sandbox.base import SandboxBackend
+
+
+@dataclass(slots=True)
+class ToolContext:
+    workspace_root: Path
+    sandbox: SandboxBackend
+    session_id: str
+    run_id: str
+    step: int = 0
+    emit_event: Callable[[Any], Awaitable[None]] | None = None
+
+
+@dataclass(slots=True)
+class ToolExecutionResult:
+    output: str
+    is_error: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolExecutionResult]]
+
+
+@dataclass(slots=True)
+class Tool:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    handler: ToolHandler
+    read_only: bool = False
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+class ToolRegistry:
+    """Explicit Dispatch Map for tools (extensible to MCP / Skills without changing loop)."""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool) -> None:
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def list_names(self) -> list[str]:
+        return list(self._tools.keys())
+
+    def read_only_names(self) -> set[str]:
+        return {name for name, tool in self._tools.items() if tool.read_only}
+
+    def to_openai_schemas(self) -> list[dict[str, Any]]:
+        return [tool.to_openai_schema() for tool in self._tools.values()]
+
+    async def execute(
+        self, name: str, arguments: dict[str, Any], ctx: ToolContext
+    ) -> ToolExecutionResult:
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolExecutionResult(
+                output=f"Unknown tool '{name}'. Available tools: {', '.join(self.list_names())}",
+                is_error=True,
+            )
+        try:
+            return await tool.handler(arguments, ctx)
+        except PermissionError as exc:
+            return ToolExecutionResult(output=f"PermissionError: {exc}", is_error=True)
+        except Exception as exc:  # pragma: no cover - defensive catch for tool crashes
+            return ToolExecutionResult(
+                output=f"Tool '{name}' failed with {type(exc).__name__}: {exc}",
+                is_error=True,
+            )

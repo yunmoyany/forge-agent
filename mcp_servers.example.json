@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "demo-inspector": {
+      "transport": "stdio",
+      "command": "python",
+      "args": ["examples/mcp_demo_server.py"],
+      "enabled": true
+    }
+  }
+}

@@ -1,0 +1,70 @@
+"""Centralized runtime configuration loaded from environment variables / .env."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # LLM provider settings
+    forge_provider: Literal["openai", "mock"] = Field(default="openai")
+    openai_api_key: str = Field(default="")
+    openai_base_url: str = Field(default="https://api.deepseek.com/v1")
+    forge_model: str = Field(default="deepseek-chat")
+    forge_temperature: float = Field(default=0.1)
+
+    # Sandbox settings
+    forge_sandbox_mode: Literal["local", "docker"] = Field(default="local")
+    forge_docker_image: str = Field(default="python:3.12-slim")
+
+    # Harness guardrails & context engineering
+    forge_max_steps: int = Field(default=20, ge=1, le=100)
+    forge_max_token_budget: int = Field(default=64000, ge=2000)
+    forge_compact_threshold_tokens: int = Field(default=24000, ge=1000)
+    forge_tool_output_max_chars: int = Field(default=4000, ge=500)
+    forge_doom_loop_threshold: int = Field(default=3, ge=2, le=10)
+
+    # Phase 2 extensions: Progressive Skills, MCP Client, Explorer Subagent
+    forge_skills_dirs: str = Field(default="")
+    forge_mcp_config: str = Field(default="")
+    forge_enable_explorer_subagent: bool = Field(default=True)
+    forge_subagent_max_steps: int = Field(default=6, ge=1, le=20)
+    # >0 enables production Adaptive Complexity Gating (mount Skills/Explorer only when workspace files > threshold)
+    forge_adaptive_gating_threshold: int = Field(default=0, ge=0, le=500)
+
+    # Phase 4 enterprise governance: Fallback Router, Rate Limiter, OpenTelemetry
+    forge_fallback_api_key: str = Field(default="")
+    forge_fallback_base_url: str = Field(default="")
+    forge_fallback_model: str = Field(default="")
+    forge_tenant_rpm_limit: int = Field(default=30, ge=1, le=10000)
+    forge_tenant_tpm_limit: int = Field(default=200_000, ge=1000)
+    forge_otlp_endpoint: str = Field(default="")
+
+    # Persistence
+    forge_db_path: str = Field(default=".forge/forge.db")
+
+    def parsed_skills_dirs(self) -> list[str]:
+        if not self.forge_skills_dirs.strip():
+            return []
+        return [p.strip() for p in self.forge_skills_dirs.split(",") if p.strip()]
+
+    def resolved_db_path(self) -> Path:
+        path = Path(self.forge_db_path)
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+
+def get_settings() -> Settings:
+    return Settings()

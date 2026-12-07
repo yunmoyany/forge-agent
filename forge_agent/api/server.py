@@ -1,0 +1,1242 @@
+"""FastAPI server providing REST APIs, SSE real-time event streaming, HITL approvals, Skills/MCP, and Web Console."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import json
+import re
+import shutil
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator, Literal
+
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from forge_agent import __version__
+from forge_agent.config import Settings, get_settings
+from forge_agent.core.approval import ApprovalManager
+from forge_agent.core.checkpoints import rollback_checkpoint, rollback_run_checkpoints
+from forge_agent.core.context import ContextManager
+from forge_agent.core.events import AgentEvent, EventType
+from forge_agent.core.factory import assemble_harness
+from forge_agent.core.hooks import SecurityPolicyHook
+from forge_agent.core.ratelimit import TenantRateLimiter
+from forge_agent.core.runtime_config import RuntimeLLMConfig
+from forge_agent.core.telemetry import OTelSpanExporter
+from forge_agent.eval.report import format_markdown_report
+from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
+from forge_agent.eval.tasks import BENCHMARK_TASKS
+from forge_agent.mcp.client import MCPServerConfig
+from forge_agent.mcp.manager import MCPManager
+from forge_agent.sandbox import create_sandbox, resolve_safe_path
+from forge_agent.skills.loader import SkillRegistry, default_skill_dirs
+from forge_agent.storage.store import SessionStore
+
+
+class CreateSessionRequest(BaseModel):
+    title: str | None = None
+    workspace: str = Field(default="examples/buggy_calculator")
+    sandbox_mode: str | None = None
+    provider: str | None = None
+    model: str | None = None
+
+
+class UpdateSessionRequest(BaseModel):
+    provider: Literal["openai", "mock"] | None = None
+    model: str | None = None
+    sandbox_mode: Literal["local", "docker"] | None = None
+    title: str | None = None
+    is_pinned: bool | None = None
+    is_archived: bool | None = None
+
+
+class ForkSessionRequest(BaseModel):
+    up_to_seq: int | None = Field(default=None, ge=1)
+    title: str | None = None
+
+
+class StartRunRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    require_approval_for_edits: bool = True
+    enable_explorer: bool = True
+    plan_only: bool = False
+
+
+class ApprovalDecisionRequest(BaseModel):
+    approved: bool
+    comment: str = ""
+
+
+class ConnectMCPServerRequest(BaseModel):
+    name: str = Field(min_length=1)
+    transport: Literal["stdio", "http"] = "stdio"
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    url: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    timeout: float = 30.0
+
+
+class UpdateLLMConfigRequest(BaseModel):
+    provider: Literal["openai", "mock"] | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class TestLLMConfigRequest(BaseModel):
+    provider: Literal["openai", "mock"] | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+class UpdateGlobalSettingsRequest(BaseModel):
+    provider: Literal["openai", "mock"] | None = None
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    fallback_base_url: str | None = None
+    fallback_model: str | None = None
+    fallback_api_key: str | None = None
+    clear_fallback_api_key: bool = False
+    default_workspace: str | None = None
+    sandbox_mode: Literal["local", "docker"] | None = None
+    docker_image: str | None = None
+    max_steps: int | None = None
+    max_token_budget: int | None = None
+    compact_threshold_tokens: int | None = None
+    tool_output_max_chars: int | None = None
+    doom_loop_threshold: int | None = None
+    subagent_max_steps: int | None = None
+    tenant_rpm_limit: int | None = None
+    tenant_tpm_limit: int | None = None
+    otlp_endpoint: str | None = None
+
+
+class SaveSkillRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(min_length=1, max_length=300)
+    tags: list[str] = Field(default_factory=list)
+    body: str = Field(min_length=1)
+
+
+class ImportMCPJsonRequest(BaseModel):
+    config_json: str = Field(min_length=2)
+
+
+class SaveWorkspaceMemoryRequest(BaseModel):
+    workspace: str = Field(min_length=1)
+    content: str = Field(default="")
+
+
+class StartEvalRequest(BaseModel):
+    strategies: list[str] = Field(default_factory=lambda: ["baseline_react", "full_harness"])
+    task_ids: list[str] | None = None
+    provider: Literal["openai", "mock"] | None = None
+    model: str | None = None
+    sandbox_mode: Literal["local", "docker"] = "local"
+    max_concurrency: int = Field(default=3, ge=1, le=8)
+
+
+class _EvalChannel:
+    """Replay-buffered SSE channel for live Mini-SWE-Bench progress streaming."""
+
+    def __init__(self, eval_id: str) -> None:
+        self.eval_id = eval_id
+        self.events: list[tuple[str, dict[str, Any]]] = []
+        self.done: bool = False
+        self._subscribers: list[asyncio.Queue[tuple[str, dict[str, Any]] | None]] = []
+
+    async def publish(self, event_name: str, payload: dict[str, Any]) -> None:
+        item = (event_name, payload)
+        self.events.append(item)
+        is_terminal = event_name in {"eval_completed", "eval_failed"}
+        if is_terminal:
+            self.done = True
+        for q in list(self._subscribers):
+            await q.put(item)
+            if is_terminal:
+                await q.put(None)
+
+    async def subscribe(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+        q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        for past in list(self.events):
+            yield past
+        if self.done:
+            return
+        self._subscribers.append(q)
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+
+_SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+
+class _RunChannel:
+    """Buffers events for a single run and fans them out to any SSE subscribers without race conditions."""
+
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        self.events: list[AgentEvent] = []
+        self.done: bool = False
+        self._subscribers: list[asyncio.Queue[AgentEvent | None]] = []
+
+    async def publish(self, event: AgentEvent) -> None:
+        self.events.append(event)
+        is_terminal = event.type in {
+            EventType.RUN_COMPLETED,
+            EventType.RUN_FAILED,
+            EventType.RUN_CANCELLED,
+        }
+        if is_terminal:
+            self.done = True
+        for q in list(self._subscribers):
+            await q.put(event)
+            if is_terminal:
+                await q.put(None)
+
+    async def subscribe(self) -> AsyncIterator[AgentEvent]:
+        q: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
+        # Replay already-emitted events first
+        for past in list(self.events):
+            yield past
+        if self.done:
+            return
+        self._subscribers.append(q)
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    cfg = settings or get_settings()
+    store = SessionStore(cfg.resolved_db_path())
+    approvals = ApprovalManager()
+    mcp_manager = MCPManager()
+    llm_config = RuntimeLLMConfig(cfg)
+    eval_runner = EvalRunner(cfg, llm_config=llm_config)
+    rate_limiter = TenantRateLimiter(
+        rpm_limit=cfg.forge_tenant_rpm_limit,
+        tpm_limit=cfg.forge_tenant_tpm_limit,
+    )
+    telemetry = OTelSpanExporter(
+        jsonl_path=cfg.resolved_db_path().parent / "otel_spans.jsonl",
+        otlp_endpoint=cfg.forge_otlp_endpoint,
+    )
+    channels: dict[str, _RunChannel] = {}
+    active_run_tasks: dict[str, asyncio.Task[None]] = {}
+    eval_channels: dict[str, _EvalChannel] = {}
+    _favicon_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+        '<rect width="32" height="32" rx="8" fill="#c96442"/>'
+        '<path d="M17.5 5L8 18h7.5l-1 9L24 14h-7.5l1-9z" fill="#fff"/>'
+        "</svg>"
+    )
+    web_index_path = Path(__file__).resolve().parent.parent / "web" / "index.html"
+    web_eval_path = Path(__file__).resolve().parent.parent / "web" / "eval.html"
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    data_dir = cfg.resolved_db_path().parent
+    user_skills_dir = data_dir / "skills"
+    user_mcp_path = data_dir / "mcp_servers.json"
+
+    def _build_skill_registry(workspace: str | None = None) -> SkillRegistry:
+        ws_path = Path(workspace).resolve() if workspace else None
+        return SkillRegistry(
+            default_skill_dirs(
+                workspace_root=ws_path,
+                extra_dirs=cfg.parsed_skills_dirs(),
+                user_skills_dir=user_skills_dir,
+            )
+        )
+
+    def _is_user_skill(skill_file: Path) -> bool:
+        try:
+            skill_file.resolve().relative_to(user_skills_dir.resolve())
+            return True
+        except ValueError:
+            return False
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if cfg.forge_mcp_config.strip():
+            mcp_path = Path(cfg.forge_mcp_config.strip())
+            if not mcp_path.is_absolute():
+                mcp_path = (Path.cwd() / mcp_path).resolve()
+            if mcp_path.exists():
+                await mcp_manager.connect_from_file(mcp_path)
+        if user_mcp_path.exists():
+            await mcp_manager.connect_from_file(user_mcp_path)
+        try:
+            yield
+        finally:
+            await mcp_manager.close_all()
+
+    app = FastAPI(title="ForgeAgent", version=__version__, lifespan=lifespan)
+    app.state.settings = cfg
+    app.state.store = store
+    app.state.approvals = approvals
+    app.state.mcp_manager = mcp_manager
+    app.state.llm_config = llm_config
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        if not web_index_path.exists():
+            return HTMLResponse("<h1>ForgeAgent Web Console missing</h1>", status_code=500)
+        return HTMLResponse(
+            web_index_path.read_text(encoding="utf-8"),
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
+    @app.get("/eval", response_class=HTMLResponse)
+    async def eval_studio_page() -> HTMLResponse:
+        if not web_eval_path.exists():
+            return HTMLResponse("<h1>ForgeAgent Eval Studio missing</h1>", status_code=500)
+        return HTMLResponse(
+            web_eval_path.read_text(encoding="utf-8"),
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
+    @app.get("/favicon.ico")
+    async def favicon() -> Response:
+        return Response(content=_favicon_svg, media_type="image/svg+xml")
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        skills = _build_skill_registry()
+        return {
+            "status": "ok",
+            "version": __version__,
+            "default_provider": llm_config.provider,
+            "default_model": llm_config.model,
+            "default_base_url": llm_config.base_url,
+            "default_sandbox_mode": cfg.forge_sandbox_mode,
+            "has_api_key": bool(llm_config.effective_api_key()),
+            "skills_count": len(skills.list_skills()),
+            "mcp_tools_count": len(mcp_manager.list_tools()),
+            "explorer_subagent_enabled": cfg.forge_enable_explorer_subagent,
+        }
+
+    @app.get("/api/config/llm")
+    async def get_llm_config() -> dict[str, Any]:
+        return llm_config.to_public_dict()
+
+    @app.post("/api/config/llm")
+    async def update_llm_config(req: UpdateLLMConfigRequest) -> dict[str, Any]:
+        return llm_config.update(
+            provider=req.provider,
+            base_url=req.base_url,
+            model=req.model,
+            api_key=req.api_key,
+            clear_api_key=req.clear_api_key,
+            temperature=req.temperature,
+        )
+
+    @app.post("/api/config/llm/test")
+    async def test_llm_config(req: TestLLMConfigRequest) -> dict[str, Any]:
+        return await llm_config.test_connection(
+            provider=req.provider,
+            base_url=req.base_url,
+            model=req.model,
+            api_key=req.api_key,
+        )
+
+    @app.get("/api/config/settings")
+    async def get_global_settings() -> dict[str, Any]:
+        return llm_config.to_full_settings_dict()
+
+    @app.post("/api/config/settings")
+    async def update_global_settings(req: UpdateGlobalSettingsRequest) -> dict[str, Any]:
+        updated = llm_config.update_full_settings(req.model_dump(exclude_none=True))
+        # Live-apply governance & telemetry limits without restarting the server
+        rate_limiter.rpm_limit = cfg.forge_tenant_rpm_limit
+        rate_limiter.tpm_limit = cfg.forge_tenant_tpm_limit
+        telemetry.otlp_endpoint = cfg.forge_otlp_endpoint
+        return updated
+
+    @app.get("/api/capabilities")
+    async def capabilities(workspace: str | None = None) -> dict[str, Any]:
+        skills = _build_skill_registry(workspace)
+        return {
+            "skills": [
+                {**s.to_dict(), "editable": _is_user_skill(s.skill_file)}
+                for s in skills.list_skills()
+            ],
+            "mcp_servers": mcp_manager.status_summary(),
+            "mcp_tools": [
+                {
+                    "server": t.server_name,
+                    "name": t.name,
+                    "qualified_name": t.qualified_name,
+                    "description": t.description,
+                    "read_only": t.read_only,
+                }
+                for t in mcp_manager.list_tools()
+            ],
+            "explorer_subagent_enabled": cfg.forge_enable_explorer_subagent,
+        }
+
+    @app.get("/api/skills")
+    async def list_skills(workspace: str | None = None) -> dict[str, Any]:
+        skills = _build_skill_registry(workspace)
+        return {
+            "skills": [
+                {**s.to_dict(), "editable": _is_user_skill(s.skill_file)}
+                for s in skills.list_skills()
+            ]
+        }
+
+    @app.get("/api/skills/{name}")
+    async def get_skill_detail(name: str, workspace: str | None = None) -> dict[str, Any]:
+        skills = _build_skill_registry(workspace)
+        try:
+            meta, body, extras = skills.load_skill_body(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "skill": {
+                **meta.to_dict(),
+                "editable": _is_user_skill(meta.skill_file),
+                "body": body,
+                "resources": extras,
+            }
+        }
+
+    @app.post("/api/skills")
+    async def save_skill(req: SaveSkillRequest) -> dict[str, Any]:
+        slug = req.name.strip().lower()
+        if not _SKILL_SLUG_RE.match(slug):
+            raise HTTPException(
+                status_code=400,
+                detail="Skill name must be lowercase alphanumeric with '-' or '_' (e.g. 'sql-tuning').",
+            )
+        tags_clean = [t.strip() for t in req.tags if t.strip()]
+        tags_yaml = ", ".join(tags_clean)
+        desc_clean = req.description.replace("\n", " ").strip()
+        md_content = (
+            "---\n"
+            f"name: {slug}\n"
+            f"description: {desc_clean}\n"
+            f"tags: [{tags_yaml}]\n"
+            "---\n\n"
+            f"{req.body.strip()}\n"
+        )
+        target_dir = user_skills_dir / slug
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / "SKILL.md").write_text(md_content, encoding="utf-8")
+
+        skills = _build_skill_registry()
+        meta, body, extras = skills.load_skill_body(slug)
+        return {
+            "skill": {
+                **meta.to_dict(),
+                "editable": True,
+                "body": body,
+                "resources": extras,
+            }
+        }
+
+    @app.delete("/api/skills/{name}")
+    async def delete_skill(name: str) -> dict[str, Any]:
+        slug = name.strip().lower()
+        if not _SKILL_SLUG_RE.match(slug):
+            raise HTTPException(status_code=400, detail="Invalid skill name.")
+        target_dir = (user_skills_dir / slug).resolve()
+        try:
+            target_dir.relative_to(user_skills_dir.resolve())
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="Forbidden path.") from exc
+        if not target_dir.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Custom skill '{slug}' not found (built-in skills cannot be deleted).",
+            )
+        shutil.rmtree(target_dir)
+        return {"name": slug, "status": "deleted"}
+
+    @app.get("/api/mcp/servers")
+    async def list_mcp_servers() -> dict[str, Any]:
+        return {"servers": mcp_manager.status_summary()}
+
+    @app.post("/api/mcp/servers")
+    async def connect_mcp_server(req: ConnectMCPServerRequest) -> dict[str, Any]:
+        server_cfg = MCPServerConfig(
+            name=req.name.strip(),
+            transport=req.transport,
+            command=req.command.strip(),
+            args=req.args,
+            env=req.env,
+            cwd=req.cwd,
+            url=req.url.strip(),
+            headers=req.headers,
+            timeout=req.timeout,
+        )
+        try:
+            tools = await mcp_manager.connect_server(server_cfg)
+            mcp_manager.save_configs_to_file(user_mcp_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"MCP connect failed: {exc}") from exc
+        return {
+            "server": server_cfg.name,
+            "tools": [
+                {
+                    "name": t.name,
+                    "qualified_name": t.qualified_name,
+                    "description": t.description,
+                    "read_only": t.read_only,
+                }
+                for t in tools
+            ],
+        }
+
+    @app.post("/api/mcp/import-json")
+    async def import_mcp_json(req: ImportMCPJsonRequest) -> dict[str, Any]:
+        try:
+            parsed = json.loads(req.config_json)
+            result = await mcp_manager.connect_from_dict(parsed)
+            mcp_manager.save_configs_to_file(user_mcp_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"MCP JSON import failed: {exc}") from exc
+        return {**result, "servers": mcp_manager.status_summary()}
+
+    @app.post("/api/mcp/connect-demo")
+    async def connect_demo_mcp() -> dict[str, Any]:
+        """One-click helper to attach the bundled stdio MCP demo server (`examples/mcp_demo_server.py`)."""
+        demo_script = repo_root / "examples" / "mcp_demo_server.py"
+        if not demo_script.exists():
+            raise HTTPException(status_code=404, detail="Bundled MCP demo server script not found")
+        server_cfg = MCPServerConfig(
+            name="demo-inspector",
+            transport="stdio",
+            command=sys.executable,
+            args=[str(demo_script)],
+            cwd=str(repo_root),
+        )
+        try:
+            tools = await mcp_manager.connect_server(server_cfg)
+            mcp_manager.save_configs_to_file(user_mcp_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to start demo MCP server: {exc}") from exc
+        return {
+            "server": "demo-inspector",
+            "tools": [
+                {
+                    "name": t.name,
+                    "qualified_name": t.qualified_name,
+                    "description": t.description,
+                    "read_only": t.read_only,
+                }
+                for t in tools
+            ],
+        }
+
+    @app.delete("/api/mcp/servers/{name}")
+    async def disconnect_mcp_server(name: str) -> dict[str, Any]:
+        ok = await mcp_manager.disconnect_server(name)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"MCP server '{name}' not connected")
+        mcp_manager.save_configs_to_file(user_mcp_path)
+        return {"server": name, "status": "disconnected"}
+
+    @app.get("/api/sessions")
+    async def list_sessions(include_archived: bool = False) -> dict[str, Any]:
+        return {"sessions": store.list_sessions(include_archived=include_archived)}
+
+    @app.post("/api/sessions")
+    async def create_session(req: CreateSessionRequest) -> dict[str, Any]:
+        ws = Path(req.workspace)
+        if not ws.is_absolute():
+            ws = (Path.cwd() / ws).resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+        provider = req.provider or llm_config.provider
+        model = req.model or ("mock-forge-v1" if provider == "mock" else llm_config.model)
+        sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
+        session = store.create_session(
+            workspace=str(ws),
+            title=req.title or f"{ws.name} ({provider})",
+            sandbox_mode=sandbox_mode,
+            provider=provider,
+            model=model,
+        )
+        return {"session": session}
+
+    @app.get("/api/sessions/{session_id}")
+    async def get_session_detail(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {
+            "session": session,
+            "messages": store.get_messages(session_id, include_compacted=True),
+            "traces": store.get_traces(session_id),
+            "stats": store.get_session_stats(session_id),
+            "checkpoints": store.list_checkpoints(session_id, include_content=False),
+            "pending_approvals": approvals.list_pending(session_id=session_id),
+        }
+
+    @app.patch("/api/sessions/{session_id}")
+    async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]:
+        updated = store.update_session(
+            session_id,
+            provider=req.provider,
+            model=req.model,
+            sandbox_mode=req.sandbox_mode,
+            title=req.title,
+            is_pinned=req.is_pinned,
+            is_archived=req.is_archived,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"session": updated}
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_session(session_id: str) -> dict[str, Any]:
+        ok = store.delete_session(session_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"session_id": session_id, "status": "deleted"}
+
+    def _resolve_workspace_dir(raw_ws: str) -> Path:
+        ws = Path(raw_ws or "examples/buggy_calculator")
+        if not ws.is_absolute():
+            ws = (Path.cwd() / ws).resolve()
+        else:
+            ws = ws.resolve()
+        return ws
+
+    def _list_safe_workspace_files(ws: Path, limit: int = 200) -> list[dict[str, Any]]:
+        if not ws.exists() or not ws.is_dir():
+            return []
+        ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
+        files: list[dict[str, Any]] = []
+        for p in sorted(ws.rglob("*")):
+            rel = p.relative_to(ws)
+            if any(part in ignored for part in rel.parts):
+                continue
+            if not p.is_file():
+                continue
+            rel_str = rel.as_posix()
+            if any(pat.search(rel_str) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+                continue
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                sz = 0
+            files.append({"path": rel_str, "size": sz})
+            if len(files) >= limit:
+                break
+        return files
+
+    @app.get("/api/workspace/files")
+    async def list_workspace_files_direct(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        return {"workspace": str(ws), "files": _list_safe_workspace_files(ws)}
+
+    @app.get("/api/workspace/file")
+    async def read_workspace_file_direct(
+        workspace: str = "examples/buggy_calculator", path: str = ""
+    ) -> dict[str, Any]:
+        if not path.strip():
+            raise HTTPException(status_code=400, detail="File path is required.")
+        if any(pat.search(path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
+        ws = _resolve_workspace_dir(workspace)
+        try:
+            target = resolve_safe_path(ws, path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
+        raw = target.read_text(encoding="utf-8", errors="replace")
+        return {
+            "path": target.relative_to(ws).as_posix(),
+            "content": raw[:80_000],
+            "lines": len(raw.splitlines()),
+            "truncated": len(raw) > 80_000,
+        }
+
+    @app.get("/api/workspace/memory")
+    async def get_workspace_memory(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        for fname in ("FORGE.md", "AGENTS.md"):
+            f = ws / fname
+            if f.is_file():
+                return {
+                    "workspace": str(ws),
+                    "filename": fname,
+                    "exists": True,
+                    "content": f.read_text(encoding="utf-8", errors="replace"),
+                }
+        return {"workspace": str(ws), "filename": "FORGE.md", "exists": False, "content": ""}
+
+    @app.put("/api/workspace/memory")
+    async def save_workspace_memory(req: SaveWorkspaceMemoryRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        ws.mkdir(parents=True, exist_ok=True)
+        target = resolve_safe_path(ws, "FORGE.md")
+        content = req.content.strip()
+        if not content:
+            if target.exists():
+                target.unlink()
+            return {"workspace": str(ws), "filename": "FORGE.md", "exists": False, "chars": 0}
+        target.write_text(req.content, encoding="utf-8")
+        return {
+            "workspace": str(ws),
+            "filename": "FORGE.md",
+            "exists": True,
+            "chars": len(req.content),
+        }
+
+    @app.get("/api/workspace/search")
+    async def search_workspace_code(
+        workspace: str = "examples/buggy_calculator",
+        q: str = "",
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        query = q.strip()
+        if not query:
+            return {"workspace": str(_resolve_workspace_dir(workspace)), "query": "", "matches": []}
+        ws = _resolve_workspace_dir(workspace)
+        max_hits = max(1, min(100, int(limit)))
+        try:
+            rx = re.compile(query, re.IGNORECASE)
+        except re.error:
+            rx = re.compile(re.escape(query), re.IGNORECASE)
+        matches: list[dict[str, Any]] = []
+        for item in _list_safe_workspace_files(ws, limit=300):
+            fpath = ws / item["path"]
+            if item["size"] > 500_000:
+                continue
+            try:
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if rx.search(line):
+                    matches.append({"path": item["path"], "line": lineno, "text": line.strip()[:180]})
+                    if len(matches) >= max_hits:
+                        return {"workspace": str(ws), "query": query, "matches": matches}
+        return {"workspace": str(ws), "query": query, "matches": matches}
+
+    @app.get("/api/workspace/diff")
+    async def get_workspace_diff(
+        workspace: str = "examples/buggy_calculator",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        # 1. Try real Git diff when workspace is inside a Git repository
+        if (ws / ".git").exists():
+            try:
+                st_proc = await asyncio.create_subprocess_exec(
+                    "git", "status", "--porcelain",
+                    cwd=str(ws),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                st_out, _ = await asyncio.wait_for(st_proc.communicate(), timeout=5.0)
+                if st_proc.returncode == 0:
+                    df_proc = await asyncio.create_subprocess_exec(
+                        "git", "diff", "HEAD",
+                        cwd=str(ws),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    df_out, _ = await asyncio.wait_for(df_proc.communicate(), timeout=5.0)
+                    if df_proc.returncode != 0:
+                        df_proc = await asyncio.create_subprocess_exec(
+                            "git", "diff",
+                            cwd=str(ws),
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        df_out, _ = await asyncio.wait_for(df_proc.communicate(), timeout=5.0)
+
+                    raw_diff = df_out.decode("utf-8", errors="replace")
+                    # Split combined git diff into per-file sections
+                    diff_by_file: dict[str, str] = {}
+                    cur_file = ""
+                    cur_lines: list[str] = []
+                    for ln in raw_diff.splitlines(keepends=True):
+                        if ln.startswith("diff --git "):
+                            if cur_file:
+                                diff_by_file[cur_file] = "".join(cur_lines)
+                            parts = ln.strip().split(" b/", 1)
+                            cur_file = parts[1] if len(parts) == 2 else ""
+                            cur_lines = [ln]
+                        elif cur_file:
+                            cur_lines.append(ln)
+                    if cur_file:
+                        diff_by_file[cur_file] = "".join(cur_lines)
+
+                    changed: list[dict[str, Any]] = []
+                    for row in st_out.decode("utf-8", errors="replace").splitlines():
+                        if len(row) < 4:
+                            continue
+                        status_code = row[:2].strip() or "M"
+                        rel_p = row[3:].strip().strip('"')
+                        if any(pat.search(rel_p) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+                            continue
+                        changed.append(
+                            {
+                                "path": rel_p,
+                                "status": status_code,
+                                "diff": diff_by_file.get(rel_p, ""),
+                                "checkpoint_id": None,
+                            }
+                        )
+                    return {"workspace": str(ws), "source": "git", "files": changed}
+            except (FileNotFoundError, asyncio.TimeoutError, OSError):
+                pass
+
+        # 2. Fallback for non-Git workspaces: compute live unified diffs from active SQLite file checkpoints!
+        files_out: list[dict[str, Any]] = []
+        if session_id:
+            cps = store.list_checkpoints(session_id=session_id, include_content=True)
+            # Keep earliest active before_content per path (oldest active snapshot vs current file on disk)
+            oldest_by_path: dict[str, dict[str, Any]] = {}
+            latest_cp_id: dict[str, str] = {}
+            for cp in cps:
+                if cp["rolled_back"]:
+                    continue
+                p = str(cp["rel_path"])
+                if p not in latest_cp_id:
+                    latest_cp_id[p] = str(cp["id"])
+                oldest_by_path[p] = cp
+            for rel_p, cp in oldest_by_path.items():
+                try:
+                    target = resolve_safe_path(ws, rel_p)
+                except PermissionError:
+                    continue
+                before_text = (cp.get("before_content") or "") if cp["existed"] else ""
+                after_text = (
+                    target.read_text(encoding="utf-8", errors="replace")
+                    if target.exists() and target.is_file()
+                    else ""
+                )
+                if before_text == after_text and cp["existed"] == target.exists():
+                    continue
+                diff_text = "".join(
+                    difflib.unified_diff(
+                        before_text.splitlines(keepends=True),
+                        after_text.splitlines(keepends=True),
+                        fromfile=f"a/{rel_p}",
+                        tofile=f"b/{rel_p}",
+                        n=2,
+                    )
+                )
+                files_out.append(
+                    {
+                        "path": rel_p,
+                        "status": "A" if not cp["existed"] else "M",
+                        "diff": diff_text,
+                        "checkpoint_id": latest_cp_id.get(rel_p),
+                    }
+                )
+        return {"workspace": str(ws), "source": "checkpoints", "files": files_out}
+
+    @app.post("/api/sessions/{session_id}/compact")
+    async def compact_session_now(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        cm = ContextManager(
+            tool_output_max_chars=cfg.forge_tool_output_max_chars,
+            compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+        )
+        info = cm.maybe_compact(
+            store=store,
+            session_id=session_id,
+            workspace_root=Path(session["workspace"]),
+            sandbox_mode=session["sandbox_mode"],
+            force=True,
+        )
+        if info is None:
+            return {"compacted": False, "reason": "消息数过少，当前无需压缩。"}
+        store.add_trace(
+            session_id=session_id,
+            run_id=f"manual_{uuid.uuid4().hex[:8]}",
+            step=0,
+            kind="compaction",
+            name="manual_context_compaction",
+            status="ok",
+            metadata=info,
+        )
+        return {"compacted": True, **info}
+
+    @app.get("/api/sessions/{session_id}/export")
+    async def export_session_markdown(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        msgs = store.get_messages(session_id, include_compacted=True)
+        stats = store.get_session_stats(session_id)
+        lines = [
+            f"# {session['title']}",
+            "",
+            f"- **Session ID**: `{session['id']}`",
+            f"- **Workspace**: `{session['workspace']}`",
+            f"- **Model**: `{session['provider']} / {session['model']}`",
+            f"- **Sandbox**: `{session['sandbox_mode']}`",
+            f"- **Tokens**: `{stats.get('total_tokens', 0)}` (KV-Cache `{stats.get('cache_hit_rate', 0)}%`, Est. Cost `${stats.get('estimated_cost_usd', 0):.4f}`)",
+            "",
+            "---",
+            "",
+        ]
+        for m in msgs:
+            role = m["role"]
+            content = (m.get("content") or "").strip()
+            if role == "user":
+                lines.extend([f"## User (#{m['seq']})", "", content, ""])
+            elif role == "assistant":
+                lines.append(f"## ForgeAgent (#{m['seq']})")
+                lines.append("")
+                if content:
+                    lines.extend([content, ""])
+                tcs = m.get("tool_calls") or []
+                if tcs:
+                    names = ", ".join(f"`{tc['function']['name']}`" for tc in tcs)
+                    lines.extend([f"> Tool calls: {names}", ""])
+            elif role == "tool":
+                tname = m.get("name") or "tool"
+                lines.extend([f"### Tool Output: `{tname}`", "", "```text", content[:6000], "```", ""])
+            elif role == "system":
+                lines.extend([f"> **System**: {content.splitlines()[0] if content else ''}", ""])
+        return {"session_id": session_id, "filename": f"forge_{session_id}.md", "markdown": "\n".join(lines)}
+
+    @app.get("/api/sessions/{session_id}/files")
+    async def list_session_workspace_files(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        ws = Path(session["workspace"]).resolve()
+        if not ws.exists():
+            return {"workspace": str(ws), "files": []}
+        ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
+        files: list[dict[str, Any]] = []
+        for p in sorted(ws.rglob("*")):
+            rel = p.relative_to(ws)
+            if any(part in ignored for part in rel.parts):
+                continue
+            if not p.is_file():
+                continue
+            rel_str = rel.as_posix()
+            # Never expose secret files (e.g. .env, private keys)
+            if any(pat.search(rel_str) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+                continue
+            files.append({"path": rel_str, "size": p.stat().st_size})
+            if len(files) >= 200:
+                break
+        return {"workspace": str(ws), "files": files}
+
+    @app.get("/api/sessions/{session_id}/file")
+    async def read_session_workspace_file(session_id: str, path: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if any(pat.search(path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
+        ws = Path(session["workspace"]).resolve()
+        try:
+            target = resolve_safe_path(ws, path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
+        raw = target.read_text(encoding="utf-8", errors="replace")
+        truncated = len(raw) > 80_000
+        return {
+            "path": target.relative_to(ws).as_posix(),
+            "content": raw[:80_000],
+            "lines": len(raw.splitlines()),
+            "truncated": truncated,
+        }
+
+    @app.get("/api/sessions/{session_id}/checkpoints")
+    async def list_session_checkpoints(
+        session_id: str, run_id: str | None = None
+    ) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {
+            "checkpoints": store.list_checkpoints(
+                session_id=session_id, run_id=run_id, include_content=False
+            )
+        }
+
+    @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
+    async def rollback_session_checkpoint(
+        session_id: str, checkpoint_id: str
+    ) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        cp = store.get_checkpoint(checkpoint_id)
+        if not cp or cp["session_id"] != session_id:
+            raise HTTPException(status_code=404, detail="Checkpoint not found")
+        try:
+            res = rollback_checkpoint(store, Path(session["workspace"]), checkpoint_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return res
+
+    @app.post("/api/sessions/{session_id}/runs/{run_id}/rollback")
+    async def rollback_session_run(session_id: str, run_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        try:
+            rolled = rollback_run_checkpoints(
+                store, Path(session["workspace"]), session_id=session_id, run_id=run_id
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return {"run_id": run_id, "rolled_back_count": len(rolled), "results": rolled}
+
+    @app.post("/api/sessions/{session_id}/fork")
+    async def fork_session(session_id: str, req: ForkSessionRequest) -> dict[str, Any]:
+        up_to = req.up_to_seq
+        if up_to is None:
+            msgs = store.get_messages(session_id, include_compacted=True)
+            up_to = int(msgs[-1]["seq"]) if msgs else 0
+        try:
+            forked = store.fork_session(
+                source_session_id=session_id,
+                up_to_seq=up_to,
+                title=req.title,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"session": forked}
+
+    @app.post("/api/sessions/{session_id}/runs")
+    async def start_run(
+        session_id: str,
+        req: StartRunRequest,
+        x_tenant_id: str = Header(default="default"),
+    ) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=reason,
+                headers={"Retry-After": str(max(1, int(retry_after)))},
+            )
+
+        try:
+            llm = llm_config.build_client(provider=session["provider"], model=session["model"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        sandbox = create_sandbox(
+            mode=session["sandbox_mode"],
+            workspace_root=session["workspace"],
+            docker_image=cfg.forge_docker_image,
+        )
+        harness, _ = assemble_harness(
+            cfg=cfg,
+            llm=llm,
+            sandbox=sandbox,
+            store=store,
+            approvals=approvals,
+            require_approval_for_edits=req.require_approval_for_edits,
+            plan_only=req.plan_only,
+            mcp_manager=mcp_manager,
+            enable_explorer=req.enable_explorer,
+            telemetry_exporter=telemetry,
+        )
+
+        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        channel = _RunChannel(run_id)
+        channels[run_id] = channel
+
+        # Auto-title fresh sessions from their first prompt (just like ChatGPT / Claude)
+        if len(store.get_messages(session_id, include_compacted=True)) == 0:
+            ws_name = Path(session["workspace"]).name
+            if session["title"].startswith(f"{ws_name} (") or session["title"].startswith("Session "):
+                clean_title = " ".join(req.prompt.strip().split())
+                if len(clean_title) > 32:
+                    clean_title = clean_title[:32] + "…"
+                if clean_title:
+                    store.update_session(session_id, title=clean_title)
+
+        async def _worker() -> None:
+            try:
+                result = await harness.run(
+                    session_id=session_id,
+                    user_input=req.prompt,
+                    on_event=channel.publish,
+                    run_id=run_id,
+                )
+                rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
+            finally:
+                active_run_tasks.pop(run_id, None)
+
+        active_run_tasks[run_id] = asyncio.create_task(_worker())
+        return {"run_id": run_id, "session_id": session_id, "tenant_id": x_tenant_id}
+
+    @app.post("/api/runs/{run_id}/cancel")
+    async def cancel_run(run_id: str) -> dict[str, Any]:
+        task = active_run_tasks.get(run_id)
+        if task is None or task.done():
+            return {"run_id": run_id, "status": "not_running"}
+        # Cancel the asyncio task first so any pending `await fut` raises CancelledError cleanly
+        task.cancel()
+        approvals.cancel_for_run(run_id)
+        return {"run_id": run_id, "status": "cancelling"}
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_run_events(run_id: str) -> StreamingResponse:
+        channel = channels.get(run_id)
+        if channel is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        async def event_generator() -> AsyncIterator[str]:
+            async for event in channel.subscribe():
+                yield event.to_sse()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/approvals/{approval_id}")
+    async def resolve_approval(
+        approval_id: str, req: ApprovalDecisionRequest
+    ) -> dict[str, Any]:
+        ok = approvals.resolve(approval_id, approved=req.approved, comment=req.comment)
+        if not ok:
+            raise HTTPException(
+                status_code=404, detail="Approval request not found or already resolved"
+            )
+        return {"approval_id": approval_id, "approved": req.approved, "status": "resolved"}
+
+    # ==================== PHASE 3: MINI-SWE-BENCH EVALUATION ====================
+    @app.get("/api/eval/tasks")
+    async def list_eval_tasks() -> dict[str, Any]:
+        return {
+            "tasks": [t.to_public_dict() for t in BENCHMARK_TASKS],
+            "strategies": [s.to_dict() for s in EVAL_STRATEGIES.values()],
+        }
+
+    @app.get("/api/eval/runs")
+    async def list_eval_runs() -> dict[str, Any]:
+        return {"runs": eval_runner.list_runs()}
+
+    @app.get("/api/eval/runs/{eval_id}")
+    async def get_eval_run(eval_id: str) -> dict[str, Any]:
+        data = eval_runner.get_run(eval_id)
+        if not data:
+            raise HTTPException(status_code=404, detail="Evaluation run not found")
+        return {"run": data, "markdown": format_markdown_report(data)}
+
+    @app.post("/api/eval/runs")
+    async def start_eval_run(req: StartEvalRequest) -> dict[str, Any]:
+        chosen_provider = req.provider or llm_config.provider
+        if chosen_provider == "openai" and not llm_config.effective_api_key():
+            raise HTTPException(
+                status_code=400,
+                detail="OPENAI_API_KEY is empty. Configure an API key first or choose provider='mock'.",
+            )
+        for sid in req.strategies:
+            if sid not in EVAL_STRATEGIES:
+                raise HTTPException(status_code=400, detail=f"Unknown strategy: {sid}")
+
+        eval_id = f"eval_{uuid.uuid4().hex[:10]}"
+        ch = _EvalChannel(eval_id)
+        eval_channels[eval_id] = ch
+
+        async def _eval_worker() -> None:
+            try:
+                await eval_runner.run_benchmark(
+                    strategy_ids=req.strategies,
+                    task_ids=req.task_ids,
+                    provider=chosen_provider,
+                    model=req.model,
+                    sandbox_mode=req.sandbox_mode,
+                    max_concurrency=req.max_concurrency,
+                    on_progress=ch.publish,
+                    eval_id=eval_id,
+                )
+            except Exception as exc:
+                await ch.publish("eval_failed", {"eval_id": eval_id, "error": f"{type(exc).__name__}: {exc}"})
+
+        asyncio.create_task(_eval_worker())
+        return {"eval_id": eval_id, "status": "started"}
+
+    @app.get("/api/eval/runs/{eval_id}/events")
+    async def stream_eval_events(eval_id: str) -> StreamingResponse:
+        ch = eval_channels.get(eval_id)
+        if ch is None:
+            raise HTTPException(status_code=404, detail="Evaluation stream not found")
+
+        async def _gen() -> AsyncIterator[str]:
+            async for ev_name, payload in ch.subscribe():
+                yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # ==================== PHASE 4: GOVERNANCE & OPENTELEMETRY ====================
+    @app.get("/api/governance/quotas")
+    async def get_governance_quotas() -> dict[str, Any]:
+        return rate_limiter.snapshot()
+
+    @app.get("/api/telemetry/spans")
+    async def get_telemetry_spans(limit: int = 50) -> dict[str, Any]:
+        return {
+            "spans": telemetry.read_recent_spans(limit=limit),
+            "otlp_endpoint": cfg.forge_otlp_endpoint or None,
+        }
+
+    return app

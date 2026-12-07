@@ -1,0 +1,343 @@
+"""Context Engineering: KV-cache-friendly prompt layout, spill-to-disk truncation, and compaction."""
+
+from __future__ import annotations
+
+import json
+import platform
+from pathlib import Path
+from typing import Any
+
+from forge_agent.storage.store import SessionStore
+
+_IGNORED_PREVIEW_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
+
+# Kept strictly static at prefix to maximize LLM Prompt / KV Cache hit rates.
+SYSTEM_PROMPT = """You are ForgeAgent, a disciplined software engineering and debugging AI agent.
+
+Operating principles:
+1. Check the workspace file list and OS in `[Workspace Context]` first—avoid redundant directory listing commands or POSIX-only pipes on Windows.
+2. Inspect before editing: use `read_file` (batch multiple files in parallel when needed) and `grep_search` to understand the codebase first.
+3. For broad multi-file repositories (>10 files), prefer `delegate_explore` to keep your main context window clean.
+4. If an Available Skill matches your task, call `load_skill(name)` on demand to follow its SOP.
+5. Prefer minimal, surgical edits via `edit_file`; verify every fix by running `python -m pytest -q` directly via `run_bash` (both stdout and stderr are captured automatically—do not append `2>&1` or `| tail`).
+6. Never guess file contents or test results—always observe real tool outputs.
+7. If a tool output is truncated and spilled to `.forge/tool_outputs/...`, use `read_file` with `start_line` and `end_line` to inspect relevant sections.
+8. If a tool call is rejected by policy or human approval, respect the decision immediately and adapt or explain clearly.
+9. Provide concise, structured final summaries including root cause, exact changes, and verification results."""
+
+
+def count_workspace_files(workspace_root: Path) -> int:
+    """Count non-ignored regular files in the workspace for adaptive complexity gating."""
+    if not workspace_root.exists():
+        return 0
+    total = 0
+    for path in workspace_root.rglob("*"):
+        if any(part in _IGNORED_PREVIEW_DIRS for part in path.relative_to(workspace_root).parts):
+            continue
+        if path.is_file():
+            total += 1
+    return total
+
+
+def _workspace_file_preview(workspace_root: Path, max_files: int = 40) -> str:
+    """Deterministic, compact listing of workspace files so the agent skips blind discovery turns."""
+    if not workspace_root.exists():
+        return "[]"
+    found: list[str] = []
+    for path in sorted(workspace_root.rglob("*")):
+        if any(part in _IGNORED_PREVIEW_DIRS for part in path.relative_to(workspace_root).parts):
+            continue
+        if path.is_file():
+            found.append(path.relative_to(workspace_root).as_posix())
+            if len(found) >= max_files:
+                break
+    suffix = ", ..." if len(found) >= max_files else ""
+    return "[" + ", ".join(found) + suffix + "]"
+
+
+def _load_project_memory(workspace_root: Path, max_chars: int = 4000) -> str:
+    """Auto-discover project-level instructions from FORGE.md or AGENTS.md (frozen at session start for KV-Cache)."""
+    if not workspace_root.exists():
+        return ""
+    for fname in ("FORGE.md", "AGENTS.md"):
+        candidate = workspace_root / fname
+        if candidate.is_file():
+            try:
+                raw = candidate.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            clipped = raw[:max_chars] + ("\n... [truncated]" if len(raw) > max_chars else "")
+            return f"[Project Instructions ({fname})]\n{clipped}"
+    return ""
+
+
+class ContextManager:
+    """Manages context window budgets, KV-cache prefix stability, project memory, spill-to-disk, and two-tier compaction."""
+
+    def __init__(
+        self,
+        tool_output_max_chars: int = 4000,
+        compact_threshold_tokens: int = 24000,
+        keep_recent_messages: int = 6,
+        skills_catalog: str = "",
+        prune_tool_age_messages: int = 6,
+        prune_tool_min_chars: int = 900,
+        plan_only: bool = False,
+    ) -> None:
+        self.tool_output_max_chars = tool_output_max_chars
+        self.compact_threshold_tokens = compact_threshold_tokens
+        self.keep_recent_messages = keep_recent_messages
+        self.skills_catalog = skills_catalog.strip()
+        self.prune_tool_age_messages = prune_tool_age_messages
+        self.prune_tool_min_chars = prune_tool_min_chars
+        self.plan_only = plan_only
+        # Cache initial workspace file listing & FORGE.md memory per resolved workspace root so mid-run
+        # writes never mutate the system prefix and invalidate the provider's LLM KV Cache!
+        self._frozen_file_previews: dict[str, str] = {}
+        self._frozen_project_memory: dict[str, str] = {}
+
+    def _get_stable_file_preview(self, workspace_root: Path) -> str:
+        key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
+        if key not in self._frozen_file_previews:
+            self._frozen_file_previews[key] = _workspace_file_preview(workspace_root)
+        return self._frozen_file_previews[key]
+
+    def _get_stable_project_memory(self, workspace_root: Path) -> str:
+        key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
+        if key not in self._frozen_project_memory:
+            self._frozen_project_memory[key] = _load_project_memory(workspace_root)
+        return self._frozen_project_memory[key]
+
+    @staticmethod
+    def _condense_stale_tool_output(tool_name: str, content: str) -> str:
+        """Tier-1 Micro-Compaction: keep header, spill pointer, and error/failure lines from stale tool output."""
+        lines = content.splitlines()
+        head = lines[0][:180] if lines else ""
+        important: list[str] = []
+        for line in lines[1:]:
+            low = line.lower()
+            if any(k in low for k in ("error", "fail", "assert", "traceback", "exception", ".forge/tool_outputs", "exit_code")):
+                important.append(line[:180])
+                if len(important) >= 4:
+                    break
+        summary_parts = [f"[Pruned stale {tool_name} output ({len(content)} chars) to preserve context window]"]
+        if head:
+            summary_parts.append(f"Header: {head}")
+        if important:
+            summary_parts.append("Key signals: " + " | ".join(important))
+        return "\n".join(summary_parts)
+
+    @staticmethod
+    def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+        raw = json.dumps(messages, ensure_ascii=False)
+        return max(1, len(raw) // 4)
+
+    def truncate_or_spill(
+        self,
+        output: str,
+        workspace_root: Path,
+        tool_call_id: str,
+    ) -> tuple[str, dict[str, Any]]:
+        """Prevent context bloat by spilling oversized tool outputs to disk."""
+        original_len = len(output)
+        if original_len <= self.tool_output_max_chars:
+            return output, {"truncated": False, "original_chars": original_len}
+
+        spill_dir = workspace_root / ".forge" / "tool_outputs"
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in tool_call_id)
+        spill_path = spill_dir / f"{safe_id}.txt"
+        spill_path.write_text(output, encoding="utf-8")
+
+        head_chars = int(self.tool_output_max_chars * 0.65)
+        tail_chars = int(self.tool_output_max_chars * 0.25)
+        rel_spill = spill_path.relative_to(workspace_root).as_posix()
+        total_lines = len(output.splitlines())
+        truncated = (
+            f"{output[:head_chars]}\n\n"
+            f"... [OUTPUT TRUNCATED: {original_len} chars / {total_lines} lines total. "
+            f"Full output saved to '{rel_spill}'. Use read_file(path='{rel_spill}', start_line=..., end_line=...) if needed.] ...\n\n"
+            f"{output[-tail_chars:]}"
+        )
+        return truncated, {
+            "truncated": True,
+            "original_chars": original_len,
+            "spilled_path": rel_spill,
+        }
+
+    def to_openai_messages(
+        self,
+        stored_messages: list[dict[str, Any]],
+        workspace_root: Path,
+        sandbox_mode: str,
+        skills_catalog: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build KV-cache-friendly message list: static system prefix + active conversation turns."""
+        catalog = self.skills_catalog if skills_catalog is None else skills_catalog.strip()
+        system_content = SYSTEM_PROMPT if not catalog else f"{SYSTEM_PROMPT}\n\n{catalog}"
+        msgs: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
+        # Keep runtime metadata minimal and stable across turns in a session
+        os_label = "Linux (sh)" if sandbox_mode == "docker" else (
+            "Windows (cmd.exe)" if platform.system() == "Windows" else f"{platform.system()} (sh)"
+        )
+        file_preview = self._get_stable_file_preview(workspace_root)
+        project_memory = self._get_stable_project_memory(workspace_root)
+        ws_ctx = (
+            f"[Workspace Context] root={workspace_root.name} sandbox={sandbox_mode} "
+            f"os={os_label} files={file_preview}"
+        )
+        if project_memory:
+            ws_ctx = f"{ws_ctx}\n\n{project_memory}"
+        if self.plan_only:
+            ws_ctx = (
+                f"{ws_ctx}\n\n[Execution Mode: PLAN ONLY (Read-Only)]\n"
+                "File editing and mutating shell commands are disabled. Inspect the codebase, diagnose root causes, "
+                "and present a concise, actionable step-by-step implementation plan without attempting edits."
+            )
+        msgs.append({"role": "system", "content": ws_ctx})
+        compaction_notes: list[dict[str, Any]] = []
+        regular_turns: list[dict[str, Any]] = []
+        active_raw = [m for m in stored_messages if not m.get("is_compacted")]
+        total_active = len(active_raw)
+        # Only activate Tier-1 stale tool-output pruning under real context pressure (>=60% of compact threshold)
+        # so short/normal runs keep 100% immutable prefixes and maximize LLM Prompt/KV Cache hit rates!
+        raw_chars = sum(len(str(m.get("content") or "")) for m in active_raw)
+        under_pressure = (raw_chars // 4) >= int(self.compact_threshold_tokens * 0.6)
+        for idx, m in enumerate(active_raw):
+            role = m["role"]
+            content = m.get("content", "")
+            age = total_active - 1 - idx
+            if (
+                under_pressure
+                and role == "tool"
+                and self.prune_tool_age_messages > 0
+                and age >= self.prune_tool_age_messages
+                and len(content) >= self.prune_tool_min_chars
+                and not content.startswith("[Pruned stale ")
+            ):
+                content = self._condense_stale_tool_output(m.get("name") or "tool", content)
+
+            entry: dict[str, Any] = {"role": role, "content": content}
+            if role == "system" and m.get("name") == "context_compaction":
+                compaction_notes.append(entry)
+                continue
+            if role == "assistant" and m.get("tool_calls"):
+                entry["tool_calls"] = m["tool_calls"]
+            elif role == "tool":
+                entry["tool_call_id"] = m.get("tool_call_id") or ""
+                if m.get("name"):
+                    entry["name"] = m["name"]
+            regular_turns.append(entry)
+        msgs.extend(compaction_notes)
+        msgs.extend(regular_turns)
+        return msgs
+
+    def maybe_compact(
+        self,
+        store: SessionStore,
+        session_id: str,
+        workspace_root: Path,
+        sandbox_mode: str,
+        observed_prompt_tokens: int | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """Tier-2 Semantic Compaction: condense older turns into structured engineering state."""
+        active = store.get_messages(session_id, include_compacted=False)
+        openai_msgs = self.to_openai_messages(active, workspace_root, sandbox_mode)
+        est_tokens = self.estimate_tokens(openai_msgs)
+        before_tokens = max(est_tokens, int(observed_prompt_tokens or 0))
+
+        if not force and before_tokens < self.compact_threshold_tokens:
+            return None
+        min_keep = 2 if force else self.keep_recent_messages
+        if len(active) <= min_keep + 1:
+            return None
+
+        # Choose a safe split boundary so we never orphan a tool response from its assistant tool_call
+        split_idx = len(active) - min_keep
+        while split_idx > 1 and active[split_idx].get("role") == "tool":
+            split_idx -= 1
+        if split_idx <= 1:
+            return None
+
+        older = active[:split_idx]
+        files_read: list[str] = []
+        files_edited: list[str] = []
+        key_errors: list[str] = []
+        spilled_files: list[str] = []
+        timeline: list[str] = []
+
+        for m in older:
+            role = m["role"]
+            raw_content = m.get("content") or ""
+            snippet = raw_content.replace("\n", " ").strip()
+            if len(snippet) > 160:
+                snippet = snippet[:160] + "..."
+
+            if role == "assistant" and m.get("tool_calls"):
+                names: list[str] = []
+                for tc in m["tool_calls"]:
+                    fn = tc.get("function", {})
+                    name = fn.get("name", "tool")
+                    names.append(name)
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    p = args.get("path")
+                    if p and name == "read_file" and p not in files_read:
+                        files_read.append(str(p))
+                    elif p and name in {"edit_file", "write_file"} and p not in files_edited:
+                        files_edited.append(str(p))
+                timeline.append(f"- assistant called [{', '.join(names)}]: {snippet}")
+            elif role == "tool":
+                tname = m.get("name", "tool")
+                for line in raw_content.splitlines():
+                    low = line.lower()
+                    if ".forge/tool_outputs/" in line and line.strip() not in spilled_files:
+                        spilled_files.append(line.strip()[:140])
+                    elif any(k in low for k in ("failed", "error:", "assertionerror", "traceback")):
+                        err_line = line.strip()[:140]
+                        if err_line not in key_errors and len(key_errors) < 6:
+                            key_errors.append(err_line)
+                timeline.append(f"- tool({tname}): {snippet}")
+            else:
+                timeline.append(f"- {role}: {snippet}")
+
+        summary_sections = [
+            "[Context Compaction Summary — structured state distilled from earlier turns]",
+        ]
+        if files_read:
+            summary_sections.append(f"Files inspected: {', '.join(files_read[:15])}")
+        if files_edited:
+            summary_sections.append(f"Files modified: {', '.join(files_edited[:15])}")
+        if key_errors:
+            summary_sections.append("Observed errors/failures:\n  * " + "\n  * ".join(key_errors))
+        if spilled_files:
+            summary_sections.append("Spilled full outputs:\n  * " + "\n  * ".join(spilled_files[:5]))
+        summary_sections.append("Condensed timeline:")
+        summary_sections.extend(timeline[:22])
+
+        summary_text = "\n".join(summary_sections)
+        compacted_seqs = [int(m["seq"]) for m in older]
+        store.mark_messages_compacted(session_id, compacted_seqs)
+        store.append_message(
+            session_id=session_id,
+            role="system",
+            content=summary_text,
+            name="context_compaction",
+        )
+
+        refreshed = store.get_messages(session_id, include_compacted=False)
+        after_tokens = self.estimate_tokens(
+            self.to_openai_messages(refreshed, workspace_root, sandbox_mode)
+        )
+        return {
+            "compacted_messages": len(compacted_seqs),
+            "before_tokens": before_tokens,
+            "after_tokens": after_tokens,
+            "files_read": len(files_read),
+            "files_edited": len(files_edited),
+        }

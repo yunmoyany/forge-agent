@@ -1,0 +1,99 @@
+"""Async Human-in-the-Loop (HITL) approval pause/resume manager."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+
+@dataclass(slots=True)
+class ApprovalResult:
+    approved: bool
+    comment: str = ""
+
+
+@dataclass(slots=True)
+class ApprovalRequest:
+    id: str
+    session_id: str
+    run_id: str
+    step: int
+    tool_name: str
+    arguments: dict[str, Any]
+    reason: str
+    risk_level: str
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "run_id": self.run_id,
+            "step": self.step,
+            "tool_name": self.tool_name,
+            "arguments": self.arguments,
+            "reason": self.reason,
+            "risk_level": self.risk_level,
+            "created_at": self.created_at,
+        }
+
+
+class ApprovalManager:
+    """Coordinates pausing an async Agent run until a human approves or rejects a tool call."""
+
+    def __init__(self) -> None:
+        self._pending: dict[str, tuple[ApprovalRequest, asyncio.Future[ApprovalResult]]] = {}
+
+    def create_request(
+        self,
+        session_id: str,
+        run_id: str,
+        step: int,
+        tool_name: str,
+        arguments: dict[str, Any],
+        reason: str,
+        risk_level: str = "medium",
+    ) -> tuple[ApprovalRequest, asyncio.Future[ApprovalResult]]:
+        loop = asyncio.get_running_loop()
+        req = ApprovalRequest(
+            id=f"apr_{uuid.uuid4().hex[:10]}",
+            session_id=session_id,
+            run_id=run_id,
+            step=step,
+            tool_name=tool_name,
+            arguments=arguments,
+            reason=reason,
+            risk_level=risk_level,
+        )
+        fut: asyncio.Future[ApprovalResult] = loop.create_future()
+        self._pending[req.id] = (req, fut)
+        return req, fut
+
+    def resolve(self, approval_id: str, approved: bool, comment: str = "") -> bool:
+        entry = self._pending.pop(approval_id, None)
+        if entry is None:
+            return False
+        _, fut = entry
+        if not fut.done():
+            fut.set_result(ApprovalResult(approved=approved, comment=comment))
+        return True
+
+    def list_pending(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        items = []
+        for req, fut in self._pending.values():
+            if fut.done():
+                continue
+            if session_id and req.session_id != session_id:
+                continue
+            items.append(req.to_dict())
+        return items
+
+    def cancel_for_run(self, run_id: str) -> None:
+        to_remove = [aid for aid, (req, _) in self._pending.items() if req.run_id == run_id]
+        for aid in to_remove:
+            _, fut = self._pending.pop(aid)
+            if not fut.done():
+                fut.set_result(ApprovalResult(approved=False, comment="Run cancelled."))
