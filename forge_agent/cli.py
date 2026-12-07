@@ -29,6 +29,7 @@ from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
 from forge_agent.eval.tasks import BENCHMARK_TASKS
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox import create_sandbox
+from forge_agent.sandbox.worktree import create_worktree
 from forge_agent.skills.loader import SkillRegistry, default_skill_dirs, load_disabled_skills
 from forge_agent.storage.store import SessionStore
 
@@ -58,12 +59,13 @@ def run(
     mcp_config: str | None = typer.Option(None, "--mcp-config", help="Path to mcp_servers.json"),
     no_explorer: bool = typer.Option(False, "--no-explorer", help="Disable read-only Explorer Subagent"),
     plan: bool = typer.Option(False, "--plan", help="Read-only Plan Mode (blocks all file edits and mutating commands)"),
+    worktree: str | None = typer.Option(None, "--worktree", help="Create & run inside an isolated Git worktree branch"),
     resume: str | None = typer.Option(None, "--resume", "-r", help="Resume an existing session ID"),
     auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
 ) -> None:
     """Run an agent session interactively in the terminal."""
     asyncio.run(
-        _run_async(prompt, workspace, provider, model, sandbox, mcp_config, not no_explorer, plan, resume, auto_approve)
+        _run_async(prompt, workspace, provider, model, sandbox, mcp_config, not no_explorer, plan, worktree, resume, auto_approve)
     )
 
 
@@ -76,6 +78,7 @@ async def _run_async(
     mcp_config: str | None,
     enable_explorer: bool,
     plan_only: bool,
+    worktree_name: str | None,
     resume_session_id: str | None,
     auto_approve: bool,
 ) -> None:
@@ -100,6 +103,10 @@ async def _run_async(
         chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
         chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
         ws_path = Path(workspace).resolve()
+        if worktree_name:
+            wt = await create_worktree(ws_path, worktree_name)
+            ws_path = Path(wt.path)
+            console.print(f"[green]Isolated Git Worktree created:[/green] {wt.branch} -> {wt.path}")
         session = store.create_session(
             workspace=str(ws_path),
             title=f"CLI: {prompt[:36]}",

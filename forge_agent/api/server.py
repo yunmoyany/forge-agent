@@ -38,6 +38,7 @@ from forge_agent.eval.tasks import BENCHMARK_TASKS
 from forge_agent.mcp.client import MCPServerConfig
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox import create_sandbox, resolve_safe_path
+from forge_agent.sandbox.worktree import create_worktree, list_worktrees, remove_worktree
 from forge_agent.skills.loader import (
     SkillRegistry,
     default_skill_dirs,
@@ -111,6 +112,11 @@ class WorkspaceGitCommitRequest(BaseModel):
 class WorkspaceGitDiscardRequest(BaseModel):
     workspace: str = Field(default="examples/buggy_calculator")
     path: str = Field(min_length=1, max_length=400)
+
+
+class CreateWorktreeRequest(BaseModel):
+    workspace: str = Field(default=".")
+    name: str = Field(min_length=1, max_length=60)
 
 
 class ConnectMCPServerRequest(BaseModel):
@@ -1096,6 +1102,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=err.decode("utf-8", errors="replace").strip() or "git checkout failed")
         return {"status": "discarded", "path": rel}
 
+    @app.get("/api/workspace/worktrees")
+    async def get_workspace_worktrees(workspace: str = ".") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        repo_root, wts = await list_worktrees(ws)
+        return {
+            "is_git_repo": repo_root is not None,
+            "repo_root": str(repo_root) if repo_root else None,
+            "worktrees": [w.to_dict() for w in wts],
+        }
+
+    @app.post("/api/workspace/worktrees")
+    async def create_workspace_worktree(req: CreateWorktreeRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        try:
+            wt = await create_worktree(ws, req.name)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"worktree": wt.to_dict()}
+
+    @app.delete("/api/workspace/worktrees")
+    async def delete_workspace_worktree(workspace: str = ".", path: str = "") -> dict[str, Any]:
+        if not path.strip():
+            raise HTTPException(status_code=400, detail="Query param 'path' is required.")
+        ws = _resolve_workspace_dir(workspace)
+        try:
+            res = await remove_worktree(ws, path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return res
+
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session_now(session_id: str) -> dict[str, Any]:
         session = store.get_session(session_id)
@@ -1429,6 +1467,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {"label": "允许所有 pytest", "kind": "allow", "rule": "run_bash:pytest*"},
                 {"label": "允许 npm/pnpm 测试", "kind": "allow", "rule": "run_bash:npm test*"},
                 {"label": "允许修改 src/ 文件", "kind": "allow", "rule": "edit_file:src/*"},
+                {"label": "允许读取 Python 文档", "kind": "allow", "rule": "web_fetch:docs.python.org*"},
                 {"label": "禁止 git push", "kind": "deny", "rule": "run_bash:git push*"},
             ],
         }

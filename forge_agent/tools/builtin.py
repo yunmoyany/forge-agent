@@ -13,6 +13,7 @@ from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
+from forge_agent.tools.web_fetch import build_web_fetch_tool
 
 IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
 
@@ -637,4 +638,5 @@ def build_default_registry() -> ToolRegistry:
             read_only=False,
         )
     )
+    registry.register(build_web_fetch_tool())
     return registry

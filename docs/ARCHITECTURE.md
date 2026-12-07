@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.14.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.15.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -114,7 +114,8 @@ flowchart TB
 | **v0.11** | ✅ 已完成 | **PostToolUse 自动校验钩子引擎**（Python AST / JSON / TOML + 自定义 `.forge/hooks.json`）、变更面板 `+N/-M` 统计与一键 Git Commit/撤销、运行中后续消息自动排队发送 |
 | **v0.12** | ✅ 已完成 | **`@file` / `@file:行号` 真实上下文自动展开**、跨平台只读 **`glob_files`**、会话时光回溯（`POST /rewind` / 编辑重发 / 整轮回滚）、全局 **`Ctrl+K` 命令面板** |
 | **v0.13** | ✅ 已完成 | **Codex 风格双列 Skills & MCP 卡片画廊 + 滑出详情抽屉**（含技能真实启停持久化与推荐模板）、CLI 全面对齐（`--plan` / `--resume` / Always-Allow / `forge doctor` / `forge map`）、统一 `/eval` 评测台暖色调视觉语言 |
-| **v0.14（当前）** | ✅ 已完成 | 修复 Linux `uv venv` 软链导致 `LocalSandbox` PATH 偏移的跨平台 Bug、新增 `GET /api/doctor` 与 Web `/doctor` 体检指令、`requestAnimationFrame` 流式 Markdown 合并渲染优化，GitHub Actions Python 3.11/3.12 全绿 |
+| **v0.14** | ✅ 已完成 | 修复 Linux `uv venv` 软链导致 `LocalSandbox` PATH 偏移的跨平台 Bug、新增 `GET /api/doctor` 与 Web `/doctor` 体检指令、`requestAnimationFrame` 流式 Markdown 合并渲染优化 |
+| **v0.15（当前）** | ✅ 已完成 | **Git Worktree 隔离分支引擎**（`worktree.py` + 工作区弹窗一键创建/切换/清理 + CLI `--worktree`）、**SSRF 防护 `web_fetch` 工具**（拦截内网/回环/元数据 IP + 域名级白名单规则）、全局 `Ctrl+/` 与 `Ctrl+Shift+N` 快捷键 |
 
 ---
 

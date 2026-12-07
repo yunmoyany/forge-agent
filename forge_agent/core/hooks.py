@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Any, Protocol
 
 from forge_agent.core.permissions import PermissionRuleStore
+from forge_agent.tools.web_fetch import validate_public_url
 
 
 class HookAction(str, Enum):
@@ -155,6 +156,25 @@ class SecurityPolicyHook:
             return HookDecision(
                 action=HookAction.ALLOW,
                 reason="File edits auto-approved by runtime configuration.",
+                risk_level="medium",
+            )
+
+        # 3b. External web_fetch: SSRF-blocked outright on private/metadata IPs, else domain allowlist / approval
+        if tool_name == "web_fetch":
+            url = str(arguments.get("url", "")).strip()
+            ok_url, url_reason = validate_public_url(url, resolve_dns=False)
+            if not ok_url:
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=url_reason,
+                    risk_level="high",
+                )
+            user_rule = self._check_user_permission_rules(tool_name, arguments)
+            if user_rule is not None:
+                return user_rule
+            return HookDecision(
+                action=HookAction.REQUIRE_APPROVAL,
+                reason=f"External network fetch to '{url}' requires approval (or save domain allow rule).",
                 risk_level="medium",
             )
 

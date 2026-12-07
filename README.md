@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.14.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.15.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -34,7 +34,7 @@ flowchart TB
     end
 
     subgraph Ext["工具、扩展与隔离执行层"]
-        Tools["Built-in Tools (read/write/edit/multi_edit/grep/glob_files/repo_map/todo_write/bash)"]
+        Tools["Built-in Tools (read/write/edit/multi_edit/grep/glob_files/repo_map/todo_write/web_fetch/bash)"]
         MCP["Native MCP Client (Stdio & Streamable HTTP) + SKILL.md + Explorer Subagent"]
         Sandbox["LocalSandbox (路径防逃逸) / DockerSandbox (--network=none, cap-drop)"]
     end
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.14.0）
+## 核心特性（v0.15.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）；
@@ -124,7 +124,7 @@ uv run forge map examples/buggy_calculator
 ### 5. 运行自动化测试与并发 Mini-SWE-Bench 评测
 
 ```bash
-# 运行全部 54 项离线单元测试与端到端集成测试
+# 运行全部 56 项离线单元测试与端到端集成测试
 uv run pytest -v
 
 # 查看 12 道内置 BugFix 评测题与 4 种策略
@@ -141,8 +141,8 @@ uv run forge eval run \
 ### 6. Docker 容器化部署
 
 ```bash
-docker build -t forge-agent:0.14.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:0.14.0
+docker build -t forge-agent:0.15.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:0.15.0
 ```
 
 ---
@@ -178,7 +178,7 @@ forge-agent/
 │   └── cli.py         # Typer + Rich 命令行工具
 ├── skills/            # 内置 SKILL.md 技能库
 ├── examples/          # 示例 Buggy 仓库与零依赖参考 stdio MCP Server
-├── tests/             # 54 项单元测试与端到端集成测试
+├── tests/             # 56 项单元测试与端到端集成测试
 └── docs/              # 架构文档与评测报告
 ```
 
