@@ -1,0 +1,175 @@
+"""Codex / Claude Code-inspired isolated Git Worktree manager.
+
+Allows spinning up an isolated branch & workspace directory under `.forge/worktrees/<slug>`
+so experimental edits or parallel tasks never pollute the developer's main working tree.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+
+
+@dataclass(slots=True)
+class WorktreeInfo:
+    path: str
+    branch: str
+    head: str
+    is_main: bool = False
+    is_forge_managed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "branch": self.branch,
+            "head": self.head,
+            "is_main": self.is_main,
+            "is_forge_managed": self.is_forge_managed,
+        }
+
+
+async def _run_git(cwd: Path, *args: str, timeout: float = 12.0) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    return (
+        proc.returncode if proc.returncode is not None else -1,
+        out_b.decode("utf-8", errors="replace").strip(),
+        err_b.decode("utf-8", errors="replace").strip(),
+    )
+
+
+async def resolve_git_root(workspace: Path) -> Path | None:
+    if not workspace.exists():
+        return None
+    try:
+        rc, out, _ = await _run_git(workspace, "rev-parse", "--show-toplevel")
+    except (FileNotFoundError, asyncio.TimeoutError, OSError):
+        return None
+    if rc != 0 or not out:
+        return None
+    return Path(out).resolve()
+
+
+async def list_worktrees(workspace: Path) -> tuple[Path | None, list[WorktreeInfo]]:
+    repo_root = await resolve_git_root(workspace)
+    if repo_root is None:
+        return None, []
+
+    rc, out, _ = await _run_git(repo_root, "worktree", "list", "--porcelain")
+    if rc != 0 or not out:
+        return repo_root, []
+
+    managed_dir = (repo_root / ".forge" / "worktrees").resolve()
+    items: list[WorktreeInfo] = []
+    cur: dict[str, str] = {}
+
+    def _flush() -> None:
+        wt_path_str = cur.get("worktree", "")
+        if not wt_path_str:
+            return
+        wt_path = Path(wt_path_str).resolve()
+        branch = cur.get("branch", "").removeprefix("refs/heads/") or "(detached)"
+        head = cur.get("HEAD", "")[:8]
+        is_main = wt_path == repo_root
+        try:
+            wt_path.relative_to(managed_dir)
+            is_managed = True
+        except ValueError:
+            is_managed = False
+        items.append(
+            WorktreeInfo(
+                path=str(wt_path),
+                branch=branch,
+                head=head,
+                is_main=is_main,
+                is_forge_managed=is_managed,
+            )
+        )
+
+    for line in out.splitlines():
+        if not line.strip():
+            _flush()
+            cur = {}
+            continue
+        if " " in line:
+            k, v = line.split(" ", 1)
+            cur[k.strip()] = v.strip()
+        else:
+            cur[line.strip()] = "1"
+    _flush()
+    return repo_root, items
+
+
+def _normalize_slug(name: str) -> str:
+    raw = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip().lower()).strip("-_")
+    if not raw or not _SLUG_RE.match(raw):
+        raise ValueError("Worktree name must contain letters/digits (e.g. 'fix-auth' or 'exp-1').")
+    return raw
+
+
+async def create_worktree(workspace: Path, name: str) -> WorktreeInfo:
+    repo_root = await resolve_git_root(workspace)
+    if repo_root is None:
+        raise ValueError("Current workspace is not inside a Git repository.")
+
+    slug = _normalize_slug(name)
+    branch = f"forge/{slug}"
+    managed_root = repo_root / ".forge" / "worktrees"
+    managed_root.mkdir(parents=True, exist_ok=True)
+    target_dir = (managed_root / slug).resolve()
+    # Guard against path escape
+    target_dir.relative_to(managed_root.resolve())
+    if target_dir.exists():
+        raise ValueError(f"Worktree '{slug}' already exists at {target_dir}.")
+
+    rc, _, err = await _run_git(repo_root, "worktree", "add", "-b", branch, str(target_dir))
+    if rc != 0:
+        # If branch already exists from an older run, attach cleanly without -b
+        if "already exists" in err.lower():
+            rc2, _, err2 = await _run_git(repo_root, "worktree", "add", str(target_dir), branch)
+            if rc2 != 0:
+                raise RuntimeError(err2 or err or "git worktree add failed")
+        else:
+            raise RuntimeError(err or "git worktree add failed")
+
+    _, head, _ = await _run_git(target_dir, "rev-parse", "--short", "HEAD")
+    return WorktreeInfo(
+        path=str(target_dir),
+        branch=branch,
+        head=head[:8],
+        is_main=False,
+        is_forge_managed=True,
+    )
+
+
+async def remove_worktree(workspace: Path, worktree_path: str, *, force: bool = True) -> dict[str, Any]:
+    repo_root = await resolve_git_root(workspace)
+    if repo_root is None:
+        raise ValueError("Current workspace is not inside a Git repository.")
+
+    managed_root = (repo_root / ".forge" / "worktrees").resolve()
+    target = Path(worktree_path).resolve()
+    try:
+        target.relative_to(managed_root)
+    except ValueError as exc:
+        raise PermissionError("Only Forge-managed worktrees under .forge/worktrees/ can be removed.") from exc
+
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(str(target))
+    rc, _, err = await _run_git(repo_root, *args)
+    if rc != 0:
+        raise RuntimeError(err or "git worktree remove failed")
+    return {"removed": str(target), "status": "removed"}

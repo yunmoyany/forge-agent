@@ -2328,7 +2328,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.14.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.15.0</span>
       </button>
     </div>
   </aside>
@@ -2365,6 +2365,14 @@
                 <button type="button" class="seg-btn active" id="sbModeLocalBtn" onclick="applySandboxMode('local')">local 本地受限</button>
                 <button type="button" class="seg-btn" id="sbModeDockerBtn" onclick="applySandboxMode('docker')">docker 容器隔离</button>
               </div>
+            </div>
+            <div id="wsWorktreeSection" style="display:none;border-top:1px solid var(--border);padding-top:9px;">
+              <label style="margin-bottom:4px;">Git Worktree 隔离分支（并行开发不污染主目录）</label>
+              <div class="row" style="gap:6px;margin-bottom:6px;">
+                <input id="wsWorktreeNameInput" placeholder="分支短名，如 fix-auth" style="font-family:var(--mono);font-size:11.5px;padding:5px 8px;" />
+                <button type="button" id="wsCreateWorktreeBtn" style="padding:5px 9px;font-size:11.5px;flex-shrink:0;">+ 新建</button>
+              </div>
+              <div class="ws-quick-list" id="wsWorktreesList" style="max-height:110px;"></div>
             </div>
           </div>
         </div>
@@ -3018,6 +3026,14 @@
               <div class="set-row">
                 <div class="set-row-info"><div class="set-row-title">全局命令面板</div><div class="set-row-desc">快速模糊搜索并跳转任意对话、工作区文件或快捷操作。</div></div>
                 <div class="set-row-ctrl"><span class="kbd-chip">Ctrl+K</span></div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info"><div class="set-row-title">展开 / 收起右侧观测抽屉</div><div class="set-row-desc">快速切换右侧 Trace / 文件 / 变更审阅抽屉。</div></div>
+                <div class="set-row-ctrl"><span class="kbd-chip">Ctrl+/</span></div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info"><div class="set-row-title">新建空白对话</div><div class="set-row-desc">立即进入全新草稿对话舞台。</div></div>
+                <div class="set-row-ctrl"><span class="kbd-chip">Ctrl+Shift+N</span></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info"><div class="set-row-title">发送消息 / 运行中排队</div><div class="set-row-desc">可在「通用」中切换 Enter 或 Ctrl+Enter；运行中回车自动进入后续队列。</div></div>
@@ -3902,7 +3918,45 @@
           </button>
         `;
       }).join('');
+      refreshWorkspaceWorktrees(currentWs);
     }
+
+    async function refreshWorkspaceWorktrees(wsPath) {
+      const sec = $('wsWorktreeSection');
+      const box = $('wsWorktreesList');
+      if (!sec || !box) return;
+      try {
+        const data = await api(`/api/workspace/worktrees?workspace=${encodeURIComponent(wsPath || currentWorkspacePath())}`);
+        if (!data.is_git_repo) {
+          sec.style.display = 'none';
+          return;
+        }
+        sec.style.display = 'block';
+        const wts = data.worktrees || [];
+        box.innerHTML = wts.map(w => `
+          <div class="row" style="gap:4px;">
+            <button type="button" class="ws-quick-item" style="flex:1;min-width:0;" onclick="applyWorkspaceChoice('${esc(w.path.replace(/\\/g, '\\\\'))}')">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${w.is_main ? '● ' : '⎇ '}${esc(w.branch)}</span>
+              <span class="pill" style="font-size:9.5px;padding:1px 5px;">${w.is_main ? '主分支' : esc(w.head || 'wt')}</span>
+            </button>
+            ${w.is_forge_managed ? `<button type="button" class="fork-mini" title="删除隔离 Worktree" onclick="event.stopPropagation(); deleteWorktreeItem('${esc(w.path.replace(/\\/g, '\\\\'))}')">×</button>` : ''}
+          </div>
+        `).join('');
+      } catch {
+        sec.style.display = 'none';
+      }
+    }
+
+    window.deleteWorktreeItem = async (wtPath) => {
+      if (!confirm('确认删除该隔离 Git Worktree 目录吗？')) return;
+      try {
+        await api(`/api/workspace/worktrees?workspace=${encodeURIComponent(currentWorkspacePath())}&path=${encodeURIComponent(wtPath)}`, { method: 'DELETE' });
+        showToast('已清理隔离 Worktree', 'ok');
+        await refreshWorkspaceWorktrees(currentWorkspacePath());
+      } catch (e) {
+        showToast('删除 Worktree 失败: ' + e.message, 'err');
+      }
+    };
 
     window.closeWsPopover = () => $('wsPopover')?.classList.remove('open');
 
@@ -6148,6 +6202,21 @@
     $('wsChipBtn').onclick = toggleWsPopover;
     $('sandboxBadge').onclick = toggleWsPopover;
     $('wsApplyBtn').onclick = () => applyWorkspaceChoice($('wsQuickInput').value);
+    $('wsCreateWorktreeBtn').onclick = async () => {
+      const name = ($('wsWorktreeNameInput')?.value || '').trim();
+      if (!name) { showToast('请输入隔离分支短名（如 fix-auth）', 'err'); return; }
+      try {
+        const res = await api('/api/workspace/worktrees', {
+          method: 'POST',
+          body: JSON.stringify({ workspace: currentWorkspacePath(), name }),
+        });
+        $('wsWorktreeNameInput').value = '';
+        showToast(`已创建并切换至隔离 Worktree: ${res.worktree.branch}`, 'ok');
+        applyWorkspaceChoice(res.worktree.path);
+      } catch (e) {
+        showToast('创建 Worktree 失败: ' + e.message, 'err');
+      }
+    };
     $('wsQuickInput').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); applyWorkspaceChoice($('wsQuickInput').value); }
     });
@@ -6455,6 +6524,16 @@
         const modal = $('cmdPaletteModal');
         if (modal && modal.classList.contains('open')) modal.classList.remove('open');
         else openCommandPalette();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+        e.preventDefault();
+        toggleInspector();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        startNewDraftChat();
         return;
       }
       if (e.key === 'Escape') {

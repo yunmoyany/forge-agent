@@ -19,6 +19,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 @dataclass(slots=True)
@@ -36,11 +37,19 @@ def canonical_target_for_tool(tool_name: str, arguments: dict[str, Any]) -> str:
         return str(arguments.get("command", "")).strip()
     if tool_name in {"read_file", "write_file", "edit_file", "multi_edit"}:
         return str(arguments.get("path", "")).replace("\\", "/").strip()
+    if tool_name == "web_fetch":
+        parsed = urlparse(str(arguments.get("url", "")).strip())
+        host = (parsed.hostname or "").lower()
+        return f"{host}{parsed.path}" if host else str(arguments.get("url", "")).strip()
     return "*"
 
 
 def derive_permission_rule(tool_name: str, arguments: dict[str, Any]) -> str:
     """Derive a sensible, safe wildcard rule when the user clicks 'Always Allow' on an approval card."""
+    if tool_name == "web_fetch":
+        parsed = urlparse(str(arguments.get("url", "")).strip())
+        host = (parsed.hostname or "").lower()
+        return f"web_fetch:{host}*" if host else "web_fetch:*"
     if tool_name == "run_bash":
         cmd = str(arguments.get("command", "")).strip()
         if not cmd:
