@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.13.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.14.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -113,7 +113,8 @@ flowchart TB
 | **v0.10** | ✅ 已完成 | 吸收 GitHub 标杆范式：Aider **AST Repo Map**、OpenHands 多模式 **Stuck Detector**（两阶段纠偏/熔断）、Claude Code/Cline **通配符细粒度权限规则（Always Allow）**、Goose 跨压缩 **`todo_write` 任务清单** 与顶栏上下文占用仪表盘 |
 | **v0.11** | ✅ 已完成 | **PostToolUse 自动校验钩子引擎**（Python AST / JSON / TOML + 自定义 `.forge/hooks.json`）、变更面板 `+N/-M` 统计与一键 Git Commit/撤销、运行中后续消息自动排队发送 |
 | **v0.12** | ✅ 已完成 | **`@file` / `@file:行号` 真实上下文自动展开**、跨平台只读 **`glob_files`**、会话时光回溯（`POST /rewind` / 编辑重发 / 整轮回滚）、全局 **`Ctrl+K` 命令面板** |
-| **v0.13（当前）** | ✅ 已完成 | **Codex 风格双列 Skills & MCP 卡片画廊 + 滑出详情抽屉**（含技能真实启停持久化与推荐模板）、CLI 全面对齐（`--plan` / `--resume` / Always-Allow / `forge doctor` / `forge map`）、统一 `/eval` 评测台暖色调视觉语言 |
+| **v0.13** | ✅ 已完成 | **Codex 风格双列 Skills & MCP 卡片画廊 + 滑出详情抽屉**（含技能真实启停持久化与推荐模板）、CLI 全面对齐（`--plan` / `--resume` / Always-Allow / `forge doctor` / `forge map`）、统一 `/eval` 评测台暖色调视觉语言 |
+| **v0.14（当前）** | ✅ 已完成 | 修复 Linux `uv venv` 软链导致 `LocalSandbox` PATH 偏移的跨平台 Bug、新增 `GET /api/doctor` 与 Web `/doctor` 体检指令、`requestAnimationFrame` 流式 Markdown 合并渲染优化，GitHub Actions Python 3.11/3.12 全绿 |
 
 ---
 

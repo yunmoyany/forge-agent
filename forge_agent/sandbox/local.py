@@ -23,10 +23,13 @@ class LocalSandbox:
     async def run_command(self, command: str, timeout: int = 30) -> CommandResult:
         start = time.perf_counter()
         env = os.environ.copy()
-        venv_bin = str(Path(sys.executable).resolve().parent)
+        # Preserve the venv bin/Scripts dir WITHOUT resolving symlinks: on Linux `uv venv`,
+        # `.venv/bin/python` symlinks to a base Python outside the venv that lacks pytest/deps!
+        venv_bin = str(Path(sys.executable).parent)
         path_key = next((k for k in env if k.lower() == "path"), "PATH")
         current_path = env.get(path_key, "")
-        if venv_bin.lower() not in current_path.lower():
+        path_parts = [p for p in current_path.split(os.pathsep) if p]
+        if not path_parts or os.path.normcase(path_parts[0]) != os.path.normcase(venv_bin):
             env[path_key] = f"{venv_bin}{os.pathsep}{current_path}" if current_path else venv_bin
         env["PYTHONUTF8"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"

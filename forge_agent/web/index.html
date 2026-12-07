@@ -2328,7 +2328,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.13.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.14.0</span>
       </button>
     </div>
   </aside>
@@ -3734,6 +3734,7 @@
       { cmd: '/clear', desc: '开启全新空白对话' },
       { cmd: '/compact', desc: '手动压缩当前会话上下文释放窗口' },
       { cmd: '/map', desc: '查看当前工作区 AST 符号地图（Repo Map）' },
+      { cmd: '/doctor', desc: '运行 Harness 环境与配置健康体检' },
       { cmd: '/files', desc: '打开右侧工作区文件浏览与 FORGE.md' },
       { cmd: '/diff', desc: '打开右侧工作区代码变更 Diff 审阅' },
       { cmd: '/skill', desc: '打开 Skills 技能库' },
@@ -3782,6 +3783,20 @@
         const det = $('repoMapDetails');
         if (det) det.open = true;
         await refreshRepoMap();
+        return true;
+      }
+      if (cmd === '/doctor') {
+        try {
+          const d = await api(`/api/doctor?workspace=${encodeURIComponent(currentWorkspacePath())}`);
+          const llmLabel = `${d.llm.provider}/${d.llm.model} (${d.llm.has_api_key ? 'Key 已配置' : '未配置 Key'})`;
+          const summary = `v${d.version} · ${d.runtime} · LLM ${llmLabel} · Skills ${d.skills.enabled}/${d.skills.total} · MCP ${d.mcp.connected_servers} 服务(${d.mcp.tools} 工具) · 规则 ${d.permissions.allow}✓/${d.permissions.deny}✕ · 钩子 3内置+${d.post_hooks.custom}自定义 · Docker ${d.docker_available ? '可用' : '未安装'}`;
+          showToast(`环境体检正常：${summary}`, 'ok');
+          if (state.activeSessionId && state.messages.length > 0) {
+            appendLiveNode(`<div class="event-chip"><span>🩺 <strong>Harness Doctor</strong> · ${esc(summary)}</span></div>`);
+          }
+        } catch (e) {
+          showToast('环境体检失败: ' + e.message, 'err');
+        }
         return true;
       }
       if (cmd === '/files') {
@@ -5619,6 +5634,13 @@
       const liveBody = turnNode.querySelector('.turn-assistant-body');
       let liveMdNode = null;
       let liveRawText = '';
+      let liveRafPending = false;
+      const flushLiveMarkdown = () => {
+        liveRafPending = false;
+        if (!liveMdNode) return;
+        liveMdNode.innerHTML = renderMarkdown(liveRawText);
+        scrollStreamBottom();
+      };
 
       es.addEventListener('step_started', (ev) => {
         const d = JSON.parse(ev.data);
@@ -5626,6 +5648,7 @@
         setThinkingIndicator(`正在推理 · Step ${d.step}/${d.payload.max_steps}`, liveBody);
         liveMdNode = null;
         liveRawText = '';
+        liveRafPending = false;
       });
 
       es.addEventListener('tool_call_requested', (ev) => {
@@ -5640,14 +5663,19 @@
           liveMdNode = appendLiveNode(`<div class="md"></div>`, liveBody);
         }
         liveRawText += d.payload.delta || '';
-        liveMdNode.innerHTML = renderMarkdown(liveRawText);
-        scrollStreamBottom();
+        if (!liveRafPending) {
+          liveRafPending = true;
+          requestAnimationFrame(flushLiveMarkdown);
+        }
       });
 
       es.addEventListener('llm_completed', async (ev) => {
         const d = JSON.parse(ev.data);
-        if (liveMdNode && Array.isArray(d.payload.tool_calls) && d.payload.tool_calls.length > 0) {
-          liveMdNode.className = 'step-thought';
+        if (liveMdNode) {
+          flushLiveMarkdown();
+          if (Array.isArray(d.payload.tool_calls) && d.payload.tool_calls.length > 0) {
+            liveMdNode.className = 'step-thought';
+          }
         }
         liveMdNode = null;
         liveRawText = '';
@@ -6339,6 +6367,7 @@
       const actions = [
         { group: '快捷操作', label: '新建空白对话', sub: '/clear', run: () => startNewDraftChat() },
         { group: '快捷操作', label: '打开 AST 符号地图（Repo Map）', sub: '/map', run: () => executeSlashCommand('/map') },
+        { group: '快捷操作', label: '运行 Harness 环境健康体检', sub: '/doctor', run: () => executeSlashCommand('/doctor') },
         { group: '快捷操作', label: '打开工作区变更审阅（Diff）', sub: '/diff', run: () => executeSlashCommand('/diff') },
         { group: '快捷操作', label: '打开工作区文件与 FORGE.md', sub: '/files', run: () => executeSlashCommand('/files') },
         { group: '快捷操作', label: '手动压缩当前对话上下文', sub: '/compact', run: () => executeSlashCommand('/compact') },

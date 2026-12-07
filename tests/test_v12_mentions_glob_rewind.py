@@ -175,3 +175,25 @@ async def test_api_skills_toggle_and_recommended_templates(tmp_path: Path) -> No
         assert t_on.status_code == 200
         assert t_on.json()["enabled"] is True
 
+
+@pytest.mark.asyncio
+async def test_local_sandbox_preserves_venv_bin_and_doctor_api(tmp_path: Path) -> None:
+    import sys
+
+    sb = LocalSandbox(tmp_path)
+    # Must resolve `python -m pytest --version` using the active venv without dereferencing symlinks
+    res = await sb.run_command("python -m pytest --version", timeout=15)
+    assert res.exit_code == 0, f"stderr={res.stderr}"
+    assert "pytest" in (res.stdout + res.stderr).lower()
+
+    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="mock")
+    app = create_app(cfg)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        doc = (await client.get("/api/doctor", params={"workspace": str(tmp_path)})).json()
+        assert doc["version"]
+        assert doc["skills"]["total"] >= 3
+        assert doc["post_hooks"]["builtin"] == 3
+        assert str(sys.version_info.major) in doc["runtime"]
+
+
