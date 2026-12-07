@@ -7,6 +7,7 @@ import platform
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.repomap import build_repo_map
 from forge_agent.storage.store import SessionStore
 
 _IGNORED_PREVIEW_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
@@ -15,11 +16,11 @@ _IGNORED_PREVIEW_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__",
 SYSTEM_PROMPT = """You are ForgeAgent, a disciplined software engineering and debugging AI agent.
 
 Operating principles:
-1. Check the workspace file list and OS in `[Workspace Context]` first—avoid redundant directory listing commands or POSIX-only pipes on Windows.
+1. Check `[Workspace Context]` (file list, OS, and `[Repository Map]`) first—use `glob_files` / `repo_map` instead of shell listing commands, and avoid POSIX-only pipes on Windows.
 2. Inspect before editing: use `read_file` (batch multiple files in parallel when needed) and `grep_search` to understand the codebase first.
-3. For broad multi-file repositories (>10 files), prefer `delegate_explore` to keep your main context window clean.
+3. For complex multi-step tasks (>3 steps), track progress with `todo_write`; for broad repositories (>10 files), prefer `delegate_explore` to keep your main context window clean.
 4. If an Available Skill matches your task, call `load_skill(name)` on demand to follow its SOP.
-5. Prefer minimal, surgical edits via `edit_file`; verify every fix by running `python -m pytest -q` directly via `run_bash` (both stdout and stderr are captured automatically—do not append `2>&1` or `| tail`).
+5. Prefer minimal, surgical edits via `edit_file` (or atomic `multi_edit` for multiple hunks in one file); verify every fix by running `python -m pytest -q` directly via `run_bash` (both stdout and stderr are captured automatically—do not append `2>&1` or `| tail`).
 6. Never guess file contents or test results—always observe real tool outputs.
 7. If a tool output is truncated and spilled to `.forge/tool_outputs/...`, use `read_file` with `start_line` and `end_line` to inspect relevant sections.
 8. If a tool call is rejected by policy or human approval, respect the decision immediately and adapt or explain clearly.
@@ -93,10 +94,11 @@ class ContextManager:
         self.prune_tool_age_messages = prune_tool_age_messages
         self.prune_tool_min_chars = prune_tool_min_chars
         self.plan_only = plan_only
-        # Cache initial workspace file listing & FORGE.md memory per resolved workspace root so mid-run
-        # writes never mutate the system prefix and invalidate the provider's LLM KV Cache!
+        # Cache initial workspace file listing, FORGE.md memory & AST Repo Map per resolved workspace root
+        # so mid-run writes never mutate the system prefix and invalidate the provider's LLM KV Cache!
         self._frozen_file_previews: dict[str, str] = {}
         self._frozen_project_memory: dict[str, str] = {}
+        self._frozen_repo_maps: dict[str, str] = {}
 
     def _get_stable_file_preview(self, workspace_root: Path) -> str:
         key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
@@ -109,6 +111,13 @@ class ContextManager:
         if key not in self._frozen_project_memory:
             self._frozen_project_memory[key] = _load_project_memory(workspace_root)
         return self._frozen_project_memory[key]
+
+    def _get_stable_repo_map(self, workspace_root: Path) -> str:
+        key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
+        if key not in self._frozen_repo_maps:
+            res = build_repo_map(workspace_root, max_files=16, max_chars=1800)
+            self._frozen_repo_maps[key] = res.text if res.symbols_count > 0 else ""
+        return self._frozen_repo_maps[key]
 
     @staticmethod
     def _condense_stale_tool_output(tool_name: str, content: str) -> str:
@@ -173,6 +182,8 @@ class ContextManager:
         workspace_root: Path,
         sandbox_mode: str,
         skills_catalog: str | None = None,
+        active_todos: list[dict[str, Any]] | None = None,
+        attached_context: str = "",
     ) -> list[dict[str, Any]]:
         """Build KV-cache-friendly message list: static system prefix + active conversation turns."""
         catalog = self.skills_catalog if skills_catalog is None else skills_catalog.strip()
@@ -184,10 +195,13 @@ class ContextManager:
         )
         file_preview = self._get_stable_file_preview(workspace_root)
         project_memory = self._get_stable_project_memory(workspace_root)
+        repo_map_text = self._get_stable_repo_map(workspace_root)
         ws_ctx = (
             f"[Workspace Context] root={workspace_root.name} sandbox={sandbox_mode} "
             f"os={os_label} files={file_preview}"
         )
+        if repo_map_text:
+            ws_ctx = f"{ws_ctx}\n\n[Repository Map (AST Skeleton)]\n{repo_map_text}"
         if project_memory:
             ws_ctx = f"{ws_ctx}\n\n{project_memory}"
         if self.plan_only:
@@ -231,7 +245,24 @@ class ContextManager:
                     entry["name"] = m["name"]
             regular_turns.append(entry)
         msgs.extend(compaction_notes)
+        if active_todos:
+            icon = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+            todo_lines = [
+                f"- {icon.get(str(t.get('status', 'pending')), '[ ]')} {t.get('content', '')}"
+                for t in active_todos
+                if t.get("content")
+            ]
+            if todo_lines:
+                msgs.append(
+                    {
+                        "role": "system",
+                        "content": "[Active Task Checklist]\n" + "\n".join(todo_lines),
+                    }
+                )
         msgs.extend(regular_turns)
+        if attached_context.strip():
+            # Append @file referenced excerpts right after turns so the frozen prefix stays 100% KV-cacheable
+            msgs.append({"role": "system", "content": attached_context.strip()})
         return msgs
 
     def maybe_compact(

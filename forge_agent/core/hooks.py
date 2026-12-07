@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
 
+from forge_agent.core.permissions import PermissionRuleStore
+
 
 class HookAction(str, Enum):
     ALLOW = "allow"
@@ -64,10 +66,30 @@ class SecurityPolicyHook:
         require_approval_for_edits: bool = True,
         read_only_tools: set[str] | None = None,
         plan_only: bool = False,
+        permission_store: PermissionRuleStore | None = None,
     ) -> None:
         self.require_approval_for_edits = require_approval_for_edits
         self.read_only_tools: set[str] = set(read_only_tools or set())
         self.plan_only = plan_only
+        self.permission_store = permission_store
+
+    def _check_user_permission_rules(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision | None:
+        if self.permission_store is None:
+            return None
+        verdict, matched = self.permission_store.evaluate(tool_name, arguments)
+        if verdict == "deny":
+            return HookDecision(
+                action=HookAction.DENY,
+                reason=f"Blocked by user deny rule '{matched}'.",
+                risk_level="high",
+            )
+        if verdict == "allow":
+            return HookDecision(
+                action=HookAction.ALLOW,
+                reason=f"Auto-allowed by saved permission rule '{matched}'.",
+                risk_level="low",
+            )
+        return None
 
     def evaluate(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision:
         # 1. Check secret file access across file tools
@@ -84,17 +106,23 @@ class SecurityPolicyHook:
         # 2. Read-only inspection, progressive skill loading, isolated explorer subagent,
         #    and any explicitly registered read-only tools (after passing secret-path checks above).
         if (
-            tool_name in {"read_file", "grep_search", "load_skill", "delegate_explore"}
+            tool_name in {"read_file", "grep_search", "glob_files", "repo_map", "todo_write", "load_skill", "delegate_explore"}
             or (not tool_name.startswith("mcp__") and tool_name in self.read_only_tools)
         ):
+            user_rule = self._check_user_permission_rules(tool_name, arguments)
+            if user_rule is not None and user_rule.action == HookAction.DENY:
+                return user_rule
             return HookDecision(
                 action=HookAction.ALLOW,
                 reason="Read-only inspection or context-isolated helper tool.",
                 risk_level="low",
             )
 
-        # 2b. External MCP tools: allow if explicitly annotated readOnlyHint=true, else require approval
+        # 2b. External MCP tools: allow if explicitly annotated readOnlyHint=true, else check user rules / require approval
         if tool_name.startswith("mcp__"):
+            user_rule = self._check_user_permission_rules(tool_name, arguments)
+            if user_rule is not None:
+                return user_rule
             if tool_name in self.read_only_tools:
                 return HookDecision(
                     action=HookAction.ALLOW,
@@ -115,6 +143,9 @@ class SecurityPolicyHook:
                     reason=f"Plan Mode is active (read-only): mutation tool '{tool_name}' is disabled.",
                     risk_level="medium",
                 )
+            user_rule = self._check_user_permission_rules(tool_name, arguments)
+            if user_rule is not None:
+                return user_rule
             if self.require_approval_for_edits:
                 return HookDecision(
                     action=HookAction.REQUIRE_APPROVAL,
@@ -144,6 +175,9 @@ class SecurityPolicyHook:
                 cmd == prefix or cmd.startswith(prefix + " ") or cmd.startswith(prefix)
                 for prefix in self.SAFE_BASH_PREFIXES
             ):
+                user_rule = self._check_user_permission_rules(tool_name, arguments)
+                if user_rule is not None and user_rule.action == HookAction.DENY:
+                    return user_rule
                 return HookDecision(
                     action=HookAction.ALLOW,
                     reason="Read-only inspection or test command auto-allowed.",
@@ -157,11 +191,21 @@ class SecurityPolicyHook:
                     risk_level="high",
                 )
 
+            user_rule = self._check_user_permission_rules(tool_name, arguments)
+            if user_rule is not None:
+                # Never auto-allow shell chaining via wildcard allow rule
+                if not (user_rule.action == HookAction.ALLOW and has_shell_ops):
+                    return user_rule
+
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,
                 reason=f"Shell command '{cmd}' may have side effects and requires human approval.",
                 risk_level="high",
             )
+
+        user_rule = self._check_user_permission_rules(tool_name, arguments)
+        if user_rule is not None:
+            return user_rule
 
         return HookDecision(
             action=HookAction.REQUIRE_APPROVAL,

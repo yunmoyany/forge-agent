@@ -25,6 +25,8 @@ class EventType(str, Enum):
     CONTEXT_COMPACTED = "context_compacted"
     DOOM_LOOP_WARNING = "doom_loop_warning"
     CHECKPOINT_CREATED = "checkpoint_created"
+    POST_HOOK_RESULT = "post_hook_result"
+    TODO_UPDATED = "todo_updated"
     RUN_CANCELLED = "run_cancelled"
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"

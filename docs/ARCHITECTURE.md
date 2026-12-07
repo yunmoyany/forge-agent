@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.9.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.13.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -10,26 +10,26 @@
 ```mermaid
 flowchart TB
     subgraph UI["交互层 (Interfaces)"]
-        Web["Observable Web Workbench<br/>(SSE 流式 / HITL 审批 / Trace 瀑布图 / 会话分叉 / Diff & 回滚 / 评测)"]
-        CLI["Terminal CLI<br/>(forge run / serve / eval / skills / sessions)"]
+        Web["Codex-Style Web Workbench (/) & Decoupled Eval Studio (/eval)<br/>(单轮合并流 / Ctrl+K 命令面板 / Skills & MCP 双列画廊 / Diff & 回滚)"]
+        CLI["Terminal CLI<br/>(forge run --plan --resume / serve / doctor / map / eval / skills / sessions)"]
     end
 
     subgraph API["服务与治理层 (FastAPI + SSE)"]
-        Rest["REST API<br/>Sessions / Runs / Cancel / Fork / Approvals / Checkpoints / Workspace"]
+        Rest["REST API<br/>Sessions / Rewind / Fork / Permissions / PostHooks / RepoMap / Git / Approvals"]
         SSE["Replay-Buffered SSE Event Stream<br/>(Typed AgentEvent)"]
         Gov["Governance<br/>(Tenant RPM/TPM 令牌桶限流 + ModelRouter 熔断与 Fallback)"]
     end
 
     subgraph Harness["核心代理底座 (Agent Harness)"]
-        Loop["AgentHarness Loop<br/>(波次并发 / 预算控制 / 死循环熔断 / 优雅取消)"]
-        Context["Context Manager<br/>(冻结 KV-Cache 前缀 / FORGE.md / 输出落盘 / 两级压缩)"]
-        Hooks["Hook Engine<br/>(PreToolUse / PostToolUse / Plan-Only 物理只读)"]
-        Approval["Approval Manager & Checkpoints<br/>(asyncio.Future HITL 挂起恢复 / LIFO 文件回滚)"]
+        Loop["AgentHarness Loop<br/>(波次并发 / 多模式 Stuck Detector / 优雅取消)"]
+        Context["Context Engineering<br/>(AST Repo Map / @file 展开 / 冻结 KV-Cache 前缀 / FORGE.md / 两级压缩)"]
+        Hooks["PreToolUse & PostToolUse Hooks<br/>(通配符权限规则 / Plan-Only / 自动语法与自定义校验钩子)"]
+        Approval["HITL Approval (Always Allow) · TodoWrite · File Checkpoints (LIFO Rollback)"]
         LLM["LLM Adapter<br/>(OpenAI-Compatible Async Streaming / Mock / Cache Usage 解析)"]
     end
 
     subgraph Execution["工具、扩展与隔离执行层"]
-        Registry["Tool Registry & Dispatch Map<br/>(read / write / edit / multi_edit / grep / bash / MCP / Skills / Explorer)"]
+        Registry["Tool Registry & Dispatch Map<br/>(read / write / edit / multi_edit / grep / glob_files / repo_map / todo_write / bash / MCP / Skills / Explorer)"]
         Local["LocalSandbox<br/>(路径逃逸防护 + 超时与编码治理)"]
         Docker["DockerSandbox<br/>(--network=none / cap-drop=ALL / CPU & RAM & PID 限额)"]
     end
@@ -109,7 +109,11 @@ flowchart TB
 | **v0.6** | ✅ 已完成 | 会话级冻结 `[Workspace Context]` KV-Cache 前缀、真实缓存命中与美元成本观测、60% 压力门控两级压缩、段级波次并发、智能 `edit_file` + AST 语法守卫、生产级自适应复杂度门控、多阶段 `Dockerfile` |
 | **v0.7** | ✅ 已完成 | SQLite 事务级文件快照（File Checkpoints）与 LIFO 一键回滚、运行中途优雅取消（`run_cancelled`）、ModelRouter 熔断器（Circuit Breaker）、Docker 最小权限加固 |
 | **v0.8** | ✅ 已完成 | `FORGE.md` / `AGENTS.md` 项目记忆自动发现与前缀冻结、原子多块编辑 `multi_edit`、工作区文件浏览与会话 Markdown 导出 API |
-| **v0.9（当前）** | ✅ 已完成 | **Plan-Only 物理只读规划模式**、手动 `/compact` 压缩、Git & Checkpoint 双源 **Workspace Diff** 视图与工作区代码搜索、**39 项**全绿自动化测试 |
+| **v0.9** | ✅ 已完成 | **Plan-Only 物理只读规划模式**、手动 `/compact` 压缩、Git & Checkpoint 双源 **Workspace Diff** 视图与工作区代码搜索、解耦 `/` 与 `/eval` |
+| **v0.10** | ✅ 已完成 | 吸收 GitHub 标杆范式：Aider **AST Repo Map**、OpenHands 多模式 **Stuck Detector**（两阶段纠偏/熔断）、Claude Code/Cline **通配符细粒度权限规则（Always Allow）**、Goose 跨压缩 **`todo_write` 任务清单** 与顶栏上下文占用仪表盘 |
+| **v0.11** | ✅ 已完成 | **PostToolUse 自动校验钩子引擎**（Python AST / JSON / TOML + 自定义 `.forge/hooks.json`）、变更面板 `+N/-M` 统计与一键 Git Commit/撤销、运行中后续消息自动排队发送 |
+| **v0.12** | ✅ 已完成 | **`@file` / `@file:行号` 真实上下文自动展开**、跨平台只读 **`glob_files`**、会话时光回溯（`POST /rewind` / 编辑重发 / 整轮回滚）、全局 **`Ctrl+K` 命令面板** |
+| **v0.13（当前）** | ✅ 已完成 | **Codex 风格双列 Skills & MCP 卡片画廊 + 滑出详情抽屉**（含技能真实启停持久化与推荐模板）、CLI 全面对齐（`--plan` / `--resume` / Always-Allow / `forge doctor` / `forge map`）、统一 `/eval` 评测台暖色调视觉语言 |
 
 ---
 

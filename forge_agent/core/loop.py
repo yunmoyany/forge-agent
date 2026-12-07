@@ -16,6 +16,9 @@ from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
 from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
+from forge_agent.core.mentions import resolve_at_mentions
+from forge_agent.core.post_hooks import PostToolHookRunner, format_post_hook_feedback
+from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.storage.store import SessionStore
@@ -49,6 +52,7 @@ class AgentHarness:
         sandbox: SandboxBackend,
         store: SessionStore,
         hooks: HookEngine | None = None,
+        post_hooks: PostToolHookRunner | None = None,
         context_manager: ContextManager | None = None,
         approval_manager: ApprovalManager | None = None,
         telemetry_exporter: OTelSpanExporter | None = None,
@@ -61,6 +65,7 @@ class AgentHarness:
         self.sandbox = sandbox
         self.store = store
         self.hooks = hooks or HookEngine()
+        self.post_hooks = post_hooks or PostToolHookRunner()
         self.context = context_manager or ContextManager()
         self.approvals = approval_manager or ApprovalManager()
         self.telemetry = telemetry_exporter
@@ -131,6 +136,10 @@ class AgentHarness:
                     )
                 )
 
+        # Resolve explicit `@file` / `@file:start-end` mentions before step 1 so the LLM skips redundant reads
+        mention_res = resolve_at_mentions(user_input, workspace_root)
+        attached_mentions_ctx = mention_res.format_context_block()
+
         # Persist user message
         self.store.append_message(session_id=session_id, role="user", content=user_input)
         await emit(
@@ -141,6 +150,10 @@ class AgentHarness:
                 "model": self.llm.model,
                 "sandbox_mode": self.sandbox.mode,
                 "tools": self.tools.list_names(),
+                "referenced_files": [
+                    {"path": m.rel_path, "start_line": m.start_line, "end_line": m.end_line}
+                    for m in mention_res.mentions
+                ],
             },
         )
 
@@ -151,7 +164,7 @@ class AgentHarness:
         total_cost_usd = 0.0
         last_prompt_tokens = 0
         final_answer = ""
-        recent_signatures: list[str] = []
+        stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
         tool_schemas = self.tools.to_openai_schemas()
 
         def _cache_hit_rate(cached: int, prompt: int) -> float:
@@ -181,10 +194,15 @@ class AgentHarness:
                     )
                     await emit(EventType.CONTEXT_COMPACTED, step, compaction_info)
 
-                # 2. Assemble KV-cache-friendly prompt messages
+                # 2. Assemble KV-cache-friendly prompt messages (preserving active task checklist across compactions)
                 stored_msgs = self.store.get_messages(session_id, include_compacted=False)
+                active_todos = self.store.get_todos(session_id)
                 llm_messages = self.context.to_openai_messages(
-                    stored_msgs, workspace_root=workspace_root, sandbox_mode=self.sandbox.mode
+                    stored_msgs,
+                    workspace_root=workspace_root,
+                    sandbox_mode=self.sandbox.mode,
+                    active_todos=active_todos or None,
+                    attached_context=attached_mentions_ctx,
                 )
 
                 # 3. Call LLM with token streaming
@@ -397,6 +415,42 @@ class AgentHarness:
                             "status": "error" if exec_res.is_error else "ok",
                         },
                     )
+                    err_sig = stuck_detector.record_observation(
+                        tc_item.name,
+                        tc_item.arguments,
+                        is_error=exec_res.is_error,
+                        output=clipped_output,
+                    )
+                    if err_sig is not None:
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="guard",
+                            name=err_sig.pattern,
+                            status=err_sig.recovery_stage,
+                            metadata={"tool": err_sig.tool_name, "nudge_count": err_sig.nudge_count},
+                        )
+                        await emit(
+                            EventType.DOOM_LOOP_WARNING,
+                            step,
+                            {
+                                "message": err_sig.message,
+                                "tool": err_sig.tool_name,
+                                "pattern": err_sig.pattern,
+                                "recovery_stage": err_sig.recovery_stage,
+                                "nudge_count": err_sig.nudge_count,
+                            },
+                        )
+                        if err_sig.recovery_stage == "halt":
+                            stuck_halt_reason["message"] = err_sig.message
+                        else:
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="system",
+                                content=f"[Stuck Guard] {err_sig.message}",
+                                name="stuck_guard",
+                            )
 
                 async def _flush_readonly_wave(wave: list[Any]) -> None:
                     if not wave:
@@ -422,21 +476,16 @@ class AgentHarness:
                         )
 
                 pending_readonly_wave: list[Any] = []
+                stuck_halt_reason: dict[str, str] = {}
 
                 for tc in llm_resp.tool_calls:
-                    # Doom-loop detection signature
-                    sig = f"{tc.name}:{json.dumps(tc.arguments, sort_keys=True, ensure_ascii=False)}"
-                    recent_signatures.append(sig)
-                    repeat_count = recent_signatures[-self.doom_loop_threshold :].count(sig)
-                    is_doom_loop = (
-                        len(recent_signatures) >= self.doom_loop_threshold
-                        and repeat_count >= self.doom_loop_threshold
-                    )
+                    # Multi-pattern Stuck / Doom-Loop pre-call detection (repeat_action & ping_pong)
+                    stuck_sig = stuck_detector.check_pre_call(tc.name, tc.arguments)
                     decision = self.hooks.evaluate_pre_tool(tc.name, tc.arguments)
 
-                    # Fast-path: queue contiguous ALLOW-ed non-doom-loop read-only calls into a parallel wave
+                    # Fast-path: queue contiguous ALLOW-ed non-stuck read-only calls into a parallel wave
                     if (
-                        not is_doom_loop
+                        stuck_sig is None
                         and tc.name in read_only_set
                         and decision.action == HookAction.ALLOW
                     ):
@@ -470,19 +519,37 @@ class AgentHarness:
                         {"tool_call_id": tc.id, "name": tc.name, "arguments": tc.arguments},
                     )
 
-                    if is_doom_loop:
-                        warn = (
-                            f"Doom-loop detected: tool '{tc.name}' called {repeat_count} times "
-                            f"with identical arguments. Try a different approach or summarize what is blocking you."
+                    if stuck_sig is not None:
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="guard",
+                            name=stuck_sig.pattern,
+                            status=stuck_sig.recovery_stage,
+                            metadata={"tool": tc.name, "nudge_count": stuck_sig.nudge_count},
                         )
-                        await emit(EventType.DOOM_LOOP_WARNING, step, {"message": warn, "tool": tc.name})
+                        await emit(
+                            EventType.DOOM_LOOP_WARNING,
+                            step,
+                            {
+                                "message": stuck_sig.message,
+                                "tool": tc.name,
+                                "pattern": stuck_sig.pattern,
+                                "recovery_stage": stuck_sig.recovery_stage,
+                                "nudge_count": stuck_sig.nudge_count,
+                            },
+                        )
                         self.store.append_message(
                             session_id=session_id,
                             role="tool",
-                            content=warn,
+                            content=stuck_sig.message,
                             tool_call_id=tc.id,
                             name=tc.name,
                         )
+                        if stuck_sig.recovery_stage == "halt":
+                            stuck_halt_reason["message"] = stuck_sig.message
+                            break
                         continue
 
                     # PreToolUse security hook
@@ -627,12 +694,78 @@ class AgentHarness:
                             },
                         )
 
+                    # PostToolUse auto-verify hooks (built-in syntax guard + custom .forge/hooks.json)
+                    if not exec_res.is_error:
+                        post_results = await self.post_hooks.run(
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            is_error=exec_res.is_error,
+                            workspace_root=workspace_root,
+                            sandbox=self.sandbox,
+                        )
+                        if post_results:
+                            feedback = format_post_hook_feedback(post_results)
+                            if feedback:
+                                exec_res.output = exec_res.output + feedback
+                            exec_res.metadata["post_hooks"] = [r.to_dict() for r in post_results]
+                            any_failed = any(not r.passed for r in post_results)
+                            for pr in post_results:
+                                self._record_trace(
+                                    session_id=session_id,
+                                    run_id=run_id,
+                                    step=step,
+                                    kind="hook",
+                                    name=pr.name,
+                                    status="ok" if pr.passed else "error",
+                                    latency_ms=pr.latency_ms,
+                                    metadata={"tool": tc.name, "message": pr.message},
+                                )
+                            await emit(
+                                EventType.POST_HOOK_RESULT,
+                                step,
+                                {
+                                    "tool_name": tc.name,
+                                    "passed": not any_failed,
+                                    "results": [r.to_dict() for r in post_results],
+                                },
+                            )
+
                     await _record_tool_execution(tc, exec_res, t_ms, parallel_batch_size=1)
 
                 # Flush any trailing read-only wave
                 if pending_readonly_wave:
                     await _flush_readonly_wave(pending_readonly_wave)
                     pending_readonly_wave.clear()
+
+                if stuck_halt_reason.get("message"):
+                    halt_msg = f"Stopped (Stuck Guard): {stuck_halt_reason['message']}"
+                    await emit(
+                        EventType.RUN_COMPLETED,
+                        step,
+                        {
+                            "status": "stuck",
+                            "final_answer": halt_msg,
+                            "steps": step,
+                            "total_tokens": total_tokens,
+                            "prompt_tokens": total_prompt_tokens,
+                            "completion_tokens": total_completion_tokens,
+                            "cached_tokens": total_cached_tokens,
+                            "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
+                            "estimated_cost_usd": total_cost_usd,
+                        },
+                    )
+                    return RunResult(
+                        run_id=run_id,
+                        session_id=session_id,
+                        status="stuck",
+                        final_answer=halt_msg,
+                        steps=step,
+                        total_tokens=total_tokens,
+                        prompt_tokens=total_prompt_tokens,
+                        completion_tokens=total_completion_tokens,
+                        cached_tokens=total_cached_tokens,
+                        estimated_cost_usd=total_cost_usd,
+                    )
 
             # Max steps reached
             msg = f"Stopped: reached maximum step limit ({self.max_steps})."
@@ -665,25 +798,6 @@ class AgentHarness:
             )
         except asyncio.CancelledError:
             self.approvals.cancel_for_run(run_id)
-            await emit(
-                EventType.RUN_CANCELLED,
-                0,
-                {
-                    "status": "cancelled",
-                    "final_answer": "Run cancelled by user.",
-                    "total_tokens": total_tokens,
-                },
-            )
-            return RunResult(
-                run_id=run_id,
-                session_id=session_id,
-                status="cancelled",
-                final_answer="Run cancelled by user.",
-                steps=0,
-                total_tokens=total_tokens,
-            )
-        except asyncio.CancelledError:
-            self.approvals.cancel_for_run(run_id)
             self._record_trace(
                 session_id=session_id,
                 run_id=run_id,
@@ -693,13 +807,13 @@ class AgentHarness:
                 status="cancelled",
                 metadata={"reason": "Cancelled by user"},
             )
-            # Use asyncio.shield-safe clean terminal emission so SSE clients disconnect immediately
             await emit(
                 EventType.RUN_CANCELLED,
                 0,
                 {
                     "status": "cancelled",
                     "reason": "Run cancelled by user.",
+                    "final_answer": "Run cancelled by user.",
                     "total_tokens": total_tokens,
                 },
             )

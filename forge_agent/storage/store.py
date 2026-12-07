@@ -53,6 +53,7 @@ class SessionStore:
                     forked_from_seq INTEGER,
                     is_pinned INTEGER NOT NULL DEFAULT 0,
                     is_archived INTEGER NOT NULL DEFAULT 0,
+                    todos_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -119,6 +120,8 @@ class SessionStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
             if "is_archived" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
+            if "todos_json" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'")
 
     def create_session(
         self,
@@ -167,7 +170,39 @@ class SessionStore:
         d = dict(row)
         d["is_pinned"] = bool(d.get("is_pinned", 0))
         d["is_archived"] = bool(d.get("is_archived", 0))
+        raw_todos = d.pop("todos_json", "[]")
+        try:
+            d["todos"] = json.loads(raw_todos) if raw_todos else []
+        except (TypeError, json.JSONDecodeError):
+            d["todos"] = []
         return d
+
+    def get_todos(self, session_id: str) -> list[dict[str, Any]]:
+        session = self.get_session(session_id)
+        if not session:
+            return []
+        return list(session.get("todos") or [])
+
+    def set_todos(self, session_id: str, todos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        valid_statuses = {"pending", "in_progress", "completed"}
+        for idx, item in enumerate(todos, start=1):
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content", "")).strip()
+            if not content:
+                continue
+            status = str(item.get("status", "pending")).strip().lower()
+            if status not in valid_statuses:
+                status = "pending"
+            todo_id = str(item.get("id") or f"t{idx}").strip()
+            normalized.append({"id": todo_id, "content": content, "status": status})
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET todos_json = ? WHERE id = ?",
+                (json.dumps(normalized, ensure_ascii=False), session_id),
+            )
+        return normalized
 
     def update_session(
         self,
@@ -317,6 +352,45 @@ class SessionStore:
                 f"UPDATE messages SET is_compacted = 1 WHERE session_id = ? AND seq IN ({placeholders})",
                 [session_id, *seqs],
             )
+
+    def rewind_session(self, session_id: str, up_to_seq: int) -> dict[str, Any]:
+        """Truncate session history back to `up_to_seq` (0 clears all messages) for edit-resend / regenerate."""
+        existing = self.get_session(session_id)
+        if not existing:
+            raise KeyError(f"Session '{session_id}' not found.")
+        cutoff = max(0, int(up_to_seq))
+        now = _utc_now()
+        with self._connect() as conn:
+            first_removed = conn.execute(
+                "SELECT created_at FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT 1",
+                (session_id, cutoff),
+            ).fetchone()
+            cutoff_ts = str(first_removed["created_at"]) if first_removed else None
+            cur_msg = conn.execute(
+                "DELETE FROM messages WHERE session_id = ? AND seq > ?",
+                (session_id, cutoff),
+            )
+            deleted_traces = 0
+            if cutoff == 0:
+                deleted_traces = conn.execute(
+                    "DELETE FROM traces WHERE session_id = ?", (session_id,)
+                ).rowcount
+            elif cutoff_ts:
+                deleted_traces = conn.execute(
+                    "DELETE FROM traces WHERE session_id = ? AND created_at >= ?",
+                    (session_id, cutoff_ts),
+                ).rowcount
+            conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (now, session_id),
+            )
+        return {
+            "session_id": session_id,
+            "up_to_seq": cutoff,
+            "deleted_messages": cur_msg.rowcount,
+            "deleted_traces": deleted_traces,
+            "cutoff_timestamp": cutoff_ts,
+        }
 
     def fork_session(
         self,

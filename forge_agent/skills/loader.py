@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,6 +78,27 @@ def _parse_skill_file(skill_file: Path) -> tuple[SkillMetadata, str]:
     )
 
 
+def load_disabled_skills(state_file: Path) -> set[str]:
+    if not state_file.exists():
+        return set()
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {str(x).strip() for x in raw if str(x).strip()}
+        if isinstance(raw, dict) and isinstance(raw.get("disabled"), list):
+            return {str(x).strip() for x in raw["disabled"] if str(x).strip()}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return set()
+
+
+def save_disabled_skills(state_file: Path, disabled: set[str]) -> set[str]:
+    clean = sorted({s.strip() for s in disabled if s.strip()})
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps({"disabled": clean}, indent=2, ensure_ascii=False), encoding="utf-8")
+    return set(clean)
+
+
 class SkillRegistry:
     """Discovers SKILL.md manifests without loading bodies until explicitly activated.
 
@@ -86,8 +108,13 @@ class SkillRegistry:
       - L3 (Resources): lists sibling `references/` or `scripts/` files for optional inspection.
     """
 
-    def __init__(self, search_dirs: list[Path] | None = None) -> None:
+    def __init__(
+        self,
+        search_dirs: list[Path] | None = None,
+        disabled_skills: set[str] | None = None,
+    ) -> None:
         self._skills: dict[str, SkillMetadata] = {}
+        self._disabled: set[str] = set(disabled_skills or set())
         self.search_dirs: list[Path] = []
         if search_dirs:
             for d in search_dirs:
@@ -111,8 +138,15 @@ class SkillRegistry:
                 continue
         return loaded
 
-    def list_skills(self) -> list[SkillMetadata]:
-        return [self._skills[k] for k in sorted(self._skills.keys())]
+    def is_enabled(self, name: str) -> bool:
+        return name not in self._disabled
+
+    def list_skills(self, include_disabled: bool = False) -> list[SkillMetadata]:
+        return [
+            self._skills[k]
+            for k in sorted(self._skills.keys())
+            if include_disabled or k not in self._disabled
+        ]
 
     def get(self, name: str) -> SkillMetadata | None:
         return self._skills.get(name)

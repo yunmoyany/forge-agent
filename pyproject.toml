@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "forge-agent"
-version = "0.9.0"
+version = "0.13.0"
 description = "Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness"
 readme = "README.md"
 requires-python = ">=3.11"
