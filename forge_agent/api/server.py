@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import platform
 import re
 import shutil
 import sys
@@ -431,6 +432,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "skills_count": len(skills.list_skills()),
             "mcp_tools_count": len(mcp_manager.list_tools()),
             "explorer_subagent_enabled": cfg.forge_enable_explorer_subagent,
+        }
+
+    @app.get("/api/doctor")
+    async def doctor_status(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        skills = _build_skill_registry(str(ws))
+        all_skills = skills.list_skills(include_disabled=True)
+        enabled_skills = skills.list_skills(include_disabled=False)
+        perms = permission_store.load()
+        hooks = post_hook_store.load()
+        has_docker = shutil.which("docker") is not None
+        has_memory = (ws / "FORGE.md").is_file() or (ws / "AGENTS.md").is_file()
+        mcp_servers = mcp_manager.status_summary()
+        return {
+            "version": __version__,
+            "runtime": f"Python {platform.python_version()} ({platform.system()})",
+            "llm": {
+                "provider": llm_config.provider,
+                "model": llm_config.model,
+                "has_api_key": bool(llm_config.effective_api_key()),
+            },
+            "sessions_count": len(store.list_sessions(include_archived=True)),
+            "skills": {"enabled": len(enabled_skills), "total": len(all_skills)},
+            "mcp": {
+                "connected_servers": sum(1 for s in mcp_servers if s.get("status") == "connected"),
+                "tools": len(mcp_manager.list_tools()),
+            },
+            "permissions": {"allow": len(perms.allow), "deny": len(perms.deny)},
+            "post_hooks": {"builtin": 3, "custom": len(hooks)},
+            "workspace": {"path": str(ws), "has_memory": has_memory},
+            "docker_available": has_docker,
         }
 
     @app.get("/api/config/llm")
