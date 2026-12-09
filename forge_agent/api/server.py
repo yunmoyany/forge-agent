@@ -722,6 +722,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def list_sessions(include_archived: bool = False) -> dict[str, Any]:
         return {"sessions": store.list_sessions(include_archived=include_archived)}
 
+    @app.get("/api/sessions/search")
+    async def search_sessions_fulltext(q: str = "", limit: int = 20) -> dict[str, Any]:
+        hits = store.search_sessions(q, limit=limit)
+        return {"query": q, "sessions": hits, "results": hits}
+
     @app.post("/api/sessions")
     async def create_session(req: CreateSessionRequest) -> dict[str, Any]:
         ws = Path(req.workspace)
@@ -748,16 +753,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         all_msgs = store.get_messages(session_id, include_compacted=True)
         active_msgs = [m for m in all_msgs if not m.get("is_compacted")]
         stats = store.get_session_stats(session_id)
-        ctx_est = ContextManager.estimate_tokens(
-            [{"role": m["role"], "content": m.get("content", "")} for m in active_msgs]
-        )
-        stats["context_tokens_est"] = ctx_est if active_msgs else 0
-        stats["compact_threshold_tokens"] = cfg.forge_compact_threshold_tokens
-        stats["context_pressure_pct"] = (
-            min(100, round((stats["context_tokens_est"] / max(1, cfg.forge_compact_threshold_tokens)) * 100))
-            if active_msgs
-            else 0
-        )
+        if active_msgs:
+            ws_dir = Path(session["workspace"]).resolve()
+            skills = _build_skill_registry(str(ws_dir))
+            cm = ContextManager(
+                tool_output_max_chars=cfg.forge_tool_output_max_chars,
+                compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+                skills_catalog=skills.format_catalog(),
+            )
+            bd = cm.inspect_context_breakdown(
+                stored_messages=all_msgs,
+                workspace_root=ws_dir,
+                sandbox_mode=session["sandbox_mode"],
+                active_todos=session.get("todos") or None,
+            )
+            stats["context_tokens_est"] = bd["total_tokens_est"]
+            stats["compact_threshold_tokens"] = bd["compact_threshold_tokens"]
+            stats["context_pressure_pct"] = bd["pressure_pct"]
+        else:
+            stats["context_tokens_est"] = 0
+            stats["compact_threshold_tokens"] = cfg.forge_compact_threshold_tokens
+            stats["context_pressure_pct"] = 0
         return {
             "session": session,
             "messages": all_msgs,
@@ -1133,6 +1149,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return res
+
+    @app.get("/api/sessions/{session_id}/context-breakdown")
+    async def get_session_context_breakdown(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        ws = Path(session["workspace"]).resolve()
+        skills = _build_skill_registry(str(ws))
+        cm = ContextManager(
+            tool_output_max_chars=cfg.forge_tool_output_max_chars,
+            compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+            skills_catalog=skills.format_catalog(),
+        )
+        all_msgs = store.get_messages(session_id, include_compacted=True)
+        return cm.inspect_context_breakdown(
+            stored_messages=all_msgs,
+            workspace_root=ws,
+            sandbox_mode=session["sandbox_mode"],
+            active_todos=session.get("todos") or None,
+        )
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session_now(session_id: str) -> dict[str, Any]:

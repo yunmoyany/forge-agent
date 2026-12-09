@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.15.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.16.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -115,7 +115,8 @@ flowchart TB
 | **v0.12** | ✅ 已完成 | **`@file` / `@file:行号` 真实上下文自动展开**、跨平台只读 **`glob_files`**、会话时光回溯（`POST /rewind` / 编辑重发 / 整轮回滚）、全局 **`Ctrl+K` 命令面板** |
 | **v0.13** | ✅ 已完成 | **Codex 风格双列 Skills & MCP 卡片画廊 + 滑出详情抽屉**（含技能真实启停持久化与推荐模板）、CLI 全面对齐（`--plan` / `--resume` / Always-Allow / `forge doctor` / `forge map`）、统一 `/eval` 评测台暖色调视觉语言 |
 | **v0.14** | ✅ 已完成 | 修复 Linux `uv venv` 软链导致 `LocalSandbox` PATH 偏移的跨平台 Bug、新增 `GET /api/doctor` 与 Web `/doctor` 体检指令、`requestAnimationFrame` 流式 Markdown 合并渲染优化 |
-| **v0.15（当前）** | ✅ 已完成 | **Git Worktree 隔离分支引擎**（`worktree.py` + 工作区弹窗一键创建/切换/清理 + CLI `--worktree`）、**SSRF 防护 `web_fetch` 工具**（拦截内网/回环/元数据 IP + 域名级白名单规则）、全局 `Ctrl+/` 与 `Ctrl+Shift+N` 快捷键 |
+| **v0.15** | ✅ 已完成 | **Git Worktree 隔离分支引擎**（`worktree.py` + 工作区弹窗一键创建/切换/清理 + CLI `--worktree`）、**SSRF 防护 `web_fetch` 工具**（拦截内网/回环/元数据 IP + 域名级白名单规则）、全局 `Ctrl+/` 与 `Ctrl+Shift+N` 快捷键 |
+| **v0.16（当前）** | ✅ 已完成 | **Explorer Subagent 并行升级**（`read_file` / `grep_search` / `glob_files` / `repo_map` 全套只读工具 + `asyncio.gather` 同轮并发）、**白盒 `/context` Token 窗口构成透视**（`GET /api/sessions/{id}/context-breakdown` + 顶栏五色堆叠条浮层 + `multi_edit` 压缩追踪修复）、**SQLite 标题+正文全文会话搜索**（`GET /api/sessions/search` + 侧栏命中摘要预览） |
 
 ---
 

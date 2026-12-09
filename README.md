@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.15.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.16.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.15.0）
+## 核心特性（v0.16.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）；
@@ -62,7 +62,7 @@ flowchart TB
 - **上下文工程、AST Repo Map & 真实 KV-Cache 观测**
   - 吸收 Aider 范式内置零原生依赖 **AST Repo Map（`repomap.py`）**：Python `ast` + JS/TS/Go/Rust/Java 结构提取 + `mtime` 缓存 + 跨文件引用排序与 Token 预算截断，提供冻结前缀注入、`repo_map` 工具、`/map` 快捷命令与右侧符号地图面板；
   - 会话级**冻结 `[Workspace Context]` 文件树、AST Repo Map 与 `FORGE.md` / `AGENTS.md` 项目记忆前缀**，避免中途编辑击穿 Prompt Cache；
-  - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘**、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
+  - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘 + `/context` 分项 Token 透视浮层**（系统/工作区/对话/工具/摘要五色堆叠条）、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
   - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩**、手动 `/compact` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
 - **PreToolUse / PostToolUse 双钩子护栏、细粒度权限规则与事务级回滚**
   - `PreToolUse` 安全策略自动分类 `ALLOW / DENY / REQUIRE_APPROVAL`，支持 `.forge/permissions.json` **通配符细粒度规则（Always Allow / Deny）** 与审批卡一键「始终允许此类」（危险命令、敏感密钥文件与只读 `Plan Mode` 始终拥有最高强拦截优先级）；
@@ -71,10 +71,10 @@ flowchart TB
   - **智能补丁与原子多处编辑**：`edit_file`（多级容错匹配）与 `multi_edit`（全成功或全回滚的原子多块编辑）。
 - **双模式沙箱与自适应复杂度门控**
   - `LocalSandbox` 强制 `resolve_safe_path()` 防目录穿越与软链接逃逸；`DockerSandbox` 启用 `--network=none --cap-drop=ALL --security-opt=no-new-privileges` 及 CPU/内存/PID 限额；
-  - 内置 **Adaptive Complexity Gating**：小仓库轻装省 Token，大仓库自动挂载 Skills 与物理只读 **Explorer Subagent**。
+  - 内置 **Adaptive Complexity Gating**：小仓库轻装省 Token，大仓库自动挂载 Skills 与并行化物理只读 **Explorer Subagent**（`read_file` / `grep_search` / `glob_files` / `repo_map` 同轮并发执行）。
 - **标准化扩展与解耦式 Web 工作台（`/` 与 `/eval`）**
   - 原生实现 JSON-RPC 2.0 **MCP Client（Stdio & Streamable HTTP）** 与 **`SKILL.md` 渐进式按需加载**；
-  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git 变更审阅、Skills 与 MCP 就地管理以及全局设置中心；独立评测工作台解耦部署在 `/eval`。
+  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、**SQLite 标题+正文全文会话搜索（带命中摘要）**、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git Worktree 切换/变更审阅、Skills 与 MCP 双列画廊以及全局设置中心；独立评测工作台解耦部署在 `/eval`。
 - **并发 Mini-SWE-Bench 评测与企业级治理**
   - 内置 **12 道**隔离沙箱 BugFix 评测题，支持 `--concurrency` 并发 A/B 对比评测与 Markdown 报告自动导出；
   - 多模型路由内置指数退避重试、主备 Fallback 与**熔断器（Circuit Breaker）**；内置租户级 RPM/TPM 令牌桶限流（HTTP `429`）与多阶段 `Dockerfile`。
@@ -124,7 +124,7 @@ uv run forge map examples/buggy_calculator
 ### 5. 运行自动化测试与并发 Mini-SWE-Bench 评测
 
 ```bash
-# 运行全部 56 项离线单元测试与端到端集成测试
+# 运行全部 59 项离线单元测试与端到端集成测试
 uv run pytest -v
 
 # 查看 12 道内置 BugFix 评测题与 4 种策略
