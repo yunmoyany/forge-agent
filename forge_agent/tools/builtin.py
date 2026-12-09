@@ -60,6 +60,33 @@ def _check_stale_read(target: Path, rel_path: str, ctx: ToolContext) -> str | No
     return None
 
 
+_MAX_TEXT_FILE_BYTES = 5 * 1024 * 1024  # 5 MB safety cap for text read/edit
+
+
+def _check_binary_or_huge_file(target: Path, rel_path: str) -> str | None:
+    """Reject binary files (NUL byte sniff) and oversized files before loading into LLM context."""
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        return f"Error: cannot stat '{rel_path}': {exc}"
+    if size > _MAX_TEXT_FILE_BYTES:
+        mb = round(size / (1024 * 1024), 2)
+        return (
+            f"Error: '{rel_path}' is too large ({mb} MB > 5 MB limit) for direct text load. "
+            "Use `grep_search` or targeted scripts to inspect specific slices."
+        )
+    try:
+        with target.open("rb") as fh:
+            sample = fh.read(8192)
+    except OSError as exc:
+        return f"Error: cannot read '{rel_path}': {exc}"
+    if b"\x00" in sample:
+        return (
+            f"Error: '{rel_path}' appears to be a binary file ({size} bytes) and cannot be read/edited as UTF-8 text."
+        )
+    return None
+
+
 async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     rel_path = str(args.get("path", "")).strip()
     if not rel_path:
@@ -77,6 +104,10 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
         return ToolExecutionResult(
             output=f"Directory listing for '{rel_path}':\n" + "\n".join(entries)
         )
+
+    bin_err = _check_binary_or_huge_file(target, rel_path)
+    if bin_err:
+        return ToolExecutionResult(output=bin_err, is_error=True)
 
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     _record_fingerprint(target, ctx)
@@ -180,6 +211,9 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     target = resolve_safe_path(ctx.workspace_root, rel_path)
     if not target.exists() or target.is_dir():
         return ToolExecutionResult(output=f"Error: file '{rel_path}' not found.", is_error=True)
+    bin_err = _check_binary_or_huge_file(target, rel_path)
+    if bin_err:
+        return ToolExecutionResult(output=bin_err, is_error=True)
     stale_err = _check_stale_read(target, rel_path, ctx)
     if stale_err:
         return ToolExecutionResult(output=stale_err, is_error=True)
@@ -253,6 +287,9 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     target = resolve_safe_path(ctx.workspace_root, rel_path)
     if not target.exists() or target.is_dir():
         return ToolExecutionResult(output=f"Error: file '{rel_path}' not found.", is_error=True)
+    bin_err = _check_binary_or_huge_file(target, rel_path)
+    if bin_err:
+        return ToolExecutionResult(output=bin_err, is_error=True)
     stale_err = _check_stale_read(target, rel_path, ctx)
     if stale_err:
         return ToolExecutionResult(output=stale_err, is_error=True)

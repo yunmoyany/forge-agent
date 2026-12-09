@@ -52,6 +52,60 @@ def _load_project_memory(workspace_root: Path, max_chars: int = 4000) -> str:
     return load_layered_memory(workspace_root, max_project_chars=max_chars)
 
 
+def sanitize_tool_call_history(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ensure strict OpenAI / DeepSeek / Anthropic assistant(tool_calls) <-> tool(tool_call_id) pairing.
+
+    Protects against API 400 errors after mid-turn session forks, run cancellations, crashes, or partial restores:
+    - Drops orphan `role="tool"` messages whose `tool_call_id` does not match an active preceding assistant call.
+    - Injects a synthetic interrupted `role="tool"` placeholder for any unanswered `tool_call_id` before the next
+      non-tool turn (or end of history) so every declared `tool_call` always has a matching response.
+    """
+    sanitized: list[dict[str, Any]] = []
+    # Ordered map of pending tool_call_id -> tool_name from the immediately preceding assistant tool-call turn
+    pending: dict[str, str] = {}
+
+    def _flush_missing_pending() -> None:
+        if not pending:
+            return
+        for tc_id, tc_name in list(pending.items()):
+            placeholder: dict[str, Any] = {
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": "[Tool execution was interrupted before a result was recorded.]",
+            }
+            if tc_name:
+                placeholder["name"] = tc_name
+            sanitized.append(placeholder)
+        pending.clear()
+
+    for msg in turns:
+        role = msg.get("role")
+        if role == "tool":
+            tc_id = str(msg.get("tool_call_id") or "")
+            if tc_id and tc_id in pending:
+                sanitized.append(msg)
+                pending.pop(tc_id, None)
+            # Otherwise drop orphaned tool message cleanly
+            continue
+
+        # Any non-tool message ends the response window for pending tool calls
+        _flush_missing_pending()
+        sanitized.append(msg)
+
+        if role == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or "")
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                tc_name = str(fn.get("name") or "")
+                if tc_id:
+                    pending[tc_id] = tc_name
+
+    _flush_missing_pending()
+    return sanitized
+
+
 class ContextManager:
     """Manages context window budgets, KV-cache prefix stability, project memory, spill-to-disk, and two-tier compaction."""
 
@@ -252,6 +306,7 @@ class ContextManager:
                         "content": "[Active Task Checklist]\n" + "\n".join(todo_lines),
                     }
                 )
+        regular_turns = sanitize_tool_call_history(regular_turns)
         msgs.extend(regular_turns)
         if attached_images:
             # Attach multimodal image blocks onto the latest user message (OpenAI Vision / Claude / Qwen-VL schema)
