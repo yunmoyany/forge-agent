@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.18.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.19.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.18.0）
+## 核心特性（v0.19.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
@@ -63,10 +63,11 @@ flowchart TB
   - 吸收 Aider 范式内置零原生依赖 **AST Repo Map（`repomap.py`）** 与 **`.gitignore` / `.forgeignore` 统一过滤引擎（`ignore.py`）**：Python `ast` + JS/TS/Go/Rust/Java 结构提取 + `mtime` 缓存 + 跨文件引用排序，并贯穿 Repo Map、`glob_files`、`grep_search` 与工作区文件浏览自动跳过构建产物与噪声目录；
   - 会话级**冻结 `[Workspace Context]` 文件树、AST Repo Map 与 `FORGE.md` / `AGENTS.md` 项目记忆前缀**，避免中途编辑击穿 Prompt Cache；
   - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘 + `/context` 分项 Token 透视浮层**（系统/工作区/对话/工具/摘要五色堆叠条）、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
-  - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩**、手动 `/compact` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
-- **PreToolUse / PostToolUse 双钩子护栏、细粒度权限规则与事务级回滚**
+  - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩（LLM 结构化语义摘要 + 规则容灾回退）**、手动 `/compact [focus]` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
+- **PreToolUse / PostToolUse / Stop 全链路确定性钩子、细粒度权限与双重回滚**
   - `PreToolUse` 安全策略采用**引号感知 Shell 命令子句拆分校验（`parse_shell_command`）**，对 `&&` / `||` / `;` / `|` 逐条独立校验，严防 `pytest && rm` / `$(...)` / `cat .env` / `curl|bash` 绕过；支持 `.forge/permissions.json` 通配符细粒度规则与审批卡一键「始终允许此类」；
-  - `PostToolUse` 自动校验钩子（`post_hooks.py`）：每次文件变更后零延迟自动校验 **Python AST / JSON / TOML** 语法，并支持 `.forge/hooks.json` 挂载自定义 Shell 校验命令（如 `pytest -q` / `ruff check {path}`），将校验结果直接反馈给模型当轮自愈；
+  - `PostToolUse` & **`Stop` 完成门禁钩子**（`post_hooks.py`）：每次文件变更后自动校验 Python AST / JSON / TOML 语法并运行自定义检查；配置 **`Stop` 门禁钩子**后，Agent 准备结束前自动执行验收命令（如 `pytest -q`），不通过则阻断结束并要求当轮自愈；
+  - **后台终端进程管理**：支持 `run_bash(background=True)` 启动常驻服务/构建，搭配 `process_output` / `process_kill` 工具，并在任务结束或取消时自动清理孤儿进程；
   - **双重事务级回滚**：文件级快照（`File Checkpoints` + LIFO Rollback）+ 独立 **Shadow Git 影子仓库整库快照（`shadow_git.py`）**，不污染真实 `.git` 历史即可一键恢复包括 `run_bash` 脚本副作用在内的全部工作区变更；
   - **智能补丁与原子多处编辑**：`edit_file`（多级容错匹配）与 `multi_edit`（全成功或全回滚的原子多块编辑）。
 - **双模式沙箱与自适应复杂度门控**
@@ -74,7 +75,7 @@ flowchart TB
   - 内置 **Adaptive Complexity Gating**：小仓库轻装省 Token，大仓库自动挂载 Skills 与并行化物理只读 **Explorer Subagent**（`read_file` / `grep_search` / `glob_files` / `repo_map` 同轮并发执行）。
 - **标准化扩展与解耦式 Web 工作台（`/` 与 `/eval`）**
   - 原生实现 JSON-RPC 2.0 **MCP Client（Stdio & Streamable HTTP）** 与 **`SKILL.md` 渐进式按需加载**；
-  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、**`.forge/commands/*.md` 自定义斜杠指令模板（含 `$ARGUMENTS` 展开）**、**SQLite 标题+正文全文会话搜索（带命中摘要）**、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git Worktree 切换/变更审阅、Skills 与 MCP 双列画廊以及全局设置中心（含**全局用量成本汇总**与**单次美元预算熔断**）；独立评测工作台解耦部署在 `/eval`。
+  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、**多模态截图粘贴/上传（Vision 协议）**、**`.forge/commands/*.md` 自定义斜杠指令模板（含 `$ARGUMENTS` 展开）**、**SQLite 标题+正文全文会话搜索（带命中摘要）**、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git Worktree 切换/变更审阅、Skills 与 MCP 双列画廊以及全局设置中心（含**全局用量成本汇总**与**单次美元预算熔断**）；独立评测工作台解耦部署在 `/eval`，CLI 完整支持 **`--headless` / `--output-format json|stream-json` / `--bare` / `stdin` 管道**接入 CI/CD。
 - **并发 Mini-SWE-Bench 评测与企业级治理**
   - 内置 **12 道**隔离沙箱 BugFix 评测题，支持 `--concurrency` 并发 A/B 对比评测与 Markdown 报告自动导出；
   - 多模型路由内置指数退避重试、主备 Fallback 与**熔断器（Circuit Breaker）**；内置租户级 RPM/TPM 令牌桶限流（HTTP `429`）与多阶段 `Dockerfile`。
@@ -124,7 +125,7 @@ uv run forge map examples/buggy_calculator
 ### 5. 运行自动化测试与并发 Mini-SWE-Bench 评测
 
 ```bash
-# 运行全部 65 项离线单元测试与端到端集成测试
+# 运行全部 70 项离线单元测试与端到端集成测试
 uv run pytest -v
 
 # 查看 12 道内置 BugFix 评测题与 4 种策略

@@ -14,6 +14,7 @@ from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.sandbox.base import resolve_safe_path
+from forge_agent.tools.process_manager import get_process_manager
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
 from forge_agent.tools.web_fetch import build_web_fetch_tool
 
@@ -367,8 +368,30 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
 async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     command = str(args.get("command", "")).strip()
     timeout = min(120, max(1, int(args.get("timeout", 30))))
+    background = bool(args.get("background", False))
     if not command:
         return ToolExecutionResult(output="Error: 'command' is required.", is_error=True)
+
+    if background:
+        if ctx.sandbox.mode != "local":
+            return ToolExecutionResult(
+                output="Error: background processes are currently supported only in 'local' sandbox mode.",
+                is_error=True,
+            )
+        mp = await get_process_manager().start(
+            command=command,
+            cwd=ctx.workspace_root,
+            run_id=ctx.run_id,
+        )
+        _, initial = get_process_manager().read_output(mp.id, tail_lines=30)
+        summary = mp.status_summary()
+        out = (
+            f"[background started] process_id={mp.id} pid={mp.proc.pid} "
+            f"running={mp.running} exit_code={mp.proc.returncode}"
+        )
+        if initial.strip():
+            out += f"\n--- INITIAL OUTPUT ---\n{initial}"
+        return ToolExecutionResult(output=out, metadata=summary)
 
     on_output = None
     if ctx.emit_event is not None:
@@ -410,6 +433,32 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
             "sandbox_mode": ctx.sandbox.mode,
         },
     )
+
+
+async def _process_output(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    pid = str(args.get("process_id", "")).strip()
+    tail_lines = min(200, max(1, int(args.get("tail_lines", 60))))
+    if not pid:
+        return ToolExecutionResult(output="Error: 'process_id' is required.", is_error=True)
+    mp, text = get_process_manager().read_output(pid, tail_lines=tail_lines)
+    if mp is None:
+        return ToolExecutionResult(output=f"Error: background process '{pid}' not found.", is_error=True)
+    header = (
+        f"[process={mp.id}] running={mp.running} exit_code={mp.proc.returncode} "
+        f"uptime={mp.status_summary()['uptime_sec']}s"
+    )
+    body = text.strip() or "(no output yet)"
+    return ToolExecutionResult(output=f"{header}\n{body}", metadata=mp.status_summary())
+
+
+async def _process_kill(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    pid = str(args.get("process_id", "")).strip()
+    if not pid:
+        return ToolExecutionResult(output="Error: 'process_id' is required.", is_error=True)
+    ok = await get_process_manager().kill(pid)
+    if not ok:
+        return ToolExecutionResult(output=f"Error: background process '{pid}' not found.", is_error=True)
+    return ToolExecutionResult(output=f"Terminated background process '{pid}'.", metadata={"process_id": pid})
 
 
 async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -640,16 +689,51 @@ def build_default_registry() -> ToolRegistry:
     registry.register(
         Tool(
             name="run_bash",
-            description="Run a shell command inside the configured workspace sandbox (e.g. pytest, git diff).",
+            description=(
+                "Run a shell command inside the configured workspace sandbox (e.g. pytest, git diff). "
+                "Set background=true to launch long-running dev servers or watchers and inspect via process_output."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
                     "timeout": {"type": "integer", "description": "Timeout in seconds (default 30, max 120)."},
+                    "background": {"type": "boolean", "description": "Run asynchronously in background (default false)."},
                 },
                 "required": ["command"],
             },
             handler=_run_bash,
+            read_only=False,
+        )
+    )
+    registry.register(
+        Tool(
+            name="process_output",
+            description="Read recent stdout/stderr lines and status of a background process started by run_bash(background=true).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string", "description": "Background process ID (e.g. bg_1234abcd)."},
+                    "tail_lines": {"type": "integer", "description": "Number of recent lines to return (default 60)."},
+                },
+                "required": ["process_id"],
+            },
+            handler=_process_output,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="process_kill",
+            description="Terminate a background process started earlier in this run via run_bash(background=true).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "process_id": {"type": "string", "description": "Background process ID to terminate."},
+                },
+                "required": ["process_id"],
+            },
+            handler=_process_kill,
             read_only=False,
         )
     )

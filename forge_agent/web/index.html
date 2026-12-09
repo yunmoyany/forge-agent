@@ -1169,6 +1169,59 @@
       overflow-y: auto;
       font-family: var(--sans);
     }
+    .attachment-strip {
+      display: none;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 12px 2px;
+    }
+    .attachment-strip.show { display: flex; }
+    .att-thumb {
+      position: relative;
+      width: 48px;
+      height: 48px;
+      border-radius: 9px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-muted);
+      flex-shrink: 0;
+    }
+    .att-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .att-thumb-rm {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      width: 16px;
+      height: 16px;
+      padding: 0;
+      border-radius: 50%;
+      border: none;
+      background: rgba(24, 24, 27, 0.72);
+      color: #fff;
+      font-size: 11px;
+      line-height: 1;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .user-img-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .user-img-row img {
+      max-width: 160px;
+      max-height: 110px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      object-fit: cover;
+    }
 
     /* Trace legend & floating Toast */
     .trace-legend {
@@ -2475,7 +2528,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.18.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.19.0</span>
       </button>
     </div>
   </aside>
@@ -2586,9 +2639,14 @@
         </details>
         <div class="composer">
           <div class="at-popover" id="atMentionPopover"></div>
-          <textarea id="promptInput" placeholder="输入研发、排障指令（输入 @ 引用文件 · 输入 / 快捷命令）…"></textarea>
+          <div class="attachment-strip" id="attachmentStrip"></div>
+          <input type="file" id="imageFileInput" accept="image/*" multiple style="display:none;" />
+          <textarea id="promptInput" placeholder="输入研发、排障指令（支持 Ctrl+V 粘贴截图 · @ 引用文件 · / 快捷命令）…"></textarea>
           <div class="composer-bar">
             <div class="composer-left">
+              <button type="button" class="icon-btn" id="attachImageBtn" title="附加图片或直接 Ctrl+V 粘贴截图（多模态 Vision 模型）" style="width:28px;height:28px;">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+              </button>
               <label class="opt-pill on" id="hitlPill" title="修改文件或高危 Shell 命令前暂停等待人工审批">
                 <input type="checkbox" id="hitlCheckbox" checked />
                 <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -3130,12 +3188,16 @@
               </div>
             </div>
 
-            <div class="set-sec-title">PostToolUse 自动校验钩子（.forge/hooks.json）</div>
+            <div class="set-sec-title">自动校验与完成门禁钩子（PostToolUse / Stop · .forge/hooks.json）</div>
             <div class="set-card">
               <div class="set-row" style="flex-direction:column;align-items:stretch;gap:8px;">
-                <div class="set-row-desc">每次修改文件后内置自动运行 <code style="font-family:var(--mono)">Python AST / JSON / TOML</code> 零延迟语法校验，并可挂载自定义检查命令（支持 <code style="font-family:var(--mono)">{path}</code> 占位符）。</div>
+                <div class="set-row-desc">修改文件后自动运行 <code style="font-family:var(--mono)">Python AST / JSON / TOML</code> 校验；添加 <code style="font-family:var(--mono)">Stop 门禁</code> 可在 Agent 准备结束前强制验收测试通过。</div>
                 <div class="row" style="gap:6px;">
-                  <input id="hookNameInput" placeholder="名称，如 Pytest" style="width:128px;height:32px;padding:0 9px;font-size:12px;" />
+                  <select id="hookEventSelect" style="width:118px;height:32px;padding:0 7px;font-size:12px;">
+                    <option value="PostToolUse">PostToolUse</option>
+                    <option value="Stop">Stop 门禁</option>
+                  </select>
+                  <input id="hookNameInput" placeholder="名称，如 Pytest" style="width:112px;height:32px;padding:0 9px;font-size:12px;" />
                   <input id="hookCmdInput" placeholder="命令，如 python -m pytest -q" style="flex:1;height:32px;padding:0 10px;font-family:var(--mono);font-size:12px;" />
                   <button type="button" id="addPostHookBtn" style="height:32px;padding:0 12px;font-size:12px;">添加钩子</button>
                 </div>
@@ -3475,6 +3537,7 @@
       sessionSearchResults: null,
       sessionSearchQuery: '',
       customCommands: [],
+      attachedImages: [],
     };
 
     const $ = (id) => document.getElementById(id);
@@ -3846,28 +3909,28 @@
       list.innerHTML = hooks.length
         ? hooks.map(h => `
             <span class="perm-chip ${h.enabled ? 'allow' : ''}">
-              <span title="${esc(h.command)}">${h.enabled ? '⚡' : '⏸'} ${esc(h.name)}: ${esc(h.command)}</span>
+              <span title="${esc(h.command)}">${h.event === 'Stop' ? '🏁 [Stop]' : (h.enabled ? '⚡' : '⏸')} ${esc(h.name)}: ${esc(h.command)}</span>
               <button type="button" onclick="deletePostHook('${esc(h.id)}')" title="删除钩子">×</button>
             </span>
           `).join('')
-        : '<span style="font-size:11.5px;color:var(--ink-3);">已默认开启 Python / JSON / TOML 语法自动校验；可按需添加自定义 Shell 钩子</span>';
+        : '<span style="font-size:11.5px;color:var(--ink-3);">已默认开启 Python / JSON / TOML 语法自动校验；可按需添加 PostToolUse 或 Stop 完成门禁钩子</span>';
       const row = $('postHookPresetsRow');
       if (row) {
         row.innerHTML = (data.presets || []).map(pr => `
-          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" onclick="quickAddPostHook('${esc(pr.name)}', '${esc(pr.command)}', '${esc(pr.matcher)}')">+ ${esc(pr.name)}</button>
+          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" onclick="quickAddPostHook('${esc(pr.name)}', '${esc(pr.command)}', '${esc(pr.matcher)}', '${esc(pr.event || 'PostToolUse')}')">+ ${esc(pr.name)}</button>
         `).join('');
       }
     }
 
-    window.quickAddPostHook = async (name, command, matcher = 'edit_file|write_file|multi_edit') => {
+    window.quickAddPostHook = async (name, command, matcher = 'edit_file|write_file|multi_edit', event = 'PostToolUse') => {
       try {
         const res = await api('/api/hooks', {
           method: 'POST',
-          body: JSON.stringify({ name, command, matcher }),
+          body: JSON.stringify({ name, command, matcher, event }),
         });
         state.postHooks = { ...state.postHooks, hooks: res.hooks || [] };
         renderPostHooks();
-        showToast(`已添加 PostToolUse 钩子：${name || command}`, 'ok');
+        showToast(`已添加 ${event} 钩子：${name || command}`, 'ok');
       } catch (e) {
         showToast('添加钩子失败: ' + e.message, 'err');
       }
@@ -3970,8 +4033,12 @@
       }
       if (cmd === '/compact') {
         if (!state.activeSessionId) { showToast('当前尚无会话可压缩', 'err'); return true; }
+        const focus = cmdText.trim().slice('/compact'.length).trim();
         try {
-          const res = await api(`/api/sessions/${state.activeSessionId}/compact`, { method: 'POST' });
+          const res = await api(`/api/sessions/${state.activeSessionId}/compact`, {
+            method: 'POST',
+            body: JSON.stringify({ focus, use_llm: false }),
+          });
           if (res.compacted) {
             showToast(`已压缩 ${res.compacted_messages} 条消息 (${res.before_tokens} → ${res.after_tokens} tok)`, 'ok');
             await selectSession(state.activeSessionId);
@@ -5961,6 +6028,47 @@
       }
     }
 
+    function renderAttachmentStrip() {
+      const strip = $('attachmentStrip');
+      if (!strip) return;
+      const imgs = state.attachedImages || [];
+      strip.classList.toggle('show', imgs.length > 0);
+      strip.innerHTML = imgs.map((img, idx) => `
+        <div class="att-thumb" title="${esc(img.name || 'image')}">
+          <img src="${img.data_url}" alt="${esc(img.name || 'attachment')}" />
+          <button type="button" class="att-thumb-rm" onclick="removeAttachedImage(${idx})" title="移除图片">×</button>
+        </div>
+      `).join('');
+    }
+
+    window.removeAttachedImage = (idx) => {
+      state.attachedImages.splice(idx, 1);
+      renderAttachmentStrip();
+    };
+
+    function addImageFiles(fileList) {
+      const files = Array.from(fileList || []).filter(f => f && f.type && f.type.startsWith('image/'));
+      if (!files.length) return;
+      for (const f of files) {
+        if (state.attachedImages.length >= 4) {
+          showToast('单次最多附加 4 张图片', 'err');
+          break;
+        }
+        if (f.size > 4 * 1024 * 1024) {
+          showToast(`图片 ${f.name} 超过 4MB 限制`, 'err');
+          continue;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+            state.attachedImages.push({ name: f.name || 'clipboard.png', data_url: reader.result });
+            renderAttachmentStrip();
+          }
+        };
+        reader.readAsDataURL(f);
+      }
+    }
+
     async function sendPrompt(explicitText = null) {
       if (state.running && explicitText === null) {
         const queued = $('promptInput').value.trim();
@@ -5976,25 +6084,35 @@
         return;
       }
       const text = (explicitText !== null ? String(explicitText) : $('promptInput').value).trim();
-      if (!text) return;
-      if (text.startsWith('/') && await executeSlashCommand(text)) return;
+      const attachedImgs = explicitText === null ? [...(state.attachedImages || [])] : [];
+      if (!text && !attachedImgs.length) return;
+      const finalPrompt = text || '请分析我附上的图片并给出诊断建议。';
+      if (finalPrompt.startsWith('/') && !attachedImgs.length && await executeSlashCommand(finalPrompt)) return;
       closeAtMention();
       if (!state.activeSessionId) {
         await ensureSessionForDraft();
       }
-      if (explicitText === null) $('promptInput').value = '';
+      if (explicitText === null) {
+        $('promptInput').value = '';
+        state.attachedImages = [];
+        renderAttachmentStrip();
+      }
       setRunState(true, '启动中…');
 
-      appendLiveNode(`<div class="turn-user"><div class="md">${renderMarkdown(text)}</div></div>`);
+      const imgPreviewHtml = attachedImgs.length
+        ? `<div class="user-img-row">${attachedImgs.map(im => `<img src="${im.data_url}" alt="${esc(im.name)}" />`).join('')}</div>`
+        : '';
+      appendLiveNode(`<div class="turn-user">${imgPreviewHtml}<div class="md">${renderMarkdown(finalPrompt)}</div></div>`);
 
       try {
         const res = await api(`/api/sessions/${state.activeSessionId}/runs`, {
           method: 'POST',
           body: JSON.stringify({
-            prompt: text,
+            prompt: finalPrompt,
             require_approval_for_edits: $('hitlCheckbox').checked,
             enable_explorer: $('explorerCheckbox').checked,
             plan_only: $('planModeCheckbox')?.checked || false,
+            images: attachedImgs,
           }),
         });
         state.activeRunId = res.run_id;
@@ -6767,10 +6885,11 @@
     $('addPostHookBtn').onclick = () => {
       const cmd = ($('hookCmdInput')?.value || '').trim();
       const name = ($('hookNameInput')?.value || '').trim();
+      const evKind = $('hookEventSelect')?.value || 'PostToolUse';
       if (!cmd) return;
       $('hookCmdInput').value = '';
       $('hookNameInput').value = '';
-      quickAddPostHook(name || cmd.slice(0, 24), cmd);
+      quickAddPostHook(name || cmd.slice(0, 24), cmd, evKind === 'Stop' ? '*' : 'edit_file|write_file|multi_edit', evKind);
     };
     $('hookCmdInput')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); $('addPostHookBtn').click(); }
@@ -6877,7 +6996,28 @@
       }
     };
 
+    $('attachImageBtn')?.addEventListener('click', () => $('imageFileInput')?.click());
+    $('imageFileInput')?.addEventListener('change', (e) => {
+      addImageFiles(e.target.files);
+      e.target.value = '';
+    });
+
     const promptBox = $('promptInput');
+    promptBox.addEventListener('paste', (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const imgs = [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) imgs.push(f);
+        }
+      }
+      if (imgs.length) {
+        e.preventDefault();
+        addImageFiles(imgs);
+      }
+    });
     promptBox.addEventListener('input', () => {
       promptBox.style.height = 'auto';
       promptBox.style.height = Math.min(180, Math.max(46, promptBox.scrollHeight)) + 'px';

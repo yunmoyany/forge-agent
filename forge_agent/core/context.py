@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import platform
 from pathlib import Path
@@ -172,6 +173,7 @@ class ContextManager:
         skills_catalog: str | None = None,
         active_todos: list[dict[str, Any]] | None = None,
         attached_context: str = "",
+        attached_images: list[dict[str, str]] | None = None,
     ) -> list[dict[str, Any]]:
         """Build KV-cache-friendly message list: static system prefix + active conversation turns."""
         catalog = self.skills_catalog if skills_catalog is None else skills_catalog.strip()
@@ -248,6 +250,19 @@ class ContextManager:
                     }
                 )
         msgs.extend(regular_turns)
+        if attached_images:
+            # Attach multimodal image blocks onto the latest user message (OpenAI Vision / Claude / Qwen-VL schema)
+            for idx in range(len(msgs) - 1, -1, -1):
+                if msgs[idx].get("role") == "user":
+                    text_part = str(msgs[idx].get("content") or "")
+                    content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text_part}]
+                    for img in attached_images[:4]:
+                        url = str(img.get("data_url") or "").strip()
+                        if url.startswith("data:image/"):
+                            content_blocks.append({"type": "image_url", "image_url": {"url": url}})
+                    if len(content_blocks) > 1:
+                        msgs[idx] = {**msgs[idx], "content": content_blocks}
+                    break
         if attached_context.strip():
             # Append @file referenced excerpts right after turns so the frozen prefix stays 100% KV-cacheable
             msgs.append({"role": "system", "content": attached_context.strip()})
@@ -311,35 +326,8 @@ class ContextManager:
             ],
         }
 
-    def maybe_compact(
-        self,
-        store: SessionStore,
-        session_id: str,
-        workspace_root: Path,
-        sandbox_mode: str,
-        observed_prompt_tokens: int | None = None,
-        force: bool = False,
-    ) -> dict[str, Any] | None:
-        """Tier-2 Semantic Compaction: condense older turns into structured engineering state."""
-        active = store.get_messages(session_id, include_compacted=False)
-        openai_msgs = self.to_openai_messages(active, workspace_root, sandbox_mode)
-        est_tokens = self.estimate_tokens(openai_msgs)
-        before_tokens = max(est_tokens, int(observed_prompt_tokens or 0))
-
-        if not force and before_tokens < self.compact_threshold_tokens:
-            return None
-        min_keep = 2 if force else self.keep_recent_messages
-        if len(active) <= min_keep + 1:
-            return None
-
-        # Choose a safe split boundary so we never orphan a tool response from its assistant tool_call
-        split_idx = len(active) - min_keep
-        while split_idx > 1 and active[split_idx].get("role") == "tool":
-            split_idx -= 1
-        if split_idx <= 1:
-            return None
-
-        older = active[:split_idx]
+    @staticmethod
+    def _build_rule_summary(older: list[dict[str, Any]], focus: str = "") -> tuple[str, list[str], list[str]]:
         files_read: list[str] = []
         files_edited: list[str] = []
         key_errors: list[str] = []
@@ -386,6 +374,8 @@ class ContextManager:
         summary_sections = [
             "[Context Compaction Summary — structured state distilled from earlier turns]",
         ]
+        if focus.strip():
+            summary_sections.append(f"Preservation focus: {focus.strip()}")
         if files_read:
             summary_sections.append(f"Files inspected: {', '.join(files_read[:15])}")
         if files_edited:
@@ -396,8 +386,51 @@ class ContextManager:
             summary_sections.append("Spilled full outputs:\n  * " + "\n  * ".join(spilled_files[:5]))
         summary_sections.append("Condensed timeline:")
         summary_sections.extend(timeline[:22])
+        return "\n".join(summary_sections), files_read, files_edited
 
-        summary_text = "\n".join(summary_sections)
+    def _plan_compaction_split(
+        self,
+        store: SessionStore,
+        session_id: str,
+        workspace_root: Path,
+        sandbox_mode: str,
+        observed_prompt_tokens: int | None = None,
+        force: bool = False,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        active = store.get_messages(session_id, include_compacted=False)
+        openai_msgs = self.to_openai_messages(active, workspace_root, sandbox_mode)
+        est_tokens = self.estimate_tokens(openai_msgs)
+        before_tokens = max(est_tokens, int(observed_prompt_tokens or 0))
+        if not force and before_tokens < self.compact_threshold_tokens:
+            return None
+        min_keep = 2 if force else self.keep_recent_messages
+        if len(active) <= min_keep + 1:
+            return None
+        split_idx = len(active) - min_keep
+        while split_idx > 1 and active[split_idx].get("role") == "tool":
+            split_idx -= 1
+        if split_idx <= 1:
+            return None
+        return active[:split_idx], before_tokens
+
+    def maybe_compact(
+        self,
+        store: SessionStore,
+        session_id: str,
+        workspace_root: Path,
+        sandbox_mode: str,
+        observed_prompt_tokens: int | None = None,
+        force: bool = False,
+        focus: str = "",
+    ) -> dict[str, Any] | None:
+        """Tier-2 Deterministic Rule Compaction (synchronous fallback & offline-safe)."""
+        plan = self._plan_compaction_split(
+            store, session_id, workspace_root, sandbox_mode, observed_prompt_tokens, force
+        )
+        if plan is None:
+            return None
+        older, before_tokens = plan
+        summary_text, files_read, files_edited = self._build_rule_summary(older, focus=focus)
         compacted_seqs = [int(m["seq"]) for m in older]
         store.mark_messages_compacted(session_id, compacted_seqs)
         store.append_message(
@@ -406,7 +439,6 @@ class ContextManager:
             content=summary_text,
             name="context_compaction",
         )
-
         refreshed = store.get_messages(session_id, include_compacted=False)
         after_tokens = self.estimate_tokens(
             self.to_openai_messages(refreshed, workspace_root, sandbox_mode)
@@ -417,4 +449,92 @@ class ContextManager:
             "after_tokens": after_tokens,
             "files_read": len(files_read),
             "files_edited": len(files_edited),
+            "compaction_mode": "rule_based",
+            "focus": focus.strip(),
+        }
+
+    async def maybe_compact_async(
+        self,
+        store: SessionStore,
+        session_id: str,
+        workspace_root: Path,
+        sandbox_mode: str,
+        observed_prompt_tokens: int | None = None,
+        force: bool = False,
+        llm: Any = None,
+        focus: str = "",
+    ) -> dict[str, Any] | None:
+        """Tier-2 LLM-Driven Semantic Compaction (OpenHands Condenser / Claude Code `/compact <focus>`),
+        gracefully falling back to deterministic rule compaction if LLM is unavailable or fails."""
+        plan = self._plan_compaction_split(
+            store, session_id, workspace_root, sandbox_mode, observed_prompt_tokens, force
+        )
+        if plan is None:
+            return None
+        older, before_tokens = plan
+        rule_summary, files_read, files_edited = self._build_rule_summary(older, focus=focus)
+        summary_text = rule_summary
+        mode = "rule_based"
+
+        # Use LLM semantic distillation when an LLM client is supplied (skip deterministic MockLLMClient)
+        is_mock_client = llm is not None and type(llm).__name__ == "MockLLMClient"
+        if llm is not None and not is_mock_client:
+            transcript_lines: list[str] = []
+            for m in older:
+                role = m.get("role", "unknown")
+                tname = f"({m['name']})" if m.get("name") else ""
+                body = str(m.get("content") or "").strip()[:800]
+                transcript_lines.append(f"[{role}{tname}]: {body}")
+            transcript = "\n".join(transcript_lines)[:12000]
+            focus_clause = (
+                f"\nUser preservation focus: prioritize retaining details about: {focus.strip()}"
+                if focus.strip()
+                else ""
+            )
+            condense_msgs = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an engineering context condenser. Distill the conversation history into a concise, "
+                        "high-signal handoff summary with these exact sections:\n"
+                        "## Goal\n## Verified Facts & Findings\n## Files Modified\n## Failed Attempts / Pitfalls\n## Next Steps\n"
+                        "Be factual, cite exact file paths/symbols/errors, and keep it under 350 words."
+                        + focus_clause
+                    ),
+                },
+                {"role": "user", "content": f"Conversation history to condense:\n\n{transcript}"},
+            ]
+            try:
+                resp = await asyncio.wait_for(llm.complete(messages=condense_msgs, tools=[]), timeout=25.0)
+                llm_out = (resp.content or "").strip()
+                if llm_out:
+                    summary_text = (
+                        "[Context Compaction Summary — LLM semantic handoff]\n"
+                        + (f"Focus: {focus.strip()}\n" if focus.strip() else "")
+                        + llm_out
+                    )
+                    mode = "llm_semantic"
+            except Exception:
+                mode = "rule_fallback"
+
+        compacted_seqs = [int(m["seq"]) for m in older]
+        store.mark_messages_compacted(session_id, compacted_seqs)
+        store.append_message(
+            session_id=session_id,
+            role="system",
+            content=summary_text,
+            name="context_compaction",
+        )
+        refreshed = store.get_messages(session_id, include_compacted=False)
+        after_tokens = self.estimate_tokens(
+            self.to_openai_messages(refreshed, workspace_root, sandbox_mode)
+        )
+        return {
+            "compacted_messages": len(compacted_seqs),
+            "before_tokens": before_tokens,
+            "after_tokens": after_tokens,
+            "files_read": len(files_read),
+            "files_edited": len(files_edited),
+            "compaction_mode": mode,
+            "focus": focus.strip(),
         }
