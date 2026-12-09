@@ -272,6 +272,52 @@ class SessionStore:
             out.append(d)
         return out
 
+    def search_sessions(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Search across both session titles and full message bodies in SQLite."""
+        q = query.strip()
+        if not q:
+            return []
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*,
+                       (SELECT m.content FROM messages m
+                        WHERE m.session_id = s.id AND m.content LIKE ? ESCAPE '\\'
+                        ORDER BY m.seq DESC LIMIT 1) AS matched_content,
+                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count
+                FROM sessions s
+                WHERE s.title LIKE ? ESCAPE '\\'
+                   OR EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.session_id = s.id AND m.content LIKE ? ESCAPE '\\'
+                   )
+                ORDER BY s.is_archived ASC, s.is_pinned DESC, s.updated_at DESC
+                LIMIT ?
+                """,
+                (like, like, like, max(1, min(50, limit))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        low_q = q.lower()
+        for r in rows:
+            d = dict(r)
+            d["is_pinned"] = bool(d.get("is_pinned", 0))
+            d["is_archived"] = bool(d.get("is_archived", 0))
+            d.pop("todos_json", None)
+            mc = str(d.pop("matched_content", "") or "")
+            snippet = ""
+            if mc:
+                idx = mc.lower().find(low_q)
+                if idx >= 0:
+                    start = max(0, idx - 24)
+                    end = min(len(mc), idx + len(q) + 48)
+                    raw_s = mc[start:end].replace("\n", " ").replace("`", "").replace("**", "").strip()
+                    snippet = ("…" if start > 0 else "") + raw_s + ("…" if end < len(mc) else "")
+            d["match_snippet"] = snippet
+            out.append(d)
+        return out
+
     def append_message(
         self,
         session_id: str,

@@ -737,6 +737,26 @@
       font-size: 13px; font-weight: 450; color: var(--ink-2);
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
+    .session-text-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+      gap: 2px;
+    }
+    .session-snippet {
+      font-size: 11px;
+      color: var(--ink-3);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      line-height: 1.3;
+    }
+    .session-item.has-snippet {
+      height: auto;
+      padding-top: 6px;
+      padding-bottom: 6px;
+    }
     .session-item.active .session-title,
     .session-item:hover .session-title { color: var(--ink); }
     .session-item.active .session-title { font-weight: 550; }
@@ -780,7 +800,100 @@
     .ws-chip:hover { background: var(--bg-hover); color: var(--ink); }
     .ws-chip span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-    .topbar-right { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .topbar-right { display: flex; align-items: center; gap: 4px; flex-shrink: 0; position: relative; }
+    .ctx-gauge-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .ctx-breakdown-popover {
+      display: none;
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: 348px;
+      background: #ffffff;
+      border: 1px solid var(--border-strong);
+      border-radius: 13px;
+      box-shadow: var(--shadow-lg);
+      padding: 13px 14px;
+      z-index: 45;
+      flex-direction: column;
+      gap: 11px;
+      animation: popIn .12s ease-out;
+    }
+    .ctx-breakdown-popover.open { display: flex; }
+    .ctx-bd-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ctx-bd-title {
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--ink);
+    }
+    .ctx-stack-bar {
+      width: 100%;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      overflow: hidden;
+      display: flex;
+      gap: 1px;
+    }
+    .ctx-stack-seg {
+      height: 100%;
+      transition: width .22s ease;
+    }
+    .ctx-bd-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ctx-bd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .ctx-bd-row-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .ctx-bd-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .ctx-bd-val {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .ctx-bd-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      font-size: 11px;
+      color: var(--ink-3);
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+    .ctx-bd-foot {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
     .nav-pill {
       height: 30px;
       padding: 0 10px;
@@ -2315,7 +2428,7 @@
       <span id="sessionCountText" style="font-family:var(--mono)">0</span>
     </div>
     <div class="sb-search-wrap" id="sessionSearchWrap">
-      <input class="sb-search-input" id="sessionSearchInput" placeholder="搜索对话… (Ctrl+K)" />
+      <input class="sb-search-input" id="sessionSearchInput" placeholder="搜索对话标题或内容… (Ctrl+K)" />
     </div>
 
     <div class="sessions-list" id="sessionsList"></div>
@@ -2328,7 +2441,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.15.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.16.0</span>
       </button>
     </div>
   </aside>
@@ -2378,10 +2491,25 @@
         </div>
       </div>
       <div class="topbar-right">
-        <button class="ctx-gauge-pill" id="contextGaugePill" type="button" title="上下文窗口占用率（点击查看 Trace 或执行压缩）">
-          <span class="ctx-gauge-bar"><span class="ctx-gauge-fill" id="ctxGaugeFill"></span></span>
-          <span id="ctxGaugeLabel">0%</span>
-        </button>
+        <div class="ctx-gauge-wrap" id="ctxGaugeWrap">
+          <button class="ctx-gauge-pill" id="contextGaugePill" type="button" title="上下文窗口构成透视（点击展开 /context 详情）">
+            <span class="ctx-gauge-bar"><span class="ctx-gauge-fill" id="ctxGaugeFill"></span></span>
+            <span id="ctxGaugeLabel">0%</span>
+          </button>
+          <div class="ctx-breakdown-popover" id="ctxBreakdownPopover">
+            <div class="ctx-bd-head">
+              <span class="ctx-bd-title">上下文窗口构成</span>
+              <span class="pill" id="ctxBdTotalBadge" style="font-family:var(--mono);font-size:11px;">0%</span>
+            </div>
+            <div class="ctx-stack-bar" id="ctxBdStackBar"></div>
+            <div class="ctx-bd-rows" id="ctxBdRows"></div>
+            <div class="ctx-bd-meta" id="ctxBdMeta"></div>
+            <div class="ctx-bd-foot">
+              <button type="button" id="ctxBdTraceBtn" style="padding:5px 10px;font-size:11.5px;">打开 Trace</button>
+              <button type="button" class="primary" id="ctxBdCompactBtn" style="padding:5px 10px;font-size:11.5px;">立即压缩</button>
+            </div>
+          </div>
+        </div>
         <button class="icon-btn" id="exportChatBtn" title="导出当前对话为 Markdown (.md)" style="display:none;">
           <svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         </button>
@@ -3296,6 +3424,8 @@
       eventSource: null,
       activeView: 'chat',
       activeInspectorTab: 'trace',
+      sessionSearchResults: null,
+      sessionSearchQuery: '',
     };
 
     const $ = (id) => document.getElementById(id);
@@ -3748,6 +3878,7 @@
     /* ==================== @FILE MENTION & /SLASH COMMAND AUTOCOMPLETE ==================== */
     const SLASH_COMMANDS = [
       { cmd: '/clear', desc: '开启全新空白对话' },
+      { cmd: '/context', desc: '透视当前会话 Token 窗口构成（系统/仓库/对话/工具）' },
       { cmd: '/compact', desc: '手动压缩当前会话上下文释放窗口' },
       { cmd: '/map', desc: '查看当前工作区 AST 符号地图（Repo Map）' },
       { cmd: '/doctor', desc: '运行 Harness 环境与配置健康体检' },
@@ -3771,10 +3902,19 @@
     async function executeSlashCommand(cmdText) {
       const cmd = cmdText.trim().split(/\s+/)[0].toLowerCase();
       closeAtMention();
-      $('promptInput').value = '';
+      const inp = $('promptInput');
+      if (inp) {
+        inp.value = '';
+        inp.style.height = '46px';
+      }
       if (cmd === '/clear') {
         startNewDraftChat();
         showToast('已开启新对话', 'ok');
+        return true;
+      }
+      if (cmd === '/context') {
+        if (!state.activeSessionId) { showToast('当前尚无会话可查看上下文构成', 'err'); return true; }
+        await openContextBreakdownPopover(true);
         return true;
       }
       if (cmd === '/compact') {
@@ -4133,7 +4273,10 @@
       state.activeView = viewName;
       const isChat = viewName === 'chat';
       document.body.classList.toggle('is-subview', !isChat);
-      if (!isChat) $('wsPopover')?.classList.remove('open');
+      if (!isChat) {
+        $('wsPopover')?.classList.remove('open');
+        closeContextBreakdownPopover();
+      }
       const mainStage = $('mainStage');
       if (mainStage) mainStage.style.display = isChat ? '' : 'none';
       ['skills', 'mcp'].forEach(v => {
@@ -4803,12 +4946,18 @@
       const archiveIco = s.is_archived
         ? '<svg class="ico ico-sm" style="width:13px;height:13px" viewBox="0 0 24 24"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><polyline points="9 15 12 12 15 15"/><line x1="12" y1="12" x2="12" y2="18"/></svg>'
         : '<svg class="ico ico-sm" style="width:13px;height:13px" viewBox="0 0 24 24"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>';
+      const snippetHtml = s.match_snippet
+        ? `<div class="session-snippet">${esc(s.match_snippet)}</div>`
+        : '';
       return `
-        <div class="session-item ${s.id === state.activeSessionId ? 'active' : ''} ${state.menuSessionId === s.id ? 'menu-open' : ''} ${s.is_archived ? 'is-archived' : ''}" data-id="${s.id}" title="${esc(s.title)} · ${esc(s.model)} · ${formatRelTime(s.updated_at)}">
+        <div class="session-item ${s.id === state.activeSessionId ? 'active' : ''} ${state.menuSessionId === s.id ? 'menu-open' : ''} ${s.is_archived ? 'is-archived' : ''} ${s.match_snippet ? 'has-snippet' : ''}" data-id="${s.id}" title="${esc(s.title)} · ${esc(s.model)} · ${formatRelTime(s.updated_at)}">
           <div class="session-main">
             ${s.is_pinned ? '<svg class="ico session-pin-ico" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>' : ''}
             ${s.parent_session_id ? '<svg class="ico session-fork-ico" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M6 9v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V9M12 14v1"/></svg>' : ''}
-            <div class="session-title">${esc(s.title)}</div>
+            <div class="session-text-col">
+              <div class="session-title">${esc(s.title)}</div>
+              ${snippetHtml}
+            </div>
           </div>
           <span class="session-time">${formatRelTime(s.updated_at)}</span>
           <div class="session-actions">
@@ -4828,20 +4977,57 @@
       renderSessions();
     };
 
+    let sessionSearchTimer = null;
+    let sessionSearchSeq = 0;
+
+    function triggerSessionSearch() {
+      const raw = ($('sessionSearchInput')?.value || '').trim();
+      state.sessionSearchQuery = raw;
+      if (sessionSearchTimer) clearTimeout(sessionSearchTimer);
+      if (!raw) {
+        state.sessionSearchResults = null;
+        renderSessions();
+        return;
+      }
+      renderSessions();
+      const mySeq = ++sessionSearchSeq;
+      sessionSearchTimer = setTimeout(async () => {
+        try {
+          const data = await api(`/api/sessions/search?q=${encodeURIComponent(raw)}&limit=30`);
+          if (mySeq !== sessionSearchSeq) return;
+          state.sessionSearchResults = data.sessions || data.results || [];
+          renderSessions();
+        } catch (_e) {
+          // Fallback silently to local title filter
+        }
+      }, 180);
+    }
+
     function renderSessions() {
       const box = $('sessionsList');
       const searchWrap = $('sessionSearchWrap');
-      if (searchWrap) searchWrap.classList.toggle('show', state.sessions.length >= 2);
-      const q = ($('sessionSearchInput')?.value || '').trim().toLowerCase();
-      const filtered = q
-        ? state.sessions.filter(s =>
-            (s.title || '').toLowerCase().includes(q) ||
-            (s.model || '').toLowerCase().includes(q) ||
-            (s.workspace || '').toLowerCase().includes(q)
-          )
-        : state.sessions;
+      const rawQ = ($('sessionSearchInput')?.value || '').trim();
+      if (searchWrap) searchWrap.classList.toggle('show', state.sessions.length >= 2 || Boolean(rawQ));
+      const q = rawQ.toLowerCase();
+      let filtered;
+      if (q && Array.isArray(state.sessionSearchResults) && state.sessionSearchQuery === rawQ) {
+        filtered = state.sessionSearchResults;
+      } else if (q) {
+        filtered = state.sessions.filter(s =>
+          (s.title || '').toLowerCase().includes(q) ||
+          (s.model || '').toLowerCase().includes(q) ||
+          (s.workspace || '').toLowerCase().includes(q)
+        );
+      } else {
+        filtered = state.sessions;
+      }
       const activeList = filtered.filter(s => !s.is_archived);
       const archivedList = filtered.filter(s => s.is_archived);
+      const countEl = $('sessionCountText');
+      if (countEl) {
+        const totalActive = state.sessions.filter(s => !s.is_archived).length;
+        countEl.textContent = q ? `${filtered.length}/${totalActive}` : String(totalActive);
+      }
 
       let html = '';
       if (!activeList.length && !archivedList.length) {
@@ -5052,6 +5238,7 @@
 
     async function selectSession(id) {
       setActiveView('chat');
+      closeContextBreakdownPopover();
       if (state.eventSource) {
         state.eventSource.close();
         state.eventSource = null;
@@ -5277,6 +5464,66 @@
       `;
     }
 
+    function closeContextBreakdownPopover() {
+      $('ctxBreakdownPopover')?.classList.remove('open');
+    }
+
+    async function openContextBreakdownPopover(forceOpen = false) {
+      const pop = $('ctxBreakdownPopover');
+      if (!pop || !state.activeSessionId) return;
+      if (!forceOpen && pop.classList.contains('open')) {
+        pop.classList.remove('open');
+        return;
+      }
+      pop.classList.add('open');
+      $('ctxBdRows').innerHTML = '<div class="empty-subtle" style="padding:10px;">正在统计上下文构成…</div>';
+      try {
+        const d = await api(`/api/sessions/${state.activeSessionId}/context-breakdown`);
+        const limit = Math.max(1, Number(d.compact_threshold_tokens || 24000));
+        const total = Number(d.total_tokens_est || 0);
+        const pct = Number(d.pressure_pct || 0);
+        if (state.stats) {
+          state.stats.context_tokens_est = total;
+          state.stats.compact_threshold_tokens = limit;
+          state.stats.context_pressure_pct = pct;
+          renderContextGauge();
+        }
+        const badge = $('ctxBdTotalBadge');
+        if (badge) {
+          badge.textContent = `${pct}% · ${total.toLocaleString()} / ${limit.toLocaleString()} tok`;
+          badge.className = `pill ${pct >= 85 ? 'err' : pct >= 60 ? 'warn' : 'ok'}`;
+        }
+        const segs = d.segments || [];
+        $('ctxBdStackBar').innerHTML = segs
+          .filter(s => Number(s.tokens || 0) > 0)
+          .map(s => {
+            const w = Math.max(1.5, Math.min(100, (Number(s.tokens) / limit) * 100));
+            return `<span class="ctx-stack-seg" style="width:${w.toFixed(2)}%;background:${esc(s.color || '#6366f1')};" title="${esc(s.label)}: ${Number(s.tokens).toLocaleString()} tok"></span>`;
+          }).join('');
+        $('ctxBdRows').innerHTML = segs.map(s => {
+          const tok = Number(s.tokens || 0);
+          const share = total > 0 ? Math.round((tok / total) * 100) : 0;
+          return `
+            <div class="ctx-bd-row">
+              <span class="ctx-bd-row-left">
+                <span class="ctx-bd-dot" style="background:${esc(s.color || '#6366f1')}"></span>
+                <span>${esc(s.label)}</span>
+              </span>
+              <span class="ctx-bd-val">${tok.toLocaleString()} tok <span style="color:var(--ink-3);">(${share}%)</span></span>
+            </div>
+          `;
+        }).join('');
+        $('ctxBdMeta').innerHTML = `
+          <span>活跃消息 <strong>${d.active_messages || 0}</strong> 条</span>
+          <span>已压缩 <strong>${d.compacted_messages || 0}</strong> 条</span>
+          <span>可裁剪工具输出 <strong>${d.prunable_tool_outputs || 0}</strong></span>
+          <span>剩余可用 <strong>${Number(d.free_tokens_est || 0).toLocaleString()}</strong> tok</span>
+        `;
+      } catch (e) {
+        $('ctxBdRows').innerHTML = `<div class="empty-subtle" style="padding:10px;color:var(--rose);">加载失败: ${esc(e.message)}</div>`;
+      }
+    }
+
     function renderContextGauge() {
       const pill = $('contextGaugePill');
       if (!pill) return;
@@ -5286,6 +5533,7 @@
       const pct = Number(s.context_pressure_pct || 0);
       if ((state.activeView || 'chat') !== 'chat' || !state.activeSessionId || est <= 0) {
         pill.style.display = 'none';
+        closeContextBreakdownPopover();
         return;
       }
       pill.style.display = 'inline-flex';
@@ -5298,7 +5546,7 @@
       $('ctxGaugeLabel').textContent = `${pct}% · ${estLabel}/${limLabel}`;
       const kv = Number(s.cache_hit_rate || 0).toFixed(1);
       const cost = Number(s.estimated_cost_usd || 0).toFixed(4);
-      pill.title = `上下文占用 ${est.toLocaleString()} / ${limit.toLocaleString()} tok (${pct}%) · KV-Cache ${kv}% · $${cost}（点击压缩或查看 Trace）`;
+      pill.title = `上下文占用 ${est.toLocaleString()} / ${limit.toLocaleString()} tok (${pct}%) · KV-Cache ${kv}% · $${cost}（点击展开 /context 构成透视）`;
     }
 
     function renderTodoStrip() {
@@ -6249,6 +6497,8 @@
       if (wrap && !wrap.contains(e.target)) closeModelPopover();
       const wsWrap = $('wsSwitcherWrap');
       if (wsWrap && !wsWrap.contains(e.target)) closeWsPopover();
+      const ctxGaugeWrap = $('ctxGaugeWrap');
+      if (ctxGaugeWrap && !ctxGaugeWrap.contains(e.target)) closeContextBreakdownPopover();
       const ctx = $('sessionContextMenu');
       if (ctx && !ctx.contains(e.target)) closeSessionContextMenu();
     });
@@ -6332,15 +6582,19 @@
     $('repoMapQueryInput')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); refreshRepoMap(); }
     });
-    $('contextGaugePill').onclick = () => {
-      const pct = Number((state.stats || {}).context_pressure_pct || 0);
-      if (pct >= 60) {
-        executeSlashCommand('/compact');
-      } else {
-        document.body.classList.add('inspector-open');
-        syncDrawerButtons();
-        setInspectorTab('trace');
-      }
+    $('contextGaugePill').onclick = (e) => {
+      e.stopPropagation();
+      openContextBreakdownPopover(false);
+    };
+    $('ctxBdCompactBtn').onclick = () => {
+      closeContextBreakdownPopover();
+      executeSlashCommand('/compact');
+    };
+    $('ctxBdTraceBtn').onclick = () => {
+      closeContextBreakdownPopover();
+      document.body.classList.add('inspector-open');
+      syncDrawerButtons();
+      setInspectorTab('trace');
     };
     $('hitlCheckbox').onchange = () => $('hitlPill').classList.toggle('on', $('hitlCheckbox').checked);
     $('explorerCheckbox').onchange = () => $('explorerPill').classList.toggle('on', $('explorerCheckbox').checked);
@@ -6365,7 +6619,7 @@
       }
     };
 
-    $('sessionSearchInput').addEventListener('input', () => renderSessions());
+    $('sessionSearchInput').addEventListener('input', () => triggerSessionSearch());
     $('sessionsList').addEventListener('scroll', () => closeSessionContextMenu());
 
     $('saveForgeMemoryBtn').onclick = async () => {
@@ -6435,6 +6689,7 @@
       const q = (query || '').trim().toLowerCase();
       const actions = [
         { group: '快捷操作', label: '新建空白对话', sub: '/clear', run: () => startNewDraftChat() },
+        { group: '快捷操作', label: '上下文窗口构成透视', sub: '/context', run: () => executeSlashCommand('/context') },
         { group: '快捷操作', label: '打开 AST 符号地图（Repo Map）', sub: '/map', run: () => executeSlashCommand('/map') },
         { group: '快捷操作', label: '运行 Harness 环境健康体检', sub: '/doctor', run: () => executeSlashCommand('/doctor') },
         { group: '快捷操作', label: '打开工作区变更审阅（Diff）', sub: '/diff', run: () => executeSlashCommand('/diff') },
@@ -6542,6 +6797,7 @@
         closeMcpSheet();
         closeModelPopover();
         closeWsPopover();
+        closeContextBreakdownPopover();
         closeSessionContextMenu();
       }
     });

@@ -265,6 +265,64 @@ class ContextManager:
             msgs.append({"role": "system", "content": attached_context.strip()})
         return msgs
 
+    def inspect_context_breakdown(
+        self,
+        stored_messages: list[dict[str, Any]],
+        workspace_root: Path,
+        sandbox_mode: str,
+        active_todos: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """White-box `/context` token breakdown by component (Claude Code style)."""
+        est = lambda s: max(0, len(str(s or "")) // 4)
+        sys_tok = est(SYSTEM_PROMPT if not self.skills_catalog else f"{SYSTEM_PROMPT}\n\n{self.skills_catalog}")
+        file_preview = self._get_stable_file_preview(workspace_root)
+        repo_map_text = self._get_stable_repo_map(workspace_root)
+        project_memory = self._get_stable_project_memory(workspace_root)
+        ws_tok = est(file_preview) + est(repo_map_text) + est(project_memory) + 25
+
+        active_raw = [m for m in stored_messages if not m.get("is_compacted")]
+        compacted_count = sum(1 for m in stored_messages if m.get("is_compacted"))
+        conv_tok = 0
+        tool_tok = 0
+        compaction_tok = 0
+        prunable_tools = 0
+        total_active = len(active_raw)
+        for idx, m in enumerate(active_raw):
+            role = m.get("role")
+            content = str(m.get("content") or "")
+            t = est(content) + (est(json.dumps(m.get("tool_calls") or [])) if m.get("tool_calls") else 0)
+            if role == "system" and m.get("name") == "context_compaction":
+                compaction_tok += t
+            elif role == "tool":
+                tool_tok += t
+                age = total_active - 1 - idx
+                if age >= self.prune_tool_age_messages and len(content) >= self.prune_tool_min_chars:
+                    prunable_tools += 1
+            else:
+                conv_tok += t
+        if active_todos:
+            compaction_tok += est(json.dumps(active_todos, ensure_ascii=False))
+
+        total_est = sys_tok + ws_tok + conv_tok + tool_tok + compaction_tok
+        limit = max(1, self.compact_threshold_tokens)
+        pct = min(100, round((total_est / limit) * 100))
+        return {
+            "total_tokens_est": total_est,
+            "compact_threshold_tokens": limit,
+            "pressure_pct": pct,
+            "free_tokens_est": max(0, limit - total_est),
+            "active_messages": total_active,
+            "compacted_messages": compacted_count,
+            "prunable_tool_outputs": prunable_tools,
+            "segments": [
+                {"id": "system", "label": "系统前缀 & Skills 目录", "tokens": sys_tok, "color": "#6366f1"},
+                {"id": "workspace", "label": "工作区文件 / AST 符号图 / FORGE.md", "tokens": ws_tok, "color": "#0ea5e9"},
+                {"id": "conversation", "label": "对话消息（User / Assistant）", "tokens": conv_tok, "color": "#d97757"},
+                {"id": "tools", "label": "工具输出（Tool Observations）", "tokens": tool_tok, "color": "#10b981"},
+                {"id": "memory", "label": "摘要压缩 & 任务清单", "tokens": compaction_tok, "color": "#f59e0b"},
+            ],
+        }
+
     def maybe_compact(
         self,
         store: SessionStore,
@@ -320,7 +378,7 @@ class ContextManager:
                     p = args.get("path")
                     if p and name == "read_file" and p not in files_read:
                         files_read.append(str(p))
-                    elif p and name in {"edit_file", "write_file"} and p not in files_edited:
+                    elif p and name in {"edit_file", "write_file", "multi_edit"} and p not in files_edited:
                         files_edited.append(str(p))
                 timeline.append(f"- assistant called [{', '.join(names)}]: {snippet}")
             elif role == "tool":

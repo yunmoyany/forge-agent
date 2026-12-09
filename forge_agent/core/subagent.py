@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -20,9 +21,10 @@ EXPLORER_SYSTEM_PROMPT = """You are the Explorer Subagent of ForgeAgent — a st
 
 Rules:
 1. You operate inside an isolated context window so the parent agent's context stays clean and compact.
-2. You ONLY have read-only tools (`read_file`, `grep_search`). Never claim to edit files or run tests.
-3. Locate relevant files, symbols, call paths, and root-cause clues quickly in as few steps as possible.
-4. Return a concise, high-signal report with exact file paths, line numbers, and key code observations."""
+2. You ONLY have read-only tools (`read_file`, `grep_search`, `glob_files`, `repo_map`). Never claim to edit files or run tests.
+3. Call multiple read-only tools in parallel when inspecting several files—they execute concurrently.
+4. Locate relevant files, symbols, call paths, and root-cause clues quickly in as few steps as possible.
+5. Return a concise, high-signal report with exact file paths, line numbers, and key code observations."""
 
 
 @dataclass(slots=True)
@@ -37,10 +39,10 @@ class SubagentResult:
 
 
 def build_readonly_explorer_registry() -> ToolRegistry:
-    """Create a physically restricted ToolRegistry containing ONLY read_file and grep_search."""
+    """Create a physically restricted ToolRegistry containing ONLY read-only inspection tools."""
     full = build_default_registry()
     readonly = ToolRegistry()
-    for allowed_name in ("read_file", "grep_search"):
+    for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map"):
         tool = full.get(allowed_name)
         if tool is not None:
             readonly.register(tool)
@@ -63,7 +65,15 @@ class ExplorerSubagent:
         self.max_steps = max_steps
         self.max_token_budget = max_token_budget
         self.tools = build_readonly_explorer_registry()
-        self.hooks = HookEngine([SecurityPolicyHook(require_approval_for_edits=True)])
+        self.hooks = HookEngine(
+            [
+                SecurityPolicyHook(
+                    require_approval_for_edits=True,
+                    read_only_tools=self.tools.read_only_names(),
+                    plan_only=True,
+                )
+            ]
+        )
         self.context = ContextManager(tool_output_max_chars=tool_output_max_chars)
 
     async def explore(
@@ -138,21 +148,24 @@ class ExplorerSubagent:
                 final_report = resp.content
                 break
 
-            for tc in resp.tool_calls:
-                # Enforce security hook (e.g. still blocks .env / private keys!)
-                decision = self.hooks.evaluate_pre_tool(tc.name, tc.arguments)
+            async def _run_sub_tc(tc_item: Any) -> tuple[Any, str]:
+                # Enforce security hook (strictly blocks .env / private keys even in read-only mode)
+                decision = self.hooks.evaluate_pre_tool(tc_item.name, tc_item.arguments)
                 if decision.action != HookAction.ALLOW:
-                    out = f"Blocked in read-only explorer subagent: {decision.reason}"
-                else:
-                    if tc.name == "read_file" and tc.arguments.get("path"):
-                        p = str(tc.arguments["path"])
-                        if p not in files_inspected:
-                            files_inspected.append(p)
-                    exec_res = await self.tools.execute(tc.name, tc.arguments, child_tool_ctx)
-                    out, _ = self.context.truncate_or_spill(
-                        exec_res.output, workspace_root=workspace_root, tool_call_id=tc.id
-                    )
+                    return tc_item, f"Blocked in read-only explorer subagent: {decision.reason}"
+                if tc_item.name == "read_file" and tc_item.arguments.get("path"):
+                    p = str(tc_item.arguments["path"])
+                    if p not in files_inspected:
+                        files_inspected.append(p)
+                exec_res = await self.tools.execute(tc_item.name, tc_item.arguments, child_tool_ctx)
+                out_str, _ = self.context.truncate_or_spill(
+                    exec_res.output, workspace_root=workspace_root, tool_call_id=tc_item.id
+                )
+                return tc_item, out_str
 
+            # Execute read-only tool calls in parallel via asyncio.gather while preserving result order
+            batch_out = await asyncio.gather(*(_run_sub_tc(tc) for tc in resp.tool_calls))
+            for tc, out in batch_out:
                 messages.append(
                     {
                         "role": "tool",
