@@ -23,8 +23,9 @@ class Settings(BaseSettings):
     forge_model: str = Field(default="deepseek-chat")
     forge_temperature: float = Field(default=0.1)
 
-    # Sandbox settings
+    # Sandbox & permission settings
     forge_sandbox_mode: Literal["local", "docker"] = Field(default="local")
+    forge_permission_mode: Literal["strict", "default", "auto", "turbo"] = Field(default="default")
     forge_docker_image: str = Field(default="python:3.12-slim")
 
     # Harness guardrails & context engineering

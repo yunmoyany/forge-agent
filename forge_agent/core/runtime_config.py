@@ -146,6 +146,8 @@ class RuntimeLLMConfig:
             s = self._settings
             if data.get("sandbox_mode") in {"local", "docker"}:
                 s.forge_sandbox_mode = data["sandbox_mode"]
+            if data.get("permission_mode") in {"strict", "default", "auto", "turbo"}:
+                s.forge_permission_mode = data["permission_mode"]
             if isinstance(data.get("docker_image"), str) and data["docker_image"].strip():
                 s.forge_docker_image = data["docker_image"].strip()
             for key, attr in (
@@ -181,6 +183,7 @@ class RuntimeLLMConfig:
             "fallback_api_key": self.fallback_api_key,
             "default_workspace": self.default_workspace,
             "sandbox_mode": s.forge_sandbox_mode,
+            "permission_mode": s.forge_permission_mode,
             "docker_image": s.forge_docker_image,
             "max_steps": s.forge_max_steps,
             "max_token_budget": s.forge_max_token_budget,
@@ -205,6 +208,7 @@ class RuntimeLLMConfig:
             "has_fallback_api_key": bool(self.fallback_api_key),
             "default_workspace": self.default_workspace,
             "sandbox_mode": s.forge_sandbox_mode,
+            "permission_mode": s.forge_permission_mode,
             "docker_image": s.forge_docker_image,
             "max_steps": s.forge_max_steps,
             "max_token_budget": s.forge_max_token_budget,
@@ -246,6 +250,8 @@ class RuntimeLLMConfig:
             self.default_workspace = updates["default_workspace"].strip()
         if updates.get("sandbox_mode") in {"local", "docker"}:
             s.forge_sandbox_mode = updates["sandbox_mode"]
+        if updates.get("permission_mode") in {"strict", "default", "auto", "turbo"}:
+            s.forge_permission_mode = updates["permission_mode"]
         if isinstance(updates.get("docker_image"), str) and updates["docker_image"].strip():
             s.forge_docker_image = updates["docker_image"].strip()
 

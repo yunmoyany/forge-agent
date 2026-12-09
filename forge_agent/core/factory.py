@@ -35,6 +35,7 @@ def assemble_harness(
     approvals: ApprovalManager,
     require_approval_for_edits: bool = True,
     plan_only: bool = False,
+    permission_mode: str | None = None,
     mcp_manager: MCPManager | None = None,
     enable_explorer: bool | None = None,
     adaptive_file_threshold: int | None = None,
@@ -97,6 +98,7 @@ def assemble_harness(
                 read_only_tools=registry.read_only_names(),
                 plan_only=plan_only,
                 permission_store=effective_perm_store,
+                permission_mode=permission_mode,
             )
         ]
     )

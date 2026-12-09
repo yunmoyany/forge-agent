@@ -81,6 +81,7 @@ class RewindSessionRequest(BaseModel):
 class StartRunRequest(BaseModel):
     prompt: str = Field(min_length=1)
     require_approval_for_edits: bool = True
+    permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None
     enable_explorer: bool = True
     plan_only: bool = False
     images: list[dict[str, str]] = Field(default_factory=list)
@@ -170,6 +171,7 @@ class UpdateGlobalSettingsRequest(BaseModel):
     clear_fallback_api_key: bool = False
     default_workspace: str | None = None
     sandbox_mode: Literal["local", "docker"] | None = None
+    permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None
     docker_image: str | None = None
     max_steps: int | None = None
     max_token_budget: int | None = None
@@ -1470,6 +1472,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             approvals=approvals,
             require_approval_for_edits=req.require_approval_for_edits,
             plan_only=req.plan_only,
+            permission_mode=req.permission_mode,
             mcp_manager=mcp_manager,
             enable_explorer=req.enable_explorer,
             telemetry_exporter=telemetry,
