@@ -100,3 +100,10 @@ class LocalSandbox:
                 timed_out=True,
                 duration_ms=duration_ms,
             )
+        finally:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass

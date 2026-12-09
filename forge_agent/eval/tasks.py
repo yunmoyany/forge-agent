@@ -107,6 +107,17 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-02-pagination",
         editable_files=("paginator.py",),
         title="Off-by-One Pagination Slicer",
+        hidden_tests={
+            "test_paginator_holdout.py": (
+                "from paginator import paginate\n\n"
+                "def test_exact_multiple_and_out_of_range_page():\n"
+                "    p = paginate([10, 20, 30, 40], page=2, page_size=2)\n"
+                "    assert p['items'] == [30, 40]\n"
+                "    assert p['total_pages'] == 2\n"
+                "    p_over = paginate([10, 20], page=5, page_size=2)\n"
+                "    assert p_over['items'] == []\n"
+            ),
+        },
         category="logic",
         difficulty="easy",
         prompt="Fix the pagination slicing and total_pages calculation bugs in paginator.py so pytest passes.",
@@ -155,6 +166,15 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-03-mutable-default",
         editable_files=("cart.py",),
         title="Mutable Default State Leakage",
+        hidden_tests={
+            "test_cart_holdout.py": (
+                "from cart import ShoppingCart\n\n"
+                "def test_three_carts_independent_totals():\n"
+                "    a, b, c = ShoppingCart(), ShoppingCart([('x', 3.0)]), ShoppingCart()\n"
+                "    a.add('y', 4.5)\n"
+                "    assert a.total() == 4.5 and b.total() == 3.0 and c.total() == 0.0\n"
+            ),
+        },
         category="state",
         difficulty="easy",
         prompt="Diagnose why separate Cart instances share items and fix cart.py so all tests pass.",
@@ -201,6 +221,16 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-04-lru-cache",
         editable_files=("lru.py",),
         title="LRU Cache Recency Update Bug",
+        hidden_tests={
+            "test_lru_holdout.py": (
+                "from lru import LRUCache\n\n"
+                "def test_capacity_one_eviction():\n"
+                "    c = LRUCache(1)\n"
+                "    c.put('k1', 10)\n"
+                "    c.put('k2', 20)\n"
+                "    assert c.get('k1') is None and c.get('k2') == 20\n"
+            ),
+        },
         category="data_structure",
         difficulty="medium",
         prompt="Fix the LRU eviction order bug in lru.py so recently accessed keys are never evicted prematurely.",
@@ -273,6 +303,16 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-05-token-bucket",
         editable_files=("rate_limiter.py",),
         title="Token Bucket Rate Limiter Refill Cap",
+        hidden_tests={
+            "test_rate_limiter_holdout.py": (
+                "from rate_limiter import TokenBucket\n\n"
+                "def test_partial_refill_over_time():\n"
+                "    tb = TokenBucket(capacity=4.0, refill_per_sec=1.0, now=0.0)\n"
+                "    assert tb.allow(4.0, now=0.0) is True\n"
+                "    assert tb.allow(2.0, now=1.5) is False\n"
+                "    assert tb.allow(2.0, now=2.0) is True\n"
+            ),
+        },
         category="rate_limit",
         difficulty="medium",
         prompt="Fix token refill overflow and negative cost handling in rate_limiter.py.",
@@ -333,6 +373,17 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-06-path-guard",
         editable_files=("path_guard.py",),
         title="Prefix-Collision Path Traversal Vulnerability",
+        hidden_tests={
+            "test_path_guard_holdout.py": (
+                "from pathlib import Path\n"
+                "from path_guard import is_within_workspace\n\n"
+                "def test_exact_root_and_parent_rejected(tmp_path: Path):\n"
+                "    ws = tmp_path / 'proj'\n"
+                "    ws.mkdir()\n"
+                "    assert is_within_workspace(ws, ws) is True\n"
+                "    assert is_within_workspace(ws, tmp_path) is False\n"
+            ),
+        },
         category="security",
         difficulty="medium",
         prompt="Fix the subtle path prefix security bug in path_guard.py so sibling directories like /workspace_evil are rejected.",
@@ -383,6 +434,14 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-07-merge-intervals",
         editable_files=("intervals.py",),
         title="Unsorted & Touching Interval Merger",
+        hidden_tests={
+            "test_intervals_holdout.py": (
+                "from intervals import merge_intervals\n\n"
+                "def test_disjoint_and_negative_intervals():\n"
+                "    assert merge_intervals([(-5, -1), (0, 2), (-2, 0)]) == [(-5, 2)]\n"
+                "    assert merge_intervals([(10, 12), (1, 2)]) == [(1, 2), (10, 12)]\n"
+            ),
+        },
         category="algorithm",
         difficulty="medium",
         prompt="Fix interval sorting and boundary merging bugs in intervals.py.",
@@ -433,6 +492,19 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-08-retry-backoff",
         editable_files=("retry.py",),
         title="Exponential Backoff Retry Ceiling & Exception Filter",
+        hidden_tests={
+            "test_retry_holdout.py": (
+                "import pytest\n"
+                "from retry import execute_with_retry\n\n"
+                "def test_exhausted_retries_raises_last_error():\n"
+                "    sleeps = []\n"
+                "    def always_fail():\n"
+                "        raise RuntimeError('boom')\n"
+                "    with pytest.raises(RuntimeError, match='boom'):\n"
+                "        execute_with_retry(always_fail, max_attempts=3, base_delay=1.0, max_delay=1.5, sleep_fn=sleeps.append)\n"
+                "    assert sleeps == [1.0, 1.5]\n"
+            ),
+        },
         category="resilience",
         difficulty="medium",
         prompt="Fix retry attempt counting, max_delay clamping, and non-retryable exception propagation in retry.py.",
@@ -503,6 +575,15 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-09-multifile-ledger",
         editable_files=("rates.py", "ledger.py"),
         title="Multi-File Ledger Rounding & Currency Aggregation",
+        hidden_tests={
+            "test_ledger_holdout.py": (
+                "from ledger import summarize_usd\n\n"
+                "def test_empty_ledger():\n"
+                "    res = summarize_usd([])\n"
+                "    assert res['by_account'] == {}\n"
+                "    assert res['total_usd'] == 0.0\n"
+            ),
+        },
         category="multi_file",
         difficulty="hard",
         prompt=(
@@ -560,6 +641,17 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-10-event-dedup",
         editable_files=("storage.py", "processor.py"),
         title="Multi-File Async Event Window Deduplicator",
+        hidden_tests={
+            "test_dedup_holdout.py": (
+                "from processor import EventProcessor\n\n"
+                "def test_distinct_ids_accepted_simultaneously():\n"
+                "    p = EventProcessor(ttl_sec=5.0)\n"
+                "    assert p.ingest('e1', now=1.0) is True\n"
+                "    assert p.ingest('e2', now=1.0) is True\n"
+                "    assert p.ingest('e1', now=5.9) is False\n"
+                "    assert p.ingest('e1', now=6.1) is True\n"
+            ),
+        },
         category="multi_file",
         difficulty="hard",
         prompt=(
@@ -619,6 +711,18 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
             "services/pricing.py", "services/tax.py", "services/checkout.py",
         ),
         title="18-File Microservice Order Coupon Stacking Bug",
+        hidden_tests={
+            "test_checkout_holdout.py": (
+                "from models.order import LineItem, Order\n"
+                "from models.product import Product\n"
+                "from services.checkout import calculate_checkout\n\n"
+                "def test_single_coupon_no_negative_total():\n"
+                "    p = Product(sku='M-1', name='Mouse', unit_price=10.0)\n"
+                "    order = Order(order_id='o-h', region='ZERO', items=[LineItem(p, 1)], coupons=['FLAT15'])\n"
+                "    res = calculate_checkout(order)\n"
+                "    assert res['total'] == 0.0\n"
+            ),
+        },
         category="large_repo",
         difficulty="hard",
         prompt=(
@@ -780,6 +884,13 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-12-noisy-pipeline-spill",
         editable_files=("pipeline.py",),
         title="Large Log Spill-to-Disk Parser Failure",
+        hidden_tests={
+            "test_pipeline_holdout.py": (
+                "from pipeline import aggregate_metrics\n\n"
+                "def test_negative_and_zero_values_summed():\n"
+                "    assert aggregate_metrics(['k, 5', 'k, -2', 'k, 0', 'malformed']) == {'k': 3}\n"
+            ),
+        },
         category="context_spill",
         difficulty="hard",
         prompt=(
@@ -913,6 +1024,17 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         id="bug-14-js-query-parser",
         editable_files=("query_parser.mjs",),
         title="[JS] URL Query String Multi-Value & Encoding Parser",
+        hidden_tests={
+            "test_query_parser_holdout.mjs": (
+                "import test from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "import { parseQuery } from './query_parser.mjs';\n\n"
+                "test('handles empty input and triple repeated keys', () => {\n"
+                "  assert.deepEqual(parseQuery(''), {});\n"
+                "  assert.deepEqual(parseQuery('a=1&a=2&a=3'), { a: ['1', '2', '3'] });\n"
+                "});\n"
+            ),
+        },
         category="javascript",
         difficulty="medium",
         test_command="node --test",

@@ -12,7 +12,7 @@ from typing import Any
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import LLMClient
+from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
 from forge_agent.sandbox import create_sandbox
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.sandbox.worktree import create_worktree
@@ -46,13 +46,17 @@ class SubagentResult:
     latency_ms: int
     files_inspected: list[str] = field(default_factory=list)
     isolated_messages: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    estimated_cost_usd: float = 0.0
 
 
 def build_readonly_explorer_registry() -> ToolRegistry:
     """Create a physically restricted ToolRegistry containing ONLY read-only inspection tools."""
     full = build_default_registry()
     readonly = ToolRegistry()
-    for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map"):
+    for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map", "code_symbols"):
         tool = full.get(allowed_name)
         if tool is not None:
             readonly.register(tool)
@@ -133,6 +137,10 @@ class ExplorerSubagent:
 
         tool_schemas = self.tools.to_openai_schemas()
         total_tokens = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_tokens = 0
+        cost_usd = 0.0
         steps_taken = 0
         files_inspected: list[str] = []
         final_report = ""
@@ -148,6 +156,19 @@ class ExplorerSubagent:
             steps_taken = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
             total_tokens += resp.prompt_tokens + resp.completion_tokens
+            prompt_tokens += resp.prompt_tokens
+            completion_tokens += resp.completion_tokens
+            cached_tokens += resp.cached_tokens
+            cost_usd = round(
+                cost_usd
+                + estimate_llm_cost_usd(
+                    resp.model or self.llm.model,
+                    resp.prompt_tokens,
+                    resp.completion_tokens,
+                    resp.cached_tokens,
+                ),
+                6,
+            )
 
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
             if resp.tool_calls:
@@ -198,6 +219,19 @@ class ExplorerSubagent:
             )
             synth = await self.llm.complete(messages=messages, tools=[])
             total_tokens += synth.prompt_tokens + synth.completion_tokens
+            prompt_tokens += synth.prompt_tokens
+            completion_tokens += synth.completion_tokens
+            cached_tokens += synth.cached_tokens
+            cost_usd = round(
+                cost_usd
+                + estimate_llm_cost_usd(
+                    synth.model or self.llm.model,
+                    synth.prompt_tokens,
+                    synth.completion_tokens,
+                    synth.cached_tokens,
+                ),
+                6,
+            )
             final_report = synth.content or "Explorer subagent reached step budget without findings."
 
         latency_ms = int((time.perf_counter() - start) * 1000)
@@ -209,6 +243,10 @@ class ExplorerSubagent:
             latency_ms=latency_ms,
             files_inspected=files_inspected,
             isolated_messages=len(messages),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            estimated_cost_usd=cost_usd,
         )
 
         await _emit_parent(
@@ -218,6 +256,7 @@ class ExplorerSubagent:
                 "role": "explorer",
                 "steps": result.steps,
                 "total_tokens": result.total_tokens,
+                "estimated_cost_usd": result.estimated_cost_usd,
                 "latency_ms": result.latency_ms,
                 "files_inspected": result.files_inspected,
                 "isolated_messages": result.isolated_messages,
@@ -260,6 +299,10 @@ def build_explorer_subagent_tool(
                 "subagent_id": sub_res.subagent_id,
                 "subagent_steps": sub_res.steps,
                 "subagent_tokens": sub_res.total_tokens,
+                "subagent_prompt_tokens": sub_res.prompt_tokens,
+                "subagent_completion_tokens": sub_res.completion_tokens,
+                "subagent_cached_tokens": sub_res.cached_tokens,
+                "subagent_cost_usd": sub_res.estimated_cost_usd,
                 "subagent_latency_ms": sub_res.latency_ms,
                 "files_inspected": sub_res.files_inspected,
                 "isolated_messages": sub_res.isolated_messages,
@@ -303,6 +346,10 @@ class WorkerSubagentResult:
     isolated_messages: int = 0
     worktree_path: str = ""
     worktree_branch: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    estimated_cost_usd: float = 0.0
 
 
 def build_worker_registry() -> ToolRegistry:
@@ -319,6 +366,7 @@ def build_worker_registry() -> ToolRegistry:
         "glob_files",
         "repo_map",
         "lsp_diagnostics",
+        "code_symbols",
         "run_bash",
     ):
         tool = full.get(name)
@@ -420,6 +468,10 @@ class WorkerSubagent:
 
         tool_schemas = self.tools.to_openai_schemas()
         total_tokens = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_tokens = 0
+        cost_usd = 0.0
         steps_taken = 0
         files_modified: list[str] = []
         final_report = ""
@@ -438,6 +490,19 @@ class WorkerSubagent:
             child_ctx.step = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
             total_tokens += resp.prompt_tokens + resp.completion_tokens
+            prompt_tokens += resp.prompt_tokens
+            completion_tokens += resp.completion_tokens
+            cached_tokens += resp.cached_tokens
+            cost_usd = round(
+                cost_usd
+                + estimate_llm_cost_usd(
+                    resp.model or self.llm.model,
+                    resp.prompt_tokens,
+                    resp.completion_tokens,
+                    resp.cached_tokens,
+                ),
+                6,
+            )
 
             if not resp.tool_calls:
                 final_report = resp.content or "Worker subagent completed without text summary."
@@ -492,6 +557,19 @@ class WorkerSubagent:
             )
             synth = await self.llm.complete(messages=messages, tools=[])
             total_tokens += synth.prompt_tokens + synth.completion_tokens
+            prompt_tokens += synth.prompt_tokens
+            completion_tokens += synth.completion_tokens
+            cached_tokens += synth.cached_tokens
+            cost_usd = round(
+                cost_usd
+                + estimate_llm_cost_usd(
+                    synth.model or self.llm.model,
+                    synth.prompt_tokens,
+                    synth.completion_tokens,
+                    synth.cached_tokens,
+                ),
+                6,
+            )
             final_report = synth.content or "Worker subagent reached budget limit."
 
         latency_ms = int((time.perf_counter() - start) * 1000)
@@ -505,6 +583,10 @@ class WorkerSubagent:
             isolated_messages=len(messages),
             worktree_path=worktree_path,
             worktree_branch=worktree_branch,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            estimated_cost_usd=cost_usd,
         )
 
         await _emit_parent(
@@ -514,6 +596,7 @@ class WorkerSubagent:
                 "role": "worker",
                 "steps": result.steps,
                 "total_tokens": result.total_tokens,
+                "estimated_cost_usd": result.estimated_cost_usd,
                 "latency_ms": result.latency_ms,
                 "files_modified": result.files_modified,
                 "worktree_path": result.worktree_path,
@@ -567,6 +650,10 @@ def build_worker_subagent_tool(
                 "role": "worker",
                 "subagent_steps": res.steps,
                 "subagent_tokens": res.total_tokens,
+                "subagent_prompt_tokens": res.prompt_tokens,
+                "subagent_completion_tokens": res.completion_tokens,
+                "subagent_cached_tokens": res.cached_tokens,
+                "subagent_cost_usd": res.estimated_cost_usd,
                 "subagent_latency_ms": res.latency_ms,
                 "files_modified": res.files_modified,
                 "worktree_path": res.worktree_path,

@@ -65,7 +65,7 @@ async def test_explorer_subagent_parallel_tools_and_readonly_security(tmp_path: 
     (tmp_path / ".env").write_text("SECRET_TOKEN=super_secret_123\n", encoding="utf-8")
 
     reg = build_readonly_explorer_registry()
-    assert set(reg.list_names()) == {"read_file", "grep_search", "glob_files", "repo_map"}
+    assert set(reg.list_names()) == {"read_file", "grep_search", "glob_files", "repo_map", "code_symbols"}
 
     llm = _ParallelExplorerMockLLM()
     sandbox = LocalSandbox(tmp_path)

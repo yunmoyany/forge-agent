@@ -18,6 +18,7 @@ from forge_agent.core.diagnostics import run_diagnostics
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
 from forge_agent.core.repomap import build_repo_map
+from forge_agent.core.symbols import find_symbols
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.process_manager import get_process_manager
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
@@ -924,6 +925,27 @@ async def _memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     )
 
 
+async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    symbol = str(args.get("symbol") or "").strip()
+    action = str(args.get("action") or "definition").strip().lower()
+    subpath = str(args.get("path") or ".").strip() or "."
+    if not symbol:
+        return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
+    if action not in {"definition", "references"}:
+        return ToolExecutionResult(output="Error: 'action' must be 'definition' or 'references'.", is_error=True)
+    hits = find_symbols(ctx.workspace_root, symbol, action=action, subpath=subpath, max_results=40)
+    if not hits:
+        return ToolExecutionResult(
+            output=f"No {action} hits found for symbol '{symbol}' under '{subpath}'.",
+            metadata={"symbol": symbol, "action": action, "hit_count": 0},
+        )
+    header = f"Found {len(hits)} {action} hit(s) for '{symbol}':"
+    return ToolExecutionResult(
+        output="\n".join([header] + [f"- {h.format_line()}" for h in hits]),
+        metadata={"symbol": symbol, "action": action, "hit_count": len(hits)},
+    )
+
+
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -1178,6 +1200,36 @@ def build_default_registry() -> ToolRegistry:
             },
             handler=_memory_write,
             read_only=False,
+        )
+    )
+    registry.register(
+        Tool(
+            name="code_symbols",
+            description=(
+                "AST-backed IDE symbol navigation: locate exact symbol definitions ('definition') "
+                "or all semantic usages/imports ('references') across Python and JS/TS/Go/Rust files."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["definition", "references"],
+                        "description": "'definition' for Go-to-Definition; 'references' for Find-All-References.",
+                    },
+                    "symbol": {
+                        "type": "string",
+                        "description": "Exact symbol name (function, class, method, or variable).",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional relative directory or file scope (default '.').",
+                    },
+                },
+                "required": ["symbol"],
+            },
+            handler=_code_symbols,
+            read_only=True,
         )
     )
     registry.register(build_web_fetch_tool())
