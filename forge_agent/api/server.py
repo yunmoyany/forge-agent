@@ -33,6 +33,7 @@ from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.runtime_config import RuntimeLLMConfig
+from forge_agent.core.shadow_git import restore_workspace_snapshot
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.eval.report import format_markdown_report
 from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
@@ -791,6 +792,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "stats": stats,
             "todos": session.get("todos", []),
             "checkpoints": store.list_checkpoints(session_id, include_content=False),
+            "snapshots": store.list_workspace_snapshots(session_id),
             "pending_approvals": approvals.list_pending(session_id=session_id),
         }
 
@@ -1318,8 +1320,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "checkpoints": store.list_checkpoints(
                 session_id=session_id, run_id=run_id, include_content=False
-            )
+            ),
+            "snapshots": store.list_workspace_snapshots(session_id),
         }
+
+    @app.get("/api/sessions/{session_id}/snapshots")
+    async def list_session_snapshots(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"snapshots": store.list_workspace_snapshots(session_id)}
+
+    @app.post("/api/sessions/{session_id}/snapshots/{snapshot_id}/restore")
+    async def restore_session_snapshot(session_id: str, snapshot_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        snap = store.get_workspace_snapshot(snapshot_id)
+        if not snap or snap["session_id"] != session_id:
+            raise HTTPException(status_code=404, detail="Workspace snapshot not found")
+        ok, msg = await restore_workspace_snapshot(Path(session["workspace"]), snap["tree_sha"])
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        updated = store.mark_workspace_snapshot_restored(snapshot_id)
+        return {"status": "restored", "message": msg, "snapshot": updated}
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
     async def rollback_session_checkpoint(
