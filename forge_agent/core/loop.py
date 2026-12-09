@@ -16,7 +16,7 @@ from forge_agent.core.checkpoints import capture_pre_edit_snapshot
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
-from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
+from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd, is_context_overflow_error
 from forge_agent.core.mentions import resolve_at_mentions
 from forge_agent.core.post_hooks import (
     PostToolHookRunner,
@@ -186,8 +186,10 @@ class AgentHarness:
         def _cache_hit_rate(cached: int, prompt: int) -> float:
             return round((cached / prompt) * 100.0, 1) if prompt > 0 else 0.0
 
+        current_step = 0
         try:
             for step in range(1, self.max_steps + 1):
+                current_step = step
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
 
                 # 1. Context Engineering: check if LLM/rule compaction is needed before calling LLM
@@ -237,17 +239,59 @@ class AgentHarness:
                     await emit(EventType.LLM_REASONING_DELTA, step, {"delta": chunk})
 
                 complete_sig = inspect.signature(self.llm.complete)
-                if "on_reasoning_delta" in complete_sig.parameters:
-                    llm_resp = await self.llm.complete(
-                        messages=llm_messages,
-                        tools=tool_schemas,
-                        on_delta=on_delta,
-                        on_reasoning_delta=on_reasoning_delta,
+
+                async def _invoke_llm(msgs_payload: list[dict[str, Any]]) -> Any:
+                    if "on_reasoning_delta" in complete_sig.parameters:
+                        return await self.llm.complete(
+                            messages=msgs_payload,
+                            tools=tool_schemas,
+                            on_delta=on_delta,
+                            on_reasoning_delta=on_reasoning_delta,
+                        )
+                    return await self.llm.complete(
+                        messages=msgs_payload, tools=tool_schemas, on_delta=on_delta
                     )
-                else:
-                    llm_resp = await self.llm.complete(
-                        messages=llm_messages, tools=tool_schemas, on_delta=on_delta
+
+                try:
+                    llm_resp = await _invoke_llm(llm_messages)
+                except Exception as exc:
+                    if not is_context_overflow_error(exc):
+                        raise
+                    # Automatic Context-Overflow Recovery: run instant deterministic compaction & retry once
+                    emergency = self.context.maybe_compact(
+                        self.store,
+                        session_id,
+                        workspace_root,
+                        self.sandbox.mode,
+                        force=True,
+                        focus="emergency context-overflow recovery",
                     )
+                    if emergency is None:
+                        raise
+                    self._record_trace(
+                        session_id=session_id,
+                        run_id=run_id,
+                        step=step,
+                        kind="context",
+                        name="overflow_recovery_compact",
+                        status="ok",
+                        metadata={**emergency, "reason": "overflow_recovery"},
+                    )
+                    await emit(
+                        EventType.CONTEXT_COMPACTED,
+                        step,
+                        {**emergency, "reason": "overflow_recovery"},
+                    )
+                    stored_msgs = self.store.get_messages(session_id, include_compacted=False)
+                    llm_messages = self.context.to_openai_messages(
+                        stored_msgs,
+                        workspace_root=workspace_root,
+                        sandbox_mode=self.sandbox.mode,
+                        active_todos=active_todos or None,
+                        attached_context=combined_tail_ctx,
+                        attached_images=images if step == 1 else None,
+                    )
+                    llm_resp = await _invoke_llm(llm_messages)
                 step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
                 total_tokens += step_tokens
                 total_prompt_tokens += llm_resp.prompt_tokens
@@ -612,6 +656,51 @@ class AgentHarness:
                 stuck_halt_reason: dict[str, str] = {}
 
                 for tc in llm_resp.tool_calls:
+                    # Structured self-correction feedback when LLM emitted unrecoverable malformed JSON arguments
+                    if isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments:
+                        if pending_readonly_wave:
+                            await _flush_readonly_wave(pending_readonly_wave)
+                            pending_readonly_wave.clear()
+                        raw_snippet = str(tc.arguments.get("_parse_error", ""))[:300]
+                        parse_msg = (
+                            f"Error: Malformed JSON arguments for tool '{tc.name}'. "
+                            f"Could not parse arguments: {raw_snippet!r}. "
+                            "Please re-issue the tool call with strictly valid JSON matching its schema."
+                        )
+                        await emit(
+                            EventType.TOOL_CALL_REQUESTED,
+                            step,
+                            {"tool_call_id": tc.id, "name": tc.name, "arguments": tc.arguments},
+                        )
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="tool",
+                            name=tc.name,
+                            status="parse_error",
+                            metadata={"raw_arguments": raw_snippet},
+                        )
+                        self.store.append_message(
+                            session_id=session_id,
+                            role="tool",
+                            content=parse_msg,
+                            tool_call_id=tc.id,
+                            name=tc.name,
+                        )
+                        await emit(
+                            EventType.TOOL_RESULT,
+                            step,
+                            {
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "is_error": True,
+                                "output": parse_msg,
+                                "status": "parse_error",
+                            },
+                        )
+                        continue
+
                     # Multi-pattern Stuck / Doom-Loop pre-call detection (repeat_action & ping_pong)
                     stuck_sig = stuck_detector.check_pre_call(tc.name, tc.arguments)
                     decision = self.hooks.evaluate_pre_tool(tc.name, tc.arguments)
@@ -793,12 +882,26 @@ class AgentHarness:
                             continue
 
                     # Execute sequential / mutating tool (with pre-edit checkpoint & Shadow Git snapshot capture!)
-                    pre_snapshot: tuple[bool, str | None] | None = None
-                    edit_rel_path = ""
+                    pre_snapshots: list[tuple[str, tuple[bool, str | None]]] = []
                     pre_shadow_sha: str | None = None
                     if tc.name in {"edit_file", "write_file", "multi_edit"}:
                         edit_rel_path = str(tc.arguments.get("path", "")).strip()
-                        pre_snapshot = capture_pre_edit_snapshot(workspace_root, edit_rel_path)
+                        snap = capture_pre_edit_snapshot(workspace_root, edit_rel_path)
+                        if snap is not None and edit_rel_path:
+                            pre_snapshots.append((edit_rel_path, snap))
+                    elif tc.name == "apply_patch":
+                        patch_targets: list[str] = []
+                        for pline in str(tc.arguments.get("patch", "")).splitlines():
+                            if pline.startswith(("--- ", "+++ ")):
+                                cand = pline[4:].strip().split("\t", 1)[0].strip()
+                                if cand.startswith(("a/", "b/")):
+                                    cand = cand[2:]
+                                if cand and cand != "/dev/null" and cand not in patch_targets:
+                                    patch_targets.append(cand)
+                        for rel_p in patch_targets:
+                            snap = capture_pre_edit_snapshot(workspace_root, rel_p)
+                            if snap is not None:
+                                pre_snapshots.append((rel_p, snap))
                     elif tc.name == "run_bash" and decision.risk_level != "low":
                         pre_shadow_sha = await capture_workspace_snapshot(workspace_root)
 
@@ -840,29 +943,35 @@ class AgentHarness:
                                 },
                             )
 
-                    if pre_snapshot is not None and not exec_res.is_error and edit_rel_path:
-                        existed, before_content = pre_snapshot
-                        cp = self.store.record_file_checkpoint(
-                            session_id=session_id,
-                            run_id=run_id,
-                            step=step,
-                            tool_name=tc.name,
-                            rel_path=edit_rel_path,
-                            existed=existed,
-                            before_content=before_content,
-                            diff_text=str(exec_res.metadata.get("diff", "")),
-                        )
-                        exec_res.metadata["checkpoint_id"] = cp["id"]
-                        await emit(
-                            EventType.CHECKPOINT_CREATED,
-                            step,
-                            {
-                                "checkpoint_id": cp["id"],
-                                "rel_path": edit_rel_path,
-                                "tool_name": tc.name,
-                                "existed": existed,
-                            },
-                        )
+                    if pre_snapshots and not exec_res.is_error:
+                        created_cp_ids: list[str] = []
+                        diff_text_val = str(exec_res.metadata.get("diff", ""))
+                        for rel_p, (existed, before_content) in pre_snapshots:
+                            cp = self.store.record_file_checkpoint(
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=step,
+                                tool_name=tc.name,
+                                rel_path=rel_p,
+                                existed=existed,
+                                before_content=before_content,
+                                diff_text=diff_text_val,
+                            )
+                            created_cp_ids.append(cp["id"])
+                            await emit(
+                                EventType.CHECKPOINT_CREATED,
+                                step,
+                                {
+                                    "checkpoint_id": cp["id"],
+                                    "rel_path": rel_p,
+                                    "tool_name": tc.name,
+                                    "existed": existed,
+                                },
+                            )
+                        if created_cp_ids:
+                            exec_res.metadata["checkpoint_id"] = created_cp_ids[0]
+                            if len(created_cp_ids) > 1:
+                                exec_res.metadata["checkpoint_ids"] = created_cp_ids
 
                     # PostToolUse auto-verify hooks (built-in syntax guard + custom .forge/hooks.json)
                     if not exec_res.is_error:
@@ -979,7 +1088,7 @@ class AgentHarness:
             )
             await emit(
                 EventType.RUN_CANCELLED,
-                0,
+                current_step,
                 {
                     "status": "cancelled",
                     "reason": "Run cancelled by user.",
@@ -992,7 +1101,7 @@ class AgentHarness:
                 session_id=session_id,
                 status="cancelled",
                 final_answer="Run cancelled by user.",
-                steps=0,
+                steps=current_step,
                 total_tokens=total_tokens,
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
@@ -1001,13 +1110,13 @@ class AgentHarness:
             )
         except Exception as exc:
             self.approvals.cancel_for_run(run_id)
-            await emit(EventType.RUN_FAILED, 0, {"error": f"{type(exc).__name__}: {exc}"})
+            await emit(EventType.RUN_FAILED, current_step, {"error": f"{type(exc).__name__}: {exc}"})
             return RunResult(
                 run_id=run_id,
                 session_id=session_id,
                 status="failed",
                 final_answer=f"Run failed: {exc}",
-                steps=0,
+                steps=current_step,
                 total_tokens=total_tokens,
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,

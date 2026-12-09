@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.26.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.27.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.26.0）
+## 核心特性（v0.27.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
@@ -64,13 +64,13 @@ flowchart TB
   - 会话级**冻结 `[Workspace Context]` 文件树、AST Repo Map 与两级跨会话记忆（全局 `~/.forge/FORGE.md` + 项目 `FORGE.md` / `AGENTS.md`，搭配自主沉淀工具 `memory_write`）**，避免中途编辑击穿 Prompt Cache；对接 Anthropic Claude / OpenRouter 时自动注入显式 **`cache_control: {"type": "ephemeral"}`** 缓存断点并解析 `cache_read_input_tokens`；
   - 支持统一 **`@` 上下文引用提供器**：`@file`、`@file:start-end`、**`@git`（分支/状态/近期提交）、`@diff`（当前未提交 Diff）、`@problems`（静态诊断报错）、`@map`（AST 符号地图）**，统一在尾部按需注入不破坏前缀缓存；
   - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘 + `/context` 分项 Token 透视浮层**（系统/工作区/对话/工具/摘要五色堆叠条）、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
-  - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩（LLM 结构化语义摘要 + 规则容灾回退）**、手动 `/compact [focus]` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
+  - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩（LLM 结构化语义摘要 + 规则容灾回退）**、**上下文超限自动应急压缩与无缝重试自愈（`context_length_exceeded` Recovery）**、**工具调用畸形 JSON 容错修复与结构化自纠偏反馈**、手动 `/compact [focus]` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
 - **PreToolUse / PostToolUse / Stop 全链路确定性钩子、细粒度权限与双重回滚**
   - `PreToolUse` 安全策略支持**四档本地权限模式（`请求审查 strict` / `默认 default` / `自动 auto` / `Turbo`）**与**引号感知 Shell 命令子句拆分校验（`parse_shell_command`）**，对 `&&` / `||` / `;` / `|` 逐条独立校验，严防 `pytest && rm` / `$(...)` / `cat .env` / `curl|bash` 绕过；支持 `.forge/permissions.json` 通配符细粒度规则与审批卡一键「始终允许此类」；
   - `PostToolUse` & **`Stop` 完成门禁钩子**（`post_hooks.py`）+ **LSP / 静态诊断与符号导航（`diagnostics.py`、`symbols.py`）**：内置零依赖 Python AST 未定义符号/语法诊断并自动发现本机 `ruff` / `pyright` / `tsc`，提供按需 **`lsp_diagnostics`** 与 **`code_symbols`（定义跳转 / 全库引用查找）**只读工具，并在每次文件变更后自动把精准行列号报错反馈给模型；配置 **`Stop` 门禁钩子**后，Agent 准备结束前自动执行验收命令（如 `pytest -q`），不通过则阻断结束并要求当轮自愈；
   - **后台终端进程管理**：支持 `run_bash(background=True)` 启动常驻服务/构建，搭配 `process_output` / `process_kill` 工具，并在任务结束或取消时自动清理孤儿进程；
   - **双重事务级回滚**：文件级快照（`File Checkpoints` + LIFO Rollback）+ 独立 **Shadow Git 影子仓库整库快照（`shadow_git.py`）**，不污染真实 `.git` 历史即可一键恢复包括 `run_bash` 脚本副作用在内的全部工作区变更；
-  - **智能补丁、原子多文件 Patch 与 Stale Read 冲突保护**：`edit_file`（多级容错匹配）、`multi_edit`（单文件原子多块编辑）、**`apply_patch`（多文件 Unified Diff 全校验原子补丁）**，并内置 **Stale Read Guard**（基于 `mtime + sha256` 阻止覆盖外部并发修改）；`grep_search` 优先调用原生 **`ripgrep (rg)`** 多线程搜索并自动无缝降级纯 Python。
+  - **智能补丁、原子多文件 Patch 与 Stale Read 冲突保护**：`edit_file`（多级容错匹配）、`multi_edit`（单文件原子多块编辑）、**`apply_patch`（多文件 Unified Diff 全校验原子补丁 + 全文件事务级 Checkpoint 快照与一键 LIFO 回滚）**，并内置 **Stale Read Guard**（基于 `mtime + sha256` 阻止覆盖外部并发修改）；`grep_search` 优先调用原生 **`ripgrep (rg)`** 多线程搜索并自动无缝降级纯 Python。
 - **双模式沙箱、多工作模式、条件规则与自适应门控**
   - `LocalSandbox` 强制 `resolve_safe_path()` 防目录穿越与软链接逃逸；`DockerSandbox` 启用 `--network=none --cap-drop=ALL --security-opt=no-new-privileges` 及 CPU/内存/PID 限额，并支持**会话级常驻复用容器池（`DockerSandboxPool` + `docker exec` + 空闲超时自动回收）**；
   - 内置 **多专业工作模式（`Code` / `Plan` / `Debug` / `Ask` + `.forge/modes.json` 自定义模式）** 与 **条件触发规则（`.forge/rules/*.md`）**：支持按 `globs` 路径通配符与 `keywords` 关键词动态在尾部按需注入规范（`alwaysApply` 冻结入前缀，零击穿 KV-Cache）；
@@ -153,15 +153,14 @@ docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:0.15.0
 
 ---
 
-## 真实大模型（`deepseek-chat`）评测结果
+## 真实大模型（`deepseek-chat`）14 题跨语言评测结果（`clean-workspace-v1`）
 
-通过 Trace 诊断、**冻结 `[Workspace Context]` KV-Cache 前缀**、**60% 压力门控两级压缩**、**混合轮次波次并发**与**自适应复杂度门控（Adaptive Gating）**，在真实 `deepseek-chat` 上跑通 6 道代表性 Hard / 多文件 / 18 文件微服务 / 大日志落盘题 × 3 策略 = **18 轮 100% Pass@1**（完整报告见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）：
+在最新统一装配底座与 **`clean-workspace-v1` 独立判分 + 100% 隐藏边界测试（`hidden_tests`）** 协议下，使用真实 `deepseek-chat` 4 路并发跑通全部 **14 道跨语言 BugFix 题（12 Python + 2 JavaScript/Node.js）** × 2 策略 = **28 轮 100% Pass@1**（完整逐题矩阵见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）：
 
-| 策略（真实 `deepseek-chat` · 6 题 3 路并发） | Pass@1 | 平均步数 | 平均 Token | 真实 KV-Cache 命中率 | 总预估成本 | 平均耗时 |
+| 策略（真实 `deepseek-chat` · 全 14 题跨语言 4 路并发） | Pass@1 | 平均步数 | 平均 Token | 真实 KV-Cache 命中率 | 总预估成本 | 平均耗时 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Baseline ReAct** (`baseline_react`) | **100.0%** (6/6) | 5.17 | 12,789 | **84.6%** | `$0.0125` | 14.18 s |
-| **Full ForgeAgent Harness** (`full_harness`) | **100.0%** (6/6) | 6.33 | 19,142 | **89.3%** | `$0.0168` | 16.72 s |
-| **Adaptive Complexity Harness** (`adaptive_harness`) | **100.0%** (6/6) | **5.33** | **13,680 (-28.5% vs Full)** | **86.6%**（大仓 90.0%） | **`$0.0130` (-22.6% vs Full)** | **14.74 s** |
+| **Baseline ReAct** (`baseline_react`) | **100.0%** (14/14) | 5.79 | 22,161 | **90.5%** | `$0.0392` | 9.36 s |
+| **Adaptive Complexity Harness** (`adaptive_harness`) | **100.0%** (14/14) | **4.50 (-22.3%)** | **18,030 (-18.6%)** | **91.3%** | **`$0.0320` (-18.4%)** | **8.05 s (-14.0%)** |
 
 > 相比早期基线（平均 9.33 步 / 22,967 Token / 16.74 s），经过多轮观测驱动优化，单题真实成本压低至约 **\$0.002**；同时通过 `adaptive_harness` 避免了小仓库盲目挂载 Subagent/Skills 带来的冷启动负优化，在大仓库与复杂场景下保持完整扩展能力与 90% KV-Cache 命中率。
 

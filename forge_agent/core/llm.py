@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -96,6 +97,94 @@ def _rough_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+_OVERFLOW_PATTERNS = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "prompt is too long",
+    "prompt too long",
+    "too many tokens",
+    "reduce the length of the messages",
+    "exceeds the maximum number of tokens",
+    "input length and `max_tokens` exceed",
+)
+
+
+def is_context_overflow_error(exc: BaseException) -> bool:
+    """Detect provider context-window / maximum-token overflow errors across OpenAI, DeepSeek, Anthropic, vLLM, and Ollama."""
+    msg = str(exc).lower()
+    if any(pat in msg for pat in _OVERFLOW_PATTERNS):
+        return True
+    code = str(getattr(exc, "code", "") or "").lower()
+    if code == "context_length_exceeded":
+        return True
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error") if isinstance(body.get("error"), dict) else body
+        err_code = str(err.get("code", "") or "").lower()
+        err_msg = str(err.get("message", "") or "").lower()
+        if err_code == "context_length_exceeded" or any(pat in err_msg for pat in _OVERFLOW_PATTERNS):
+            return True
+    return False
+
+
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$", re.IGNORECASE)
+
+
+def repair_tool_arguments_json(raw_args: str) -> tuple[dict[str, Any], bool]:
+    """Parse tool-call JSON with safe deterministic repair for common cloud/local LLM formatting glitches.
+
+    Handles:
+    - Markdown ```json ... ``` fences
+    - Trailing commas before `}` or `]`
+    - Leading/trailing prose wrapping a single `{...}` object
+    - Trivial missing closing braces (e.g. truncated final `}`)
+
+    Returns `(arguments_dict, ok)`. On unrecoverable input returns `({"_parse_error": raw_args}, False)`.
+    """
+    text = (raw_args or "").strip()
+    if not text:
+        return {}, True
+
+    candidates: list[str] = [text]
+    m_fence = _FENCE_RE.match(text)
+    if m_fence:
+        candidates.append(m_fence.group(1).strip())
+
+    # Extract outermost {...} if surrounded by stray text
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(text[first_brace : last_brace + 1].strip())
+
+    # Try parsing each candidate directly, then with trailing commas stripped, then with balanced braces
+    expanded: list[str] = []
+    for c in candidates:
+        expanded.append(c)
+        no_trailing = _TRAILING_COMMA_RE.sub(r"\1", c)
+        if no_trailing != c:
+            expanded.append(no_trailing)
+        open_b = no_trailing.count("{") - no_trailing.count("}")
+        if 0 < open_b <= 3 and no_trailing.lstrip().startswith("{"):
+            expanded.append(no_trailing + ("}" * open_b))
+
+    seen: set[str] = set()
+    for cand in expanded:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            parsed = json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed, True
+        return {"_raw": parsed}, True
+
+    return {"_parse_error": raw_args}, False
+
+
 def is_anthropic_model(model: str, base_url: str = "") -> bool:
     """Detect Anthropic Claude models (direct Anthropic gateway or OpenRouter)."""
     m = (model or "").lower()
@@ -185,7 +274,11 @@ class OpenAICompatibleClient:
 
         try:
             stream = await self._client.chat.completions.create(**kwargs)
-        except BadRequestError:
+        except BadRequestError as exc:
+            # Never swallow context-overflow errors into a redundant stream_options retry;
+            # surface immediately so AgentHarness can run emergency compaction & recover.
+            if is_context_overflow_error(exc):
+                raise
             # Some OpenAI-compatible gateways reject stream_options or structured cache_control blocks; retry cleanly.
             kwargs.pop("stream_options", None)
             if use_anthropic_cache:
@@ -258,12 +351,7 @@ class OpenAICompatibleClient:
         for idx in sorted(tc_acc.keys()):
             entry = tc_acc[idx]
             raw_args = entry["arguments"] or "{}"
-            try:
-                args_dict = json.loads(raw_args)
-                if not isinstance(args_dict, dict):
-                    args_dict = {"_raw": args_dict}
-            except json.JSONDecodeError:
-                args_dict = {"_parse_error": raw_args}
+            args_dict, _ = repair_tool_arguments_json(raw_args)
             parsed_calls.append(
                 ToolCall(
                     id=entry["id"] or f"call_{uuid.uuid4().hex[:8]}",

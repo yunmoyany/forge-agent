@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.26.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.27.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -126,7 +126,8 @@ flowchart TB
 | **v0.23** | ✅ 已完成 | **工作流、多语言评测与 CI 现代化**：Goose 风格 **YAML Recipes 多阶段工作流**（`forge recipe run` + `verify_cmd` 门禁）、Skill 目录包 **L3 捆绑资源读取与一键安装**、**Hunk 级局部 Diff 审阅与单块撤销/评论发回**、**14 题跨语言评测（12 Python + 2 JS）与失败根因自动归因**、Node 24 Actions + `ruff` CI 门禁 |
 | **v0.24** | ✅ 已完成 | **内核精修与零警告收官**：**子代理 Token/美元成本实时汇总进主循环与预算熔断护栏**、AST 级 **`code_symbols`（定义跳转 / 全库引用查找）**、**14/14 评测题 100% 隐藏边界测试（`hidden_tests`）覆盖**、彻底消除 Windows `ProactorEventLoop` 子进程清理警告 |
 | **v0.25** | ✅ 已完成 | **单一真相源与工作台打磨**：统一 **`EvalRunner` 与生产 `assemble_harness` 装配工厂**（消除评测与生产行为分叉）、Web 工作台补齐 **`/problems` 静态诊断、`/recipes` 列表、`/replay` 与会话菜单一键导出单文件 HTML 轨迹回放** + 真实浏览器验收 |
-| **v0.26（当前）** | ✅ 已完成 | **全真 API 驱动与彻底清除离线 Mock**：从产品内核、CLI、Web UI 与评测引擎彻底移除离线 `MockLLMClient` / `BenchmarkMockLLMClient`，所有运行与评测均走真实云端或本地 OpenAI 兼容 API Key；新增 `@pytest.mark.live` 真实 API 端到端测试套件（覆盖连接流式、HITL 修复、只读子代理、FastAPI SSE、Clean-Workspace 评测与 Headless CLI）与双轨 GitHub Actions CI |
+| **v0.26** | ✅ 已完成 | **全真 API 驱动与彻底清除离线 Mock**：从产品内核、CLI、Web UI 与评测引擎彻底移除离线 `MockLLMClient` / `BenchmarkMockLLMClient`，所有运行与评测均走真实云端或本地 OpenAI 兼容 API Key；新增 `@pytest.mark.live` 真实 API 端到端测试套件（覆盖连接流式、HITL 修复、只读子代理、FastAPI SSE、Clean-Workspace 评测与 Headless CLI）与双轨 GitHub Actions CI |
+| **v0.27（当前）** | ✅ 已完成 | **长会话韧性与 14 题跨语言真机基准刷新**：新增 **上下文超限自动应急压缩自愈（`context_length_exceeded` Recovery）**、**工具调用畸形 JSON 确定性修复与结构化自纠偏反馈**、**`apply_patch` 多文件事务级 Checkpoint 快照与一键 LIFO 回滚**、异常/取消步数精准记账、`examples/buggy_calculator` 示例复原，并实跑 **真实 `deepseek-chat` 14 题跨语言（12 Py + 2 JS）`clean-workspace-v1` + 100% 隐藏测试 28/28 100% Pass@1** 刷新评测报告（Adaptive 较 Baseline 节省 **18.6% Token / 18.4% 成本 / 22.3% 步数**，KV-Cache 命中率 **91.3%**） |
 
 ---
 
