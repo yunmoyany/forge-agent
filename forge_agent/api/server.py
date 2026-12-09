@@ -25,6 +25,7 @@ from forge_agent.core.checkpoints import rollback_checkpoint, rollback_run_check
 from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import ContextManager
 from forge_agent.core.diagnostics import detect_available_providers, run_diagnostics
+from forge_agent.core.diff_hunks import parse_diff_hunks, revert_single_hunk
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import SecurityPolicyHook
@@ -33,6 +34,7 @@ from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.ratelimit import TenantRateLimiter
+from forge_agent.core.recipes import RecipeRegistry
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.rules import ScopedRuleRegistry
@@ -123,6 +125,13 @@ class GetMCPPromptRequest(BaseModel):
     server: str = Field(min_length=1)
     name: str = Field(min_length=1)
     arguments: dict[str, str] = Field(default_factory=dict)
+
+
+class RevertHunkRequest(BaseModel):
+    workspace: str = Field(default="examples/buggy_calculator")
+    path: str = Field(min_length=1)
+    diff: str = Field(min_length=1)
+    hunk_index: int = Field(ge=0)
 
 
 class CompactSessionRequest(BaseModel):
@@ -1034,6 +1043,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "report": report.to_dict(),
         }
 
+    @app.get("/api/recipes")
+    async def list_workspace_recipes(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        reg = RecipeRegistry(ws)
+        return {
+            "workspace": str(ws),
+            "recipes_dir": str(reg.recipes_dir),
+            "recipes": [r.to_dict() for r in reg.list_recipes()],
+        }
+
     @app.post("/api/commands")
     async def save_slash_command(req: SaveSlashCommandRequest) -> dict[str, Any]:
         ws = _resolve_workspace_dir(req.workspace)
@@ -1228,6 +1247,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 "added": add_n,
                                 "removed": del_n,
                                 "checkpoint_id": None,
+                                "hunks": [h.to_dict() for h in parse_diff_hunks(d_str)],
                             }
                         )
                     return {"workspace": str(ws), "source": "git", "is_git_repo": True, "files": changed}
@@ -1280,9 +1300,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "added": add_n,
                         "removed": del_n,
                         "checkpoint_id": latest_cp_id.get(rel_p),
+                        "hunks": [h.to_dict() for h in parse_diff_hunks(diff_text)],
                     }
                 )
         return {"workspace": str(ws), "source": "checkpoints", "is_git_repo": False, "files": files_out}
+
+    @app.post("/api/workspace/diff/revert-hunk")
+    async def revert_workspace_diff_hunk(req: RevertHunkRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        if any(pat.search(req.path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
+        try:
+            target = resolve_safe_path(ws, req.path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"File '{req.path}' not found.")
+        hunks = parse_diff_hunks(req.diff)
+        if req.hunk_index < 0 or req.hunk_index >= len(hunks):
+            raise HTTPException(status_code=400, detail=f"Invalid hunk_index {req.hunk_index} (found {len(hunks)} hunks).")
+        current = target.read_text(encoding="utf-8", errors="replace")
+        try:
+            reverted = revert_single_hunk(current, hunks[req.hunk_index])
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        target.write_text(reverted, encoding="utf-8")
+        return {"path": req.path, "hunk_index": req.hunk_index, "status": "reverted"}
 
     @app.post("/api/workspace/git/commit")
     async def commit_workspace_git(req: WorkspaceGitCommitRequest) -> dict[str, Any]:

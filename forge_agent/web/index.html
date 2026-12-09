@@ -4016,13 +4016,56 @@
                   ${actionBtn}
                 </div>
               </summary>
-              <div class="tool-content" style="max-height:220px;font-size:11px;">${f.diff ? renderToolOutput(f.diff) : '<span style="color:var(--ink-3)">(无文本行差异或新未跟踪文件)</span>'}</div>
+              <div class="tool-content" style="max-height:260px;font-size:11px;">${
+                (f.hunks && f.hunks.length)
+                  ? f.hunks.map((hk, hi) => `
+                      <div style="border:1px solid var(--border);border-radius:7px;margin-bottom:6px;overflow:hidden;">
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 7px;background:var(--bg-muted);border-bottom:1px solid var(--border);font-family:var(--mono);font-size:10.5px;">
+                          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2);">${esc(hk.header)}</span>
+                          <span style="display:inline-flex;gap:4px;flex-shrink:0;">
+                            <button type="button" class="fork-mini" onclick="commentOnDiffHunk(${JSON.stringify(f.path).replace(/"/g, '&quot;')}, ${hi})">评论修改</button>
+                            <button type="button" class="fork-mini" style="color:var(--err);" onclick="revertDiffHunk(${JSON.stringify(f.path).replace(/"/g, '&quot;')}, ${hi})">撤销此块</button>
+                          </span>
+                        </div>
+                        <div style="padding:4px 6px;">${renderToolOutput(hk.lines.join('\n'))}</div>
+                      </div>
+                    `).join('')
+                  : (f.diff ? renderToolOutput(f.diff) : '<span style="color:var(--ink-3)">(无文本行差异或新未跟踪文件)</span>')
+              }</div>
             </details>
           `;
         }).join('');
+        state._lastDiffFiles = files;
       } catch (e) {
         box.innerHTML = `<div class="empty-subtle">加载变更失败: ${esc(e.message)}</div>`;
       }
+    };
+
+    window.revertDiffHunk = async (relPath, hunkIdx) => {
+      const f = (state._lastDiffFiles || []).find(x => x.path === relPath);
+      if (!f || !f.diff) return;
+      if (!confirm(`仅撤销 "${relPath}" 的第 #${hunkIdx + 1} 个改动块？`)) return;
+      try {
+        await api('/api/workspace/diff/revert-hunk', {
+          method: 'POST',
+          body: JSON.stringify({ workspace: currentWorkspacePath(), path: relPath, diff: f.diff, hunk_index: hunkIdx }),
+        });
+        showToast(`已局部撤销 ${relPath} 改动块 #${hunkIdx + 1}`, 'ok');
+        await refreshWorkspaceDiff();
+      } catch (e) {
+        showToast('局部撤销失败: ' + e.message, 'err');
+      }
+    };
+
+    window.commentOnDiffHunk = (relPath, hunkIdx) => {
+      const f = (state._lastDiffFiles || []).find(x => x.path === relPath);
+      const hk = f && f.hunks ? f.hunks[hunkIdx] : null;
+      const lineRef = hk ? `:${hk.new_start}-${hk.new_start + Math.max(0, hk.new_count - 1)}` : '';
+      const input = $('promptInput');
+      if (!input) return;
+      input.value = `请针对 @${relPath}${lineRef} 这一段改动进行修改：\n`;
+      input.focus();
+      showToast('已将选中改动块引用填入输入框', 'ok');
     };
 
     window.discardGitFile = async (relPath) => {

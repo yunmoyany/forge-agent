@@ -331,12 +331,28 @@ class EvalRunner:
             )
             if passed:
                 failure_reason = ""
+            elif run_res.status == "stuck":
+                failure_reason = "stuck_loop"
             elif run_res.status in {"max_steps_exceeded", "budget_exceeded", "failed"}:
                 failure_reason = run_res.status
             elif grade.timed_out:
                 failure_reason = "grader_timeout"
-            elif "SyntaxError" in grader_out:
+            elif "SyntaxError" in grader_out or "IndentationError" in grader_out:
                 failure_reason = "syntax_error"
+            elif any(
+                t["kind"] == "tool"
+                and t["name"] in {"edit_file", "multi_edit", "apply_patch"}
+                and t["status"] == "error"
+                for t in traces
+            ):
+                failure_reason = "patch_error"
+            elif not any(
+                t["kind"] == "tool"
+                and t["name"] in {"write_file", "edit_file", "multi_edit", "apply_patch"}
+                and t["status"] == "ok"
+                for t in traces
+            ):
+                failure_reason = "location_error"
             else:
                 failure_reason = "tests_failed"
 
