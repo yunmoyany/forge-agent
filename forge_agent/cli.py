@@ -870,3 +870,8 @@ def recipe_run(
     code = asyncio.run(_exec())
     if code != 0:
         raise typer.Exit(code=code)
+
+
+if __name__ == "__main__":
+    app()
+
