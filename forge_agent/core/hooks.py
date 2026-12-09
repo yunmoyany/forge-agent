@@ -297,8 +297,8 @@ class SecurityPolicyHook:
                 risk_level="medium",
             )
 
-        # 3. File mutation tools & writable Worker Subagent require HITL approval in strict/default mode (or DENY in Plan-Only Mode)
-        if tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch", "delegate_task"}:
+        # 3. File mutation tools, memory sedimentation & writable Worker Subagent require HITL approval in strict/default mode (or DENY in Plan-Only Mode)
+        if tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch", "delegate_task", "memory_write"}:
             if self.plan_only:
                 return HookDecision(
                     action=HookAction.DENY,
