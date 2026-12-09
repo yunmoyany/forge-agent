@@ -20,11 +20,14 @@ from forge_agent import __version__
 from forge_agent.config import get_settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.commands import SlashCommandRegistry
+from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
+from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.repomap import build_repo_map
+from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.eval.report import format_markdown_report
 from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
@@ -542,3 +545,254 @@ async def _eval_run_async(
     if output_path:
         Path(output_path).write_text(md, encoding="utf-8")
         console.print(f"[green]Markdown report saved to:[/green] {output_path}")
+
+
+class _ReplState:
+    def __init__(self, session_id: str, mode: str, workspace: Path) -> None:
+        self.session_id = session_id
+        self.mode = mode
+        self.workspace = workspace
+
+
+async def handle_repl_command(
+    raw_line: str,
+    *,
+    state: _ReplState,
+    store: SessionStore,
+    provider: str,
+    model: str,
+    sandbox_mode: str,
+    compact_threshold: int = 24000,
+) -> tuple[bool, str]:
+    """Handle built-in `forge chat` REPL slash commands. Returns (should_exit, output_text)."""
+    parts = raw_line.strip().split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in {"/exit", "/quit", "/q"}:
+        return True, "Bye."
+
+    if cmd == "/help":
+        return False, (
+            "REPL Commands:\n"
+            "  /mode [code|plan|debug|ask]  Switch or inspect active agent mode\n"
+            "  /context                     Show 5-dimension context token breakdown\n"
+            "  /map                         Display AST Repository Map\n"
+            "  /diff                        Show git diff --stat in workspace\n"
+            "  /compact [focus]             Compact older conversation turns\n"
+            "  /clear                       Start a fresh session in this workspace\n"
+            "  /export [file.html]          Export self-contained HTML trajectory replay\n"
+            "  /exit                        Exit interactive REPL"
+        )
+
+    if cmd == "/mode":
+        reg = ModeRegistry(state.workspace)
+        if not arg:
+            avail = ", ".join(m.id for m in reg.list_modes())
+            return False, f"Active mode: {state.mode} (available: {avail})"
+        chosen = reg.get(arg)
+        state.mode = chosen.id
+        return False, f"Switched mode to '{chosen.id}' ({chosen.label}; read_only={chosen.read_only})."
+
+    if cmd == "/context":
+        ctx_mgr = ContextManager(compact_threshold_tokens=compact_threshold)
+        msgs = store.get_messages(state.session_id, include_compacted=True)
+        todos = store.get_todos(state.session_id)
+        bd = ctx_mgr.inspect_context_breakdown(msgs, state.workspace, sandbox_mode, active_todos=todos or None)
+        seg_str = ", ".join(f"{s['id']}={s['tokens']}" for s in bd.get("segments", []))
+        return False, (
+            f"Context Breakdown (session={state.session_id}): "
+            f"total~{bd['total_tokens_est']} / {bd['compact_threshold_tokens']} tok ({bd['pressure_pct']}%) | {seg_str}"
+        )
+
+    if cmd == "/map":
+        res = build_repo_map(state.workspace, max_files=24, max_chars=2800)
+        return False, res.text or "(No source symbols discovered.)"
+
+    if cmd == "/diff":
+        import subprocess
+
+        try:
+            p = subprocess.run(
+                ["git", "diff", "--stat"],
+                cwd=str(state.workspace),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            out = (p.stdout or "").strip()
+            return False, out or "(No uncommitted git diff.)"
+        except OSError as exc:
+            return False, f"git diff unavailable: {exc}"
+
+    if cmd == "/compact":
+        ctx_mgr = ContextManager(compact_threshold_tokens=compact_threshold)
+        info = ctx_mgr.force_compact(store=store, session_id=state.session_id, focus=arg)
+        if info is None:
+            return False, "Conversation is too short to compact."
+        return False, f"Compacted {info['compacted_count']} older messages (focus={arg or 'default'})."
+
+    if cmd == "/clear":
+        new_sess = store.create_session(
+            workspace=str(state.workspace),
+            title=f"REPL: {state.workspace.name}",
+            sandbox_mode=sandbox_mode,
+            provider=provider,
+            model=model,
+        )
+        state.session_id = new_sess["id"]
+        return False, f"Started fresh session: {state.session_id}"
+
+    if cmd == "/export":
+        sess = store.get_session(state.session_id)
+        if not sess:
+            return False, "Active session not found."
+        msgs = store.get_messages(state.session_id, include_compacted=True)
+        traces = store.get_traces(state.session_id)
+        stats = store.get_session_stats(state.session_id)
+        cps = store.list_checkpoints(state.session_id)
+        html_doc = render_session_replay_html(sess, msgs, traces, stats, cps)
+        out_file = Path(arg) if arg else (state.workspace / f"forge_replay_{state.session_id}.html")
+        if not out_file.is_absolute():
+            out_file = (state.workspace / out_file).resolve()
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(html_doc, encoding="utf-8")
+        return False, f"Exported interactive HTML replay to: {out_file}"
+
+    return False, ""
+
+
+@app.command()
+def chat(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace directory"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="openai | mock"),
+    model: str | None = typer.Option(None, "--model", "-m"),
+    sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
+    mode: str = typer.Option("code", "--mode", help="Initial mode: code | plan | debug | ask"),
+    resume: str | None = typer.Option(None, "--resume", "-r", help="Resume an existing session ID"),
+    auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
+) -> None:
+    """Start an interactive multi-turn terminal REPL session (`forge chat`)."""
+    asyncio.run(_chat_repl_async(workspace, provider, model, sandbox, mode, resume, auto_approve))
+
+
+async def _chat_repl_async(
+    workspace: str,
+    provider: str | None,
+    model: str | None,
+    sandbox_mode: str | None,
+    initial_mode: str,
+    resume_session_id: str | None,
+    auto_approve: bool,
+) -> None:
+    cfg = get_settings()
+    llm_cfg = RuntimeLLMConfig(cfg)
+    store = SessionStore(cfg.resolved_db_path())
+    perm_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
+
+    ws_path = Path(workspace).resolve()
+    chosen_provider = provider or llm_cfg.provider
+    chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
+    chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
+
+    if resume_session_id:
+        existing = store.get_session(resume_session_id)
+        if not existing:
+            console.print(f"[red]Session '{resume_session_id}' not found.[/red]")
+            raise typer.Exit(code=1)
+        session = existing
+        ws_path = Path(session["workspace"]).resolve()
+    else:
+        session = store.create_session(
+            workspace=str(ws_path),
+            title=f"REPL: {ws_path.name}",
+            sandbox_mode=chosen_sandbox,
+            provider=chosen_provider,
+            model=chosen_model,
+        )
+
+    repl_state = _ReplState(session_id=session["id"], mode=initial_mode, workspace=ws_path)
+    console.print(
+        Panel(
+            f"[bold cyan]ForgeAgent v{__version__} Interactive REPL[/bold cyan]\n"
+            f"Session: [green]{repl_state.session_id}[/green] | Workspace: {ws_path}\n"
+            f"Model: {chosen_provider}/{chosen_model} | Mode: [yellow]{repl_state.mode}[/yellow]\n"
+            "Type a task, `@file`/`@git`/`@diff`/`@problems`, or `/help` for REPL commands.",
+            border_style="cyan",
+        )
+    )
+
+    llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
+
+    while True:
+        try:
+            line = console.input(f"\n[bold cyan]forge[/bold cyan]([yellow]{repl_state.mode}[/yellow])> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]Bye.[/dim]")
+            break
+        if not line:
+            continue
+
+        if line.startswith("/"):
+            should_exit, msg = await handle_repl_command(
+                line,
+                state=repl_state,
+                store=store,
+                provider=chosen_provider,
+                model=chosen_model,
+                sandbox_mode=chosen_sandbox,
+                compact_threshold=cfg.forge_compact_threshold_tokens,
+            )
+            if msg:
+                console.print(msg)
+            if should_exit:
+                break
+            if msg:
+                continue
+            # Otherwise expand custom workspace slash prompt template
+            sp = line.split(None, 1)
+            cmd_obj = SlashCommandRegistry(ws_path).get(sp[0][1:])
+            if cmd_obj is not None:
+                line = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
+
+        harness, _ = assemble_harness(
+            cfg=cfg,
+            llm=llm,
+            sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
+            store=store,
+            approvals=ApprovalManager(),
+            require_approval_for_edits=not auto_approve,
+            agent_mode=repl_state.mode,
+            permission_store=perm_store,
+        )
+
+        async def _on_event(ev: AgentEvent) -> None:
+            if ev.type == EventType.LLM_DELTA:
+                console.print(ev.payload.get("delta", ""), end="")
+            elif ev.type == EventType.LLM_COMPLETED:
+                console.print()
+            elif ev.type == EventType.TOOL_CALL:
+                console.print(f"[dim]  -> {ev.payload.get('name')}({json.dumps(ev.payload.get('arguments', {}), ensure_ascii=False)[:100]})[/dim]")
+
+        async def _resolver(req: dict[str, Any]) -> ApprovalResult:
+            if auto_approve:
+                return ApprovalResult(approved=True)
+            console.print(f"[yellow]Approval required:[/yellow] {req['tool_name']} — {req['reason']}")
+            ans = console.input("[bold yellow]Approve? [y/N/a(always)]: [/bold yellow]").strip().lower()
+            if ans in {"a", "always"}:
+                rule = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
+                perm_store.add_rule("allow", rule)
+                return ApprovalResult(approved=True, remember_rule=True)
+            return ApprovalResult(approved=ans in {"y", "yes"})
+
+        res = await harness.run(
+            session_id=repl_state.session_id,
+            user_input=line,
+            on_event=_on_event,
+            inline_approval_resolver=_resolver,
+        )
+        console.print(
+            f"[dim][{res.status} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
+        )

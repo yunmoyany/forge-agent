@@ -16,6 +16,7 @@ from typing import Any
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.diagnostics import run_diagnostics
 from forge_agent.core.ignore import iter_workspace_files
+from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.process_manager import get_process_manager
@@ -904,6 +905,25 @@ async def _lsp_diagnostics(arguments: dict[str, Any], ctx: ToolContext) -> ToolE
     )
 
 
+async def _memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    scope = str(args.get("scope", "project")).strip().lower()
+    section = str(args.get("section", "Learned Notes")).strip() or "Learned Notes"
+    content = str(args.get("content", "")).strip()
+    if scope not in {"project", "global"}:
+        return ToolExecutionResult(output="Error: 'scope' must be 'project' or 'global'.", is_error=True)
+    target = (
+        resolve_global_memory_path()
+        if scope == "global"
+        else resolve_safe_path(ctx.workspace_root, "FORGE.md")
+    )
+    ok, msg = append_memory_entry(target, content=content, section=section)
+    return ToolExecutionResult(
+        output=msg,
+        is_error=not ok,
+        metadata={"scope": scope, "section": section, "path": str(target)},
+    )
+
+
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -1127,6 +1147,36 @@ def build_default_registry() -> ToolRegistry:
                 "required": ["patch"],
             },
             handler=_apply_patch,
+            read_only=False,
+        )
+    )
+    registry.register(
+        Tool(
+            name="memory_write",
+            description=(
+                "Persist a concise, reusable engineering convention, frequent command, or project pitfall "
+                "into project `FORGE.md` or global `~/.forge/FORGE.md` for future sessions."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "global"],
+                        "description": "'project' writes to workspace FORGE.md; 'global' writes to ~/.forge/FORGE.md.",
+                    },
+                    "section": {
+                        "type": "string",
+                        "description": "Markdown heading under which to append the note (default 'Learned Notes').",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Concise single-bullet takeaway to remember across sessions (no secrets).",
+                    },
+                },
+                "required": ["content"],
+            },
+            handler=_memory_write,
             read_only=False,
         )
     )

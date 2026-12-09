@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.21.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.22.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.21.0）
+## 核心特性（v0.22.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
@@ -61,7 +61,8 @@ flowchart TB
   - 吸收 OpenHands 范式实现多模式 **Stuck Detector**（`repeat_action` / `repeat_error` / `ping_pong`），采用两阶段恢复（自愈纠偏提示 → `status="stuck"` 优雅熔断），全类型 Span 100% 导出 OpenTelemetry GenAI 语义规范。
 - **上下文工程、AST Repo Map & 真实 KV-Cache 观测**
   - 吸收 Aider 范式内置零原生依赖 **AST Repo Map（`repomap.py`）** 与 **`.gitignore` / `.forgeignore` 统一过滤引擎（`ignore.py`）**：Python `ast` + JS/TS/Go/Rust/Java 结构提取 + `mtime` 缓存 + 跨文件引用排序，并贯穿 Repo Map、`glob_files`、`grep_search` 与工作区文件浏览自动跳过构建产物与噪声目录；
-  - 会话级**冻结 `[Workspace Context]` 文件树、AST Repo Map 与 `FORGE.md` / `AGENTS.md` 项目记忆前缀**，避免中途编辑击穿 Prompt Cache；对接 Anthropic Claude / OpenRouter 时自动注入显式 **`cache_control: {"type": "ephemeral"}`** 缓存断点并解析 `cache_read_input_tokens`；
+  - 会话级**冻结 `[Workspace Context]` 文件树、AST Repo Map 与两级跨会话记忆（全局 `~/.forge/FORGE.md` + 项目 `FORGE.md` / `AGENTS.md`，搭配自主沉淀工具 `memory_write`）**，避免中途编辑击穿 Prompt Cache；对接 Anthropic Claude / OpenRouter 时自动注入显式 **`cache_control: {"type": "ephemeral"}`** 缓存断点并解析 `cache_read_input_tokens`；
+  - 支持统一 **`@` 上下文引用提供器**：`@file`、`@file:start-end`、**`@git`（分支/状态/近期提交）、`@diff`（当前未提交 Diff）、`@problems`（静态诊断报错）、`@map`（AST 符号地图）**，统一在尾部按需注入不破坏前缀缓存；
   - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘 + `/context` 分项 Token 透视浮层**（系统/工作区/对话/工具/摘要五色堆叠条）、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
   - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩（LLM 结构化语义摘要 + 规则容灾回退）**、手动 `/compact [focus]` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
 - **PreToolUse / PostToolUse / Stop 全链路确定性钩子、细粒度权限与双重回滚**
@@ -76,7 +77,7 @@ flowchart TB
   - 内置 **Adaptive Complexity Gating**：小仓库轻装省 Token，大仓库自动挂载 Skills、物理只读 **Explorer Subagent（`delegate_explore`）**与**通用编码子代理 `WorkerSubagent`（`delegate_task`，支持 `use_worktree=True` 绑定独立 Git Worktree 隔离开发）**。
 - **标准化扩展与解耦式 Web 工作台（`/` 与 `/eval`）**
   - 原生实现 JSON-RPC 2.0 **MCP Client（Stdio & Streamable HTTP）**，完整支持 **Tools + Resources（自动挂载只读 `mcp_read_resource` 工具）+ Prompts（自动映射 `/mcp__<server>__<prompt>` 斜杠命令）**，搭配 **`SKILL.md` 渐进式按需加载**；
-  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、**多模态截图粘贴/上传（Vision 协议）**、**`.forge/commands/*.md` 自定义斜杠指令模板（含 `$ARGUMENTS` 展开）**、**SQLite 标题+正文全文会话搜索（带命中摘要）**、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git Worktree 切换/变更审阅、Skills 与 MCP 双列画廊以及全局设置中心（含**全局用量成本汇总**与**单次美元预算熔断**）；独立评测工作台解耦部署在 `/eval`，CLI 完整支持 **`--headless` / `--output-format json|stream-json` / `--bare` / `stdin` 管道**接入 CI/CD。
+  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、**多模态截图粘贴/上传（Vision 协议）**、**`.forge/commands/*.md` 自定义斜杠指令模板（含 `$ARGUMENTS` 展开）**、**SQLite 标题+正文全文会话搜索（带命中摘要）**、**单文件自包含 HTML 交互式轨迹回放导出（`?format=html`）**、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git Worktree 切换/变更审阅、Skills 与 MCP 双列画廊以及全局设置中心（含**全局用量成本汇总**、**单次美元预算熔断**与**后台标签页审批/完成提醒**）；独立评测工作台解耦部署在 `/eval`，CLI 完整支持 **交互式多轮 REPL（`forge chat`）** 与 **`--headless` / `--output-format json|stream-json` / `--bare` / `stdin` 管道**接入 CI/CD。
 - **并发 Mini-SWE-Bench 评测与企业级治理**
   - 内置 **12 道**隔离沙箱 BugFix 评测题，支持 `--concurrency` 并发 A/B 对比评测与 Markdown 报告自动导出；
   - 多模型路由内置指数退避重试、主备 Fallback 与**熔断器（Circuit Breaker）**；内置租户级 RPM/TPM 令牌桶限流（HTTP `429`）与多阶段 `Dockerfile`。

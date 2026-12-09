@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_agent.core.ignore import iter_workspace_files
+from forge_agent.core.memory import load_layered_memory
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.rules import ScopedRuleRegistry
 from forge_agent.storage.store import SessionStore
@@ -47,21 +48,8 @@ def _workspace_file_preview(workspace_root: Path, max_files: int = 40) -> str:
 
 
 def _load_project_memory(workspace_root: Path, max_chars: int = 4000) -> str:
-    """Auto-discover project-level instructions from FORGE.md or AGENTS.md (frozen at session start for KV-Cache)."""
-    if not workspace_root.exists():
-        return ""
-    for fname in ("FORGE.md", "AGENTS.md"):
-        candidate = workspace_root / fname
-        if candidate.is_file():
-            try:
-                raw = candidate.read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                continue
-            if not raw:
-                continue
-            clipped = raw[:max_chars] + ("\n... [truncated]" if len(raw) > max_chars else "")
-            return f"[Project Instructions ({fname})]\n{clipped}"
-    return ""
+    """Auto-discover two-level memory: global `~/.forge/FORGE.md` + project `FORGE.md`/`AGENTS.md` (frozen for KV-Cache)."""
+    return load_layered_memory(workspace_root, max_project_chars=max_chars)
 
 
 class ContextManager:

@@ -34,6 +34,7 @@ from forge_agent.core.permissions import PermissionRuleStore, derive_permission_
 from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.repomap import build_repo_map
+from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.rules import ScopedRuleRegistry
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.core.shadow_git import restore_workspace_snapshot
@@ -1433,12 +1434,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"compacted": True, **info}
 
     @app.get("/api/sessions/{session_id}/export")
-    async def export_session_markdown(session_id: str) -> dict[str, Any]:
+    async def export_session(
+        session_id: str,
+        format: Literal["markdown", "html"] = "markdown",
+    ) -> Any:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         msgs = store.get_messages(session_id, include_compacted=True)
         stats = store.get_session_stats(session_id)
+        if format == "html":
+            traces = store.get_traces(session_id)
+            checkpoints = store.list_checkpoints(session_id)
+            html_doc = render_session_replay_html(session, msgs, traces, stats, checkpoints)
+            return HTMLResponse(
+                content=html_doc,
+                headers={"Content-Disposition": f'attachment; filename="forge_replay_{session_id}.html"'},
+            )
         lines = [
             f"# {session['title']}",
             "",
