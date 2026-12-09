@@ -21,6 +21,7 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         f"- **评测时间**: `{summary['created_at']}`",
         f"- **模型配置**: `{summary['provider']} / {summary['model']}`",
         f"- **沙箱模式**: `{summary['sandbox_mode']}`",
+        f"- **判分协议**: `{summary.get('grading_protocol', 'legacy-workspace')}`",
         f"- **题库规模**: `{len(task_ids)}` 道隔离 BugFix 用例（客观 `pytest` 退出码判题）",
         "",
         "## 一、策略量化对比总览",

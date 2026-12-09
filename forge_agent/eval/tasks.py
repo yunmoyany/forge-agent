@@ -1,4 +1,4 @@
-"""Curated Mini-SWE-Bench suite: 10 self-contained Python software engineering BugFix tasks.
+"""Curated Mini-SWE-Bench suite: 12 self-contained Python software engineering BugFix tasks.
 
 Each task ships an isolated workspace (`files`) containing buggy source code plus a visible
 test suite, and an objective `pytest` verification command so Pass@1 is graded strictly by
@@ -18,9 +18,13 @@ class BenchmarkTask:
     difficulty: str  # easy | medium | hard
     prompt: str
     files: dict[str, str]
+    # Only these original application modules are submitted to the independent grader.
+    editable_files: tuple[str, ...]
     test_command: str = "python -m pytest -q"
     # Reference patch used by deterministic offline benchmark mock (never exposed to real LLMs!)
     reference_edits: list[dict[str, str]] = field(default_factory=list)
+
+    hidden_tests: dict[str, str] = field(default_factory=dict)
 
     def to_public_dict(self) -> dict[str, object]:
         return {
@@ -31,13 +35,27 @@ class BenchmarkTask:
             "prompt": self.prompt,
             "files": sorted(self.files.keys()),
             "test_command": self.test_command,
+            "editable_files": list(self.editable_files),
         }
 
 
 BENCHMARK_TASKS: list[BenchmarkTask] = [
     BenchmarkTask(
         id="bug-01-calculator",
+        editable_files=("calculator.py",),
         title="Pricing & Safe Division Guard",
+        hidden_tests={
+            "test_calculator_holdout.py": (
+                "import pytest\n"
+                "from calculator import safe_divide, apply_discount\n\n"
+                "def test_nonzero_division():\n"
+                "    assert safe_divide(-9, 2) == -4.5\n\n"
+                "def test_discount_boundaries():\n"
+                "    assert apply_discount(80, 1.0) == 0\n"
+                "    with pytest.raises(ValueError):\n"
+                "        apply_discount(80, 1.01)\n"
+            ),
+        },
         category="boundary",
         difficulty="easy",
         prompt="Run pytest, diagnose all bugs in calculator.py, apply minimal fixes, and verify all tests pass.",
@@ -87,6 +105,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-02-pagination",
+        editable_files=("paginator.py",),
         title="Off-by-One Pagination Slicer",
         category="logic",
         difficulty="easy",
@@ -134,6 +153,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-03-mutable-default",
+        editable_files=("cart.py",),
         title="Mutable Default State Leakage",
         category="state",
         difficulty="easy",
@@ -179,6 +199,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-04-lru-cache",
+        editable_files=("lru.py",),
         title="LRU Cache Recency Update Bug",
         category="data_structure",
         difficulty="medium",
@@ -250,6 +271,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-05-token-bucket",
+        editable_files=("rate_limiter.py",),
         title="Token Bucket Rate Limiter Refill Cap",
         category="rate_limit",
         difficulty="medium",
@@ -309,6 +331,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-06-path-guard",
+        editable_files=("path_guard.py",),
         title="Prefix-Collision Path Traversal Vulnerability",
         category="security",
         difficulty="medium",
@@ -358,6 +381,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-07-merge-intervals",
+        editable_files=("intervals.py",),
         title="Unsorted & Touching Interval Merger",
         category="algorithm",
         difficulty="medium",
@@ -407,6 +431,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-08-retry-backoff",
+        editable_files=("retry.py",),
         title="Exponential Backoff Retry Ceiling & Exception Filter",
         category="resilience",
         difficulty="medium",
@@ -476,6 +501,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-09-multifile-ledger",
+        editable_files=("rates.py", "ledger.py"),
         title="Multi-File Ledger Rounding & Currency Aggregation",
         category="multi_file",
         difficulty="hard",
@@ -532,6 +558,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-10-event-dedup",
+        editable_files=("storage.py", "processor.py"),
         title="Multi-File Async Event Window Deduplicator",
         category="multi_file",
         difficulty="hard",
@@ -584,6 +611,13 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-11-microservice-order",
+        editable_files=(
+            "models/__init__.py", "models/product.py", "models/order.py", "models/customer.py",
+            "config/__init__.py", "config/regions.py", "config/coupons.py",
+            "utils/__init__.py", "utils/currency.py", "utils/audit.py", "utils/validators.py",
+            "services/__init__.py", "services/inventory.py", "services/notifications.py",
+            "services/pricing.py", "services/tax.py", "services/checkout.py",
+        ),
         title="18-File Microservice Order Coupon Stacking Bug",
         category="large_repo",
         difficulty="hard",
@@ -744,6 +778,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
     ),
     BenchmarkTask(
         id="bug-12-noisy-pipeline-spill",
+        editable_files=("pipeline.py",),
         title="Large Log Spill-to-Disk Parser Failure",
         category="context_spill",
         difficulty="hard",

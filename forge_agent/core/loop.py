@@ -23,6 +23,7 @@ from forge_agent.core.post_hooks import (
     format_post_hook_feedback,
     format_stop_gate_feedback,
 )
+from forge_agent.core.rules import ScopedRuleRegistry, format_rules_block
 from forge_agent.core.shadow_git import capture_workspace_snapshot, diff_workspace_snapshot
 from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.telemetry import OTelSpanExporter
@@ -149,6 +150,9 @@ class AgentHarness:
         # Resolve explicit `@file` / `@file:start-end` mentions before step 1 so the LLM skips redundant reads
         mention_res = resolve_at_mentions(user_input, workspace_root)
         attached_mentions_ctx = mention_res.format_context_block()
+        rule_registry = ScopedRuleRegistry(workspace_root)
+        touched_files: set[str] = {m.rel_path for m in mention_res.mentions}
+        run_file_fingerprints: dict[str, tuple[int, str]] = {}
 
         # Persist user message
         self.store.append_message(session_id=session_id, role="user", content=user_input)
@@ -207,15 +211,21 @@ class AgentHarness:
                     )
                     await emit(EventType.CONTEXT_COMPACTED, step, compaction_info)
 
-                # 2. Assemble KV-cache-friendly prompt messages (preserving active task checklist across compactions)
+                # 2. Assemble KV-cache-friendly prompt messages (preserving active task checklist & scoped rules at tail)
                 stored_msgs = self.store.get_messages(session_id, include_compacted=False)
                 active_todos = self.store.get_todos(session_id)
+                matched_rules = rule_registry.match_conditional(
+                    prompt=user_input, file_paths=touched_files
+                )
+                rules_tail = format_rules_block(matched_rules)
+                tail_parts = [p for p in (attached_mentions_ctx, rules_tail) if p]
+                combined_tail_ctx = "\n\n".join(tail_parts)
                 llm_messages = self.context.to_openai_messages(
                     stored_msgs,
                     workspace_root=workspace_root,
                     sandbox_mode=self.sandbox.mode,
                     active_todos=active_todos or None,
-                    attached_context=attached_mentions_ctx,
+                    attached_context=combined_tail_ctx,
                     attached_images=images if step == 1 else None,
                 )
 
@@ -434,6 +444,7 @@ class AgentHarness:
                     run_id=run_id,
                     step=step,
                     emit_event=on_event,
+                    file_fingerprints=run_file_fingerprints,
                 )
                 read_only_set = self.tools.read_only_names()
 
@@ -446,6 +457,14 @@ class AgentHarness:
                     clipped_output, spill_meta = self.context.truncate_or_spill(
                         exec_res.output, workspace_root=workspace_root, tool_call_id=tc_item.id
                     )
+                    if tc_item.name in {"read_file", "write_file", "edit_file", "multi_edit", "lsp_diagnostics"}:
+                        rel_p = str(tc_item.arguments.get("path") or "").strip()
+                        if rel_p and rel_p != ".":
+                            touched_files.add(rel_p.replace("\\", "/"))
+                    elif tc_item.name == "apply_patch":
+                        for rp in exec_res.metadata.get("paths") or []:
+                            if rp:
+                                touched_files.add(str(rp).replace("\\", "/"))
                     trace_meta: dict[str, Any] = {
                         **exec_res.metadata,
                         **spill_meta,
@@ -455,7 +474,7 @@ class AgentHarness:
                         trace_meta["parallel_batch"] = parallel_batch_size
 
                     span_kind = (
-                        "subagent" if tc_item.name == "delegate_explore"
+                        "subagent" if tc_item.name in {"delegate_explore", "delegate_task"}
                         else "skill" if tc_item.name == "load_skill"
                         else "mcp" if tc_item.name.startswith("mcp__")
                         else "tool"

@@ -2786,10 +2786,15 @@
                 <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
                 <span>子代理</span>
               </label>
-              <label class="opt-pill" id="planModePill" title="只读规划模式：禁止修改文件与高危命令，仅分析代码并输出实施方案">
-                <input type="checkbox" id="planModeCheckbox" />
+              <label class="opt-pill" id="planModePill" title="切换 Agent 工作模式（Code 编码 / Plan 只读规划 / Debug 根因排障 / Ask 只读问答）" style="gap:4px;padding-right:6px;">
+                <input type="checkbox" id="planModeCheckbox" style="display:none" />
                 <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-                <span>规划模式</span>
+                <select id="agentModeSelect" aria-label="Agent Mode" style="background:transparent;border:none;color:inherit;font:inherit;font-size:12px;outline:none;cursor:pointer;padding-right:2px;">
+                  <option value="code">Code 模式</option>
+                  <option value="plan">Plan 规划</option>
+                  <option value="debug">Debug 排障</option>
+                  <option value="ask">Ask 问答</option>
+                </select>
               </label>
             </div>
             <div class="composer-right">
@@ -3257,6 +3262,18 @@
                 </div>
                 <div class="set-row-ctrl">
                   <input id="cfgDockerImage" placeholder="python:3.12-slim" style="font-family:var(--mono);" />
+                </div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info">
+                  <div class="set-row-title">后台审批与完成桌面通知</div>
+                  <div class="set-row-desc">切到其他标签页时，触发 HITL 审批或任务结束自动闪烁标签标题并推送桌面提醒。</div>
+                </div>
+                <div class="set-row-ctrl">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                    <input type="checkbox" id="cfgDesktopNotify" />
+                    <span>开启提醒</span>
+                  </label>
                 </div>
               </div>
             </div>
@@ -6263,7 +6280,8 @@
             require_approval_for_edits: state.permissionMode === 'strict' || state.permissionMode === 'default',
             permission_mode: state.permissionMode || 'default',
             enable_explorer: $('explorerCheckbox').checked,
-            plan_only: $('planModeCheckbox')?.checked || false,
+            plan_only: $('planModeCheckbox')?.checked || ($('agentModeSelect')?.value === 'plan') || ($('agentModeSelect')?.value === 'ask'),
+            agent_mode: $('agentModeSelect')?.value || 'code',
             images: attachedImgs,
           }),
         });
@@ -6451,6 +6469,7 @@
         setRunState(true, '等待审批');
         setThinkingIndicator(null);
         appendLiveNode(renderApprovalHtml(d.payload), liveBody);
+        notifyBackgroundEvent('[待审批]', `需要人工审批工具：${d.payload?.tool_name || 'tool'}`);
       });
 
       es.addEventListener('skill_loaded', (ev) => {
@@ -6562,7 +6581,10 @@
         await refreshActiveObservability();
       });
 
-      es.addEventListener('run_completed', () => finish(false));
+      es.addEventListener('run_completed', () => {
+        notifyBackgroundEvent('[已完成]', 'ForgeAgent 任务已执行完成');
+        finish(false);
+      });
       es.addEventListener('run_cancelled', () => {
         appendLiveNode(`<div class="event-chip">运行已由用户手动终止</div>`, liveBody);
         finish(true);
@@ -6570,9 +6592,46 @@
       es.addEventListener('run_failed', (ev) => {
         const d = JSON.parse(ev.data);
         appendLiveNode(`<div class="event-chip err">运行失败：${esc(d.payload.error)}</div>`, liveBody);
+        notifyBackgroundEvent('[运行异常]', `ForgeAgent 运行失败：${d.payload?.error || ''}`);
         finish(true);
       });
     }
+
+    const _BASE_DOC_TITLE = document.title || 'ForgeAgent';
+    let _titleFlashTimer = null;
+    function clearBackgroundTitleFlash() {
+      if (_titleFlashTimer) { clearInterval(_titleFlashTimer); _titleFlashTimer = null; }
+      document.title = _BASE_DOC_TITLE;
+    }
+    function isDesktopNotifyEnabled() {
+      return localStorage.getItem('forge_desktop_notify') !== '0';
+    }
+    function notifyBackgroundEvent(tag, body) {
+      if (!isDesktopNotifyEnabled() || !document.hidden) return;
+      clearBackgroundTitleFlash();
+      let on = true;
+      document.title = `${tag} ${_BASE_DOC_TITLE}`;
+      _titleFlashTimer = setInterval(() => {
+        on = !on;
+        document.title = on ? `${tag} ${_BASE_DOC_TITLE}` : _BASE_DOC_TITLE;
+      }, 1200);
+      if ('Notification' in window && Notification.permission === 'granted') {
+        try { new Notification(`ForgeAgent ${tag}`, { body }); } catch {}
+      }
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) clearBackgroundTitleFlash(); });
+    window.addEventListener('focus', clearBackgroundTitleFlash);
+    (() => {
+      const cb = $('cfgDesktopNotify');
+      if (!cb) return;
+      cb.checked = isDesktopNotifyEnabled();
+      cb.addEventListener('change', () => {
+        localStorage.setItem('forge_desktop_notify', cb.checked ? '1' : '0');
+        if (cb.checked && 'Notification' in window && Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
+      });
+    })();
 
     async function refreshActiveObservability() {
       if (!state.activeSessionId) return;
@@ -7191,7 +7250,20 @@
       setInspectorTab('trace');
     };
     $('explorerCheckbox').onchange = () => $('explorerPill').classList.toggle('on', $('explorerCheckbox').checked);
-    $('planModeCheckbox').onchange = () => $('planModePill').classList.toggle('on', $('planModeCheckbox').checked);
+    const syncAgentModeUi = () => {
+      const sel = $('agentModeSelect');
+      const cb = $('planModeCheckbox');
+      if (!sel || !cb) return;
+      const mode = sel.value || 'code';
+      cb.checked = (mode === 'plan' || mode === 'ask');
+      $('planModePill').classList.toggle('on', mode !== 'code');
+    };
+    $('agentModeSelect')?.addEventListener('change', syncAgentModeUi);
+    $('planModeCheckbox').onchange = () => {
+      const sel = $('agentModeSelect');
+      if (sel) sel.value = $('planModeCheckbox').checked ? 'plan' : 'code';
+      syncAgentModeUi();
+    };
     $('wsSearchInput').addEventListener('input', () => {
       renderWorkspaceFilesList();
       if (!$('wsSearchInput').value.trim()) {

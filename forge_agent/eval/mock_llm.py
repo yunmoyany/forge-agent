@@ -32,6 +32,7 @@ class BenchmarkMockLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_delta: DeltaCallback | None = None,
+        on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
         start = time.perf_counter()
         tool_msgs = [m for m in messages if m.get("role") == "tool"]

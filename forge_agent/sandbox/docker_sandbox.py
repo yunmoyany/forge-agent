@@ -1,16 +1,27 @@
-"""Docker container sandbox with network isolation and resource quotas."""
+"""Docker container sandbox with network isolation, resource quotas, and optional warm session container reuse."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
+import uuid
 from pathlib import Path
 
 from forge_agent.sandbox.base import CommandResult, OutputCallback
 
+_SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+
 
 class DockerSandbox:
-    """Executes shell commands inside an ephemeral, network-isolated Docker container."""
+    """Executes shell commands inside a hardened, network-isolated Docker container.
+
+    Supports two execution lifecycles:
+    - `persistent=False` (ephemeral): each command runs inside `docker run --rm ...`.
+    - `persistent=True` (warm session container): starts one least-privilege background container
+      per session (`docker run -d --rm ... sleep infinity`) and reuses it via `docker exec` so
+      virtual environments, caches, and build artifacts persist across commands with sub-second latency.
+    """
 
     mode: str = "docker"
 
@@ -21,6 +32,10 @@ class DockerSandbox:
         memory_limit: str = "512m",
         cpu_limit: str = "1",
         pids_limit: int = 128,
+        *,
+        persistent: bool = False,
+        session_id: str | None = None,
+        idle_timeout_sec: int = 900,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.workspace_root.mkdir(parents=True, exist_ok=True)
@@ -28,12 +43,22 @@ class DockerSandbox:
         self.memory_limit = memory_limit
         self.cpu_limit = cpu_limit
         self.pids_limit = pids_limit
+        self.persistent = persistent
+        self.session_id = session_id
+        self.idle_timeout_sec = max(30, int(idle_timeout_sec))
 
-    def build_docker_args(self, command: str) -> list[str]:
-        """Build hardened, least-privilege Docker invocation flags."""
+        raw_tag = _SAFE_NAME_RE.sub("-", (session_id or uuid.uuid4().hex[:10])).strip("-") or "default"
+        self.container_name = f"forge-sb-{raw_tag[:40]}"
+        self._started: bool = False
+        self._start_lock = asyncio.Lock()
+        self.last_used_at: float = time.monotonic()
+
+    @property
+    def is_running(self) -> bool:
+        return self._started
+
+    def _security_flags(self) -> list[str]:
         return [
-            "docker",
-            "run",
             "--rm",
             "--network=none",
             "--cap-drop=ALL",
@@ -47,11 +72,102 @@ class DockerSandbox:
             f"{self.workspace_root}:/workspace",
             "-w",
             "/workspace",
+        ]
+
+    def build_docker_args(self, command: str) -> list[str]:
+        """Build hardened, least-privilege ephemeral `docker run` invocation flags."""
+        return [
+            "docker",
+            "run",
+            *self._security_flags(),
             self.image,
             "sh",
             "-c",
             command,
         ]
+
+    def build_start_args(self) -> list[str]:
+        """Build hardened `docker run -d` args to launch a warm session container."""
+        return [
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            self.container_name,
+            *self._security_flags(),
+            self.image,
+            "sh",
+            "-c",
+            "while true; do sleep 3600; done",
+        ]
+
+    def build_exec_args(self, command: str) -> list[str]:
+        """Build `docker exec` args against the warm session container."""
+        return [
+            "docker",
+            "exec",
+            "-w",
+            "/workspace",
+            self.container_name,
+            "sh",
+            "-c",
+            command,
+        ]
+
+    async def ensure_started(self) -> CommandResult | None:
+        """Lazily start the warm persistent container. Returns error CommandResult on failure, else None."""
+        if not self.persistent:
+            return None
+        async with self._start_lock:
+            if self._started:
+                return None
+            t0 = time.perf_counter()
+            args = self.build_start_args()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except FileNotFoundError:
+                return CommandResult(
+                    exit_code=127,
+                    stdout="",
+                    stderr="Docker CLI not found. Switch sandbox_mode to 'local' or install Docker.",
+                    timed_out=False,
+                    duration_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            stdout_b, stderr_b = await proc.communicate()
+            if proc.returncode != 0:
+                return CommandResult(
+                    exit_code=proc.returncode if proc.returncode is not None else 1,
+                    stdout=stdout_b.decode("utf-8", errors="replace"),
+                    stderr=stderr_b.decode("utf-8", errors="replace")
+                    or f"Failed to start warm Docker container '{self.container_name}'.",
+                    timed_out=False,
+                    duration_ms=int((time.perf_counter() - t0) * 1000),
+                )
+            self._started = True
+            self.last_used_at = time.monotonic()
+            return None
+
+    async def close(self) -> None:
+        """Stop and remove the warm session container if running."""
+        if not self._started:
+            return
+        self._started = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker",
+                "rm",
+                "-f",
+                self.container_name,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=10.0)
+        except Exception:
+            pass
 
     async def run_command(
         self,
@@ -60,7 +176,16 @@ class DockerSandbox:
         on_output: OutputCallback | None = None,
     ) -> CommandResult:
         start = time.perf_counter()
-        docker_args = self.build_docker_args(command)
+        self.last_used_at = time.monotonic()
+
+        if self.persistent:
+            start_err = await self.ensure_started()
+            if start_err is not None:
+                return start_err
+            docker_args = self.build_exec_args(command)
+        else:
+            docker_args = self.build_docker_args(command)
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 *docker_args,
@@ -107,6 +232,7 @@ class DockerSandbox:
                 )
                 stdout_str = "".join(stdout_chunks)
                 stderr_str = "".join(stderr_chunks)
+            self.last_used_at = time.monotonic()
             duration_ms = int((time.perf_counter() - start) * 1000)
             return CommandResult(
                 exit_code=proc.returncode if proc.returncode is not None else -1,
@@ -129,3 +255,60 @@ class DockerSandbox:
                 timed_out=True,
                 duration_ms=duration_ms,
             )
+
+
+class DockerSandboxPool:
+    """Manages warm per-session DockerSandbox instances with idle timeout reclamation."""
+
+    def __init__(self, idle_timeout_sec: int = 900) -> None:
+        self.idle_timeout_sec = max(30, int(idle_timeout_sec))
+        self._sandboxes: dict[str, DockerSandbox] = {}
+
+    def get_or_create(
+        self,
+        session_id: str,
+        workspace_root: str | Path,
+        image: str = "python:3.12-slim",
+    ) -> DockerSandbox:
+        existing = self._sandboxes.get(session_id)
+        resolved_ws = Path(workspace_root).resolve()
+        if (
+            existing is not None
+            and existing.workspace_root == resolved_ws
+            and existing.image == image
+        ):
+            existing.last_used_at = time.monotonic()
+            return existing
+        sb = DockerSandbox(
+            workspace_root=resolved_ws,
+            image=image,
+            persistent=True,
+            session_id=session_id,
+            idle_timeout_sec=self.idle_timeout_sec,
+        )
+        self._sandboxes[session_id] = sb
+        return sb
+
+    async def release(self, session_id: str) -> bool:
+        sb = self._sandboxes.pop(session_id, None)
+        if sb is None:
+            return False
+        await sb.close()
+        return True
+
+    async def cleanup_idle(self, now: float | None = None) -> list[str]:
+        ts = time.monotonic() if now is None else now
+        reclaimed: list[str] = []
+        for sid, sb in list(self._sandboxes.items()):
+            if (ts - sb.last_used_at) >= sb.idle_timeout_sec:
+                self._sandboxes.pop(sid, None)
+                await sb.close()
+                reclaimed.append(sid)
+        return reclaimed
+
+    async def close_all(self) -> None:
+        for sid in list(self._sandboxes.keys()):
+            await self.release(sid)
+
+    def active_sessions(self) -> list[str]:
+        return list(self._sandboxes.keys())

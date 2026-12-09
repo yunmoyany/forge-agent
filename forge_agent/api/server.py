@@ -24,14 +24,17 @@ from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.checkpoints import rollback_checkpoint, rollback_run_checkpoints
 from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import ContextManager
+from forge_agent.core.diagnostics import detect_available_providers, run_diagnostics
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import SecurityPolicyHook
 from forge_agent.core.ignore import iter_workspace_files
+from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.repomap import build_repo_map
+from forge_agent.core.rules import ScopedRuleRegistry
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.core.shadow_git import restore_workspace_snapshot
 from forge_agent.core.telemetry import OTelSpanExporter
@@ -40,7 +43,7 @@ from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
 from forge_agent.eval.tasks import BENCHMARK_TASKS
 from forge_agent.mcp.client import MCPServerConfig
 from forge_agent.mcp.manager import MCPManager
-from forge_agent.sandbox import create_sandbox, resolve_safe_path
+from forge_agent.sandbox import DockerSandboxPool, create_sandbox, resolve_safe_path
 from forge_agent.sandbox.worktree import create_worktree, list_worktrees, remove_worktree
 from forge_agent.skills.loader import (
     SkillRegistry,
@@ -84,7 +87,41 @@ class StartRunRequest(BaseModel):
     permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None
     enable_explorer: bool = True
     plan_only: bool = False
+    agent_mode: str = Field(default="code", max_length=40)
     images: list[dict[str, str]] = Field(default_factory=list)
+
+
+class SaveModeRequest(BaseModel):
+    workspace: str = Field(default="examples/buggy_calculator")
+    id: str = Field(min_length=1, max_length=32)
+    label: str = Field(default="", max_length=32)
+    description: str = Field(default="", max_length=240)
+    system_prompt: str = Field(default="", max_length=4000)
+    read_only: bool = False
+    denied_tools: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
+    default_permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None
+
+
+class SaveRuleRequest(BaseModel):
+    workspace: str = Field(default="examples/buggy_calculator")
+    name: str = Field(min_length=1, max_length=48)
+    description: str = Field(default="", max_length=240)
+    body: str = Field(min_length=1, max_length=12000)
+    globs: list[str] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    always_apply: bool = False
+
+
+class ReadMCPResourceRequest(BaseModel):
+    server: str = Field(min_length=1)
+    uri: str = Field(min_length=1)
+
+
+class GetMCPPromptRequest(BaseModel):
+    server: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    arguments: dict[str, str] = Field(default_factory=dict)
 
 
 class CompactSessionRequest(BaseModel):
@@ -309,6 +346,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store = SessionStore(cfg.resolved_db_path())
     approvals = ApprovalManager()
     mcp_manager = MCPManager()
+    docker_pool = DockerSandboxPool()
     permission_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
     post_hook_store = PostHookStore(cfg.resolved_db_path().parent / "hooks.json")
     llm_config = RuntimeLLMConfig(cfg)
@@ -405,6 +443,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await docker_pool.close_all()
             await mcp_manager.close_all()
 
     app = FastAPI(title="ForgeAgent", version=__version__, lifespan=lifespan)
@@ -412,6 +451,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.store = store
     app.state.approvals = approvals
     app.state.mcp_manager = mcp_manager
+    app.state.docker_pool = docker_pool
     app.state.llm_config = llm_config
 
     @app.get("/", response_class=HTMLResponse)
@@ -738,6 +778,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         mcp_manager.save_configs_to_file(user_mcp_path)
         return {"server": name, "status": "disconnected"}
 
+    @app.get("/api/mcp/resources")
+    async def list_mcp_resources() -> dict[str, Any]:
+        return {"resources": [r.to_dict() for r in mcp_manager.list_resources()]}
+
+    @app.post("/api/mcp/resources/read")
+    async def read_mcp_resource(req: ReadMCPResourceRequest) -> dict[str, Any]:
+        try:
+            content = await mcp_manager.read_resource(req.server, req.uri)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"server": req.server, "uri": req.uri, "content": content}
+
+    @app.get("/api/mcp/prompts")
+    async def list_mcp_prompts() -> dict[str, Any]:
+        return {"prompts": [p.to_dict() for p in mcp_manager.list_prompts()]}
+
+    @app.post("/api/mcp/prompts/get")
+    async def get_mcp_prompt(req: GetMCPPromptRequest) -> dict[str, Any]:
+        try:
+            text = await mcp_manager.get_prompt(req.server, req.name, req.arguments or None)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"server": req.server, "name": req.name, "prompt": text}
+
     @app.get("/api/sessions")
     async def list_sessions(include_archived: bool = False) -> dict[str, Any]:
         return {"sessions": store.list_sessions(include_archived=include_archived)}
@@ -825,6 +893,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ok = store.delete_session(session_id)
         if not ok:
             raise HTTPException(status_code=404, detail="Session not found")
+        await docker_pool.release(session_id)
         return {"session_id": session_id, "status": "deleted"}
 
     def _resolve_workspace_dir(raw_ws: str) -> Path:
@@ -855,10 +924,113 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def list_slash_commands(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         reg = SlashCommandRegistry(ws)
+        cmds = [c.to_dict() for c in reg.list_commands()]
+        for mp in mcp_manager.list_prompts():
+            cmds.append(
+                {
+                    "name": mp.slash_name,
+                    "cmd": f"/{mp.slash_name}",
+                    "description": f"[MCP:{mp.server_name}] {mp.description}",
+                    "template": "",
+                    "source": "mcp",
+                    "path": f"mcp://{mp.server_name}/{mp.name}",
+                    "takes_arguments": bool(mp.arguments),
+                    "editable": False,
+                }
+            )
         return {
             "workspace": str(ws),
             "commands_dir": str(reg.commands_dir),
-            "commands": [c.to_dict() for c in reg.list_commands()],
+            "commands": cmds,
+        }
+
+    @app.get("/api/modes")
+    async def list_agent_modes(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        reg = ModeRegistry(ws)
+        return {
+            "workspace": str(ws),
+            "modes_path": str(reg.modes_path),
+            "modes": [m.to_dict() for m in reg.list_modes()],
+        }
+
+    @app.post("/api/modes")
+    async def save_agent_mode(req: SaveModeRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        reg = ModeRegistry(ws)
+        try:
+            saved = reg.save_custom_mode(
+                mode_id=req.id,
+                label=req.label,
+                description=req.description,
+                system_prompt=req.system_prompt,
+                read_only=req.read_only,
+                denied_tools=req.denied_tools,
+                allowed_tools=req.allowed_tools,
+                default_permission_mode=req.default_permission_mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"mode": saved.to_dict()}
+
+    @app.delete("/api/modes/{mode_id}")
+    async def delete_agent_mode(
+        mode_id: str, workspace: str = "examples/buggy_calculator"
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        ok = ModeRegistry(ws).delete_custom_mode(mode_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Custom mode '{mode_id}' not found.")
+        return {"id": mode_id, "status": "deleted"}
+
+    @app.get("/api/workspace/rules")
+    async def list_workspace_rules(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        reg = ScopedRuleRegistry(ws)
+        return {
+            "workspace": str(ws),
+            "rules_dir": str(reg.rules_dir),
+            "rules": [r.to_dict() for r in reg.list_rules()],
+        }
+
+    @app.post("/api/workspace/rules")
+    async def save_workspace_rule(req: SaveRuleRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        reg = ScopedRuleRegistry(ws)
+        try:
+            saved = reg.save_rule(
+                name=req.name,
+                description=req.description,
+                body=req.body,
+                globs=req.globs,
+                keywords=req.keywords,
+                always_apply=req.always_apply,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"rule": saved.to_dict()}
+
+    @app.delete("/api/workspace/rules/{name}")
+    async def delete_workspace_rule(
+        name: str, workspace: str = "examples/buggy_calculator"
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        ok = ScopedRuleRegistry(ws).delete_rule(name)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Rule '{name}' not found.")
+        return {"name": name, "status": "deleted"}
+
+    @app.get("/api/workspace/diagnostics")
+    async def get_workspace_diagnostics(
+        workspace: str = "examples/buggy_calculator",
+        path: str = "",
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        report = await run_diagnostics(ws, rel_path=path.strip() or None, timeout=10.0)
+        return {
+            "workspace": str(ws),
+            "available_providers": sorted(detect_available_providers().keys()),
+            "report": report.to_dict(),
         }
 
     @app.post("/api/commands")
@@ -1463,6 +1635,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mode=session["sandbox_mode"],
             workspace_root=session["workspace"],
             docker_image=cfg.forge_docker_image,
+            session_id=session_id,
+            docker_pool=docker_pool,
         )
         harness, _ = assemble_harness(
             cfg=cfg,
@@ -1472,6 +1646,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             approvals=approvals,
             require_approval_for_edits=req.require_approval_for_edits,
             plan_only=req.plan_only,
+            agent_mode=req.agent_mode,
             permission_mode=req.permission_mode,
             mcp_manager=mcp_manager,
             enable_explorer=req.enable_explorer,
@@ -1494,7 +1669,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if clean_title:
                     store.update_session(session_id, title=clean_title)
 
-        # Expand custom workspace/built-in `/cmd [args]` prompt templates if present
+        # Expand custom workspace/built-in `/cmd [args]` or MCP `/mcp__<server>__<prompt>` templates
         effective_prompt = req.prompt
         stripped_prompt = req.prompt.strip()
         if stripped_prompt.startswith("/"):
@@ -1504,6 +1679,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             matched_cmd = SlashCommandRegistry(Path(session["workspace"])).get(cmd_slug)
             if matched_cmd is not None:
                 effective_prompt = matched_cmd.expand(cmd_args)
+            else:
+                matched_mcp = mcp_manager.find_prompt_by_slash_name(cmd_slug)
+                if matched_mcp is not None:
+                    arg_map: dict[str, str] = {}
+                    if cmd_args.strip() and matched_mcp.arguments:
+                        first_arg = str(matched_mcp.arguments[0].get("name") or "").strip()
+                        if first_arg:
+                            arg_map[first_arg] = cmd_args.strip()
+                    try:
+                        effective_prompt = await mcp_manager.get_prompt(
+                            matched_mcp.server_name, matched_mcp.name, arg_map or None
+                        )
+                    except Exception:
+                        pass
 
         # Validate optional multimodal image attachments (max 4, data:image/* only)
         safe_images: list[dict[str, str]] = []
