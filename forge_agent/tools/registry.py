@@ -16,6 +16,7 @@ class ToolContext:
     session_id: str
     run_id: str
     step: int = 0
+    tool_call_id: str = ""
     emit_event: Callable[[Any], Awaitable[None]] | None = None
 
 

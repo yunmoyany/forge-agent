@@ -8,11 +8,11 @@ import sys
 import time
 from pathlib import Path
 
-from forge_agent.sandbox.base import CommandResult
+from forge_agent.sandbox.base import CommandResult, OutputCallback
 
 
 class LocalSandbox:
-    """Runs commands locally inside a fixed workspace directory with timeout guards."""
+    """Runs commands locally inside a fixed workspace directory with timeout guards and live output streaming."""
 
     mode: str = "local"
 
@@ -20,7 +20,12 @@ class LocalSandbox:
         self.workspace_root = Path(workspace_root).resolve()
         self.workspace_root.mkdir(parents=True, exist_ok=True)
 
-    async def run_command(self, command: str, timeout: int = 30) -> CommandResult:
+    async def run_command(
+        self,
+        command: str,
+        timeout: int = 30,
+        on_output: OutputCallback | None = None,
+    ) -> CommandResult:
         start = time.perf_counter()
         env = os.environ.copy()
         # Preserve the venv bin/Scripts dir WITHOUT resolving symlinks: on Linux `uv venv`,
@@ -33,6 +38,7 @@ class LocalSandbox:
             env[path_key] = f"{venv_bin}{os.pathsep}{current_path}" if current_path else venv_bin
         env["PYTHONUTF8"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
 
         proc = await asyncio.create_subprocess_shell(
             command,
@@ -41,15 +47,42 @@ class LocalSandbox:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+
+        async def _pump(stream: asyncio.StreamReader | None, bucket: list[str]) -> None:
+            if stream is None:
+                return
+            while True:
+                line_b = await stream.readline()
+                if not line_b:
+                    break
+                text = line_b.decode("utf-8", errors="replace")
+                bucket.append(text)
+                if on_output is not None:
+                    await on_output(text)
+
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout
-            )
+            if on_output is None:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                stdout_str = stdout_b.decode("utf-8", errors="replace")
+                stderr_str = stderr_b.decode("utf-8", errors="replace")
+            else:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        _pump(proc.stdout, stdout_chunks),
+                        _pump(proc.stderr, stderr_chunks),
+                        proc.wait(),
+                    ),
+                    timeout=timeout,
+                )
+                stdout_str = "".join(stdout_chunks)
+                stderr_str = "".join(stderr_chunks)
             duration_ms = int((time.perf_counter() - start) * 1000)
             return CommandResult(
                 exit_code=proc.returncode if proc.returncode is not None else -1,
-                stdout=stdout_b.decode("utf-8", errors="replace"),
-                stderr=stderr_b.decode("utf-8", errors="replace"),
+                stdout=stdout_str,
+                stderr=stderr_str,
                 timed_out=False,
                 duration_ms=duration_ms,
             )
@@ -62,7 +95,7 @@ class LocalSandbox:
             duration_ms = int((time.perf_counter() - start) * 1000)
             return CommandResult(
                 exit_code=-1,
-                stdout="",
+                stdout="".join(stdout_chunks),
                 stderr=f"Command timed out after {timeout}s.",
                 timed_out=True,
                 duration_ms=duration_ms,

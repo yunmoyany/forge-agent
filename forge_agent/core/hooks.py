@@ -11,6 +11,82 @@ from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.tools.web_fetch import validate_public_url
 
 
+@dataclass(slots=True)
+class ParsedShellCommand:
+    clauses: list[str]
+    has_redirection: bool
+    has_substitution: bool
+
+
+def parse_shell_command(cmd: str) -> ParsedShellCommand:
+    """Quote-aware shell splitter separating unquoted `&&`, `||`, `;`, `|`, newlines,
+    while detecting unquoted output redirection (`>`, `>>`) and command substitution (`$(...)`, backticks)."""
+    clauses: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    has_redir = False
+    has_subst = False
+    n = len(cmd)
+    i = 0
+
+    def _flush() -> None:
+        seg = "".join(buf).strip()
+        if seg:
+            clauses.append(seg)
+        buf.clear()
+
+    while i < n:
+        ch = cmd[i]
+        if escape:
+            buf.append(ch)
+            escape = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escape = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single:
+            if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+                has_subst = True
+        if not in_single and not in_double:
+            if ch in (";", "\n"):
+                _flush()
+                i += 1
+                continue
+            if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+                _flush()
+                i += 2
+                continue
+            if ch == "|":
+                _flush()
+                i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
+                continue
+            if ch == ">":
+                has_redir = True
+        buf.append(ch)
+        i += 1
+    _flush()
+    return ParsedShellCommand(
+        clauses=clauses or ([cmd.strip()] if cmd.strip() else []),
+        has_redirection=has_redir,
+        has_substitution=has_subst,
+    )
+
+
 class HookAction(str, Enum):
     ALLOW = "allow"
     DENY = "deny"
@@ -37,6 +113,7 @@ class SecurityPolicyHook:
         re.compile(r"\bmkfs\b|\bdd\s+if=|\bshutdown\b|\breboot\b", re.IGNORECASE),
         re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\};:", re.IGNORECASE),
         re.compile(r"\bRemove-Item\b.*\b-Recurse\b.*\bC:\\", re.IGNORECASE),
+        re.compile(r"\b(?:curl|wget)\b.*\|\s*(?:sh|bash|zsh|pwsh|powershell)\b", re.IGNORECASE),
     ]
 
     # Sensitive secret file patterns blocked from reading/writing
@@ -178,7 +255,7 @@ class SecurityPolicyHook:
                 risk_level="medium",
             )
 
-        # 4. Shell execution classification
+        # 4. Shell execution classification (quote-aware clause-by-clause security verification)
         if tool_name == "run_bash":
             cmd = str(arguments.get("command", "")).strip()
             for pat in self.DENY_COMMAND_PATTERNS:
@@ -189,15 +266,43 @@ class SecurityPolicyHook:
                         risk_level="high",
                     )
 
-            # Disallow shell chaining/redirection in auto-allow fast path
-            has_shell_ops = any(op in cmd for op in (";", "&&", "||", "|", ">", "<", "`", "$("))
-            if not has_shell_ops and any(
-                cmd == prefix or cmd.startswith(prefix + " ") or cmd.startswith(prefix)
-                for prefix in self.SAFE_BASH_PREFIXES
-            ):
-                user_rule = self._check_user_permission_rules(tool_name, arguments)
-                if user_rule is not None and user_rule.action == HookAction.DENY:
-                    return user_rule
+            # Block shell commands that reference sensitive secret files (e.g. `cat .env`, `open('.env')`, `cp id_rsa`)
+            cmd_tokens = [tok for tok in re.split(r"[\s;|&<>\"'=(),]+", cmd) if tok]
+            for tok in cmd_tokens:
+                for pat in self.DENY_PATH_PATTERNS:
+                    if pat.search(tok):
+                        return HookDecision(
+                            action=HookAction.DENY,
+                            reason=f"Blocked shell command referencing sensitive secret file: '{cmd}'.",
+                            risk_level="high",
+                        )
+
+            parsed = parse_shell_command(cmd)
+            clauses = parsed.clauses
+
+            def _is_safe_clause(c: str) -> bool:
+                return any(
+                    c == prefix or c.startswith(prefix + " ") or (prefix.endswith(" ") and c.startswith(prefix))
+                    for prefix in self.SAFE_BASH_PREFIXES
+                )
+
+            # Evaluate user DENY rules against both full command and every individual clause first
+            full_user_rule = self._check_user_permission_rules(tool_name, arguments)
+            if full_user_rule is not None and full_user_rule.action == HookAction.DENY:
+                return full_user_rule
+            for clause in clauses:
+                c_rule = self._check_user_permission_rules(tool_name, {"command": clause})
+                if c_rule is not None and c_rule.action == HookAction.DENY:
+                    return c_rule
+
+            # Command substitution ($(...) / backticks) or output redirection (>) can never take safe auto-allow
+            all_clauses_safe = (
+                bool(clauses)
+                and not parsed.has_redirection
+                and not parsed.has_substitution
+                and all(_is_safe_clause(c) for c in clauses)
+            )
+            if all_clauses_safe:
                 return HookDecision(
                     action=HookAction.ALLOW,
                     reason="Read-only inspection or test command auto-allowed.",
@@ -211,11 +316,26 @@ class SecurityPolicyHook:
                     risk_level="high",
                 )
 
-            user_rule = self._check_user_permission_rules(tool_name, arguments)
-            if user_rule is not None:
-                # Never auto-allow shell chaining via wildcard allow rule
-                if not (user_rule.action == HookAction.ALLOW and has_shell_ops):
-                    return user_rule
+            # Allow via saved permission rules ONLY if every clause is safe OR explicitly matched by an allow rule
+            # (never allow command substitution or unverified chained sub-commands to piggyback on a prefix rule!)
+            if not parsed.has_substitution and not parsed.has_redirection and clauses:
+                all_clauses_permitted = True
+                matched_reason = ""
+                for clause in clauses:
+                    if _is_safe_clause(clause):
+                        continue
+                    c_rule = self._check_user_permission_rules(tool_name, {"command": clause})
+                    if c_rule is not None and c_rule.action == HookAction.ALLOW:
+                        matched_reason = c_rule.reason
+                    else:
+                        all_clauses_permitted = False
+                        break
+                if all_clauses_permitted and matched_reason:
+                    return HookDecision(
+                        action=HookAction.ALLOW,
+                        reason=matched_reason,
+                        risk_level="low",
+                    )
 
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,

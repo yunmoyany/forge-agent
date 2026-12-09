@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 import uuid
@@ -18,6 +19,7 @@ from forge_agent.core.hooks import HookAction, HookEngine
 from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
 from forge_agent.core.mentions import resolve_at_mentions
 from forge_agent.core.post_hooks import PostToolHookRunner, format_post_hook_feedback
+from forge_agent.core.shadow_git import capture_workspace_snapshot, diff_workspace_snapshot
 from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.sandbox.base import SandboxBackend
@@ -207,13 +209,25 @@ class AgentHarness:
                     attached_context=attached_mentions_ctx,
                 )
 
-                # 3. Call LLM with token streaming
+                # 3. Call LLM with token & reasoning-chain streaming
                 async def on_delta(chunk: str) -> None:
                     await emit(EventType.LLM_DELTA, step, {"delta": chunk})
 
-                llm_resp = await self.llm.complete(
-                    messages=llm_messages, tools=tool_schemas, on_delta=on_delta
-                )
+                async def on_reasoning_delta(chunk: str) -> None:
+                    await emit(EventType.LLM_REASONING_DELTA, step, {"delta": chunk})
+
+                complete_sig = inspect.signature(self.llm.complete)
+                if "on_reasoning_delta" in complete_sig.parameters:
+                    llm_resp = await self.llm.complete(
+                        messages=llm_messages,
+                        tools=tool_schemas,
+                        on_delta=on_delta,
+                        on_reasoning_delta=on_reasoning_delta,
+                    )
+                else:
+                    llm_resp = await self.llm.complete(
+                        messages=llm_messages, tools=tool_schemas, on_delta=on_delta
+                    )
                 step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
                 total_tokens += step_tokens
                 total_prompt_tokens += llm_resp.prompt_tokens
@@ -245,6 +259,11 @@ class AgentHarness:
                         "cached_tokens": llm_resp.cached_tokens,
                         "cache_hit_rate": step_cache_rate,
                         "cost_usd": step_cost,
+                        **(
+                            {"reasoning_content": llm_resp.reasoning_content[:8000]}
+                            if llm_resp.reasoning_content
+                            else {}
+                        ),
                     },
                 )
                 await emit(
@@ -252,6 +271,7 @@ class AgentHarness:
                     step,
                     {
                         "content": llm_resp.content,
+                        "reasoning_content": llm_resp.reasoning_content,
                         "tool_calls": [tc.to_openai_dict() for tc in llm_resp.tool_calls],
                         "prompt_tokens": llm_resp.prompt_tokens,
                         "completion_tokens": llm_resp.completion_tokens,
@@ -491,7 +511,16 @@ class AgentHarness:
 
                     async def _exec_one(tc_item: Any) -> tuple[Any, Any, int]:
                         t0 = time.perf_counter()
-                        res_item = await self.tools.execute(tc_item.name, tc_item.arguments, tool_ctx)
+                        per_call_ctx = ToolContext(
+                            workspace_root=workspace_root,
+                            sandbox=self.sandbox,
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            tool_call_id=tc_item.id,
+                            emit_event=on_event,
+                        )
+                        res_item = await self.tools.execute(tc_item.name, tc_item.arguments, per_call_ctx)
                         return tc_item, res_item, int((time.perf_counter() - t0) * 1000)
 
                     batch_results = await asyncio.gather(*(_exec_one(tc_i) for tc_i in wave))
@@ -684,16 +713,53 @@ class AgentHarness:
                             )
                             continue
 
-                    # Execute sequential / mutating tool (with pre-edit transactional checkpoint capture!)
+                    # Execute sequential / mutating tool (with pre-edit checkpoint & Shadow Git snapshot capture!)
                     pre_snapshot: tuple[bool, str | None] | None = None
                     edit_rel_path = ""
+                    pre_shadow_sha: str | None = None
                     if tc.name in {"edit_file", "write_file", "multi_edit"}:
                         edit_rel_path = str(tc.arguments.get("path", "")).strip()
                         pre_snapshot = capture_pre_edit_snapshot(workspace_root, edit_rel_path)
+                    elif tc.name == "run_bash" and decision.risk_level != "low":
+                        pre_shadow_sha = await capture_workspace_snapshot(workspace_root)
 
+                    seq_ctx = ToolContext(
+                        workspace_root=workspace_root,
+                        sandbox=self.sandbox,
+                        session_id=session_id,
+                        run_id=run_id,
+                        step=step,
+                        tool_call_id=tc.id,
+                        emit_event=on_event,
+                    )
                     t_start = time.perf_counter()
-                    exec_res = await self.tools.execute(tc.name, tc.arguments, tool_ctx)
+                    exec_res = await self.tools.execute(tc.name, tc.arguments, seq_ctx)
                     t_ms = int((time.perf_counter() - t_start) * 1000)
+
+                    if pre_shadow_sha is not None:
+                        bash_diff = await diff_workspace_snapshot(workspace_root, pre_shadow_sha)
+                        if bash_diff.strip():
+                            snap = self.store.record_workspace_snapshot(
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=step,
+                                trigger_tool=tc.name,
+                                label=str(tc.arguments.get("command", ""))[:120],
+                                tree_sha=pre_shadow_sha,
+                                diff_preview=bash_diff,
+                            )
+                            exec_res.metadata["workspace_snapshot_id"] = snap["id"]
+                            await emit(
+                                EventType.CHECKPOINT_CREATED,
+                                step,
+                                {
+                                    "checkpoint_id": snap["id"],
+                                    "rel_path": f"工作区快照 ({tc.name})",
+                                    "tool_name": "shadow_git",
+                                    "existed": True,
+                                    "is_workspace_snapshot": True,
+                                },
+                            )
 
                     if pre_snapshot is not None and not exec_res.is_error and edit_rel_path:
                         existed, before_content = pre_snapshot

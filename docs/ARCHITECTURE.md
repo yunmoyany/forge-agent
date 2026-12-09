@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.17.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.18.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -117,7 +117,8 @@ flowchart TB
 | **v0.14** | ✅ 已完成 | 修复 Linux `uv venv` 软链导致 `LocalSandbox` PATH 偏移的跨平台 Bug、新增 `GET /api/doctor` 与 Web `/doctor` 体检指令、`requestAnimationFrame` 流式 Markdown 合并渲染优化 |
 | **v0.15** | ✅ 已完成 | **Git Worktree 隔离分支引擎**（`worktree.py` + 工作区弹窗一键创建/切换/清理 + CLI `--worktree`）、**SSRF 防护 `web_fetch` 工具**（拦截内网/回环/元数据 IP + 域名级白名单规则）、全局 `Ctrl+/` 与 `Ctrl+Shift+N` 快捷键 |
 | **v0.16** | ✅ 已完成 | **Explorer Subagent 并行升级**（`read_file` / `grep_search` / `glob_files` / `repo_map` 全套只读工具 + `asyncio.gather` 同轮并发）、**白盒 `/context` Token 窗口构成透视**（`GET /api/sessions/{id}/context-breakdown` + 顶栏五色堆叠条浮层 + `multi_edit` 压缩追踪修复）、**SQLite 标题+正文全文会话搜索**（`GET /api/sessions/search` + 侧栏命中摘要预览） |
-| **v0.17（当前）** | ✅ 已完成 | **`.gitignore` / `.forgeignore` 统一过滤引擎**（`ignore.py` 原地剪枝遍历，全链路接入 RepoMap / `glob_files` / `grep_search` / 工作区浏览）、**自定义斜杠指令模板引擎**（`.forge/commands/*.md` + `$ARGUMENTS` 展开 + Composer `/` 自动补全融合）、**单次美元预算熔断（`max_cost_usd`）与全局用量成本汇总看板**（`GET /api/usage/summary` + 设置中心实时汇总） |
+| **v0.17** | ✅ 已完成 | **`.gitignore` / `.forgeignore` 统一过滤引擎**（`ignore.py` 原地剪枝遍历，全链路接入 RepoMap / `glob_files` / `grep_search` / 工作区浏览）、**自定义斜杠指令模板引擎**（`.forge/commands/*.md` + `$ARGUMENTS` 展开 + Composer `/` 自动补全融合）、**单次美元预算熔断（`max_cost_usd`）与全局用量成本汇总看板**（`GET /api/usage/summary` + 设置中心实时汇总） |
+| **v0.18（当前）** | ✅ 已完成 | **安全与实时内核强化**：引号感知 **Bash 命令子句安全拆分**（防 `&&`/`|`/`$()`/`.env` 权限绕过与 `curl\|bash` 拦截）、**`reasoning_content` 思考链实时流式透传与折叠卡片**、**`run_bash` 逐行流式终端输出（`tool_output_delta`）**、独立 **Shadow Git 影子快照引擎**（一键恢复含 Bash 副作用在内的整库变更） |
 
 ---
 

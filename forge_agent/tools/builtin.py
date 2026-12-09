@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import difflib
 import fnmatch
+import inspect
 import re
 from pathlib import Path
 from typing import Any
@@ -369,7 +370,31 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
     if not command:
         return ToolExecutionResult(output="Error: 'command' is required.", is_error=True)
 
-    res = await ctx.sandbox.run_command(command, timeout=timeout)
+    on_output = None
+    if ctx.emit_event is not None:
+        async def _emit_chunk(chunk: str) -> None:
+            if ctx.emit_event is not None:
+                await ctx.emit_event(
+                    AgentEvent(
+                        type=EventType.TOOL_OUTPUT_DELTA,
+                        session_id=ctx.session_id,
+                        run_id=ctx.run_id,
+                        step=ctx.step,
+                        payload={
+                            "tool_call_id": ctx.tool_call_id,
+                            "name": "run_bash",
+                            "delta": chunk,
+                        },
+                    )
+                )
+
+        on_output = _emit_chunk
+
+    sig = inspect.signature(ctx.sandbox.run_command)
+    if on_output is not None and "on_output" in sig.parameters:
+        res = await ctx.sandbox.run_command(command, timeout=timeout, on_output=on_output)
+    else:
+        res = await ctx.sandbox.run_command(command, timeout=timeout)
     parts = [f"[sandbox={ctx.sandbox.mode}] exit_code={res.exit_code} duration={res.duration_ms}ms"]
     if res.stdout.strip():
         parts.append(f"--- STDOUT ---\n{res.stdout.rstrip()}")

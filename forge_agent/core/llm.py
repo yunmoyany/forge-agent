@@ -40,6 +40,7 @@ class LLMResponse:
     latency_ms: int = 0
     model: str = ""
     finish_reason: str = "stop"
+    reasoning_content: str = ""
 
 
 def estimate_llm_cost_usd(
@@ -81,6 +82,7 @@ class LLMClient(Protocol):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_delta: DeltaCallback | None = None,
+        on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse: ...
 
 
@@ -111,6 +113,7 @@ class OpenAICompatibleClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_delta: DeltaCallback | None = None,
+        on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
         start = time.perf_counter()
         kwargs: dict[str, Any] = {
@@ -132,6 +135,7 @@ class OpenAICompatibleClient:
             stream = await self._client.chat.completions.create(**kwargs)
 
         content_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
         prompt_tokens = 0
         completion_tokens = 0
@@ -159,6 +163,16 @@ class OpenAICompatibleClient:
                 finish_reason = choice.finish_reason
             delta = choice.delta
 
+            # Extract reasoning/thinking deltas across DeepSeek-R1 (`reasoning_content`), QwQ, OpenRouter (`reasoning`)
+            r_delta = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if not r_delta and hasattr(delta, "model_extra") and isinstance(delta.model_extra, dict):
+                r_delta = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
+            if r_delta:
+                r_str = str(r_delta)
+                reasoning_parts.append(r_str)
+                if on_reasoning_delta is not None:
+                    await on_reasoning_delta(r_str)
+
             if delta.content:
                 content_parts.append(delta.content)
                 if on_delta is not None:
@@ -178,6 +192,7 @@ class OpenAICompatibleClient:
                         entry["arguments"] += tc.function.arguments
 
         content = "".join(content_parts)
+        reasoning_content = "".join(reasoning_parts)
         parsed_calls: list[ToolCall] = []
         for idx in sorted(tc_acc.keys()):
             entry = tc_acc[idx]
@@ -201,7 +216,9 @@ class OpenAICompatibleClient:
         if prompt_tokens == 0:
             prompt_tokens = _rough_tokens(json.dumps(messages, ensure_ascii=False))
         if completion_tokens == 0:
-            completion_tokens = _rough_tokens(content + json.dumps(tc_acc, ensure_ascii=False))
+            completion_tokens = _rough_tokens(
+                reasoning_content + content + json.dumps(tc_acc, ensure_ascii=False)
+            )
 
         return LLMResponse(
             content=content,
@@ -212,6 +229,7 @@ class OpenAICompatibleClient:
             latency_ms=latency_ms,
             model=self.model,
             finish_reason=finish_reason,
+            reasoning_content=reasoning_content,
         )
 
 
@@ -235,6 +253,7 @@ class MockLLMClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_delta: DeltaCallback | None = None,
+        on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
         start = time.perf_counter()
         tool_msgs = [m for m in messages if m.get("role") == "tool"]

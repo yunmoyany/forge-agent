@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Awaitable, Callable, Protocol
+
+OutputCallback = Callable[[str], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -20,7 +22,12 @@ class SandboxBackend(Protocol):
     mode: str
     workspace_root: Path
 
-    async def run_command(self, command: str, timeout: int = 30) -> CommandResult:
+    async def run_command(
+        self,
+        command: str,
+        timeout: int = 30,
+        on_output: OutputCallback | None = None,
+    ) -> CommandResult:
         """Execute a shell command confined to the workspace."""
         ...
 

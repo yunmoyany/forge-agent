@@ -12,9 +12,11 @@ from pydantic import BaseModel, Field
 class EventType(str, Enum):
     RUN_STARTED = "run_started"
     STEP_STARTED = "step_started"
+    LLM_REASONING_DELTA = "llm_reasoning_delta"
     LLM_DELTA = "llm_delta"
     LLM_COMPLETED = "llm_completed"
     TOOL_CALL_REQUESTED = "tool_call_requested"
+    TOOL_OUTPUT_DELTA = "tool_output_delta"
     HOOK_DECISION = "hook_decision"
     APPROVAL_REQUIRED = "approval_required"
     APPROVAL_RESOLVED = "approval_resolved"

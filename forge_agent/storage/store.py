@@ -112,6 +112,24 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_checkpoints_session
                     ON file_checkpoints(session_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS workspace_snapshots (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    trigger_tool TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    tree_sha TEXT NOT NULL,
+                    diff_preview TEXT NOT NULL DEFAULT '',
+                    restored INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    restored_at TEXT,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_snapshots_session
+                    ON workspace_snapshots(session_id, created_at);
                 """
             )
             # Safe schema migration for existing SQLite databases
@@ -753,3 +771,73 @@ class SessionStore:
                 (now, checkpoint_id),
             )
         return self.get_checkpoint(checkpoint_id)
+
+    # ==================== v0.18: SHADOW GIT WORKSPACE SNAPSHOTS ====================
+    def record_workspace_snapshot(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        step: int,
+        trigger_tool: str,
+        label: str,
+        tree_sha: str,
+        diff_preview: str = "",
+    ) -> dict[str, Any]:
+        snap_id = f"snap_{uuid.uuid4().hex[:10]}"
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO workspace_snapshots (
+                    id, session_id, run_id, step, trigger_tool, label,
+                    tree_sha, diff_preview, restored, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    snap_id,
+                    session_id,
+                    run_id,
+                    step,
+                    trigger_tool,
+                    label[:200],
+                    tree_sha,
+                    diff_preview[:8000],
+                    now,
+                ),
+            )
+        return self.get_workspace_snapshot(snap_id)  # type: ignore[return-value]
+
+    def get_workspace_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM workspace_snapshots WHERE id = ?",
+                (snapshot_id,),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["restored"] = bool(item["restored"])
+        return item
+
+    def list_workspace_snapshots(self, session_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM workspace_snapshots WHERE session_id = ? ORDER BY rowid DESC LIMIT ?",
+                (session_id, max(1, min(50, limit))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["restored"] = bool(item["restored"])
+            out.append(item)
+        return out
+
+    def mark_workspace_snapshot_restored(self, snapshot_id: str) -> dict[str, Any] | None:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE workspace_snapshots SET restored = 1, restored_at = ? WHERE id = ?",
+                (now, snapshot_id),
+            )
+        return self.get_workspace_snapshot(snapshot_id)

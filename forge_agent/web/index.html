@@ -1135,6 +1135,40 @@
       0%, 80%, 100% { opacity: .28; transform: scale(0.8); }
       40% { opacity: 1; transform: scale(1.1); }
     }
+    .tool-card.is-streaming .dot { animation: dotBounce 1s ease-in-out infinite; }
+    .reasoning-card {
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      background: var(--bg-muted);
+      overflow: hidden;
+    }
+    .reasoning-card summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 7px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--ink-2);
+      user-select: none;
+    }
+    .reasoning-card summary::-webkit-details-marker { display: none; }
+    .reasoning-card summary:hover { background: var(--bg-subtle); color: var(--ink); }
+    .reasoning-body {
+      padding: 9px 12px 11px;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      line-height: 1.62;
+      color: var(--ink-3);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 260px;
+      overflow-y: auto;
+      font-family: var(--sans);
+    }
 
     /* Trace legend & floating Toast */
     .trace-legend {
@@ -2441,7 +2475,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.17.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.18.0</span>
       </button>
     </div>
   </aside>
@@ -3427,6 +3461,7 @@
       traces: [],
       stats: {},
       todos: [],
+      snapshots: [],
       queuedPrompts: [],
       permissions: { allow: [], deny: [], presets: [] },
       postHooks: { hooks: [], presets: [] },
@@ -5291,6 +5326,7 @@
       state.stats = data.stats || {};
       state.todos = data.todos || [];
       state.checkpoints = data.checkpoints || [];
+      state.snapshots = data.snapshots || [];
       state.pendingApprovals = data.pending_approvals || [];
 
       const s = data.session;
@@ -5736,22 +5772,40 @@
 
     function renderCheckpoints() {
       const cps = state.checkpoints || [];
+      const snaps = state.snapshots || [];
       const sec = $('checkpointsSection');
       const box = $('checkpointsList');
       if (!sec || !box) return;
-      if (!cps.length) {
+      if (!cps.length && !snaps.length) {
         sec.style.display = 'none';
         box.innerHTML = '';
         return;
       }
       sec.style.display = 'block';
       const activeCps = cps.filter(c => !c.rolled_back);
-      const activeCount = activeCps.length;
+      const activeSnaps = snaps.filter(s => !s.restored);
+      const activeCount = activeCps.length + activeSnaps.length;
       const latestRunId = activeCps.length ? activeCps[0].run_id : null;
-      $('cpCountBadge').innerHTML = activeCount > 1 && latestRunId
+      $('cpCountBadge').innerHTML = activeCps.length > 1 && latestRunId
         ? `${activeCount} 可回滚 <button type="button" class="fork-mini" style="margin-left:4px;color:var(--rose);" onclick="rollbackRun('${esc(latestRunId)}')">整轮回滚</button>`
         : `${activeCount} 可回滚`;
-      box.innerHTML = cps.map(c => `
+      const snapHtml = snaps.map(sn => `
+        <div class="trace-card" style="padding:7px 9px;border-color:rgba(217,119,87,0.3);">
+          <div class="trace-top">
+            <span class="trace-name" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <span>S${sn.step} · Shadow Git 整库快照</span>
+            </span>
+            ${sn.restored
+              ? '<span class="pill" style="font-size:10px;padding:1px 6px;">已恢复</span>'
+              : `<button class="fork-mini" style="color:var(--warm);" onclick="restoreWorkspaceSnapshot('${esc(sn.id)}')">恢复工作区</button>`}
+          </div>
+          <div class="trace-sub">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(sn.trigger_tool)} · ${esc(sn.label || sn.tree_sha.slice(0, 8))}</span>
+            <span>${esc(sn.tree_sha.slice(0, 8))}</span>
+          </div>
+        </div>
+      `).join('');
+      const cpHtml = cps.map(c => `
         <div class="trace-card" style="padding:7px 9px;">
           <div class="trace-top">
             <span class="trace-name" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
@@ -5767,7 +5821,22 @@
           </div>
         </div>
       `).join('');
+      box.innerHTML = snapHtml + cpHtml;
     }
+
+    window.restoreWorkspaceSnapshot = async (snapId) => {
+      if (!state.activeSessionId) return;
+      if (!confirm('确认将整个工作区恢复到该 Shadow Git 快照吗？（含撤销 run_bash 改动与新建文件）')) return;
+      try {
+        const res = await api(`/api/sessions/${state.activeSessionId}/snapshots/${snapId}/restore`, { method: 'POST' });
+        showToast(res.message || '已恢复工作区快照', 'ok');
+        await refreshActiveObservability();
+        await refreshWorkspaceDiff();
+        await refreshWorkspaceFiles();
+      } catch (e) {
+        showToast(`快照恢复失败: ${e.message}`, 'err');
+      }
+    };
 
     window.rollbackCheckpoint = async (cpId, relPath) => {
       if (!state.activeSessionId) return;
@@ -5977,11 +6046,24 @@
       let liveMdNode = null;
       let liveRawText = '';
       let liveRafPending = false;
+      let liveReasonNode = null;
+      let liveReasonRaw = '';
+      let liveReasonStart = 0;
+      const liveToolStreams = {};
       const flushLiveMarkdown = () => {
         liveRafPending = false;
         if (!liveMdNode) return;
         liveMdNode.innerHTML = renderMarkdown(liveRawText);
         scrollStreamBottom();
+      };
+      const finalizeReasoningCard = () => {
+        if (!liveReasonNode) return;
+        const elapsed = Math.max(0.1, (Date.now() - liveReasonStart) / 1000).toFixed(1);
+        const lbl = liveReasonNode.querySelector('.reasoning-label');
+        if (lbl) lbl.textContent = `思考过程 · ${elapsed}s`;
+        liveReasonNode.open = false;
+        liveReasonNode = null;
+        liveReasonRaw = '';
       };
 
       es.addEventListener('step_started', (ev) => {
@@ -5991,6 +6073,35 @@
         liveMdNode = null;
         liveRawText = '';
         liveRafPending = false;
+        finalizeReasoningCard();
+      });
+
+      es.addEventListener('llm_reasoning_delta', (ev) => {
+        const d = JSON.parse(ev.data);
+        setThinkingIndicator(null);
+        if (!liveReasonNode) {
+          liveReasonStart = Date.now();
+          liveReasonRaw = '';
+          liveReasonNode = appendLiveNode(`
+            <details class="reasoning-card" open>
+              <summary>
+                <span class="reasoning-label">思考中…</span>
+                <span style="font-size:11px;color:var(--ink-3);">点击展开/收起</span>
+              </summary>
+              <div class="reasoning-body"></div>
+            </details>
+          `, liveBody);
+        }
+        liveReasonRaw += d.payload.delta || '';
+        const bodyEl = liveReasonNode.querySelector('.reasoning-body');
+        if (bodyEl) {
+          bodyEl.textContent = liveReasonRaw;
+          bodyEl.scrollTop = bodyEl.scrollHeight;
+        }
+        const elapsed = ((Date.now() - liveReasonStart) / 1000).toFixed(1);
+        const lbl = liveReasonNode.querySelector('.reasoning-label');
+        if (lbl) lbl.textContent = `思考中 · ${elapsed}s`;
+        scrollStreamBottom();
       });
 
       es.addEventListener('tool_call_requested', (ev) => {
@@ -5998,9 +6109,49 @@
         setThinkingIndicator(`正在执行 ${d.payload.name}…`, liveBody);
       });
 
+      es.addEventListener('tool_output_delta', (ev) => {
+        const d = JSON.parse(ev.data);
+        const p = d.payload || {};
+        const key = p.tool_call_id || p.name || 'run_bash';
+        let entry = liveToolStreams[key];
+        if (!entry) {
+          setThinkingIndicator(null);
+          const node = appendLiveNode(`
+            <details class="tool-card is-streaming" open>
+              <summary>
+                <div class="tool-left">
+                  <span class="dot"></span>
+                  <span class="tool-name">${esc(p.name || 'run_bash')}</span>
+                  <span class="tool-preview">实时输出中…</span>
+                </div>
+                <div class="tool-right"><span class="pill">running</span></div>
+              </summary>
+              <div class="tool-content"></div>
+            </details>
+          `, liveBody);
+          entry = { node, text: '', raf: false };
+          liveToolStreams[key] = entry;
+        }
+        entry.text += p.delta || '';
+        if (entry.text.length > 16000) entry.text = entry.text.slice(-16000);
+        if (!entry.raf) {
+          entry.raf = true;
+          requestAnimationFrame(() => {
+            entry.raf = false;
+            const outEl = entry.node.querySelector('.tool-content');
+            if (outEl) {
+              outEl.textContent = entry.text;
+              outEl.scrollTop = outEl.scrollHeight;
+            }
+            scrollStreamBottom();
+          });
+        }
+      });
+
       es.addEventListener('llm_delta', (ev) => {
         const d = JSON.parse(ev.data);
         setThinkingIndicator(null);
+        finalizeReasoningCard();
         if (!liveMdNode) {
           liveMdNode = appendLiveNode(`<div class="md"></div>`, liveBody);
         }
@@ -6013,6 +6164,7 @@
 
       es.addEventListener('llm_completed', async (ev) => {
         const d = JSON.parse(ev.data);
+        finalizeReasoningCard();
         if (liveMdNode) {
           flushLiveMarkdown();
           if (Array.isArray(d.payload.tool_calls) && d.payload.tool_calls.length > 0) {
@@ -6062,10 +6214,17 @@
       es.addEventListener('tool_result', async (ev) => {
         const d = JSON.parse(ev.data);
         const p = d.payload;
-        appendLiveNode(
-          renderToolCardHtml(p.name, p.output, p.latency_ms, p.status || 'ok', p.is_error),
-          liveBody
-        );
+        const html = renderToolCardHtml(p.name, p.output, p.latency_ms, p.status || 'ok', p.is_error);
+        const streamKey = p.tool_call_id || p.name;
+        const existing = streamKey && liveToolStreams[streamKey];
+        if (existing && existing.node && existing.node.parentNode) {
+          const wrap = document.createElement('div');
+          wrap.innerHTML = html.trim();
+          existing.node.replaceWith(wrap.firstElementChild);
+          delete liveToolStreams[streamKey];
+        } else {
+          appendLiveNode(html, liveBody);
+        }
         await refreshActiveObservability();
       });
 
@@ -6151,6 +6310,7 @@
       state.traces = data.traces || [];
       state.stats = data.stats || {};
       state.checkpoints = data.checkpoints || [];
+      state.snapshots = data.snapshots || [];
       renderTraces();
     }
 

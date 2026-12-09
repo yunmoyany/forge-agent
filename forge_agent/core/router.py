@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -74,6 +75,7 @@ class ModelRouterClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
         on_delta: DeltaCallback | None = None,
+        on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
         self.stats.total_calls += 1
         last_exc: Exception | None = None
@@ -89,11 +91,20 @@ class ModelRouterClient:
 
             for attempt in range(self.max_retries_per_provider + 1):
                 try:
-                    resp = await client.complete(
-                        messages=messages,
-                        tools=tools,
-                        on_delta=on_delta,
-                    )
+                    sig = inspect.signature(client.complete)
+                    if "on_reasoning_delta" in sig.parameters:
+                        resp = await client.complete(
+                            messages=messages,
+                            tools=tools,
+                            on_delta=on_delta,
+                            on_reasoning_delta=on_reasoning_delta,
+                        )
+                    else:
+                        resp = await client.complete(
+                            messages=messages,
+                            tools=tools,
+                            on_delta=on_delta,
+                        )
                     self._record_success(idx)
                     if idx > 0:
                         self.stats.failovers += 1

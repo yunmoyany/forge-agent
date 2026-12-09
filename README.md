@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.17.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.18.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,10 +53,10 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.17.0）
+## 核心特性（v0.18.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
-  - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）；
+  - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
   - 支持运行中途 `POST /api/runs/{run_id}/cancel` 优雅终止并无悬挂关闭 SSE（`run_cancelled`），并支持运行中**后续消息自动排队发送**；
   - 吸收 OpenHands 范式实现多模式 **Stuck Detector**（`repeat_action` / `repeat_error` / `ping_pong`），采用两阶段恢复（自愈纠偏提示 → `status="stuck"` 优雅熔断），全类型 Span 100% 导出 OpenTelemetry GenAI 语义规范。
 - **上下文工程、AST Repo Map & 真实 KV-Cache 观测**
@@ -65,9 +65,9 @@ flowchart TB
   - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘 + `/context` 分项 Token 透视浮层**（系统/工作区/对话/工具/摘要五色堆叠条）、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
   - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩**、手动 `/compact` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
 - **PreToolUse / PostToolUse 双钩子护栏、细粒度权限规则与事务级回滚**
-  - `PreToolUse` 安全策略自动分类 `ALLOW / DENY / REQUIRE_APPROVAL`，支持 `.forge/permissions.json` **通配符细粒度规则（Always Allow / Deny）** 与审批卡一键「始终允许此类」（危险命令、敏感密钥文件与只读 `Plan Mode` 始终拥有最高强拦截优先级）；
+  - `PreToolUse` 安全策略采用**引号感知 Shell 命令子句拆分校验（`parse_shell_command`）**，对 `&&` / `||` / `;` / `|` 逐条独立校验，严防 `pytest && rm` / `$(...)` / `cat .env` / `curl|bash` 绕过；支持 `.forge/permissions.json` 通配符细粒度规则与审批卡一键「始终允许此类」；
   - `PostToolUse` 自动校验钩子（`post_hooks.py`）：每次文件变更后零延迟自动校验 **Python AST / JSON / TOML** 语法，并支持 `.forge/hooks.json` 挂载自定义 Shell 校验命令（如 `pytest -q` / `ruff check {path}`），将校验结果直接反馈给模型当轮自愈；
-  - **事务级文件快照（File Checkpoints & LIFO Rollback）** + 工作区 Git Diff `+N/-M` 审阅、单文件撤销与一键 `Git Commit`；
+  - **双重事务级回滚**：文件级快照（`File Checkpoints` + LIFO Rollback）+ 独立 **Shadow Git 影子仓库整库快照（`shadow_git.py`）**，不污染真实 `.git` 历史即可一键恢复包括 `run_bash` 脚本副作用在内的全部工作区变更；
   - **智能补丁与原子多处编辑**：`edit_file`（多级容错匹配）与 `multi_edit`（全成功或全回滚的原子多块编辑）。
 - **双模式沙箱与自适应复杂度门控**
   - `LocalSandbox` 强制 `resolve_safe_path()` 防目录穿越与软链接逃逸；`DockerSandbox` 启用 `--network=none --cap-drop=ALL --security-opt=no-new-privileges` 及 CPU/内存/PID 限额；
@@ -124,7 +124,7 @@ uv run forge map examples/buggy_calculator
 ### 5. 运行自动化测试与并发 Mini-SWE-Bench 评测
 
 ```bash
-# 运行全部 62 项离线单元测试与端到端集成测试
+# 运行全部 65 项离线单元测试与端到端集成测试
 uv run pytest -v
 
 # 查看 12 道内置 BugFix 评测题与 4 种策略
