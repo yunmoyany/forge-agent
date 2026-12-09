@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import difflib
 import fnmatch
+import hashlib
 import inspect
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
 from forge_agent.core.events import AgentEvent, EventType
+from forge_agent.core.diagnostics import run_diagnostics
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.sandbox.base import resolve_safe_path
@@ -19,6 +23,39 @@ from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, T
 from forge_agent.tools.web_fetch import build_web_fetch_tool
 
 IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
+
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def _file_fingerprint(target: Path) -> tuple[int, str] | None:
+    try:
+        st = target.stat()
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        return (st.st_mtime_ns, digest)
+    except OSError:
+        return None
+
+
+def _record_fingerprint(target: Path, ctx: ToolContext) -> None:
+    fp = _file_fingerprint(target)
+    if fp is not None:
+        ctx.file_fingerprints[str(target.resolve())] = fp
+
+
+def _check_stale_read(target: Path, rel_path: str, ctx: ToolContext) -> str | None:
+    """Stale Read Guard: block edits if the file changed on disk since the agent last read it."""
+    key = str(target.resolve())
+    prev = ctx.file_fingerprints.get(key)
+    if prev is None or not target.exists():
+        return None
+    curr = _file_fingerprint(target)
+    if curr is not None and curr[1] != prev[1]:
+        return (
+            f"StaleReadError: '{rel_path}' was modified externally since you last read it "
+            f"(sha256 changed from {prev[1][:8]} to {curr[1][:8]}). "
+            f"Call read_file(path='{rel_path}') first to inspect the latest contents before editing."
+        )
+    return None
 
 
 async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -40,6 +77,7 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
         )
 
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    _record_fingerprint(target, ctx)
     total_lines = len(lines)
     end_clamped = min(total_lines, max(start_line, end_line))
     selected = lines[start_line - 1 : end_clamped]
@@ -61,8 +99,12 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
         return ToolExecutionResult(output="Error: 'path' is required.", is_error=True)
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
+    stale_err = _check_stale_read(target, rel_path, ctx)
+    if stale_err:
+        return ToolExecutionResult(output=stale_err, is_error=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
+    _record_fingerprint(target, ctx)
     line_count = len(content.splitlines())
     return ToolExecutionResult(
         output=f"Wrote {len(content)} chars ({line_count} lines) to '{rel_path}'.",
@@ -136,6 +178,9 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     target = resolve_safe_path(ctx.workspace_root, rel_path)
     if not target.exists() or target.is_dir():
         return ToolExecutionResult(output=f"Error: file '{rel_path}' not found.", is_error=True)
+    stale_err = _check_stale_read(target, rel_path, ctx)
+    if stale_err:
+        return ToolExecutionResult(output=stale_err, is_error=True)
 
     original = target.read_text(encoding="utf-8")
     occurrences = original.count(old_text)
@@ -168,6 +213,7 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
             updated = original[:start_idx] + repl + original[end_idx:]
 
     target.write_text(updated, encoding="utf-8")
+    _record_fingerprint(target, ctx)
 
     diff_lines = list(
         difflib.unified_diff(
@@ -205,6 +251,9 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     target = resolve_safe_path(ctx.workspace_root, rel_path)
     if not target.exists() or target.is_dir():
         return ToolExecutionResult(output=f"Error: file '{rel_path}' not found.", is_error=True)
+    stale_err = _check_stale_read(target, rel_path, ctx)
+    if stale_err:
+        return ToolExecutionResult(output=stale_err, is_error=True)
 
     original = target.read_text(encoding="utf-8")
     working = original
@@ -259,6 +308,7 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
             modes.append(mode)
 
     target.write_text(working, encoding="utf-8")
+    _record_fingerprint(target, ctx)
     diff_lines = list(
         difflib.unified_diff(
             original.splitlines(keepends=True),
@@ -283,6 +333,273 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     )
 
 
+def _clean_diff_path(raw: str) -> str:
+    cleaned = raw.strip().split("\t", 1)[0].strip()
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
+    """Parse standard multi-file Unified Diff into structured file patches and hunks."""
+    lines = patch_text.replace("\r\n", "\n").splitlines()
+    files: list[dict[str, Any]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+            old_path = _clean_diff_path(line[4:])
+            new_path = _clean_diff_path(lines[i + 1][4:])
+            i += 2
+            hunks: list[dict[str, Any]] = []
+            while i < n:
+                if lines[i].startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+                    break
+                if lines[i].startswith("diff --git "):
+                    break
+                m = _HUNK_HEADER_RE.match(lines[i])
+                if m:
+                    old_start = int(m.group(1))
+                    old_count = int(m.group(2)) if m.group(2) is not None else 1
+                    new_start = int(m.group(3))
+                    new_count = int(m.group(4)) if m.group(4) is not None else 1
+                    i += 1
+                    hunk_lines: list[str] = []
+                    while i < n:
+                        hl = lines[i]
+                        if (
+                            hl.startswith("@@ ")
+                            or hl.startswith("diff --git ")
+                            or (hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "))
+                        ):
+                            break
+                        if hl.startswith("\\ No newline at end of file"):
+                            i += 1
+                            continue
+                        if hl.startswith((" ", "+", "-")):
+                            hunk_lines.append(hl)
+                        elif hl == "":
+                            hunk_lines.append(" ")
+                        else:
+                            break
+                        i += 1
+                    hunks.append(
+                        {
+                            "old_start": old_start,
+                            "old_count": old_count,
+                            "new_start": new_start,
+                            "new_count": new_count,
+                            "lines": hunk_lines,
+                        }
+                    )
+                    continue
+                i += 1
+            files.append({"old_path": old_path, "new_path": new_path, "hunks": hunks})
+            continue
+        i += 1
+    return files
+
+
+def _apply_hunks_to_text(original: str, hunks: list[dict[str, Any]], rel_path: str) -> str:
+    """Apply parsed unified diff hunks to text with small line-offset tolerance."""
+    had_trailing_nl = original.endswith("\n") or original == ""
+    eol = "\r\n" if "\r\n" in original else "\n"
+    src_lines = original.replace("\r\n", "\n").splitlines()
+    offset = 0
+
+    for idx, hunk in enumerate(hunks, start=1):
+        old_block = [hl[1:] for hl in hunk["lines"] if hl[0] in (" ", "-")]
+        new_block = [hl[1:] for hl in hunk["lines"] if hl[0] in (" ", "+")]
+        expected = max(0, hunk["old_start"] - 1 + offset)
+        block_len = len(old_block)
+
+        match_pos: int | None = None
+        if block_len == 0:
+            match_pos = min(expected, len(src_lines))
+        else:
+            # Exact at expected offset, then scan nearby (+/- 25 lines), then unique global fallback
+            candidates = [expected] + [
+                pos
+                for delta in range(1, 26)
+                for pos in (expected - delta, expected + delta)
+                if 0 <= pos <= len(src_lines) - block_len
+            ]
+            for pos in candidates:
+                if 0 <= pos <= len(src_lines) - block_len and src_lines[pos : pos + block_len] == old_block:
+                    match_pos = pos
+                    break
+            if match_pos is None:
+                all_hits = [
+                    pos
+                    for pos in range(len(src_lines) - block_len + 1)
+                    if src_lines[pos : pos + block_len] == old_block
+                ]
+                if len(all_hits) == 1:
+                    match_pos = all_hits[0]
+
+        if match_pos is None:
+            raise ValueError(
+                f"Hunk #{idx} could not be matched cleanly in '{rel_path}' near line {hunk['old_start']}."
+            )
+        src_lines[match_pos : match_pos + block_len] = new_block
+        offset += len(new_block) - block_len
+
+    result = eol.join(src_lines)
+    if had_trailing_nl and src_lines:
+        result += eol
+    return result
+
+
+async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    """Atomically apply a multi-file Unified Diff patch with Stale Read Guard protection."""
+    patch_text = str(args.get("patch", "")).strip()
+    if not patch_text:
+        return ToolExecutionResult(output="Error: 'patch' unified diff text is required.", is_error=True)
+
+    parsed = _parse_unified_diff(patch_text)
+    if not parsed:
+        return ToolExecutionResult(
+            output="Error: no valid unified diff headers (`--- a/...` / `+++ b/...` + `@@ ... @@`) found in patch.",
+            is_error=True,
+        )
+
+    staged: list[tuple[str, Path, str, str]] = []  # (rel_path, target, original, updated)
+    for fpatch in parsed:
+        old_p = fpatch["old_path"]
+        new_p = fpatch["new_path"]
+        is_create = old_p in {"/dev/null", "dev/null"}
+        is_delete = new_p in {"/dev/null", "dev/null"}
+        if is_delete:
+            return ToolExecutionResult(
+                output=f"Error: file deletion via apply_patch is not supported ('{old_p}'). Aborted atomically.",
+                is_error=True,
+            )
+        rel_path = new_p or old_p
+        target = resolve_safe_path(ctx.workspace_root, rel_path)
+        if not is_create:
+            if not target.exists() or target.is_dir():
+                return ToolExecutionResult(
+                    output=f"Error: file '{rel_path}' not found. Aborted atomically.",
+                    is_error=True,
+                )
+            stale_err = _check_stale_read(target, rel_path, ctx)
+            if stale_err:
+                return ToolExecutionResult(output=stale_err, is_error=True)
+            original = target.read_text(encoding="utf-8")
+        else:
+            original = ""
+
+        try:
+            updated = _apply_hunks_to_text(original, fpatch["hunks"], rel_path)
+        except ValueError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {exc} Aborted atomically — no files were modified.",
+                is_error=True,
+            )
+        staged.append((rel_path, target, original, updated))
+
+    # Commit all staged files atomically after all hunks validated
+    diffs: list[str] = []
+    touched: list[str] = []
+    for rel_path, target, original, updated in staged:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(updated, encoding="utf-8")
+        _record_fingerprint(target, ctx)
+        touched.append(rel_path)
+        d = "".join(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                updated.splitlines(keepends=True),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+                n=2,
+            )
+        )
+        if d:
+            diffs.append(d)
+
+    return ToolExecutionResult(
+        output=f"Applied patch atomically across {len(touched)} file(s): {', '.join(touched)}.\n```diff\n{''.join(diffs)}```",
+        metadata={"paths": touched, "path": touched[0] if touched else "", "files_count": len(touched)},
+    )
+
+
+async def _rg_grep(
+    rg_bin: str,
+    pattern: str,
+    base: Path,
+    workspace_root: Path,
+    max_results: int,
+) -> list[str] | None:
+    """Fast native ripgrep search honoring .gitignore & .forgeignore; returns None on failure to trigger Python fallback."""
+    ws = workspace_root.resolve()
+    args = [
+        rg_bin,
+        "--line-number",
+        "--no-heading",
+        "--color=never",
+        "--no-require-git",
+        "--max-count",
+        str(max_results),
+        "--glob",
+        "!.git",
+        "--glob",
+        "!.forge/**",
+        "--glob",
+        "!.venv/**",
+        "--glob",
+        "!node_modules/**",
+    ]
+    gitignore = ws / ".gitignore"
+    if gitignore.is_file():
+        args.extend(["--ignore-file", str(gitignore)])
+    forgeignore = ws / ".forgeignore"
+    if forgeignore.is_file():
+        args.extend(["--ignore-file", str(forgeignore)])
+    args.extend(["--", pattern, str(base)])
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(ws),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    # rg exit codes: 0 = matches found, 1 = no matches, 2 = error (e.g. invalid regex)
+    if proc.returncode not in (0, 1):
+        return None
+    if proc.returncode == 1:
+        return []
+
+    matches: list[str] = []
+    for raw_line in stdout_b.decode("utf-8", errors="replace").splitlines():
+        if not raw_line:
+            continue
+        if base.is_file():
+            # Single-file rg output omits filename: `lineno:text`
+            rel = base.resolve().relative_to(ws).as_posix()
+            parts = raw_line.split(":", 1)
+            if len(parts) == 2:
+                matches.append(f"{rel}:{parts[0]}: {parts[1].strip()}")
+        else:
+            # Multi-file rg output: `path:lineno:text` (handle Windows drive prefix `C:\...`)
+            m = re.match(r"^(?P<fp>(?:[A-Za-z]:)?[^:]+):(?P<ln>\d+):(?P<txt>.*)$", raw_line)
+            if not m:
+                continue
+            fp = Path(m.group("fp"))
+            try:
+                rel = (fp if fp.is_absolute() else (ws / fp)).resolve().relative_to(ws).as_posix()
+            except Exception:
+                rel = m.group("fp").replace("\\", "/")
+            matches.append(f"{rel}:{m.group('ln')}: {m.group('txt').strip()}")
+        if len(matches) >= max_results:
+            break
+    return matches
+
+
 async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pattern = str(args.get("pattern", "")).strip()
     subpath = str(args.get("path", ".")).strip() or "."
@@ -291,6 +608,22 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         return ToolExecutionResult(output="Error: 'pattern' is required.", is_error=True)
 
     base = resolve_safe_path(ctx.workspace_root, subpath)
+
+    # Prefer native ripgrep (`rg`) when installed for multi-threaded C/Rust speed, with seamless Python fallback
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        rg_hits = await _rg_grep(rg_bin, pattern, base, ctx.workspace_root, max_results)
+        if rg_hits is not None:
+            if not rg_hits:
+                return ToolExecutionResult(
+                    output=f"No matches found for '{pattern}' under '{subpath}'.",
+                    metadata={"match_count": 0, "engine": "ripgrep"},
+                )
+            return ToolExecutionResult(
+                output="\n".join(rg_hits),
+                metadata={"match_count": len(rg_hits), "engine": "ripgrep"},
+            )
+
     try:
         regex = re.compile(pattern)
     except re.error:
@@ -318,10 +651,13 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             break
 
     if not matches:
-        return ToolExecutionResult(output=f"No matches found for '{pattern}' under '{subpath}'.")
+        return ToolExecutionResult(
+            output=f"No matches found for '{pattern}' under '{subpath}'.",
+            metadata={"match_count": 0, "engine": "python"},
+        )
     return ToolExecutionResult(
         output="\n".join(matches),
-        metadata={"match_count": len(matches)},
+        metadata={"match_count": len(matches), "engine": "python"},
     )
 
 
@@ -552,6 +888,22 @@ def build_todo_write_tool(store: Any) -> Tool:
     )
 
 
+async def _lsp_diagnostics(arguments: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    rel_path = str(arguments.get("path") or "").strip() or None
+    report = await run_diagnostics(ctx.workspace_root, rel_path=rel_path, timeout=10.0)
+    return ToolExecutionResult(
+        output=report.format_text(),
+        is_error=False,
+        metadata={
+            "target": report.target,
+            "providers": report.providers_used,
+            "error_count": report.error_count,
+            "warning_count": report.warning_count,
+            "latency_ms": report.latency_ms,
+        },
+    )
+
+
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -734,6 +1086,47 @@ def build_default_registry() -> ToolRegistry:
                 "required": ["process_id"],
             },
             handler=_process_kill,
+            read_only=False,
+        )
+    )
+    registry.register(
+        Tool(
+            name="lsp_diagnostics",
+            description=(
+                "Run static/LSP diagnostics (built-in Python AST undefined-name/syntax analysis plus "
+                "installed ruff/pyright/tsc) on a file or the entire workspace."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Optional relative file path to diagnose (omit or '.' for workspace).",
+                    }
+                },
+            },
+            handler=_lsp_diagnostics,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="apply_patch",
+            description=(
+                "Atomically apply a multi-file standard Unified Diff patch (`--- a/path`, `+++ b/path`, `@@ ... @@`). "
+                "All hunks across all files are validated before any file is written."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "patch": {
+                        "type": "string",
+                        "description": "Standard unified diff text covering one or more workspace files.",
+                    }
+                },
+                "required": ["patch"],
+            },
+            handler=_apply_patch,
             read_only=False,
         )
     )

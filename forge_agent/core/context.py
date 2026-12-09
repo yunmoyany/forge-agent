@@ -10,6 +10,7 @@ from typing import Any
 
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.repomap import build_repo_map
+from forge_agent.core.rules import ScopedRuleRegistry
 from forge_agent.storage.store import SessionStore
 
 _IGNORED_PREVIEW_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
@@ -75,6 +76,7 @@ class ContextManager:
         prune_tool_age_messages: int = 6,
         prune_tool_min_chars: int = 900,
         plan_only: bool = False,
+        mode_prompt: str = "",
     ) -> None:
         self.tool_output_max_chars = tool_output_max_chars
         self.compact_threshold_tokens = compact_threshold_tokens
@@ -83,10 +85,12 @@ class ContextManager:
         self.prune_tool_age_messages = prune_tool_age_messages
         self.prune_tool_min_chars = prune_tool_min_chars
         self.plan_only = plan_only
-        # Cache initial workspace file listing, FORGE.md memory & AST Repo Map per resolved workspace root
+        self.mode_prompt = mode_prompt.strip()
+        # Cache initial workspace file listing, FORGE.md memory, always-on rules & AST Repo Map per resolved workspace root
         # so mid-run writes never mutate the system prefix and invalidate the provider's LLM KV Cache!
         self._frozen_file_previews: dict[str, str] = {}
         self._frozen_project_memory: dict[str, str] = {}
+        self._frozen_always_rules: dict[str, str] = {}
         self._frozen_repo_maps: dict[str, str] = {}
 
     def _get_stable_file_preview(self, workspace_root: Path) -> str:
@@ -100,6 +104,12 @@ class ContextManager:
         if key not in self._frozen_project_memory:
             self._frozen_project_memory[key] = _load_project_memory(workspace_root)
         return self._frozen_project_memory[key]
+
+    def _get_stable_always_rules(self, workspace_root: Path) -> str:
+        key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
+        if key not in self._frozen_always_rules:
+            self._frozen_always_rules[key] = ScopedRuleRegistry(workspace_root).always_apply_block()
+        return self._frozen_always_rules[key]
 
     def _get_stable_repo_map(self, workspace_root: Path) -> str:
         key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
@@ -185,6 +195,7 @@ class ContextManager:
         )
         file_preview = self._get_stable_file_preview(workspace_root)
         project_memory = self._get_stable_project_memory(workspace_root)
+        always_rules = self._get_stable_always_rules(workspace_root)
         repo_map_text = self._get_stable_repo_map(workspace_root)
         ws_ctx = (
             f"[Workspace Context] root={workspace_root.name} sandbox={sandbox_mode} "
@@ -194,7 +205,11 @@ class ContextManager:
             ws_ctx = f"{ws_ctx}\n\n[Repository Map (AST Skeleton)]\n{repo_map_text}"
         if project_memory:
             ws_ctx = f"{ws_ctx}\n\n{project_memory}"
-        if self.plan_only:
+        if always_rules:
+            ws_ctx = f"{ws_ctx}\n\n{always_rules}"
+        if self.mode_prompt:
+            ws_ctx = f"{ws_ctx}\n\n{self.mode_prompt}"
+        elif self.plan_only:
             ws_ctx = (
                 f"{ws_ctx}\n\n[Execution Mode: PLAN ONLY (Read-Only)]\n"
                 "File editing and mutating shell commands are disabled. Inspect the codebase, diagnose root causes, "

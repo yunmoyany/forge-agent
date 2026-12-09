@@ -20,6 +20,7 @@ from forge_agent.core.llm import LLMClient
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.core.subagent import build_explorer_subagent_tool
+from forge_agent.eval.grader import grade_submission
 from forge_agent.eval.mock_llm import BenchmarkMockLLMClient
 from forge_agent.eval.tasks import BenchmarkTask, get_tasks
 from forge_agent.sandbox import create_sandbox
@@ -156,6 +157,7 @@ class EvalRunSummary:
     def to_dict(self) -> dict[str, Any]:
         return {
             "eval_id": self.eval_id,
+            "grading_protocol": "clean-workspace-v1",
             "created_at": self.created_at,
             "provider": self.provider,
             "model": self.model,
@@ -266,7 +268,7 @@ class EvalRunner:
         with tempfile.TemporaryDirectory(
             prefix=f"forge_eval_{task.id}_", ignore_cleanup_errors=True
         ) as tmp_dir:
-            ws = Path(tmp_dir) / "repo"
+            ws = Path(tmp_dir).resolve() / "repo"
             ws.mkdir(parents=True, exist_ok=True)
             for rel_path, content in task.files.items():
                 dest = ws / rel_path
@@ -301,12 +303,16 @@ class EvalRunner:
 
             run_res = await harness.run(
                 session_id=session["id"],
-                user_input=task.prompt,
+                user_input=(
+                    task.prompt + "\nFinal grading uses the original tests and only accepts changes to: "
+                    + ", ".join(task.editable_files)
+                ),
                 inline_approval_resolver=_eval_auto_approve,
             )
 
-            # Objective independent grading via pytest inside the sandbox
-            grade = await harness.sandbox.run_command(task.test_command, timeout=30)
+            grade = await grade_submission(
+                task, ws, sandbox_mode, self.settings.forge_docker_image
+            )
             passed = grade.exit_code == 0 and not grade.timed_out
             grader_out = (grade.stdout + ("\n" + grade.stderr if grade.stderr else "")).strip()[:600]
 

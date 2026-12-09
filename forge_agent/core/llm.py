@@ -55,6 +55,12 @@ def estimate_llm_cost_usd(
     # (input_per_1M, cache_hit_per_1M, output_per_1M)
     if "deepseek" in m:
         in_rate, cache_rate, out_rate = 0.27, 0.07, 1.10
+    elif "claude" in m and "haiku" in m:
+        in_rate, cache_rate, out_rate = 0.80, 0.08, 4.00
+    elif "claude" in m and "opus" in m:
+        in_rate, cache_rate, out_rate = 15.00, 1.50, 75.00
+    elif "claude" in m:
+        in_rate, cache_rate, out_rate = 3.00, 0.30, 15.00
     elif "gpt-4o-mini" in m:
         in_rate, cache_rate, out_rate = 0.15, 0.075, 0.60
     elif "gpt-4o" in m:
@@ -90,8 +96,55 @@ def _rough_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def is_anthropic_model(model: str, base_url: str = "") -> bool:
+    """Detect Anthropic Claude models (direct Anthropic gateway or OpenRouter)."""
+    m = (model or "").lower()
+    u = (base_url or "").lower()
+    return "claude" in m or "anthropic" in m or "anthropic.com" in u
+
+
+def _attach_ephemeral_cache(msg: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of msg with `cache_control: {'type': 'ephemeral'}` on its last text block."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content:
+            return dict(msg)
+        return {
+            **msg,
+            "content": [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}],
+        }
+    if isinstance(content, list) and content:
+        blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+        for idx in range(len(blocks) - 1, -1, -1):
+            if isinstance(blocks[idx], dict) and blocks[idx].get("type") == "text":
+                blocks[idx] = {**blocks[idx], "cache_control": {"type": "ephemeral"}}
+                return {**msg, "content": blocks}
+    return dict(msg)
+
+
+def inject_anthropic_cache_control(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Inject explicit Anthropic/OpenRouter prompt-caching breakpoints (frozen system prefix + recent boundary)."""
+    if not messages:
+        return []
+    out = [dict(m) for m in messages]
+    # 1. Mark up to the first 2 system messages (static system prompt + frozen workspace/repo map prefix)
+    sys_marked = 0
+    for idx, msg in enumerate(out):
+        if msg.get("role") == "system" and sys_marked < 2:
+            out[idx] = _attach_ephemeral_cache(msg)
+            sys_marked += 1
+        elif msg.get("role") != "system":
+            break
+    # 2. Mark the latest historical user/tool turn so multi-step loops hit cache across steps
+    for idx in range(len(out) - 1, -1, -1):
+        if out[idx].get("role") in {"user", "tool"}:
+            out[idx] = _attach_ephemeral_cache(out[idx])
+            break
+    return out
+
+
 class OpenAICompatibleClient:
-    """Native OpenAI-compatible async streaming client (works with DeepSeek/Qwen/OpenRouter/OpenAI)."""
+    """Native OpenAI-compatible async streaming client (works with DeepSeek/Qwen/OpenRouter/Anthropic/OpenAI)."""
 
     def __init__(
         self,
@@ -105,6 +158,7 @@ class OpenAICompatibleClient:
                 "OPENAI_API_KEY is empty. Set it in .env or switch FORGE_PROVIDER=mock."
             )
         self.model = model
+        self.base_url = base_url
         self.temperature = temperature
         self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=60.0)
 
@@ -116,9 +170,11 @@ class OpenAICompatibleClient:
         on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
         start = time.perf_counter()
+        use_anthropic_cache = is_anthropic_model(self.model, self.base_url)
+        wire_messages = inject_anthropic_cache_control(messages) if use_anthropic_cache else messages
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": wire_messages,
             "temperature": self.temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -130,8 +186,10 @@ class OpenAICompatibleClient:
         try:
             stream = await self._client.chat.completions.create(**kwargs)
         except BadRequestError:
-            # Some OpenAI-compatible gateways reject stream_options; retry gracefully.
+            # Some OpenAI-compatible gateways reject stream_options or structured cache_control blocks; retry cleanly.
             kwargs.pop("stream_options", None)
+            if use_anthropic_cache:
+                kwargs["messages"] = messages
             stream = await self._client.chat.completions.create(**kwargs)
 
         content_parts: list[str] = []
@@ -147,10 +205,13 @@ class OpenAICompatibleClient:
             if usage is not None:
                 prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
                 completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-                # Extract real KV-cache hit tokens across DeepSeek & OpenAI schemas
+                # Extract real KV-cache hit tokens across DeepSeek, Anthropic, and OpenAI schemas
                 ds_cache = getattr(usage, "prompt_cache_hit_tokens", None)
+                anth_cache = getattr(usage, "cache_read_input_tokens", None)
                 if ds_cache is not None:
                     cached_tokens = int(ds_cache or 0)
+                elif anth_cache is not None:
+                    cached_tokens = int(anth_cache or 0)
                 else:
                     details = getattr(usage, "prompt_tokens_details", None)
                     if details is not None:

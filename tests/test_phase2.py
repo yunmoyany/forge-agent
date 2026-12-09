@@ -81,6 +81,7 @@ async def test_mcp_stdio_client_and_registry_mount(tmp_path: Path) -> None:
             command=sys.executable,
             args=[str(MCP_DEMO_SERVER)],
             cwd=str(REPO_ROOT),
+            env={"PYTHONIOENCODING": "cp1252"},  # MCP wire encoding is UTF-8 regardless of locale
         )
         discovered = await manager.connect_server(cfg)
         tool_names = [t.name for t in discovered]
@@ -93,20 +94,24 @@ async def test_mcp_stdio_client_and_registry_mount(tmp_path: Path) -> None:
         assert "mcp__demo_inspector__repo_metrics" in mounted
 
         # Execute mounted MCP tool seamlessly via ToolRegistry
+        workspace = tmp_path / "示例项目"
+        workspace.mkdir()
+        (workspace / "main.py").write_text("x = 1\n", encoding="utf-8")
         ctx = ToolContext(
-            workspace_root=EXAMPLE_WORKSPACE,
-            sandbox=LocalSandbox(EXAMPLE_WORKSPACE),
+            workspace_root=workspace,
+            sandbox=LocalSandbox(workspace),
             session_id="s1",
             run_id="r1",
         )
         res = await registry.execute(
             "mcp__demo_inspector__repo_metrics",
-            {"workspace": str(EXAMPLE_WORKSPACE)},
+            {"workspace": str(workspace)},
             ctx,
         )
         assert not res.is_error
         payload = json.loads(res.output)
-        assert payload["files"] >= 2
+        assert payload["workspace"] == str(workspace.resolve())
+        assert payload["files"] == 1
         assert ".py" in payload["by_extension"]
 
         # SecurityPolicyHook auto-allows readOnlyHint MCP tools, requires approval for non-read-only MCP tools

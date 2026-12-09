@@ -182,11 +182,15 @@ class SecurityPolicyHook:
         plan_only: bool = False,
         permission_store: PermissionRuleStore | None = None,
         permission_mode: str | None = None,
+        denied_tools: set[str] | tuple[str, ...] | None = None,
+        allowed_tools: set[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.require_approval_for_edits = require_approval_for_edits
         self.read_only_tools: set[str] = set(read_only_tools or set())
         self.plan_only = plan_only
         self.permission_store = permission_store
+        self.denied_tools: set[str] = set(denied_tools or ())
+        self.allowed_tools: set[str] = set(allowed_tools or ())
         if permission_mode in {"strict", "default", "auto", "turbo"}:
             self.permission_mode = permission_mode
         else:
@@ -211,7 +215,21 @@ class SecurityPolicyHook:
         return None
 
     def evaluate(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision:
-        # 1. Check secret file access across file tools
+        # 0. Mode-level explicit tool allow/deny restrictions
+        if tool_name in self.denied_tools:
+            return HookDecision(
+                action=HookAction.DENY,
+                reason=f"Tool '{tool_name}' is disabled in the active agent mode.",
+                risk_level="medium",
+            )
+        if self.allowed_tools and tool_name not in self.allowed_tools:
+            return HookDecision(
+                action=HookAction.DENY,
+                reason=f"Tool '{tool_name}' is not in the active mode's allowed tools list.",
+                risk_level="medium",
+            )
+
+        # 1. Check secret file access across file tools (including multi-file apply_patch)
         if tool_name in {"read_file", "write_file", "edit_file", "multi_edit"}:
             path = str(arguments.get("path", ""))
             for pat in self.DENY_PATH_PATTERNS:
@@ -221,12 +239,27 @@ class SecurityPolicyHook:
                         reason=f"Blocked access to sensitive secret path '{path}'.",
                         risk_level="high",
                     )
+        if tool_name == "apply_patch":
+            patch_txt = str(arguments.get("patch", ""))
+            for line in patch_txt.splitlines():
+                if line.startswith(("--- ", "+++ ")):
+                    cand = line[4:].strip().split("\t", 1)[0].strip()
+                    if cand.startswith(("a/", "b/")):
+                        cand = cand[2:]
+                    for pat in self.DENY_PATH_PATTERNS:
+                        if pat.search(cand):
+                            return HookDecision(
+                                action=HookAction.DENY,
+                                reason=f"Blocked apply_patch targeting sensitive secret path '{cand}'.",
+                                risk_level="high",
+                            )
 
         # 2. Read-only inspection, progressive skill loading, isolated explorer subagent,
         #    and any explicitly registered read-only tools (after passing secret-path checks above).
         if (
             tool_name in {
                 "read_file", "grep_search", "glob_files", "repo_map",
+                "lsp_diagnostics", "mcp_read_resource",
                 "todo_write", "load_skill", "delegate_explore",
                 "process_output", "process_kill",
             }
@@ -264,8 +297,8 @@ class SecurityPolicyHook:
                 risk_level="medium",
             )
 
-        # 3. File mutation tools require HITL approval in strict/default mode (or DENY in Plan-Only Mode)
-        if tool_name in {"write_file", "edit_file", "multi_edit"}:
+        # 3. File mutation tools & writable Worker Subagent require HITL approval in strict/default mode (or DENY in Plan-Only Mode)
+        if tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch", "delegate_task"}:
             if self.plan_only:
                 return HookDecision(
                     action=HookAction.DENY,
@@ -278,12 +311,12 @@ class SecurityPolicyHook:
             if self.permission_mode in {"auto", "turbo"}:
                 return HookDecision(
                     action=HookAction.ALLOW,
-                    reason=f"File edits auto-approved in '{self.permission_mode}' permission mode.",
+                    reason=f"Tool '{tool_name}' auto-approved in '{self.permission_mode}' permission mode.",
                     risk_level="medium",
                 )
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,
-                reason=f"File mutation tool '{tool_name}' on '{arguments.get('path', '')}' requires approval.",
+                reason=f"Tool '{tool_name}' on '{arguments.get('path', arguments.get('task', '')[:48])}' requires approval.",
                 risk_level="medium",
             )
 

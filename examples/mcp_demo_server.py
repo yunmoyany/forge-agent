@@ -111,6 +111,30 @@ def _dependency_audit(workspace: str) -> dict[str, Any]:
     return {"workspace": str(root), "source": source, "count": len(deps), "dependencies": deps}
 
 
+RESOURCES = [
+    {
+        "uri": "forge://demo/architecture",
+        "name": "Demo Architecture Notes",
+        "description": "High-level architecture summary exposed as a read-only MCP Resource.",
+        "mimeType": "text/markdown",
+    }
+]
+
+PROMPTS = [
+    {
+        "name": "security_audit",
+        "description": "Generate a focused security audit checklist for a target module.",
+        "arguments": [
+            {
+                "name": "target",
+                "description": "Target file or directory path to audit.",
+                "required": False,
+            }
+        ],
+    }
+]
+
+
 def _handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
     req_id = msg.get("id")
     method = msg.get("method", "")
@@ -125,8 +149,8 @@ def _handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
             "id": req_id,
             "result": {
                 "protocolVersion": "2025-03-26",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "forge-demo-mcp", "version": "1.0.0"},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                "serverInfo": {"name": "forge-demo-mcp", "version": "1.1.0"},
             },
         }
 
@@ -135,6 +159,61 @@ def _handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
 
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES}}
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        if uri == "forge://demo/architecture":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "text/markdown",
+                            "text": "# Forge Demo Architecture\n- White-box async Agent Loop\n- MCP Tools, Resources, and Prompts",
+                        }
+                    ]
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+        }
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": PROMPTS}}
+
+    if method == "prompts/get":
+        name = str(params.get("name") or "")
+        args = params.get("arguments") or {}
+        if name == "security_audit":
+            target = str(args.get("target") or "the workspace")
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "description": "Security audit prompt from forge-demo-mcp",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": f"Perform a strict security audit on {target}, checking secret access, path traversal, and shell injection risks.",
+                            },
+                        }
+                    ],
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": f"Unknown prompt: {name}"},
+        }
 
     if method == "tools/call":
         name = params.get("name")
@@ -173,6 +252,9 @@ def _handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def main() -> None:
+    # MCP stdio is UTF-8 JSON Lines, independent of the host console code page.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     for line in sys.stdin:
         line = line.strip()
         if not line:

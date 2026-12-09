@@ -13,9 +13,19 @@ from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient
+from forge_agent.sandbox import create_sandbox
 from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.sandbox.worktree import create_worktree
 from forge_agent.tools.builtin import build_default_registry
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
+
+WORKER_SYSTEM_PROMPT = """You are a General-Purpose Worker Subagent of ForgeAgent running in an isolated context window.
+
+Rules:
+1. You own a focused, bounded coding, testing, or refactoring subtask delegated by the parent agent.
+2. Inspect relevant files first (`read_file`, `grep_search`, `repo_map`, `lsp_diagnostics`), apply minimal surgical edits (`edit_file`, `multi_edit`, `apply_patch`), and verify via `run_bash`.
+3. Do NOT ask follow-up questions; execute autonomously within your step budget.
+4. Return a crisp final report listing exact modified files, verification commands run, and outcomes."""
 
 EXPLORER_SYSTEM_PROMPT = """You are the Explorer Subagent of ForgeAgent — a strictly read-only codebase researcher.
 
@@ -279,4 +289,321 @@ def build_explorer_subagent_tool(
         },
         handler=_delegate_explore,
         read_only=True,
+    )
+
+
+@dataclass(slots=True)
+class WorkerSubagentResult:
+    subagent_id: str
+    report: str
+    steps: int
+    total_tokens: int
+    latency_ms: int
+    files_modified: list[str] = field(default_factory=list)
+    isolated_messages: int = 0
+    worktree_path: str = ""
+    worktree_branch: str = ""
+
+
+def build_worker_registry() -> ToolRegistry:
+    """Create a coding-capable ToolRegistry without recursive subagent spawning."""
+    full = build_default_registry()
+    worker = ToolRegistry()
+    for name in (
+        "read_file",
+        "write_file",
+        "edit_file",
+        "multi_edit",
+        "apply_patch",
+        "grep_search",
+        "glob_files",
+        "repo_map",
+        "lsp_diagnostics",
+        "run_bash",
+    ):
+        tool = full.get(name)
+        if tool is not None:
+            worker.register(tool)
+    return worker
+
+
+class WorkerSubagent:
+    """Executes an isolated coding/testing subtask, optionally inside a dedicated Git Worktree."""
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        sandbox: SandboxBackend,
+        max_steps: int = 8,
+        max_token_budget: int = 24000,
+        tool_output_max_chars: int = 3500,
+    ) -> None:
+        self.llm = llm
+        self.sandbox = sandbox
+        self.max_steps = max_steps
+        self.max_token_budget = max_token_budget
+        self.tools = build_worker_registry()
+        self.context = ContextManager(tool_output_max_chars=tool_output_max_chars)
+
+    async def execute_task(
+        self,
+        task: str,
+        focus_paths: list[str] | None = None,
+        use_worktree: bool = False,
+        branch_name: str = "",
+        parent_ctx: ToolContext | None = None,
+    ) -> WorkerSubagentResult:
+        sub_id = f"wrk_{uuid.uuid4().hex[:8]}"
+        start = time.perf_counter()
+        active_sandbox = self.sandbox
+        worktree_path = ""
+        worktree_branch = ""
+
+        if use_worktree:
+            wt_name = branch_name.strip() or f"worker-{sub_id}"
+            wt_info = await create_worktree(self.sandbox.workspace_root, wt_name)
+            worktree_path = wt_info.path
+            worktree_branch = wt_info.branch
+            active_sandbox = create_sandbox(
+                mode=self.sandbox.mode,
+                workspace_root=worktree_path,
+                docker_image=getattr(self.sandbox, "image", "python:3.12-slim"),
+            )
+
+        workspace_root: Path = active_sandbox.workspace_root
+        hooks = HookEngine(
+            [
+                SecurityPolicyHook(
+                    require_approval_for_edits=False,
+                    read_only_tools=self.tools.read_only_names(),
+                    plan_only=False,
+                    permission_mode="auto",
+                )
+            ]
+        )
+
+        async def _emit_parent(ev_type: EventType, payload: dict[str, Any]) -> None:
+            if parent_ctx is not None and parent_ctx.emit_event is not None:
+                await parent_ctx.emit_event(
+                    AgentEvent(
+                        type=ev_type,
+                        session_id=parent_ctx.session_id,
+                        run_id=parent_ctx.run_id,
+                        step=parent_ctx.step,
+                        payload=payload,
+                    )
+                )
+
+        await _emit_parent(
+            EventType.SUBAGENT_STARTED,
+            {
+                "subagent_id": sub_id,
+                "role": "worker",
+                "task": task,
+                "focus_paths": focus_paths or [],
+                "use_worktree": use_worktree,
+                "worktree_branch": worktree_branch,
+                "allowed_tools": self.tools.list_names(),
+            },
+        )
+
+        focus_note = f"\nFocus paths: {', '.join(focus_paths)}" if focus_paths else ""
+        wt_note = f" worktree_branch={worktree_branch}" if worktree_branch else ""
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": WORKER_SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": f"[Worker Workspace] root={workspace_root.name} mode=read_write{wt_note}",
+            },
+            {"role": "user", "content": f"Delegated subtask: {task}{focus_note}"},
+        ]
+
+        tool_schemas = self.tools.to_openai_schemas()
+        total_tokens = 0
+        steps_taken = 0
+        files_modified: list[str] = []
+        final_report = ""
+        worker_fingerprints: dict[str, tuple[int, str]] = {}
+
+        child_ctx = ToolContext(
+            workspace_root=workspace_root,
+            sandbox=active_sandbox,
+            session_id=parent_ctx.session_id if parent_ctx else sub_id,
+            run_id=parent_ctx.run_id if parent_ctx else sub_id,
+            file_fingerprints=worker_fingerprints,
+        )
+
+        for step in range(1, self.max_steps + 1):
+            steps_taken = step
+            child_ctx.step = step
+            resp = await self.llm.complete(messages=messages, tools=tool_schemas)
+            total_tokens += resp.prompt_tokens + resp.completion_tokens
+
+            if not resp.tool_calls:
+                final_report = resp.content or "Worker subagent completed without text summary."
+                break
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": resp.content or "",
+                    "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
+                }
+            )
+
+            for tc in resp.tool_calls:
+                decision = hooks.evaluate_pre_tool(tc.name, tc.arguments)
+                if decision.action != HookAction.ALLOW:
+                    out_text = f"Blocked by worker safety policy ({decision.action.value}): {decision.reason}"
+                else:
+                    child_ctx.tool_call_id = tc.id
+                    res = await self.tools.execute(tc.name, tc.arguments, child_ctx)
+                    out_text, _ = self.context.truncate_or_spill(
+                        res.output, workspace_root=workspace_root, tool_call_id=tc.id
+                    )
+                    if not res.is_error:
+                        if tc.name in {"write_file", "edit_file", "multi_edit"}:
+                            p = str(tc.arguments.get("path") or "").strip()
+                            if p and p not in files_modified:
+                                files_modified.append(p)
+                        elif tc.name == "apply_patch":
+                            for p in res.metadata.get("paths") or []:
+                                if p and p not in files_modified:
+                                    files_modified.append(str(p))
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": out_text,
+                    }
+                )
+
+            if total_tokens >= self.max_token_budget:
+                break
+
+        if not final_report:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "Subtask step/token budget reached. Summarize changes made and verification status concisely.",
+                }
+            )
+            synth = await self.llm.complete(messages=messages, tools=[])
+            total_tokens += synth.prompt_tokens + synth.completion_tokens
+            final_report = synth.content or "Worker subagent reached budget limit."
+
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        result = WorkerSubagentResult(
+            subagent_id=sub_id,
+            report=final_report,
+            steps=steps_taken,
+            total_tokens=total_tokens,
+            latency_ms=latency_ms,
+            files_modified=files_modified,
+            isolated_messages=len(messages),
+            worktree_path=worktree_path,
+            worktree_branch=worktree_branch,
+        )
+
+        await _emit_parent(
+            EventType.SUBAGENT_COMPLETED,
+            {
+                "subagent_id": sub_id,
+                "role": "worker",
+                "steps": result.steps,
+                "total_tokens": result.total_tokens,
+                "latency_ms": result.latency_ms,
+                "files_modified": result.files_modified,
+                "worktree_path": result.worktree_path,
+                "worktree_branch": result.worktree_branch,
+                "isolated_messages": result.isolated_messages,
+            },
+        )
+        return result
+
+
+def build_worker_subagent_tool(
+    llm: LLMClient,
+    sandbox: SandboxBackend,
+    max_steps: int = 8,
+    max_token_budget: int = 24000,
+) -> Tool:
+    """Expose `delegate_task` as a writable worker subagent tool (supports optional isolated Git Worktree)."""
+
+    worker = WorkerSubagent(
+        llm=llm,
+        sandbox=sandbox,
+        max_steps=max_steps,
+        max_token_budget=max_token_budget,
+    )
+
+    async def _delegate_task(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+        task = str(args.get("task", "")).strip()
+        if not task:
+            return ToolExecutionResult(output="Error: 'task' is required.", is_error=True)
+        raw_focus = args.get("focus_paths") or []
+        focus_paths = [str(p) for p in raw_focus] if isinstance(raw_focus, list) else []
+        use_worktree = bool(args.get("use_worktree", False))
+        branch_name = str(args.get("branch_name") or "").strip()
+
+        res = await worker.execute_task(
+            task=task,
+            focus_paths=focus_paths,
+            use_worktree=use_worktree,
+            branch_name=branch_name,
+            parent_ctx=ctx,
+        )
+        wt_str = f" | worktree={res.worktree_branch} ({res.worktree_path})" if res.worktree_branch else ""
+        header = (
+            f"[Worker Subagent {res.subagent_id} | steps={res.steps} | tokens={res.total_tokens} | "
+            f"modified={', '.join(res.files_modified) or 'none'}{wt_str}]\n\n"
+        )
+        return ToolExecutionResult(
+            output=header + res.report,
+            metadata={
+                "subagent_id": res.subagent_id,
+                "role": "worker",
+                "subagent_steps": res.steps,
+                "subagent_tokens": res.total_tokens,
+                "subagent_latency_ms": res.latency_ms,
+                "files_modified": res.files_modified,
+                "worktree_path": res.worktree_path,
+                "worktree_branch": res.worktree_branch,
+                "isolated_messages": res.isolated_messages,
+            },
+        )
+
+    return Tool(
+        name="delegate_task",
+        description=(
+            "Delegate an independent coding, test-writing, or refactoring subtask to a General-Purpose Worker Subagent "
+            "with its own isolated context window. Set use_worktree=true to run it on an isolated Git Worktree branch."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Clear, self-contained engineering subtask specification.",
+                },
+                "focus_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of target files or directories.",
+                },
+                "use_worktree": {
+                    "type": "boolean",
+                    "description": "Create and work inside an isolated Git Worktree branch (default false).",
+                },
+                "branch_name": {
+                    "type": "string",
+                    "description": "Optional Git branch suffix when use_worktree=true.",
+                },
+            },
+            "required": ["task"],
+        },
+        handler=_delegate_task,
+        read_only=False,
     )

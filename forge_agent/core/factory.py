@@ -10,9 +10,10 @@ from forge_agent.core.context import ContextManager, count_workspace_files
 from forge_agent.core.hooks import HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient
 from forge_agent.core.loop import AgentHarness
+from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
-from forge_agent.core.subagent import build_explorer_subagent_tool
+from forge_agent.core.subagent import build_explorer_subagent_tool, build_worker_subagent_tool
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox.base import SandboxBackend
@@ -35,6 +36,7 @@ def assemble_harness(
     approvals: ApprovalManager,
     require_approval_for_edits: bool = True,
     plan_only: bool = False,
+    agent_mode: str = "code",
     permission_mode: str | None = None,
     mcp_manager: MCPManager | None = None,
     enable_explorer: bool | None = None,
@@ -71,7 +73,7 @@ def assemble_harness(
         registry.register(build_load_skill_tool(skill_registry))
         skills_catalog = skill_registry.format_catalog()
 
-    # 2. Isolated Read-Only Explorer Subagent
+    # 2. Isolated Read-Only Explorer Subagent & General-Purpose Worker Subagent (optional Git Worktree)
     use_explorer = (
         cfg.forge_enable_explorer_subagent if enable_explorer is None else enable_explorer
     ) and is_complex_repo
@@ -83,10 +85,23 @@ def assemble_harness(
                 max_steps=cfg.forge_subagent_max_steps,
             )
         )
+        registry.register(
+            build_worker_subagent_tool(
+                llm=llm,
+                sandbox=sandbox,
+                max_steps=max(6, cfg.forge_subagent_max_steps + 2),
+            )
+        )
 
     # 3. Dynamically mount connected MCP tools (zero changes to AgentHarness loop!)
     if mcp_manager is not None:
         mcp_manager.mount_into_registry(registry)
+
+    mode_registry = ModeRegistry(workspace_root)
+    effective_mode_id = "plan" if (plan_only and (not agent_mode or agent_mode == "code")) else (agent_mode or "code")
+    active_mode = mode_registry.get(effective_mode_id)
+    effective_plan_only = bool(plan_only or active_mode.read_only)
+    effective_permission_mode = permission_mode or active_mode.default_permission_mode
 
     effective_perm_store = permission_store or PermissionRuleStore(
         cfg.resolved_db_path().parent / "permissions.json"
@@ -96,9 +111,11 @@ def assemble_harness(
             SecurityPolicyHook(
                 require_approval_for_edits=require_approval_for_edits,
                 read_only_tools=registry.read_only_names(),
-                plan_only=plan_only,
+                plan_only=effective_plan_only,
                 permission_store=effective_perm_store,
-                permission_mode=permission_mode,
+                permission_mode=effective_permission_mode,
+                denied_tools=active_mode.denied_tools,
+                allowed_tools=active_mode.allowed_tools,
             )
         ]
     )
@@ -106,7 +123,8 @@ def assemble_harness(
         tool_output_max_chars=cfg.forge_tool_output_max_chars,
         compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
         skills_catalog=skills_catalog,
-        plan_only=plan_only,
+        plan_only=effective_plan_only,
+        mode_prompt=active_mode.system_prompt,
     )
     effective_post_hook_store = post_hook_store or PostHookStore(
         cfg.resolved_db_path().parent / "hooks.json"

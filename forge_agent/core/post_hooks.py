@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.diagnostics import run_diagnostics
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 
 
@@ -239,6 +240,7 @@ class PostToolHookRunner:
 
     hook_store: PostHookStore | None = None
     enable_builtin_syntax: bool = True
+    enable_static_diagnostics: bool = True
 
     async def run(
         self,
@@ -253,12 +255,41 @@ class PostToolHookRunner:
             return []
 
         results: list[PostHookResult] = []
-        # 1. Built-in instant syntax check after file mutations
-        if self.enable_builtin_syntax and tool_name in {"write_file", "edit_file", "multi_edit"}:
-            rel_path = str(arguments.get("path", "")).strip()
-            syn = validate_file_syntax(workspace_root, rel_path)
-            if syn is not None:
-                results.append(syn)
+        # 1. Built-in instant syntax check + lightweight LSP/static diagnostics after file mutations
+        if self.enable_builtin_syntax and tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch"}:
+            rel_paths: list[str] = []
+            if tool_name == "apply_patch":
+                for line in str(arguments.get("patch", "")).splitlines():
+                    if line.startswith("+++ "):
+                        cand = line[4:].strip().split("\t", 1)[0].strip()
+                        if cand.startswith("b/"):
+                            cand = cand[2:]
+                        if cand and cand != "/dev/null" and cand not in rel_paths:
+                            rel_paths.append(cand)
+            else:
+                rp = str(arguments.get("path", "")).strip()
+                if rp:
+                    rel_paths.append(rp)
+            for rel_path in rel_paths:
+                syn = validate_file_syntax(workspace_root, rel_path)
+                if syn is not None:
+                    results.append(syn)
+                if (
+                    self.enable_static_diagnostics
+                    and Path(rel_path).suffix.lower() in {".py", ".ts", ".tsx", ".js", ".jsx"}
+                    and (syn is None or syn.passed)
+                ):
+                    diag = await run_diagnostics(workspace_root, rel_path=rel_path, timeout=5.0)
+                    if diag.error_count > 0:
+                        top_lines = "\n".join(d.format_line() for d in diag.items[:6])
+                        results.append(
+                            PostHookResult(
+                                name=f"diagnostics:{','.join(diag.providers_used)}",
+                                passed=False,
+                                message=f"Static diagnostics found {diag.error_count} error(s) in '{rel_path}':\n{top_lines}",
+                                latency_ms=diag.latency_ms,
+                            )
+                        )
 
         # 2. Custom persisted PostToolUse shell hooks
         if self.hook_store is not None:

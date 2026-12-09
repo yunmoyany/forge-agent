@@ -18,6 +18,7 @@ class ToolContext:
     step: int = 0
     tool_call_id: str = ""
     emit_event: Callable[[Any], Awaitable[None]] | None = None
+    file_fingerprints: dict[str, tuple[int, str]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

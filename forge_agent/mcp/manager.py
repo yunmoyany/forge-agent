@@ -9,6 +9,8 @@ from typing import Any
 
 from forge_agent.mcp.client import (
     MCPClient,
+    MCPPromptDef,
+    MCPResourceDef,
     MCPServerConfig,
     MCPToolDef,
     StdioMCPClient,
@@ -22,6 +24,8 @@ class ConnectedMCPServer:
     config: MCPServerConfig
     client: MCPClient
     tools: list[MCPToolDef] = field(default_factory=list)
+    resources: list[MCPResourceDef] = field(default_factory=list)
+    prompts: list[MCPPromptDef] = field(default_factory=list)
     error: str | None = None
 
 
@@ -91,11 +95,27 @@ class MCPManager:
             self._failed[config.name] = f"{type(exc).__name__}: {exc}"
             raise
 
+        # Best-effort discovery of MCP Resources and Prompts (optional per MCP spec)
+        resources: list[MCPResourceDef] = []
+        prompts: list[MCPPromptDef] = []
+        if hasattr(client, "list_resources"):
+            try:
+                resources = await client.list_resources()
+            except Exception:
+                resources = []
+        if hasattr(client, "list_prompts"):
+            try:
+                prompts = await client.list_prompts()
+            except Exception:
+                prompts = []
+
         self._failed.pop(config.name, None)
         self._servers[config.name] = ConnectedMCPServer(
             config=config,
             client=client,
             tools=tools,
+            resources=resources,
+            prompts=prompts,
         )
         return tools
 
@@ -191,8 +211,44 @@ class MCPManager:
             result.extend(entry.tools)
         return result
 
+    def list_resources(self) -> list[MCPResourceDef]:
+        result: list[MCPResourceDef] = []
+        for entry in self._servers.values():
+            result.extend(entry.resources)
+        return result
+
+    async def read_resource(self, server_name: str, uri: str) -> str:
+        entry = self._servers.get(server_name)
+        if entry is None:
+            raise KeyError(f"MCP server '{server_name}' is not connected.")
+        return await entry.client.read_resource(uri)
+
+    def list_prompts(self) -> list[MCPPromptDef]:
+        result: list[MCPPromptDef] = []
+        for entry in self._servers.values():
+            result.extend(entry.prompts)
+        return result
+
+    def find_prompt_by_slash_name(self, slash_name: str) -> MCPPromptDef | None:
+        key = slash_name.strip().lstrip("/").lower()
+        for p in self.list_prompts():
+            if p.slash_name == key:
+                return p
+        return None
+
+    async def get_prompt(
+        self,
+        server_name: str,
+        prompt_name: str,
+        arguments: dict[str, str] | None = None,
+    ) -> str:
+        entry = self._servers.get(server_name)
+        if entry is None:
+            raise KeyError(f"MCP server '{server_name}' is not connected.")
+        return await entry.client.get_prompt(prompt_name, arguments)
+
     def mount_into_registry(self, registry: ToolRegistry) -> list[str]:
-        """Register all discovered MCP tools into ToolRegistry without altering the core loop."""
+        """Register all discovered MCP tools (and read-only resource reader) into ToolRegistry."""
         mounted_names: list[str] = []
         for entry in self._servers.values():
             for tool_def in entry.tools:
@@ -226,6 +282,63 @@ class MCPManager:
                     )
                 )
                 mounted_names.append(qname)
+
+        # If any connected server exposes MCP Resources, mount a unified read-only resource reader tool
+        all_resources = self.list_resources()
+        if all_resources:
+            catalog_preview = "; ".join(f"{r.server_name}:{r.uri}" for r in all_resources[:12])
+
+            async def _read_mcp_resource(
+                arguments: dict[str, Any], ctx: ToolContext
+            ) -> ToolExecutionResult:
+                server = str(arguments.get("server") or "").strip()
+                uri = str(arguments.get("uri") or "").strip()
+                if not uri:
+                    return ToolExecutionResult(output="Missing required 'uri' parameter.", is_error=True)
+                if not server:
+                    # Auto-resolve server by URI match
+                    for r in self.list_resources():
+                        if r.uri == uri:
+                            server = r.server_name
+                            break
+                if not server:
+                    return ToolExecutionResult(
+                        output=f"Could not resolve MCP server for resource URI '{uri}'. Specify 'server' explicitly.",
+                        is_error=True,
+                    )
+                try:
+                    content = await self.read_resource(server, uri)
+                except Exception as exc:
+                    return ToolExecutionResult(output=f"MCP resource read failed: {exc}", is_error=True)
+                return ToolExecutionResult(
+                    output=content,
+                    is_error=False,
+                    metadata={"mcp_server": server, "mcp_resource": uri},
+                )
+
+            registry.register(
+                Tool(
+                    name="mcp_read_resource",
+                    description=(
+                        f"Read a read-only MCP Resource by URI (available: {catalog_preview})."
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "uri": {"type": "string", "description": "MCP resource URI to read."},
+                            "server": {
+                                "type": "string",
+                                "description": "Optional MCP server name (auto-resolved if unique).",
+                            },
+                        },
+                        "required": ["uri"],
+                    },
+                    handler=_read_mcp_resource,
+                    read_only=True,
+                )
+            )
+            mounted_names.append("mcp_read_resource")
+
         return mounted_names
 
     def status_summary(self) -> list[dict[str, Any]]:
@@ -246,6 +359,8 @@ class MCPManager:
                         }
                         for t in entry.tools
                     ],
+                    "resources": [r.to_dict() for r in entry.resources],
+                    "prompts": [p.to_dict() for p in entry.prompts],
                 }
             )
         for name, err in self._failed.items():
@@ -256,6 +371,8 @@ class MCPManager:
                     "status": "error",
                     "error": err,
                     "tools": [],
+                    "resources": [],
+                    "prompts": [],
                 }
             )
         return rows

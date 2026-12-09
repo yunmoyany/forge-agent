@@ -44,6 +44,48 @@ class MCPToolDef:
         return f"mcp__{safe_server}__{safe_tool}"
 
 
+@dataclass(slots=True)
+class MCPResourceDef:
+    server_name: str
+    uri: str
+    name: str
+    description: str = ""
+    mime_type: str = "text/plain"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "server_name": self.server_name,
+            "uri": self.uri,
+            "name": self.name,
+            "description": self.description,
+            "mime_type": self.mime_type,
+        }
+
+
+@dataclass(slots=True)
+class MCPPromptDef:
+    server_name: str
+    name: str
+    description: str = ""
+    arguments: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def slash_name(self) -> str:
+        safe_server = "".join(c if c.isalnum() or c == "_" else "_" for c in self.server_name.lower())
+        safe_prompt = "".join(c if c.isalnum() or c == "_" else "_" for c in self.name.lower())
+        return f"mcp__{safe_server}__{safe_prompt}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "server_name": self.server_name,
+            "name": self.name,
+            "slash_name": self.slash_name,
+            "cmd": f"/{self.slash_name}",
+            "description": self.description,
+            "arguments": self.arguments,
+        }
+
+
 class MCPClient(Protocol):
     config: MCPServerConfig
     server_info: dict[str, Any]
@@ -51,6 +93,10 @@ class MCPClient(Protocol):
     async def connect(self) -> dict[str, Any]: ...
     async def list_tools(self) -> list[MCPToolDef]: ...
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]: ...
+    async def list_resources(self) -> list[MCPResourceDef]: ...
+    async def read_resource(self, uri: str) -> str: ...
+    async def list_prompts(self) -> list[MCPPromptDef]: ...
+    async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> str: ...
     async def close(self) -> None: ...
 
 
@@ -96,6 +142,89 @@ def _format_mcp_call_result(result: dict[str, Any]) -> tuple[str, bool]:
     if "structuredContent" in result:
         return json.dumps(result["structuredContent"], ensure_ascii=False, indent=2), is_error
     return json.dumps(result, ensure_ascii=False), is_error
+
+
+def _parse_mcp_resource_list(server_name: str, result: dict[str, Any]) -> list[MCPResourceDef]:
+    out: list[MCPResourceDef] = []
+    for item in result.get("resources", []):
+        if not isinstance(item, dict) or not item.get("uri"):
+            continue
+        out.append(
+            MCPResourceDef(
+                server_name=server_name,
+                uri=str(item["uri"]),
+                name=str(item.get("name") or item["uri"]),
+                description=str(item.get("description") or ""),
+                mime_type=str(item.get("mimeType") or "text/plain"),
+            )
+        )
+    return out
+
+
+def _format_mcp_resource_contents(result: dict[str, Any]) -> str:
+    contents = result.get("contents")
+    if isinstance(contents, list):
+        parts: list[str] = []
+        for entry in contents:
+            if not isinstance(entry, dict):
+                parts.append(str(entry))
+                continue
+            if "text" in entry and entry["text"] is not None:
+                parts.append(str(entry["text"]))
+            elif "blob" in entry:
+                parts.append(
+                    f"[binary resource ({entry.get('mimeType', 'application/octet-stream')}): "
+                    f"{len(str(entry['blob']))} base64 chars]"
+                )
+            else:
+                parts.append(json.dumps(entry, ensure_ascii=False))
+        return "\n\n".join(parts).strip()
+    return json.dumps(result, ensure_ascii=False)
+
+
+def _parse_mcp_prompt_list(server_name: str, result: dict[str, Any]) -> list[MCPPromptDef]:
+    out: list[MCPPromptDef] = []
+    for item in result.get("prompts", []):
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        args = [a for a in (item.get("arguments") or []) if isinstance(a, dict)]
+        out.append(
+            MCPPromptDef(
+                server_name=server_name,
+                name=str(item["name"]),
+                description=str(item.get("description") or f"MCP prompt {item['name']} from {server_name}"),
+                arguments=args,
+            )
+        )
+    return out
+
+
+def _format_mcp_prompt_messages(result: dict[str, Any]) -> str:
+    messages = result.get("messages")
+    if not isinstance(messages, list):
+        return json.dumps(result, ensure_ascii=False)
+    parts: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, dict):
+            if content.get("type") == "text":
+                parts.append(str(content.get("text") or ""))
+            elif content.get("type") == "resource":
+                res = content.get("resource") or {}
+                parts.append(str(res.get("text") or json.dumps(res, ensure_ascii=False)))
+            else:
+                parts.append(json.dumps(content, ensure_ascii=False))
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(str(block.get("text") or ""))
+                else:
+                    parts.append(json.dumps(block, ensure_ascii=False))
+    return "\n\n".join(p for p in parts if p).strip()
 
 
 class StdioMCPClient:
@@ -218,6 +347,35 @@ class StdioMCPClient:
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         res = await self._request("tools/call", {"name": name, "arguments": arguments})
         return _format_mcp_call_result(res)
+
+    async def list_resources(self) -> list[MCPResourceDef]:
+        try:
+            res = await self._request("resources/list", {})
+        except RuntimeError as exc:
+            if "-32601" in str(exc) or "not found" in str(exc).lower():
+                return []
+            raise
+        return _parse_mcp_resource_list(self.config.name, res)
+
+    async def read_resource(self, uri: str) -> str:
+        res = await self._request("resources/read", {"uri": uri})
+        return _format_mcp_resource_contents(res)
+
+    async def list_prompts(self) -> list[MCPPromptDef]:
+        try:
+            res = await self._request("prompts/list", {})
+        except RuntimeError as exc:
+            if "-32601" in str(exc) or "not found" in str(exc).lower():
+                return []
+            raise
+        return _parse_mcp_prompt_list(self.config.name, res)
+
+    async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> str:
+        params: dict[str, Any] = {"name": name}
+        if arguments:
+            params["arguments"] = arguments
+        res = await self._request("prompts/get", params)
+        return _format_mcp_prompt_messages(res)
 
     async def close(self) -> None:
         if self._reader_task is not None:
@@ -345,6 +503,35 @@ class StreamableHttpMCPClient:
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         res = await self._request("tools/call", {"name": name, "arguments": arguments})
         return _format_mcp_call_result(res)
+
+    async def list_resources(self) -> list[MCPResourceDef]:
+        try:
+            res = await self._request("resources/list", {})
+        except RuntimeError as exc:
+            if "-32601" in str(exc) or "not found" in str(exc).lower():
+                return []
+            raise
+        return _parse_mcp_resource_list(self.config.name, res)
+
+    async def read_resource(self, uri: str) -> str:
+        res = await self._request("resources/read", {"uri": uri})
+        return _format_mcp_resource_contents(res)
+
+    async def list_prompts(self) -> list[MCPPromptDef]:
+        try:
+            res = await self._request("prompts/list", {})
+        except RuntimeError as exc:
+            if "-32601" in str(exc) or "not found" in str(exc).lower():
+                return []
+            raise
+        return _parse_mcp_prompt_list(self.config.name, res)
+
+    async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> str:
+        params: dict[str, Any] = {"name": name}
+        if arguments:
+            params["arguments"] = arguments
+        res = await self._request("prompts/get", params)
+        return _format_mcp_prompt_messages(res)
 
     async def close(self) -> None:
         await self._client.aclose()
