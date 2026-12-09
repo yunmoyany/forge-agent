@@ -1223,6 +1223,132 @@
       object-fit: cover;
     }
 
+    /* 4-Tier Local Permissions Popover (Antigravity / Codex style) */
+    .perm-mode-switcher {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .perm-mode-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background .14s, border-color .14s, color .14s;
+    }
+    .perm-mode-trigger:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+    .perm-mode-trigger.is-turbo {
+      background: var(--warm-soft);
+      border-color: rgba(217, 119, 87, 0.35);
+      color: var(--warm);
+    }
+    .perm-mode-trigger.is-strict {
+      background: #eef2ff;
+      border-color: rgba(99, 102, 241, 0.3);
+      color: #4338ca;
+    }
+    .perm-mode-popover {
+      display: none;
+      position: absolute;
+      bottom: calc(100% + 10px);
+      left: 0;
+      width: 288px;
+      background: #ffffff;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      box-shadow: 0 12px 34px rgba(24, 24, 27, 0.13), 0 2px 6px rgba(24, 24, 27, 0.05);
+      padding: 8px;
+      z-index: 60;
+      flex-direction: column;
+      gap: 2px;
+      animation: popIn .12s ease-out;
+    }
+    .perm-mode-popover.open { display: flex; }
+    .perm-mode-head {
+      padding: 6px 10px 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-3);
+      letter-spacing: 0.01em;
+    }
+    .perm-mode-opt {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 9px 10px;
+      border: none;
+      border-radius: 11px;
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      color: var(--ink);
+      transition: background .12s;
+    }
+    .perm-mode-opt:hover { background: var(--bg-subtle); }
+    .perm-mode-opt.active { background: var(--bg-subtle); }
+    .perm-mode-ico {
+      width: 20px;
+      height: 20px;
+      display: grid;
+      place-items: center;
+      color: var(--ink-2);
+      flex-shrink: 0;
+    }
+    .perm-mode-opt.active .perm-mode-ico { color: var(--ink); }
+    .perm-mode-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .perm-mode-title-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13.5px;
+      font-weight: 550;
+      color: var(--ink);
+      line-height: 1.25;
+    }
+    .perm-mode-from-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(24, 24, 27, 0.06);
+      color: var(--ink-3);
+      font-size: 10.5px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .perm-mode-desc {
+      font-size: 12px;
+      color: var(--ink-3);
+      line-height: 1.35;
+    }
+    .perm-mode-check {
+      width: 16px;
+      height: 16px;
+      color: var(--ink);
+      flex-shrink: 0;
+      opacity: 0;
+    }
+    .perm-mode-opt.active .perm-mode-check { opacity: 1; }
+
     /* Trace legend & floating Toast */
     .trace-legend {
       display: flex; flex-wrap: nowrap; justify-content: space-between; gap: 4px;
@@ -2647,11 +2773,14 @@
               <button type="button" class="icon-btn" id="attachImageBtn" title="附加图片或直接 Ctrl+V 粘贴截图（多模态 Vision 模型）" style="width:28px;height:28px;">
                 <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
               </button>
-              <label class="opt-pill on" id="hitlPill" title="修改文件或高危 Shell 命令前暂停等待人工审批">
-                <input type="checkbox" id="hitlCheckbox" checked />
-                <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                <span>人工审批</span>
-              </label>
+              <div class="perm-mode-switcher" id="permModeSwitcherWrap">
+                <button type="button" class="perm-mode-trigger" id="permModeTriggerBtn" title="切换本地权限档位（请求审查 / 默认 / 自动 / Turbo）">
+                  <span id="permModeTriggerIco" style="display:inline-flex;align-items:center;"></span>
+                  <span id="permModeTriggerLabel">默认</span>
+                  <svg class="ico ico-sm" style="width:11px;height:11px;opacity:.55" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div class="perm-mode-popover" id="permModePopover"></div>
+              </div>
               <label class="opt-pill on" id="explorerPill" title="允许派发隔离上下文的只读 Explorer 子代理搜索代码">
                 <input type="checkbox" id="explorerCheckbox" checked />
                 <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
@@ -2930,21 +3059,35 @@
             <div class="set-page-title">通用</div>
             <div class="set-page-sub">设置智能体执行权限、默认工作区与输入框发送习惯。</div>
 
-            <div class="set-sec-title">执行权限模式</div>
+            <div class="set-sec-title">本地执行权限（默认档位）</div>
             <div class="mode-card-grid">
-              <button type="button" class="mode-card active" id="execModeSafeCard" onclick="setDefaultExecMode('safe')">
+              <button type="button" class="mode-card" id="execModeStrictCard" onclick="setDefaultExecMode('strict')">
+                <div class="mode-card-title">
+                  <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                  <span>请求审查</span>
+                </div>
+                <div class="mode-card-desc">每条命令与文件编辑均需人工批准。</div>
+              </button>
+              <button type="button" class="mode-card active" id="execModeDefaultCard" onclick="setDefaultExecMode('default')">
+                <div class="mode-card-title">
+                  <svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                  <span>默认</span>
+                </div>
+                <div class="mode-card-desc">执行敏感操作（编辑/变更命令）前询问。</div>
+              </button>
+              <button type="button" class="mode-card" id="execModeAutoCard" onclick="setDefaultExecMode('auto')">
                 <div class="mode-card-title">
                   <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                  <span>安全审批 (HITL)</span>
+                  <span>自动</span>
                 </div>
-                <div class="mode-card-desc">修改文件或执行高危命令前暂停，展示红绿 Diff 等待你确认。</div>
+                <div class="mode-card-desc">自动判断是否执行开发命令，高危操作仍询问。</div>
               </button>
               <button type="button" class="mode-card" id="execModeTurboCard" onclick="setDefaultExecMode('turbo')">
                 <div class="mode-card-title">
-                  <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
-                  <span>极速自动 (Turbo)</span>
+                  <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                  <span>Turbo</span>
                 </div>
-                <div class="mode-card-desc">在沙箱内自动批准文件编辑（仍保留快照回滚与敏感文件拦截）。</div>
+                <div class="mode-card-desc">无限制运行所有命令（仍保留敏感文件与毁灭命令兜底）。</div>
               </button>
             </div>
 
@@ -3538,6 +3681,8 @@
       sessionSearchQuery: '',
       customCommands: [],
       attachedImages: [],
+      permissionMode: 'default',
+      settingsPermissionMode: 'default',
     };
 
     const $ = (id) => document.getElementById(id);
@@ -4303,6 +4448,12 @@
       state.llmConfig = cfg;
       if (cfg.default_workspace && !state.draftWorkspace) state.draftWorkspace = cfg.default_workspace;
       if (cfg.sandbox_mode && !state.draftSandbox) state.draftSandbox = cfg.sandbox_mode;
+      if (cfg.permission_mode) {
+        const norm = normalizePermMode(cfg.permission_mode);
+        state.settingsPermissionMode = norm;
+        if (!state._permUserOverridden) state.permissionMode = norm;
+        renderPermModeTrigger();
+      }
       renderModelTrigger();
       renderWorkspaceBar();
     }
@@ -6109,7 +6260,8 @@
           method: 'POST',
           body: JSON.stringify({
             prompt: finalPrompt,
-            require_approval_for_edits: $('hitlCheckbox').checked,
+            require_approval_for_edits: state.permissionMode === 'strict' || state.permissionMode === 'default',
+            permission_mode: state.permissionMode || 'default',
             enable_explorer: $('explorerCheckbox').checked,
             plan_only: $('planModeCheckbox')?.checked || false,
             images: attachedImgs,
@@ -6450,28 +6602,117 @@
       return state.activeSessionId;
     }
 
+    /* 4-Tier Local Permissions (Antigravity / Codex style) */
+    const PERMISSION_MODES = [
+      {
+        id: 'strict',
+        label: '请求审查',
+        desc: '每条命令均需批准。',
+        svg: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+      },
+      {
+        id: 'default',
+        label: '默认',
+        desc: '执行敏感操作前询问。',
+        svg: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+      },
+      {
+        id: 'auto',
+        label: '自动',
+        desc: '自动判断是否执行命令。',
+        svg: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+      },
+      {
+        id: 'turbo',
+        label: 'Turbo',
+        desc: '无限制运行所有命令。',
+        svg: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+      },
+    ];
+
+    function normalizePermMode(raw) {
+      if (raw === 'safe') return 'default';
+      if (['strict', 'default', 'auto', 'turbo'].includes(raw)) return raw;
+      return 'default';
+    }
+
+    function closePermModePopover() {
+      $('permModePopover')?.classList.remove('open');
+    }
+
+    function renderPermModeTrigger() {
+      const mode = normalizePermMode(state.permissionMode);
+      const item = PERMISSION_MODES.find(m => m.id === mode) || PERMISSION_MODES[1];
+      const btn = $('permModeTriggerBtn');
+      if (!btn) return;
+      if ($('permModeTriggerIco')) $('permModeTriggerIco').innerHTML = item.svg;
+      if ($('permModeTriggerLabel')) $('permModeTriggerLabel').textContent = item.label;
+      btn.classList.toggle('is-turbo', mode === 'turbo');
+      btn.classList.toggle('is-strict', mode === 'strict');
+      btn.title = `本地权限：${item.label} — ${item.desc}`;
+    }
+
+    function renderPermModePopover() {
+      const pop = $('permModePopover');
+      if (!pop) return;
+      const cur = normalizePermMode(state.permissionMode);
+      const fromSet = normalizePermMode(state.settingsPermissionMode);
+      pop.innerHTML =
+        '<div class="perm-mode-head">本地权限</div>' +
+        PERMISSION_MODES.map(m => {
+          const isCur = cur === m.id;
+          const isFromSettings = fromSet === m.id;
+          return `
+            <button type="button" class="perm-mode-opt ${isCur ? 'active' : ''}" onclick="selectPermMode('${m.id}')">
+              <span class="perm-mode-ico">${m.svg}</span>
+              <span class="perm-mode-body">
+                <span class="perm-mode-title-row">
+                  <span>${esc(m.label)}</span>
+                  ${isFromSettings ? '<span class="perm-mode-from-tag" title="来自「设置 → 通用」中的默认权限">来自 settings</span>' : ''}
+                </span>
+                <span class="perm-mode-desc">${esc(m.desc)}</span>
+              </span>
+              <svg class="ico perm-mode-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+            </button>
+          `;
+        }).join('');
+    }
+
+    window.selectPermMode = (mode) => {
+      const norm = normalizePermMode(mode);
+      state.permissionMode = norm;
+      state._permUserOverridden = true;
+      renderPermModeTrigger();
+      closePermModePopover();
+      const item = PERMISSION_MODES.find(m => m.id === norm);
+      if (item) showToast(`本地权限已切换为「${item.label}」`, 'ok');
+    };
+
     /* Local UI Preferences (Execution mode, Send key, Default Explorer) */
     function loadLocalUiPrefs() {
       const sendKey = localStorage.getItem('forge_send_key') || 'enter';
-      const execMode = localStorage.getItem('forge_exec_mode') || 'safe';
+      const execMode = normalizePermMode(localStorage.getItem('forge_exec_mode') || 'default');
       const defExp = localStorage.getItem('forge_default_explorer');
       state.sendKeyPref = sendKey;
       state.execModePref = execMode;
+      state.settingsPermissionMode = execMode;
+      state.permissionMode = execMode;
       setDefaultExecMode(execMode, false);
       setSendKeyPref(sendKey, false);
       setDefaultExplorerPref(defExp === null ? true : defExp === '1', false);
     }
 
     window.setDefaultExecMode = (mode, persist = true) => {
-      state.execModePref = mode;
-      if (persist) localStorage.setItem('forge_exec_mode', mode);
-      $('execModeSafeCard')?.classList.toggle('active', mode !== 'turbo');
-      $('execModeTurboCard')?.classList.toggle('active', mode === 'turbo');
-      const hitl = $('hitlCheckbox');
-      if (hitl) {
-        hitl.checked = mode !== 'turbo';
-        $('hitlPill')?.classList.toggle('on', hitl.checked);
-      }
+      const norm = normalizePermMode(mode);
+      state.execModePref = norm;
+      state.settingsPermissionMode = norm;
+      state.permissionMode = norm;
+      if (persist) localStorage.setItem('forge_exec_mode', norm);
+      $('execModeStrictCard')?.classList.toggle('active', norm === 'strict');
+      $('execModeDefaultCard')?.classList.toggle('active', norm === 'default');
+      $('execModeAutoCard')?.classList.toggle('active', norm === 'auto');
+      $('execModeTurboCard')?.classList.toggle('active', norm === 'turbo');
+      renderPermModeTrigger();
     };
 
     window.setSendKeyPref = (pref, persist = true) => {
@@ -6556,6 +6797,9 @@
       $('cfgFbKeyHint').textContent = cfg.fallback_api_key_masked ? `(已保存: ${cfg.fallback_api_key_masked})` : '(可选)';
 
       $('cfgSandboxMode').value = cfg.sandbox_mode || 'local';
+      if (cfg.permission_mode) {
+        setDefaultExecMode(cfg.permission_mode, true);
+      }
       $('cfgDockerImage').value = cfg.docker_image || 'python:3.12-slim';
       $('cfgMaxSteps').value = cfg.max_steps ?? 20;
       $('cfgMaxBudget').value = cfg.max_token_budget ?? 64000;
@@ -6609,6 +6853,7 @@
           fallback_model: $('cfgFbModel').value.trim(),
           fallback_api_key: $('cfgFbKey').value.trim() || null,
           sandbox_mode: $('cfgSandboxMode').value,
+          permission_mode: state.settingsPermissionMode || 'default',
           docker_image: $('cfgDockerImage').value.trim(),
           max_steps: parseInt($('cfgMaxSteps').value || '20', 10),
           max_token_budget: parseInt($('cfgMaxBudget').value || '64000', 10),
@@ -6826,6 +7071,12 @@
       syncDrawerButtons();
     };
 
+    $('permModeTriggerBtn').onclick = (e) => {
+      e.stopPropagation();
+      const pop = $('permModePopover');
+      if (pop.classList.contains('open')) pop.classList.remove('open');
+      else { renderPermModePopover(); pop.classList.add('open'); }
+    };
     $('modelTriggerBtn').onclick = (e) => {
       e.stopPropagation();
       const pop = $('modelPopover');
@@ -6835,6 +7086,8 @@
     document.addEventListener('click', (e) => {
       const wrap = $('modelSwitcherWrap');
       if (wrap && !wrap.contains(e.target)) closeModelPopover();
+      const permWrap = $('permModeSwitcherWrap');
+      if (permWrap && !permWrap.contains(e.target)) closePermModePopover();
       const wsWrap = $('wsSwitcherWrap');
       if (wsWrap && !wsWrap.contains(e.target)) closeWsPopover();
       const ctxGaugeWrap = $('ctxGaugeWrap');
@@ -6937,7 +7190,6 @@
       syncDrawerButtons();
       setInspectorTab('trace');
     };
-    $('hitlCheckbox').onchange = () => $('hitlPill').classList.toggle('on', $('hitlCheckbox').checked);
     $('explorerCheckbox').onchange = () => $('explorerPill').classList.toggle('on', $('explorerCheckbox').checked);
     $('planModeCheckbox').onchange = () => $('planModePill').classList.toggle('on', $('planModeCheckbox').checked);
     $('wsSearchInput').addEventListener('input', () => {
@@ -7163,6 +7415,7 @@
         closeSkillSheet();
         closeMcpSheet();
         closeModelPopover();
+        closePermModePopover();
         closeWsPopover();
         closeContextBreakdownPopover();
         closeSessionContextMenu();

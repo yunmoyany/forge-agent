@@ -139,17 +139,58 @@ class SecurityPolicyHook:
         "tail ",
     )
 
+    # Routine local dev/build commands auto-allowed in `auto` permission mode
+    AUTO_DEV_BASH_PREFIXES = SAFE_BASH_PREFIXES + (
+        "python",
+        "python3",
+        "uv ",
+        "pip ",
+        "npm ",
+        "npx ",
+        "pnpm ",
+        "yarn ",
+        "node ",
+        "cargo ",
+        "go ",
+        "ruff",
+        "black ",
+        "mypy",
+        "flake8",
+        "eslint",
+        "tsc",
+        "git add",
+        "git commit",
+        "git branch",
+        "git checkout",
+        "mkdir ",
+        "echo ",
+    )
+
+    # High-risk shell patterns that still prompt for approval in `auto` mode
+    AUTO_HIGH_RISK_PATTERNS = (
+        re.compile(r"\bgit\s+push\b", re.IGNORECASE),
+        re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE),
+        re.compile(r"\b(?:rm|rmdir|del|erase|Remove-Item)\b", re.IGNORECASE),
+        re.compile(r"\b(?:sudo|chmod|chown|docker|kubectl|terraform)\b", re.IGNORECASE),
+        re.compile(r"\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b", re.IGNORECASE),
+    )
+
     def __init__(
         self,
         require_approval_for_edits: bool = True,
         read_only_tools: set[str] | None = None,
         plan_only: bool = False,
         permission_store: PermissionRuleStore | None = None,
+        permission_mode: str | None = None,
     ) -> None:
         self.require_approval_for_edits = require_approval_for_edits
         self.read_only_tools: set[str] = set(read_only_tools or set())
         self.plan_only = plan_only
         self.permission_store = permission_store
+        if permission_mode in {"strict", "default", "auto", "turbo"}:
+            self.permission_mode = permission_mode
+        else:
+            self.permission_mode = "default" if require_approval_for_edits else "turbo"
 
     def _check_user_permission_rules(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision | None:
         if self.permission_store is None:
@@ -211,13 +252,19 @@ class SecurityPolicyHook:
                     reason=f"Read-only MCP tool '{tool_name}' auto-allowed by readOnlyHint.",
                     risk_level="low",
                 )
+            if self.permission_mode == "turbo":
+                return HookDecision(
+                    action=HookAction.ALLOW,
+                    reason=f"External MCP tool '{tool_name}' auto-allowed in Turbo mode.",
+                    risk_level="medium",
+                )
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,
                 reason=f"External MCP tool '{tool_name}' may have side effects and requires human approval.",
                 risk_level="medium",
             )
 
-        # 3. File mutation tools require HITL approval when enabled (or DENY in Plan-Only Mode)
+        # 3. File mutation tools require HITL approval in strict/default mode (or DENY in Plan-Only Mode)
         if tool_name in {"write_file", "edit_file", "multi_edit"}:
             if self.plan_only:
                 return HookDecision(
@@ -228,15 +275,15 @@ class SecurityPolicyHook:
             user_rule = self._check_user_permission_rules(tool_name, arguments)
             if user_rule is not None:
                 return user_rule
-            if self.require_approval_for_edits:
+            if self.permission_mode in {"auto", "turbo"}:
                 return HookDecision(
-                    action=HookAction.REQUIRE_APPROVAL,
-                    reason=f"File mutation tool '{tool_name}' on '{arguments.get('path', '')}' requires approval.",
+                    action=HookAction.ALLOW,
+                    reason=f"File edits auto-approved in '{self.permission_mode}' permission mode.",
                     risk_level="medium",
                 )
             return HookDecision(
-                action=HookAction.ALLOW,
-                reason="File edits auto-approved by runtime configuration.",
+                action=HookAction.REQUIRE_APPROVAL,
+                reason=f"File mutation tool '{tool_name}' on '{arguments.get('path', '')}' requires approval.",
                 risk_level="medium",
             )
 
@@ -253,6 +300,12 @@ class SecurityPolicyHook:
             user_rule = self._check_user_permission_rules(tool_name, arguments)
             if user_rule is not None:
                 return user_rule
+            if self.permission_mode == "turbo":
+                return HookDecision(
+                    action=HookAction.ALLOW,
+                    reason=f"Public web_fetch to '{url}' auto-allowed in Turbo mode.",
+                    risk_level="medium",
+                )
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,
                 reason=f"External network fetch to '{url}' requires approval (or save domain allow rule).",
@@ -306,7 +359,7 @@ class SecurityPolicyHook:
                 and not parsed.has_substitution
                 and all(_is_safe_clause(c) for c in clauses)
             )
-            if all_clauses_safe:
+            if all_clauses_safe and self.permission_mode != "strict":
                 return HookDecision(
                     action=HookAction.ALLOW,
                     reason="Read-only inspection or test command auto-allowed.",
@@ -320,13 +373,41 @@ class SecurityPolicyHook:
                     risk_level="high",
                 )
 
+            # Turbo mode: auto-allow all non-catastrophic, non-secret shell commands without pausing
+            if self.permission_mode == "turbo":
+                return HookDecision(
+                    action=HookAction.ALLOW,
+                    reason="Shell command auto-allowed in Turbo permission mode.",
+                    risk_level="high",
+                )
+
+            # Auto mode: intelligently allow routine local dev/build/test commands while pausing on risky ops
+            if (
+                self.permission_mode == "auto"
+                and clauses
+                and not parsed.has_substitution
+                and not any(p.search(cmd) for p in self.AUTO_HIGH_RISK_PATTERNS)
+            ):
+                def _is_auto_dev_clause(c: str) -> bool:
+                    return any(
+                        c == prefix or c.startswith(prefix + " ") or (prefix.endswith(" ") and c.startswith(prefix))
+                        for prefix in self.AUTO_DEV_BASH_PREFIXES
+                    )
+
+                if all(_is_auto_dev_clause(c) for c in clauses):
+                    return HookDecision(
+                        action=HookAction.ALLOW,
+                        reason="Routine development command auto-allowed in Auto permission mode.",
+                        risk_level="medium",
+                    )
+
             # Allow via saved permission rules ONLY if every clause is safe OR explicitly matched by an allow rule
             # (never allow command substitution or unverified chained sub-commands to piggyback on a prefix rule!)
             if not parsed.has_substitution and not parsed.has_redirection and clauses:
                 all_clauses_permitted = True
                 matched_reason = ""
                 for clause in clauses:
-                    if _is_safe_clause(clause):
+                    if _is_safe_clause(clause) and self.permission_mode != "strict":
                         continue
                     c_rule = self._check_user_permission_rules(tool_name, {"command": clause})
                     if c_rule is not None and c_rule.action == HookAction.ALLOW:
@@ -343,7 +424,11 @@ class SecurityPolicyHook:
 
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,
-                reason=f"Shell command '{cmd}' may have side effects and requires human approval.",
+                reason=(
+                    f"Strict review mode active: command '{cmd}' requires human approval."
+                    if self.permission_mode == "strict"
+                    else f"Shell command '{cmd}' may have side effects and requires human approval."
+                ),
                 risk_level="high",
             )
 

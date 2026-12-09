@@ -77,6 +77,45 @@ def test_bash_clause_parser_blocks_chaining_and_secret_bypass(tmp_path: Path) ->
     assert plan_hook.evaluate("run_bash", {"command": "pytest -q > dump.txt"}).action == HookAction.DENY
 
 
+def test_four_tier_local_permission_modes(tmp_path: Path) -> None:
+    # 1. strict (请求审查): even `pytest` and `edit_file` require approval; `.env` still DENY
+    strict_hook = SecurityPolicyHook(permission_mode="strict")
+    assert strict_hook.evaluate("run_bash", {"command": "pytest -q"}).action == HookAction.REQUIRE_APPROVAL
+    assert strict_hook.evaluate("edit_file", {"path": "app.py"}).action == HookAction.REQUIRE_APPROVAL
+    assert strict_hook.evaluate("run_bash", {"command": "cat .env"}).action == HookAction.DENY
+
+    # 2. default (默认): safe `pytest` allowed; `edit_file` & mutating bash require approval
+    default_hook = SecurityPolicyHook(permission_mode="default")
+    assert default_hook.evaluate("run_bash", {"command": "pytest -q"}).action == HookAction.ALLOW
+    assert default_hook.evaluate("edit_file", {"path": "app.py"}).action == HookAction.REQUIRE_APPROVAL
+    assert default_hook.evaluate("run_bash", {"command": "python build.py"}).action == HookAction.REQUIRE_APPROVAL
+
+    # 3. auto (自动): edits & routine dev commands allowed; high-risk ops (`git push`, `rm`) still require approval
+    auto_hook = SecurityPolicyHook(permission_mode="auto")
+    assert auto_hook.evaluate("edit_file", {"path": "app.py"}).action == HookAction.ALLOW
+    assert auto_hook.evaluate("run_bash", {"command": "python build.py"}).action == HookAction.ALLOW
+    assert auto_hook.evaluate("run_bash", {"command": "git push origin main"}).action == HookAction.REQUIRE_APPROVAL
+    assert auto_hook.evaluate("run_bash", {"command": "rm -rf temp_dir"}).action == HookAction.REQUIRE_APPROVAL
+    assert auto_hook.evaluate("web_fetch", {"url": "https://example.com"}).action == HookAction.REQUIRE_APPROVAL
+
+    # 4. turbo (Turbo): allows edits, bash, public web_fetch, external MCP; still blocks `.env` & `rm -rf /`
+    turbo_hook = SecurityPolicyHook(permission_mode="turbo")
+    assert turbo_hook.evaluate("edit_file", {"path": "app.py"}).action == HookAction.ALLOW
+    assert turbo_hook.evaluate("run_bash", {"command": "git push origin main"}).action == HookAction.ALLOW
+    assert turbo_hook.evaluate("web_fetch", {"url": "https://example.com"}).action == HookAction.ALLOW
+    assert turbo_hook.evaluate("mcp__github__create_issue", {}).action == HookAction.ALLOW
+    assert turbo_hook.evaluate("run_bash", {"command": "cat .env"}).action == HookAction.DENY
+    assert turbo_hook.evaluate("run_bash", {"command": "rm -rf /"}).action == HookAction.DENY
+
+    # 5. Settings API persists permission_mode cleanly
+    cfg = Settings(forge_db_path=str(tmp_path / "perm_mode.db"), forge_provider="mock")
+    client = TestClient(create_app(cfg))
+    r_upd = client.post("/api/config/settings", json={"permission_mode": "auto"})
+    assert r_upd.status_code == 200
+    assert r_upd.json()["permission_mode"] == "auto"
+    assert client.get("/api/config/settings").json()["permission_mode"] == "auto"
+
+
 class _ReasoningAndBashMockLLM(LLMClient):
     model = "deepseek-reasoner"
 
