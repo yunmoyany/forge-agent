@@ -320,10 +320,8 @@ class EvalRunner:
             tool_calls = sum(1 for t in traces if t["kind"] in {"tool", "mcp"})
             subagent_calls = sum(1 for t in traces if t["kind"] == "subagent")
             skills_loaded = sum(1 for t in traces if t["kind"] == "skill")
-            subagent_tokens = sum(
-                int(t.get("prompt_tokens", 0)) for t in traces if t["kind"] == "subagent"
-            )
-            total_tokens = run_res.total_tokens + subagent_tokens
+            # AgentHarness already rolls subagent prompt/completion/cached tokens & USD cost into run_res!
+            total_tokens = run_res.total_tokens
             prompt_tokens = run_res.prompt_tokens
             cached_tokens = run_res.cached_tokens
             cache_hit_rate = (

@@ -141,6 +141,12 @@ class BackgroundProcessManager:
                 t.cancel()
         if mp._reader_tasks:
             await asyncio.gather(*mp._reader_tasks, return_exceptions=True)
+        transport = getattr(mp.proc, "_transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
         return True
 
     async def cleanup_run(self, run_id: str) -> int:

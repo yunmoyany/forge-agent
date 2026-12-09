@@ -479,11 +479,24 @@ class AgentHarness:
                         else "mcp" if tc_item.name.startswith("mcp__")
                         else "tool"
                     )
-                    span_prompt_tokens = (
-                        int(exec_res.metadata.get("subagent_tokens", 0))
-                        if span_kind == "subagent"
-                        else 0
-                    )
+                    nonlocal total_tokens, total_prompt_tokens, total_completion_tokens, total_cached_tokens, total_cost_usd
+                    span_prompt_tokens = 0
+                    span_completion_tokens = 0
+                    if span_kind == "subagent":
+                        sub_pt = int(exec_res.metadata.get("subagent_prompt_tokens", 0) or 0)
+                        sub_ct = int(exec_res.metadata.get("subagent_completion_tokens", 0) or 0)
+                        sub_ca = int(exec_res.metadata.get("subagent_cached_tokens", 0) or 0)
+                        sub_tot = int(exec_res.metadata.get("subagent_tokens", 0) or 0)
+                        sub_cost = float(exec_res.metadata.get("subagent_cost_usd", 0.0) or 0.0)
+                        if sub_pt == 0 and sub_ct == 0 and sub_tot > 0:
+                            sub_pt = sub_tot
+                        span_prompt_tokens = sub_pt
+                        span_completion_tokens = sub_ct
+                        total_prompt_tokens += sub_pt
+                        total_completion_tokens += sub_ct
+                        total_cached_tokens += sub_ca
+                        total_tokens += sub_pt + sub_ct
+                        total_cost_usd = round(total_cost_usd + sub_cost, 6)
                     if span_kind == "skill" and not exec_res.is_error:
                         await emit(
                             EventType.SKILL_LOADED,
@@ -503,7 +516,7 @@ class AgentHarness:
                         status="error" if exec_res.is_error else "ok",
                         latency_ms=t_ms,
                         prompt_tokens=span_prompt_tokens,
-                        completion_tokens=0,
+                        completion_tokens=span_completion_tokens,
                         metadata=trace_meta,
                     )
                     self.store.append_message(

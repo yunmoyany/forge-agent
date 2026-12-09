@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.19.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.24.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -119,7 +119,12 @@ flowchart TB
 | **v0.16** | ✅ 已完成 | **Explorer Subagent 并行升级**（`read_file` / `grep_search` / `glob_files` / `repo_map` 全套只读工具 + `asyncio.gather` 同轮并发）、**白盒 `/context` Token 窗口构成透视**（`GET /api/sessions/{id}/context-breakdown` + 顶栏五色堆叠条浮层 + `multi_edit` 压缩追踪修复）、**SQLite 标题+正文全文会话搜索**（`GET /api/sessions/search` + 侧栏命中摘要预览） |
 | **v0.17** | ✅ 已完成 | **`.gitignore` / `.forgeignore` 统一过滤引擎**（`ignore.py` 原地剪枝遍历，全链路接入 RepoMap / `glob_files` / `grep_search` / 工作区浏览）、**自定义斜杠指令模板引擎**（`.forge/commands/*.md` + `$ARGUMENTS` 展开 + Composer `/` 自动补全融合）、**单次美元预算熔断（`max_cost_usd`）与全局用量成本汇总看板**（`GET /api/usage/summary` + 设置中心实时汇总） |
 | **v0.18** | ✅ 已完成 | **安全与实时内核强化**：引号感知 **Bash 命令子句安全拆分**（防 `&&`/`|`/`$()`/`.env` 权限绕过与 `curl\|bash` 拦截）、**`reasoning_content` 思考链实时流式透传与折叠卡片**、**`run_bash` 逐行流式终端输出（`tool_output_delta`）**、独立 **Shadow Git 影子快照引擎**（一键恢复含 Bash 副作用在内的整库变更） |
-| **v0.19（当前）** | ✅ 已完成 | **长任务智能与无头自动化**：**LLM 驱动结构化语义压缩**（`maybe_compact_async` + `/compact <focus>` + 规则容灾回退）、**`Stop` 完成门禁钩子**（结束前强制验收失败则打回自愈）、**后台终端进程管理**（`run_bash(background=True)` / `process_output` / `process_kill` + 自动清理）、**CLI Headless JSON/NDJSON 与 `stdin` 管道模式**、**Web 多模态图片粘贴与 Vision 协议支持** |
+| **v0.19** | ✅ 已完成 | **长任务智能与无头自动化**：**LLM 驱动结构化语义压缩**（`maybe_compact_async` + `/compact <focus>` + 规则容灾回退）、**`Stop` 完成门禁钩子**（结束前强制验收失败则打回自愈）、**后台终端进程管理**（`run_bash(background=True)` / `process_output` / `process_kill` + 自动清理）、**CLI Headless JSON/NDJSON 与 `stdin` 管道模式**、**Web 多模态图片粘贴与 Vision 协议支持** |
+| **v0.20** | ✅ 已完成 | **IDE 级工程深度**：**LSP/静态诊断集成**（`diagnostics.py` 零依赖 Python AST + 自动发现 `ruff`/`pyright`/`tsc` + `lsp_diagnostics`）、**会话级常驻复用 `DockerSandboxPool`**（`docker exec` + 空闲回收）、**多专业工作模式**（`Code`/`Plan`/`Debug`/`Ask` + `.forge/modes.json`）、**条件触发规则**（`.forge/rules/*.md` 按 `globs`/`keywords` 尾部注入）、**MCP Resources & Prompts 全协议补齐** |
+| **v0.21** | ✅ 已完成 | **安全补丁与多代理深水区**：`grep_search` 原生 **`ripgrep (rg)` 加速 + 无缝纯 Python 降级**、**Stale Read Guard**（`mtime + sha256` 冲突保护）、原子多文件 Unified Diff **`apply_patch`**、通用可写 **`WorkerSubagent`（`delegate_task`，支持 `use_worktree=True` 独立 Git Worktree 隔离编码）**、**Anthropic / OpenRouter 显式 `cache_control` 断点注入**与后台标签页审批/完成桌面提醒 |
+| **v0.22** | ✅ 已完成 | **记忆、上下文与交互生态**：**两级跨会话记忆**（全局 `~/.forge/FORGE.md` + 项目 `FORGE.md` + `memory_write` 自主沉淀）、统一 **`@git`/`@diff`/`@problems`/`@map`** 上下文提供器、**单文件自包含 HTML 交互式轨迹回放导出**（`?format=html`）、**终端交互式多轮 REPL（`forge chat`）** |
+| **v0.23** | ✅ 已完成 | **工作流、多语言评测与 CI 现代化**：Goose 风格 **YAML Recipes 多阶段工作流**（`forge recipe run` + `verify_cmd` 门禁）、Skill 目录包 **L3 捆绑资源读取与一键安装**、**Hunk 级局部 Diff 审阅与单块撤销/评论发回**、**14 题跨语言评测（12 Python + 2 JS）与失败根因自动归因**、Node 24 Actions + `ruff` CI 门禁 |
+| **v0.24（当前）** | ✅ 已完成 | **内核精修与零警告收官**：**子代理 Token/美元成本实时汇总进主循环与预算熔断护栏**、AST 级 **`code_symbols`（定义跳转 / 全库引用查找）**、**14/14 评测题 100% 隐藏边界测试（`hidden_tests`）覆盖**、彻底消除 Windows `ProactorEventLoop` 子进程清理警告（**99 项测试 0 报错 0 警告**） |
 
 ---
 
@@ -176,7 +181,7 @@ forge-agent/
 ├── examples/
 │   ├── buggy_calculator/         # 内置带 Bug 的演示仓库
 │   └── mcp_demo_server.py        # 零依赖参考 stdio MCP Server
-├── tests/                        # 39 项单元测试与端到端集成测试
+├── tests/                        # 99 项零警告单元测试与端到端集成测试
 ├── Dockerfile                    # 多阶段生产容器镜像定义
 └── .github/workflows/ci.yml      # GitHub Actions 持续集成测试流水线
 ```

@@ -210,7 +210,7 @@ async def test_mcp_streamable_http_client_json_and_sse() -> None:
 async def test_explorer_subagent_context_isolation_and_readonly(tmp_path: Path) -> None:
     # Verify physical read-only tool restriction (zero mutating/shell/network tools)
     ro_registry = build_readonly_explorer_registry()
-    assert set(ro_registry.list_names()) == {"read_file", "grep_search", "glob_files", "repo_map"}
+    assert set(ro_registry.list_names()) == {"read_file", "grep_search", "glob_files", "repo_map", "code_symbols"}
     assert not (set(ro_registry.list_names()) & {"write_file", "edit_file", "multi_edit", "run_bash", "web_fetch"})
 
     ws = tmp_path / "calc_explore"

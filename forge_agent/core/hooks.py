@@ -259,7 +259,7 @@ class SecurityPolicyHook:
         if (
             tool_name in {
                 "read_file", "grep_search", "glob_files", "repo_map",
-                "lsp_diagnostics", "mcp_read_resource",
+                "lsp_diagnostics", "code_symbols", "mcp_read_resource",
                 "todo_write", "load_skill", "delegate_explore",
                 "process_output", "process_kill",
             }
