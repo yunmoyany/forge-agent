@@ -1,0 +1,368 @@
+"""Goose-inspired Parameterized YAML Recipes Multi-Stage Workflow Engine (`forge recipe run`).
+
+Allows teams to define reusable, multi-stage agent pipelines in `<workspace>/.forge/recipes/*.yaml`
+with typed parameters (`{{param}}`), per-stage modes, and optional deterministic shell verification
+gates (`verify_cmd`) between stages.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from forge_agent.config import Settings
+from forge_agent.core.approval import ApprovalManager, ApprovalResult
+from forge_agent.core.factory import assemble_harness
+from forge_agent.core.llm import LLMClient
+from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.storage.store import SessionStore
+
+_PARAM_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
+_RECIPE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+
+
+@dataclass(slots=True)
+class RecipeParameter:
+    name: str
+    description: str = ""
+    required: bool = False
+    default: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "required": self.required,
+            "default": self.default,
+        }
+
+
+@dataclass(slots=True)
+class RecipeStep:
+    id: str
+    prompt: str
+    mode: str = ""
+    verify_cmd: str = ""
+    max_steps: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "prompt": self.prompt,
+            "mode": self.mode,
+            "verify_cmd": self.verify_cmd,
+            "max_steps": self.max_steps,
+        }
+
+
+@dataclass(slots=True)
+class RecipeSpec:
+    name: str
+    description: str
+    steps: list[RecipeStep]
+    parameters: list[RecipeParameter] = field(default_factory=list)
+    mode: str = "code"
+    source: str = "workspace"  # builtin | workspace | file
+    path: str = ""
+
+    def resolve_params(self, supplied: dict[str, str] | None = None) -> dict[str, str]:
+        provided = {k.strip(): str(v) for k, v in (supplied or {}).items()}
+        resolved: dict[str, str] = {}
+        for p in self.parameters:
+            if p.name in provided and provided[p.name] != "":
+                resolved[p.name] = provided[p.name]
+            elif p.default != "":
+                resolved[p.name] = p.default
+            elif p.required:
+                raise ValueError(f"Missing required recipe parameter: '{p.name}'")
+            else:
+                resolved[p.name] = ""
+        for k, v in provided.items():
+            resolved.setdefault(k, v)
+        return resolved
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "mode": self.mode,
+            "source": self.source,
+            "path": self.path,
+            "parameters": [p.to_dict() for p in self.parameters],
+            "steps": [s.to_dict() for s in self.steps],
+        }
+
+
+@dataclass(slots=True)
+class RecipeStepOutcome:
+    step_id: str
+    status: str  # completed | verify_failed | failed
+    final_answer: str
+    agent_steps: int
+    tokens: int
+    cost_usd: float
+    verify_exit_code: int | None = None
+    verify_output: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "status": self.status,
+            "final_answer": self.final_answer,
+            "agent_steps": self.agent_steps,
+            "tokens": self.tokens,
+            "cost_usd": self.cost_usd,
+            "verify_exit_code": self.verify_exit_code,
+            "verify_output": self.verify_output,
+        }
+
+
+@dataclass(slots=True)
+class RecipeRunResult:
+    recipe_name: str
+    session_id: str
+    status: str  # completed | failed
+    step_outcomes: list[RecipeStepOutcome] = field(default_factory=list)
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    latency_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recipe_name": self.recipe_name,
+            "session_id": self.session_id,
+            "status": self.status,
+            "total_tokens": self.total_tokens,
+            "estimated_cost_usd": round(self.estimated_cost_usd, 6),
+            "latency_ms": self.latency_ms,
+            "step_outcomes": [s.to_dict() for s in self.step_outcomes],
+        }
+
+
+def render_recipe_template(text: str, params: dict[str, str]) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        key = match.group(1)
+        return params.get(key, match.group(0))
+
+    return _PARAM_RE.sub(_sub, text)
+
+
+def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "file", path: str = "") -> RecipeSpec:
+    data = yaml.safe_load(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Recipe YAML must be a mapping object.")
+    name = str(data.get("name") or default_name).strip().lower()
+    if not _RECIPE_SLUG_RE.match(name):
+        raise ValueError(f"Invalid recipe name '{name}'. Use lowercase letters, digits, '-' or '_'.")
+    desc = str(data.get("description") or f"Workflow recipe '{name}'").strip()
+    mode = str(data.get("mode") or "code").strip().lower()
+
+    params: list[RecipeParameter] = []
+    for item in data.get("parameters") or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        params.append(
+            RecipeParameter(
+                name=str(item["name"]).strip(),
+                description=str(item.get("description") or "").strip(),
+                required=bool(item.get("required", False)),
+                default=str(item.get("default") or ""),
+            )
+        )
+
+    steps: list[RecipeStep] = []
+    for idx, st in enumerate(data.get("steps") or [], start=1):
+        if isinstance(st, str) and st.strip():
+            steps.append(RecipeStep(id=f"step_{idx}", prompt=st.strip()))
+        elif isinstance(st, dict) and str(st.get("prompt") or "").strip():
+            steps.append(
+                RecipeStep(
+                    id=str(st.get("id") or f"step_{idx}").strip(),
+                    prompt=str(st["prompt"]).strip(),
+                    mode=str(st.get("mode") or "").strip().lower(),
+                    verify_cmd=str(st.get("verify_cmd") or "").strip(),
+                    max_steps=max(0, int(st.get("max_steps", 0) or 0)),
+                )
+            )
+    if not steps:
+        raise ValueError(f"Recipe '{name}' must define at least one step with a prompt.")
+    return RecipeSpec(
+        name=name,
+        description=desc,
+        steps=steps,
+        parameters=params,
+        mode=mode,
+        source=source,
+        path=path,
+    )
+
+
+BUILTIN_RECIPES: tuple[RecipeSpec, ...] = (
+    RecipeSpec(
+        name="code-review",
+        description="Two-stage read-only security & architecture review pipeline.",
+        mode="ask",
+        source="builtin",
+        parameters=[
+            RecipeParameter(name="target", description="File or directory scope", required=False, default="."),
+        ],
+        steps=[
+            RecipeStep(
+                id="inspect",
+                prompt="Inspect `{{target}}` using `repo_map`, `lsp_diagnostics`, and `read_file`. Summarize architecture and high-risk areas.",
+                mode="ask",
+            ),
+            RecipeStep(
+                id="audit",
+                prompt="Based on your inspection of `{{target}}`, output prioritized `[CRITICAL]`/`[WARN]`/`[SUGGESTION]` findings with exact `file:line` references.",
+                mode="ask",
+            ),
+        ],
+    ),
+    RecipeSpec(
+        name="bug-fix-verify",
+        description="Reproduce, fix, and deterministically verify a target module.",
+        mode="debug",
+        source="builtin",
+        parameters=[
+            RecipeParameter(name="target", description="Target module or issue description", required=True),
+            RecipeParameter(name="test_cmd", description="Verification command", required=False, default="python -m pytest -q"),
+        ],
+        steps=[
+            RecipeStep(
+                id="diagnose_and_fix",
+                prompt="Diagnose and apply the minimal root-cause fix for: {{target}}. Verify with `{{test_cmd}}`.",
+                mode="debug",
+                verify_cmd="{{test_cmd}}",
+            ),
+        ],
+    ),
+)
+
+
+class RecipeRegistry:
+    """Discovers built-in + workspace `.forge/recipes/*.yaml` parameterized workflow recipes."""
+
+    def __init__(self, workspace_root: Path) -> None:
+        self.workspace_root = workspace_root.resolve()
+        self.recipes_dir = self.workspace_root / ".forge" / "recipes"
+
+    def list_recipes(self) -> list[RecipeSpec]:
+        merged: dict[str, RecipeSpec] = {r.name: r for r in BUILTIN_RECIPES}
+        if self.recipes_dir.is_dir():
+            for fp in sorted(list(self.recipes_dir.glob("*.yaml")) + list(self.recipes_dir.glob("*.yml"))):
+                try:
+                    raw = fp.read_text(encoding="utf-8", errors="replace")
+                    spec = parse_recipe_yaml(raw, default_name=fp.stem, source="workspace", path=str(fp))
+                    merged[spec.name] = spec
+                except (OSError, ValueError, yaml.YAMLError):
+                    continue
+        return sorted(merged.values(), key=lambda r: (0 if r.source == "workspace" else 1, r.name))
+
+    def get(self, name_or_path: str) -> RecipeSpec | None:
+        candidate = Path(name_or_path)
+        if candidate.is_file():
+            raw = candidate.read_text(encoding="utf-8", errors="replace")
+            return parse_recipe_yaml(raw, default_name=candidate.stem, source="file", path=str(candidate.resolve()))
+        slug = name_or_path.strip().lower()
+        for r in self.list_recipes():
+            if r.name == slug:
+                return r
+        return None
+
+
+async def run_recipe(
+    recipe: RecipeSpec,
+    *,
+    params: dict[str, str] | None,
+    cfg: Settings,
+    llm: LLMClient,
+    sandbox: SandboxBackend,
+    store: SessionStore,
+    auto_approve: bool = True,
+) -> RecipeRunResult:
+    """Execute a multi-stage YAML Recipe sequentially inside one shared session."""
+    t0 = time.perf_counter()
+    resolved_params = recipe.resolve_params(params)
+
+    session = store.create_session(
+        workspace=str(sandbox.workspace_root),
+        title=f"Recipe: {recipe.name}",
+        sandbox_mode=sandbox.mode,
+        provider=cfg.forge_provider,
+        model=llm.model,
+    )
+
+    async def _auto_resolve(_req: dict[str, Any]) -> ApprovalResult:
+        return ApprovalResult(approved=auto_approve, comment="Recipe runner approval policy")
+
+    outcomes: list[RecipeStepOutcome] = []
+    total_tokens = 0
+    total_cost = 0.0
+    overall_status = "completed"
+
+    for step_spec in recipe.steps:
+        rendered_prompt = render_recipe_template(step_spec.prompt, resolved_params)
+        step_mode = step_spec.mode or recipe.mode or "code"
+        harness, _ = assemble_harness(
+            cfg=cfg,
+            llm=llm,
+            sandbox=sandbox,
+            store=store,
+            approvals=ApprovalManager(),
+            require_approval_for_edits=not auto_approve,
+            agent_mode=step_mode,
+        )
+        if step_spec.max_steps > 0:
+            harness.max_steps = step_spec.max_steps
+
+        res = await harness.run(
+            session_id=session["id"],
+            user_input=rendered_prompt,
+            inline_approval_resolver=_auto_resolve,
+        )
+        total_tokens += res.total_tokens
+        total_cost += res.estimated_cost_usd
+
+        verify_exit: int | None = None
+        verify_out = ""
+        st_status = "completed" if res.status == "completed" else "failed"
+
+        if st_status == "completed" and step_spec.verify_cmd:
+            vcmd = render_recipe_template(step_spec.verify_cmd, resolved_params)
+            vres = await sandbox.run_command(vcmd, timeout=30)
+            verify_exit = vres.exit_code
+            verify_out = ((vres.stdout or "") + ("\n" + vres.stderr if vres.stderr else "")).strip()[:600]
+            if vres.exit_code != 0 or vres.timed_out:
+                st_status = "verify_failed"
+
+        outcomes.append(
+            RecipeStepOutcome(
+                step_id=step_spec.id,
+                status=st_status,
+                final_answer=res.final_answer,
+                agent_steps=res.steps,
+                tokens=res.total_tokens,
+                cost_usd=res.estimated_cost_usd,
+                verify_exit_code=verify_exit,
+                verify_output=verify_out,
+            )
+        )
+        if st_status != "completed":
+            overall_status = "failed"
+            break
+
+    return RecipeRunResult(
+        recipe_name=recipe.name,
+        session_id=session["id"],
+        status=overall_status,
+        step_outcomes=outcomes,
+        total_tokens=total_tokens,
+        estimated_cost_usd=round(total_cost, 6),
+        latency_ms=int((time.perf_counter() - t0) * 1000),
+    )

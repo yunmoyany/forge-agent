@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.22.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.23.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.22.0）
+## 核心特性（v0.23.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
@@ -76,10 +76,10 @@ flowchart TB
   - 内置 **多专业工作模式（`Code` / `Plan` / `Debug` / `Ask` + `.forge/modes.json` 自定义模式）** 与 **条件触发规则（`.forge/rules/*.md`）**：支持按 `globs` 路径通配符与 `keywords` 关键词动态在尾部按需注入规范（`alwaysApply` 冻结入前缀，零击穿 KV-Cache）；
   - 内置 **Adaptive Complexity Gating**：小仓库轻装省 Token，大仓库自动挂载 Skills、物理只读 **Explorer Subagent（`delegate_explore`）**与**通用编码子代理 `WorkerSubagent`（`delegate_task`，支持 `use_worktree=True` 绑定独立 Git Worktree 隔离开发）**。
 - **标准化扩展与解耦式 Web 工作台（`/` 与 `/eval`）**
-  - 原生实现 JSON-RPC 2.0 **MCP Client（Stdio & Streamable HTTP）**，完整支持 **Tools + Resources（自动挂载只读 `mcp_read_resource` 工具）+ Prompts（自动映射 `/mcp__<server>__<prompt>` 斜杠命令）**，搭配 **`SKILL.md` 渐进式按需加载**；
-  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、**多模态截图粘贴/上传（Vision 协议）**、**`.forge/commands/*.md` 自定义斜杠指令模板（含 `$ARGUMENTS` 展开）**、**SQLite 标题+正文全文会话搜索（带命中摘要）**、**单文件自包含 HTML 交互式轨迹回放导出（`?format=html`）**、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git Worktree 切换/变更审阅、Skills 与 MCP 双列画廊以及全局设置中心（含**全局用量成本汇总**、**单次美元预算熔断**与**后台标签页审批/完成提醒**）；独立评测工作台解耦部署在 `/eval`，CLI 完整支持 **交互式多轮 REPL（`forge chat`）** 与 **`--headless` / `--output-format json|stream-json` / `--bare` / `stdin` 管道**接入 CI/CD。
-- **并发 Mini-SWE-Bench 评测与企业级治理**
-  - 内置 **12 道**隔离沙箱 BugFix 评测题，支持 `--concurrency` 并发 A/B 对比评测与 Markdown 报告自动导出；
+  - 原生实现 JSON-RPC 2.0 **MCP Client（Stdio & Streamable HTTP）**，完整支持 **Tools + Resources（自动挂载只读 `mcp_read_resource` 工具）+ Prompts（自动映射 `/mcp__<server>__<prompt>` 斜杠命令）**，搭配 **`SKILL.md` 渐进式按需加载（支持 L3 `references/`/`scripts/`/`templates/` 目录包资源读取与一键目录安装）**及 **Goose 风格参数化多阶段 YAML Recipes 工作流（`forge recipe run`，支持阶段间确定性 `verify_cmd` 门禁）**；
+  - 面向日常研发的 `/` 主工作台集成统一单轮对话流、零弹窗新建对话、**多模态截图粘贴/上传（Vision 协议）**、**`.forge/commands/*.md` 自定义斜杠指令模板（含 `$ARGUMENTS` 展开）**、**SQLite 标题+正文全文会话搜索（带命中摘要）**、**单文件自包含 HTML 交互式轨迹回放导出（`?format=html`）**、侧栏置顶/归档/分叉菜单、工作区文件/全文代码搜索/AST 符号地图/Git Worktree 切换/**Hunk 级局部 Diff 审阅（单块撤销 + 选中改动块评论发回 Agent）**、Skills 与 MCP 双列画廊以及全局设置中心（含**全局用量成本汇总**、**单次美元预算熔断**与**后台标签页审批/完成提醒**）；独立评测工作台解耦部署在 `/eval`，CLI 完整支持 **交互式多轮 REPL（`forge chat`）**、**YAML Recipes（`forge recipe run`）** 与 **`--headless` / `--output-format json|stream-json` / `--bare` / `stdin` 管道**接入 CI/CD。
+- **跨语言并发 Mini-SWE-Bench 评测与企业级治理**
+  - 内置 **14 道**隔离沙箱跨语言 BugFix 评测题（12 Python + 2 JavaScript/Node.js，`clean-workspace-v1` 独立判分 + 自动失败根因归因 `stuck_loop` / `patch_error` / `location_error` / `syntax_error` / `tests_failed`），支持 `--concurrency` 并发 A/B 对比评测与 Markdown 报告自动导出；CI 接入 Node 24 Actions + `ruff` 静态检查与双版本 Python 回归门禁；
   - 多模型路由内置指数退避重试、主备 Fallback 与**熔断器（Circuit Breaker）**；内置租户级 RPM/TPM 令牌桶限流（HTTP `429`）与多阶段 `Dockerfile`。
 
 ---

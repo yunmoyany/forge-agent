@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
@@ -182,6 +184,47 @@ class SkillRegistry:
                         extras.append(child.relative_to(skill_dir).as_posix())
         return meta, body, extras
 
+    def read_skill_resource(self, name: str, rel_resource: str, max_chars: int = 12000) -> str:
+        """Safely read a bundled resource inside a skill package (`references/`, `scripts/`, `templates/`)."""
+        meta = self._skills.get(name)
+        if meta is None:
+            raise KeyError(f"Skill '{name}' not found.")
+        skill_dir = meta.skill_file.parent.resolve()
+        norm = rel_resource.replace("\\", "/").strip().lstrip("./")
+        if not norm or not norm.startswith(("references/", "scripts/", "templates/")):
+            raise PermissionError(
+                f"Skill resource '{rel_resource}' must reside under references/, scripts/, or templates/."
+            )
+        target = resolve_safe_path(skill_dir, norm)
+        if not target.is_file():
+            raise FileNotFoundError(f"Resource '{norm}' not found inside skill '{name}'.")
+        text = target.read_text(encoding="utf-8", errors="replace")
+        if len(text) > max_chars:
+            return text[:max_chars] + f"\n... [truncated at {max_chars} chars]"
+        return text
+
+
+def install_skill_from_directory(src_dir: Path, dest_root: Path) -> SkillMetadata:
+    """Install a directory-based Skill package (`SKILL.md` + optional `references/`/`scripts/`/`templates/`)."""
+    src = src_dir.resolve()
+    skill_md = src / "SKILL.md"
+    if not skill_md.is_file():
+        raise FileNotFoundError(f"No SKILL.md found in '{src}'.")
+    meta, _ = _parse_skill_file(skill_md)
+    safe_slug = re.sub(r"[^a-z0-9_-]+", "-", meta.name.lower()).strip("-") or "custom-skill"
+    target_dir = dest_root.resolve() / safe_slug
+    target_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(skill_md, target_dir / "SKILL.md")
+    for sub in ("references", "scripts", "templates"):
+        s_sub = src / sub
+        if s_sub.is_dir():
+            d_sub = target_dir / sub
+            if d_sub.exists():
+                shutil.rmtree(d_sub)
+            shutil.copytree(s_sub, d_sub)
+    installed_meta, _ = _parse_skill_file(target_dir / "SKILL.md")
+    return installed_meta
+
 
 def default_skill_dirs(
     workspace_root: Path | None = None,
@@ -206,11 +249,21 @@ def build_load_skill_tool(registry: SkillRegistry) -> Tool:
 
     async def _load_skill(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
         name = str(args.get("name", "")).strip()
+        resource = str(args.get("resource") or "").strip()
         if not name:
             available = ", ".join(s.name for s in registry.list_skills()) or "(none)"
             return ToolExecutionResult(
                 output=f"Error: 'name' is required. Available skills: {available}",
                 is_error=True,
+            )
+        if resource:
+            try:
+                res_text = registry.read_skill_resource(name, resource)
+            except (KeyError, PermissionError, FileNotFoundError) as exc:
+                return ToolExecutionResult(output=str(exc), is_error=True)
+            return ToolExecutionResult(
+                output=f"# Skill Resource: {name}/{resource}\n\n{res_text}",
+                metadata={"skill_name": name, "skill_resource": resource, "skill_chars": len(res_text)},
             )
         try:
             meta, body, extras = registry.load_skill_body(name)
@@ -224,7 +277,7 @@ def build_load_skill_tool(registry: SkillRegistry) -> Tool:
             body,
         ]
         if extras:
-            sections.append("\n## Bundled Skill Resources")
+            sections.append("\n## Bundled Skill Resources (call `load_skill(name=..., resource=...)` to read)")
             sections.extend(f"- {item}" for item in extras)
 
         output = "\n".join(sections)
@@ -240,8 +293,8 @@ def build_load_skill_tool(registry: SkillRegistry) -> Tool:
     return Tool(
         name="load_skill",
         description=(
-            "Load the full Standard Operating Procedure (SKILL.md) for a named skill from the Available Skills catalog. "
-            "Use this before starting specialized workflows like debugging, code review, or test authoring."
+            "Load the full Standard Operating Procedure (SKILL.md) for a named skill from the Available Skills catalog, "
+            "or read a bundled `references/`/`scripts/`/`templates/` file by passing `resource`."
         ),
         parameters={
             "type": "object",
@@ -249,7 +302,11 @@ def build_load_skill_tool(registry: SkillRegistry) -> Tool:
                 "name": {
                     "type": "string",
                     "description": "Exact skill name from the Available Skills catalog.",
-                }
+                },
+                "resource": {
+                    "type": "string",
+                    "description": "Optional bundled relative path inside the skill (e.g. 'references/checklist.md').",
+                },
             },
             "required": ["name"],
         },

@@ -26,6 +26,7 @@ from forge_agent.core.factory import assemble_harness
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
+from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.runtime_config import RuntimeLLMConfig
@@ -40,7 +41,9 @@ from forge_agent.storage.store import SessionStore
 
 app = typer.Typer(help="ForgeAgent — Observable, Sandboxed, HITL-Safe AI Agent Harness")
 eval_app = typer.Typer(help="Mini-SWE-Bench automated evaluation & A/B strategy benchmarking")
+recipe_app = typer.Typer(help="Parameterized multi-stage YAML workflow recipes (`forge recipe run`)")
 app.add_typer(eval_app, name="eval")
+app.add_typer(recipe_app, name="recipe")
 console = Console()
 
 
@@ -796,3 +799,74 @@ async def _chat_repl_async(
         console.print(
             f"[dim][{res.status} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
         )
+
+
+@recipe_app.command("list")
+def recipe_list(workspace: str = typer.Option(".", "--workspace", "-w")) -> None:
+    """List built-in and workspace `.forge/recipes/*.yaml` workflow recipes."""
+    ws = Path(workspace).resolve()
+    reg = RecipeRegistry(ws)
+    table = Table(title=f"ForgeAgent Recipes ({ws.name})")
+    table.add_column("Name", style="cyan")
+    table.add_column("Source", style="dim")
+    table.add_column("Mode")
+    table.add_column("Steps", justify="right")
+    table.add_column("Description")
+    for r in reg.list_recipes():
+        table.add_row(r.name, r.source, r.mode, str(len(r.steps)), r.description)
+    console.print(table)
+
+
+@recipe_app.command("run")
+def recipe_run(
+    recipe: str = typer.Argument(..., help="Recipe name or path to .yaml file"),
+    workspace: str = typer.Option(".", "--workspace", "-w"),
+    param: list[str] = typer.Option([], "--param", help="Template parameter key=value (repeatable)"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="openai | mock"),
+    model: str | None = typer.Option(None, "--model", "-m"),
+    sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
+    auto_approve: bool = typer.Option(True, "--auto-approve/--no-auto-approve"),
+) -> None:
+    """Execute a parameterized multi-stage YAML recipe workflow."""
+    ws = Path(workspace).resolve()
+    spec = RecipeRegistry(ws).get(recipe)
+    if spec is None:
+        console.print(f"[red]Recipe '{recipe}' not found.[/red]")
+        raise typer.Exit(code=1)
+    parsed_params: dict[str, str] = {}
+    for item in param:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            parsed_params[k.strip()] = v.strip()
+
+    async def _exec() -> int:
+        cfg = get_settings()
+        llm_cfg = RuntimeLLMConfig(cfg)
+        store = SessionStore(cfg.resolved_db_path())
+        chosen_provider = provider or llm_cfg.provider
+        chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
+        chosen_sandbox = sandbox or cfg.forge_sandbox_mode
+        llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
+        sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)
+        res = await run_recipe(
+            spec,
+            params=parsed_params,
+            cfg=cfg,
+            llm=llm,
+            sandbox=sb,
+            store=store,
+            auto_approve=auto_approve,
+        )
+        console.print(
+            Panel(
+                f"Recipe: [cyan]{res.recipe_name}[/cyan] | Status: [bold]{res.status}[/bold]\n"
+                f"Session: {res.session_id} | Steps: {len(res.step_outcomes)} | "
+                f"Tokens: {res.total_tokens} | Cost: ${res.estimated_cost_usd:.4f}",
+                border_style="green" if res.status == "completed" else "red",
+            )
+        )
+        return 0 if res.status == "completed" else 1
+
+    code = asyncio.run(_exec())
+    if code != 0:
+        raise typer.Exit(code=code)

@@ -16,9 +16,9 @@ from forge_agent.eval.tasks import BENCHMARK_TASKS
 
 
 def test_benchmark_suite_has_12_diverse_tasks() -> None:
-    assert len(BENCHMARK_TASKS) == 12
+    assert len(BENCHMARK_TASKS) == 14
     ids = [t.id for t in BENCHMARK_TASKS]
-    assert len(set(ids)) == 12
+    assert len(set(ids)) == 14
     difficulties = {t.difficulty for t in BENCHMARK_TASKS}
     assert difficulties == {"easy", "medium", "hard"}
     for task in BENCHMARK_TASKS:
@@ -114,7 +114,7 @@ async def test_api_eval_endpoints_and_sse_streaming(tmp_path: Path) -> None:
         # 1. List tasks & strategies
         r_tasks = await client.get("/api/eval/tasks")
         assert r_tasks.status_code == 200
-        assert len(r_tasks.json()["tasks"]) == 12
+        assert len(r_tasks.json()["tasks"]) == 14
         assert len(r_tasks.json()["strategies"]) == 4
 
         # 2. Launch async benchmark run on 2 tasks

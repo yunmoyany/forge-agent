@@ -1,4 +1,4 @@
-"""Curated Mini-SWE-Bench suite: 12 self-contained Python software engineering BugFix tasks.
+"""Curated Mini-SWE-Bench suite: 14 self-contained multi-language (12 Python + 2 JS/Node) BugFix tasks.
 
 Each task ships an isolated workspace (`files`) containing buggy source code plus a visible
 test suite, and an objective `pytest` verification command so Pass@1 is graded strictly by
@@ -833,6 +833,147 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
                     "        except ValueError:\n"
                     "            continue\n"
                     "        totals[key] = totals.get(key, 0) + val"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-13-js-rate-window",
+        editable_files=("rate_window.mjs",),
+        title="[JS] Sliding Window Rate Limiter Boundary Bug",
+        category="javascript",
+        difficulty="medium",
+        test_command="node --test",
+        prompt=(
+            "Run `node --test`, diagnose the sliding-window boundary bug in "
+            "`rate_window.mjs`, apply a minimal fix, and verify all tests pass."
+        ),
+        files={
+            "rate_window.mjs": (
+                "export class SlidingWindowLimiter {\n"
+                "  constructor(limit, windowMs) {\n"
+                "    this.limit = limit;\n"
+                "    this.windowMs = windowMs;\n"
+                "    this.hits = new Map();\n"
+                "  }\n\n"
+                "  allow(key, nowMs) {\n"
+                "    const cutoff = nowMs - this.windowMs;\n"
+                "    const list = (this.hits.get(key) || []).filter((ts) => ts >= cutoff);\n"
+                "    if (list.length > this.limit) {\n"
+                "      this.hits.set(key, list);\n"
+                "      return false;\n"
+                "    }\n"
+                "    list.push(nowMs);\n"
+                "    this.hits.set(key, list);\n"
+                "    return true;\n"
+                "  }\n"
+                "}\n"
+            ),
+            "test_rate_window.mjs": (
+                "import test from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "import { SlidingWindowLimiter } from './rate_window.mjs';\n\n"
+                "test('enforces exact limit and expires timestamps at exact window edge', () => {\n"
+                "  const lim = new SlidingWindowLimiter(2, 1000);\n"
+                "  assert.equal(lim.allow('u1', 0), true);\n"
+                "  assert.equal(lim.allow('u1', 500), true);\n"
+                "  assert.equal(lim.allow('u1', 600), false);\n"
+                "  assert.equal(lim.allow('u1', 1000), true);\n"
+                "});\n"
+            ),
+        },
+        hidden_tests={
+            "test_rate_window_holdout.mjs": (
+                "import test from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "import { SlidingWindowLimiter } from './rate_window.mjs';\n\n"
+                "test('isolates tenants independently', () => {\n"
+                "  const lim = new SlidingWindowLimiter(1, 500);\n"
+                "  assert.equal(lim.allow('a', 10), true);\n"
+                "  assert.equal(lim.allow('a', 20), false);\n"
+                "  assert.equal(lim.allow('b', 20), true);\n"
+                "});\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "rate_window.mjs",
+                "old_text": (
+                    "    const list = (this.hits.get(key) || []).filter((ts) => ts >= cutoff);\n"
+                    "    if (list.length > this.limit) {"
+                ),
+                "new_text": (
+                    "    const list = (this.hits.get(key) || []).filter((ts) => ts > cutoff);\n"
+                    "    if (list.length >= this.limit) {"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-14-js-query-parser",
+        editable_files=("query_parser.mjs",),
+        title="[JS] URL Query String Multi-Value & Encoding Parser",
+        category="javascript",
+        difficulty="medium",
+        test_command="node --test",
+        prompt=(
+            "Run `node --test`, fix the query parsing bugs in `query_parser.mjs` "
+            "(leading `?`, `+` spaces, and repeated keys), and verify tests pass."
+        ),
+        files={
+            "query_parser.mjs": (
+                "export function parseQuery(raw) {\n"
+                "  const out = {};\n"
+                "  if (!raw) return out;\n"
+                "  for (const pair of raw.split('&')) {\n"
+                "    if (!pair) continue;\n"
+                "    const idx = pair.indexOf('=');\n"
+                "    const key = decodeURIComponent(idx >= 0 ? pair.slice(0, idx) : pair);\n"
+                "    const val = idx >= 0 ? decodeURIComponent(pair.slice(idx + 1)) : '';\n"
+                "    out[key] = val;\n"
+                "  }\n"
+                "  return out;\n"
+                "}\n"
+            ),
+            "test_query_parser.mjs": (
+                "import test from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "import { parseQuery } from './query_parser.mjs';\n\n"
+                "test('strips leading question mark, decodes plus spaces, and collects repeated keys', () => {\n"
+                "  assert.deepEqual(parseQuery('?q=hello+world&tag=ai&tag=agent'), {\n"
+                "    q: 'hello world',\n"
+                "    tag: ['ai', 'agent'],\n"
+                "  });\n"
+                "});\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "query_parser.mjs",
+                "old_text": (
+                    "  for (const pair of raw.split('&')) {\n"
+                    "    if (!pair) continue;\n"
+                    "    const idx = pair.indexOf('=');\n"
+                    "    const key = decodeURIComponent(idx >= 0 ? pair.slice(0, idx) : pair);\n"
+                    "    const val = idx >= 0 ? decodeURIComponent(pair.slice(idx + 1)) : '';\n"
+                    "    out[key] = val;\n"
+                    "  }"
+                ),
+                "new_text": (
+                    "  const trimmed = raw.startsWith('?') ? raw.slice(1) : raw;\n"
+                    "  for (const pair of trimmed.split('&')) {\n"
+                    "    if (!pair) continue;\n"
+                    "    const idx = pair.indexOf('=');\n"
+                    "    const rawKey = idx >= 0 ? pair.slice(0, idx) : pair;\n"
+                    "    const rawVal = idx >= 0 ? pair.slice(idx + 1) : '';\n"
+                    "    const key = decodeURIComponent(rawKey.replace(/\\+/g, ' '));\n"
+                    "    const val = decodeURIComponent(rawVal.replace(/\\+/g, ' '));\n"
+                    "    if (Object.prototype.hasOwnProperty.call(out, key)) {\n"
+                    "      out[key] = Array.isArray(out[key]) ? [...out[key], val] : [out[key], val];\n"
+                    "    } else {\n"
+                    "      out[key] = val;\n"
+                    "    }\n"
+                    "  }"
                 ),
             }
         ],
