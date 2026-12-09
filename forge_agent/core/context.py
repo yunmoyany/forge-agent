@@ -7,6 +7,7 @@ import platform
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.storage.store import SessionStore
 
@@ -31,27 +32,14 @@ def count_workspace_files(workspace_root: Path) -> int:
     """Count non-ignored regular files in the workspace for adaptive complexity gating."""
     if not workspace_root.exists():
         return 0
-    total = 0
-    for path in workspace_root.rglob("*"):
-        if any(part in _IGNORED_PREVIEW_DIRS for part in path.relative_to(workspace_root).parts):
-            continue
-        if path.is_file():
-            total += 1
-    return total
+    return sum(1 for _ in iter_workspace_files(workspace_root))
 
 
 def _workspace_file_preview(workspace_root: Path, max_files: int = 40) -> str:
     """Deterministic, compact listing of workspace files so the agent skips blind discovery turns."""
     if not workspace_root.exists():
         return "[]"
-    found: list[str] = []
-    for path in sorted(workspace_root.rglob("*")):
-        if any(part in _IGNORED_PREVIEW_DIRS for part in path.relative_to(workspace_root).parts):
-            continue
-        if path.is_file():
-            found.append(path.relative_to(workspace_root).as_posix())
-            if len(found) >= max_files:
-                break
+    found = [rel for rel, _ in iter_workspace_files(workspace_root, limit=max_files)]
     suffix = ", ..." if len(found) >= max_files else ""
     return "[" + ", ".join(found) + suffix + "]"
 

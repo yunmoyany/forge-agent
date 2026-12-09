@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     # Harness guardrails & context engineering
     forge_max_steps: int = Field(default=20, ge=1, le=100)
     forge_max_token_budget: int = Field(default=64000, ge=2000)
+    forge_max_cost_usd: float = Field(default=0.0, ge=0.0, le=100.0)
     forge_compact_threshold_tokens: int = Field(default=24000, ge=1000)
     forge_tool_output_max_chars: int = Field(default=4000, ge=500)
     forge_doom_loop_threshold: int = Field(default=3, ge=2, le=10)

@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.ignore import iter_workspace_files
+
 IGNORED_DIRS = {
     ".git",
     ".venv",
@@ -231,12 +233,9 @@ def build_repo_map(
 
     root = workspace_root.resolve()
     code_files: list[tuple[str, Path]] = []
-    for p in sorted(root.rglob("*")):
-        rel_parts = p.relative_to(root).parts
-        if any(part in IGNORED_DIRS for part in rel_parts):
-            continue
-        if p.is_file() and p.suffix.lower() in CODE_EXTENSIONS:
-            code_files.append((p.relative_to(root).as_posix(), p))
+    for rel_str, p in iter_workspace_files(root):
+        if p.suffix.lower() in CODE_EXTENSIONS:
+            code_files.append((rel_str, p))
             if len(code_files) >= 300:
                 break
 

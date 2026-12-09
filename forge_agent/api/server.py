@@ -22,10 +22,12 @@ from forge_agent import __version__
 from forge_agent.config import Settings, get_settings
 from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.checkpoints import rollback_checkpoint, rollback_run_checkpoints
+from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import SecurityPolicyHook
+from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.ratelimit import TenantRateLimiter
@@ -163,6 +165,7 @@ class UpdateGlobalSettingsRequest(BaseModel):
     docker_image: str | None = None
     max_steps: int | None = None
     max_token_budget: int | None = None
+    max_cost_usd: float | None = Field(default=None, ge=0.0, le=100.0)
     compact_threshold_tokens: int | None = None
     tool_output_max_chars: int | None = None
     doom_loop_threshold: int | None = None
@@ -177,6 +180,13 @@ class SaveSkillRequest(BaseModel):
     description: str = Field(min_length=1, max_length=300)
     tags: list[str] = Field(default_factory=list)
     body: str = Field(min_length=1)
+
+
+class SaveSlashCommandRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=48)
+    description: str = Field(default="", max_length=200)
+    template: str = Field(min_length=1)
+    workspace: str = Field(default="examples/buggy_calculator")
 
 
 class ToggleSkillRequest(BaseModel):
@@ -817,15 +827,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _list_safe_workspace_files(ws: Path, limit: int = 200) -> list[dict[str, Any]]:
         if not ws.exists() or not ws.is_dir():
             return []
-        ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
         files: list[dict[str, Any]] = []
-        for p in sorted(ws.rglob("*")):
-            rel = p.relative_to(ws)
-            if any(part in ignored for part in rel.parts):
-                continue
-            if not p.is_file():
-                continue
-            rel_str = rel.as_posix()
+        for rel_str, p in iter_workspace_files(ws):
             if any(pat.search(rel_str) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
                 continue
             try:
@@ -836,6 +839,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if len(files) >= limit:
                 break
         return files
+
+    @app.get("/api/commands")
+    async def list_slash_commands(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        reg = SlashCommandRegistry(ws)
+        return {
+            "workspace": str(ws),
+            "commands_dir": str(reg.commands_dir),
+            "commands": [c.to_dict() for c in reg.list_commands()],
+        }
+
+    @app.post("/api/commands")
+    async def save_slash_command(req: SaveSlashCommandRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        reg = SlashCommandRegistry(ws)
+        try:
+            saved = reg.save_command(req.name, req.description, req.template)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"command": saved.to_dict()}
+
+    @app.delete("/api/commands/{name}")
+    async def delete_slash_command(
+        name: str, workspace: str = "examples/buggy_calculator"
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        reg = SlashCommandRegistry(ws)
+        ok = reg.delete_command(name)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Custom command '{name}' not found.")
+        return {"name": name, "status": "deleted"}
+
+    @app.get("/api/usage/summary")
+    async def get_usage_summary() -> dict[str, Any]:
+        return store.get_global_usage_summary()
 
     @app.get("/api/workspace/files")
     async def list_workspace_files_direct(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
@@ -1245,24 +1283,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         ws = Path(session["workspace"]).resolve()
-        if not ws.exists():
-            return {"workspace": str(ws), "files": []}
-        ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
-        files: list[dict[str, Any]] = []
-        for p in sorted(ws.rglob("*")):
-            rel = p.relative_to(ws)
-            if any(part in ignored for part in rel.parts):
-                continue
-            if not p.is_file():
-                continue
-            rel_str = rel.as_posix()
-            # Never expose secret files (e.g. .env, private keys)
-            if any(pat.search(rel_str) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
-                continue
-            files.append({"path": rel_str, "size": p.stat().st_size})
-            if len(files) >= 200:
-                break
-        return {"workspace": str(ws), "files": files}
+        return {"workspace": str(ws), "files": _list_safe_workspace_files(ws, limit=200)}
 
     @app.get("/api/sessions/{session_id}/file")
     async def read_session_workspace_file(session_id: str, path: str) -> dict[str, Any]:
@@ -1427,11 +1448,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if clean_title:
                     store.update_session(session_id, title=clean_title)
 
+        # Expand custom workspace/built-in `/cmd [args]` prompt templates if present
+        effective_prompt = req.prompt
+        stripped_prompt = req.prompt.strip()
+        if stripped_prompt.startswith("/"):
+            parts = stripped_prompt.split(None, 1)
+            cmd_slug = parts[0][1:].lower()
+            cmd_args = parts[1] if len(parts) > 1 else ""
+            matched_cmd = SlashCommandRegistry(Path(session["workspace"])).get(cmd_slug)
+            if matched_cmd is not None:
+                effective_prompt = matched_cmd.expand(cmd_args)
+
         async def _worker() -> None:
             try:
                 result = await harness.run(
                     session_id=session_id,
-                    user_input=req.prompt,
+                    user_input=effective_prompt,
                     on_event=channel.publish,
                     run_id=run_id,
                 )
