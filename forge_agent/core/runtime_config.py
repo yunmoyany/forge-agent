@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_agent.config import Settings
-from forge_agent.core.llm import LLMClient, MockLLMClient, OpenAICompatibleClient
+from forge_agent.core.llm import LLMClient, OpenAICompatibleClient
 from forge_agent.core.router import ModelRouterClient
 
 VENDOR_PRESETS: list[dict[str, Any]] = [
@@ -73,20 +73,11 @@ VENDOR_PRESETS: list[dict[str, Any]] = [
     },
     {
         "id": "ollama",
-        "label": "Ollama (本地免费)",
+        "label": "Ollama / Local OpenAI-Compatible API",
         "provider": "openai",
         "base_url": "http://127.0.0.1:11434/v1",
         "model": "qwen2.5-coder:7b",
         "models": ["qwen2.5-coder:7b", "deepseek-r1:8b", "llama3.1:8b"],
-        "needs_api_key": False,
-    },
-    {
-        "id": "mock",
-        "label": "Mock (离线演示)",
-        "provider": "mock",
-        "base_url": "",
-        "model": "mock-forge-v1",
-        "models": ["mock-forge-v1"],
         "needs_api_key": False,
     },
 ]
@@ -124,8 +115,8 @@ class RuntimeLLMConfig:
             data = json.loads(self.config_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return
-            if data.get("provider") in {"openai", "mock"}:
-                self.provider = str(data["provider"])
+            if data.get("provider") == "openai":
+                self.provider = "openai"
             if isinstance(data.get("base_url"), str):
                 self.base_url = data["base_url"].strip()
             if isinstance(data.get("model"), str) and data["model"].strip():
@@ -224,8 +215,8 @@ class RuntimeLLMConfig:
 
     def update_full_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         s = self._settings
-        if updates.get("provider") in {"openai", "mock"}:
-            self.provider = str(updates["provider"])
+        if updates.get("provider") == "openai":
+            self.provider = "openai"
         if isinstance(updates.get("base_url"), str):
             self.base_url = updates["base_url"].strip()
         if isinstance(updates.get("model"), str) and updates["model"].strip():
@@ -288,8 +279,8 @@ class RuntimeLLMConfig:
         clear_api_key: bool = False,
         temperature: float | None = None,
     ) -> dict[str, Any]:
-        if provider in {"openai", "mock"}:
-            self.provider = provider
+        if provider == "openai":
+            self.provider = "openai"
         if base_url is not None:
             self.base_url = base_url.strip()
         if model is not None and model.strip():
@@ -324,9 +315,6 @@ class RuntimeLLMConfig:
         }
 
     def build_client(self, provider: str | None = None, model: str | None = None) -> LLMClient:
-        chosen_provider = provider or self.provider
-        if chosen_provider == "mock":
-            return MockLLMClient(model=model or "mock-forge-v1")
         chosen_model = model or self.model
         primary = OpenAICompatibleClient(
             api_key=self.effective_api_key(),
@@ -356,20 +344,10 @@ class RuntimeLLMConfig:
         model: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, Any]:
-        chosen_provider = provider or self.provider
         chosen_model = (model or self.model).strip()
         chosen_url = (base_url if base_url is not None else self.base_url).strip()
 
         start = time.perf_counter()
-        if chosen_provider == "mock":
-            return {
-                "ok": True,
-                "provider": "mock",
-                "model": chosen_model or "mock-forge-v1",
-                "latency_ms": int((time.perf_counter() - start) * 1000) + 1,
-                "reply": "Mock offline LLM is ready (0 cost).",
-            }
-
         key_to_use = (api_key or "").strip() or self.effective_api_key(chosen_url)
         try:
             client = OpenAICompatibleClient(

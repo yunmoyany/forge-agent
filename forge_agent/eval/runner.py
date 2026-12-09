@@ -19,7 +19,6 @@ from forge_agent.core.llm import LLMClient
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.eval.grader import grade_submission
-from forge_agent.eval.mock_llm import BenchmarkMockLLMClient
 from forge_agent.eval.tasks import BenchmarkTask, get_tasks
 from forge_agent.sandbox import create_sandbox
 from forge_agent.storage.store import SessionStore
@@ -242,11 +241,7 @@ class EvalRunner:
                 model=model,
             )
 
-            llm: LLMClient
-            if provider == "mock":
-                llm = BenchmarkMockLLMClient(task=task, strategy_id=strategy.id, model=model)
-            else:
-                llm = self.llm_config.build_client(provider="openai", model=model)
+            llm: LLMClient = self.llm_config.build_client(provider="openai", model=model)
 
             harness = self._build_strategy_harness(
                 strategy=strategy,
@@ -393,10 +388,8 @@ class EvalRunner:
         if not tasks:
             raise ValueError("No benchmark tasks matched the requested task_ids.")
 
-        chosen_provider = provider or self.llm_config.provider
-        chosen_model = model or (
-            "mock-eval-v1" if chosen_provider == "mock" else self.llm_config.model
-        )
+        chosen_provider = "openai"
+        chosen_model = model or self.llm_config.model
         eid = eval_id or f"eval_{uuid.uuid4().hex[:10]}"
         concurrency = max(1, min(8, int(max_concurrency)))
 

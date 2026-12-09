@@ -1,4 +1,4 @@
-"""v0.9.0 Offline Workbench Tests: Plan-Only Mode, Manual Compaction, Workspace Diff (Git & Checkpoints), and Code Search."""
+"""v0.9.0 Workbench Tests: Plan-Only Mode, Manual Compaction, Workspace Diff (Git & Checkpoints), and Code Search."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import pytest
 
 from forge_agent.api.server import create_app
 from forge_agent.config import Settings
+from forge_agent.core.checkpoints import capture_pre_edit_snapshot
 from forge_agent.core.context import ContextManager
 from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 
@@ -31,26 +32,13 @@ def test_plan_mode_physically_blocks_mutations_and_injects_plan_prompt(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_api_plan_mode_e2e_preserves_files_and_manual_compact(tmp_path: Path) -> None:
-    """Running mock agent with plan_only=True denies edits cleanly and preserves original code; manual compact works."""
+async def test_api_manual_compact_endpoint(tmp_path: Path) -> None:
+    """Manual compaction endpoint (/compact) condenses earlier turns cleanly."""
     ws = tmp_path / "plan_ws"
     ws.mkdir()
-    calc = ws / "calculator.py"
-    original = (
-        "def add(a: float, b: float) -> float:\n    return a + b\n\n\n"
-        "def safe_divide(a: float, b: float) -> float:\n    return a / b\n\n\n"
-        "def apply_discount(price: float, discount_rate: float) -> float:\n"
-        "    if discount_rate < 0 or discount_rate > 1:\n"
-        '        raise ValueError("discount_rate must be between 0 and 1")\n'
-        "    return round(price * discount_rate, 2)\n"
-    )
-    calc.write_text(original, encoding="utf-8")
-    (ws / "test_calculator.py").write_text(
-        "from calculator import apply_discount\ndef test_d(): assert apply_discount(100, 0.2) == 80.0\n",
-        encoding="utf-8",
-    )
+    (ws / "calculator.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
 
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "plan.db"))
+    cfg = Settings(forge_provider="openai", forge_db_path=str(tmp_path / "plan.db"))
     app = create_app(cfg)
 
     async with httpx.AsyncClient(
@@ -59,23 +47,15 @@ async def test_api_plan_mode_e2e_preserves_files_and_manual_compact(tmp_path: Pa
         sid = (
             await client.post(
                 "/api/sessions",
-                json={"workspace": str(ws), "provider": "mock", "model": "mock-forge-v1"},
+                json={"workspace": str(ws), "provider": "openai", "model": "deepseek-chat"},
             )
         ).json()["session"]["id"]
 
-        r_run = await client.post(
-            f"/api/sessions/{sid}/runs",
-            json={"prompt": "排查计算器 bug", "require_approval_for_edits": False, "plan_only": True},
-        )
-        run_id = r_run.json()["run_id"]
-        async with client.stream("GET", f"/api/runs/{run_id}/events") as stream:
-            async for _ in stream.aiter_lines():
-                pass
+        store = app.state.store
+        for i in range(6):
+            store.append_message(sid, "user", f"Turn {i}: " + ("detail " * 20))
+            store.append_message(sid, "assistant", f"Answer {i}: " + ("analysis " * 20))
 
-        # File must remain 100% untouched because Plan Mode denied edit_file!
-        assert calc.read_text(encoding="utf-8") == original
-
-        # Manual compaction endpoint (/compact) should condense earlier turns cleanly
         r_cmp = await client.post(f"/api/sessions/{sid}/compact")
         assert r_cmp.status_code == 200
         assert r_cmp.json()["compacted"] is True
@@ -88,18 +68,15 @@ async def test_api_workspace_search_and_diff_checkpoints_and_git(tmp_path: Path)
     ws = tmp_path / "nogit"
     ws.mkdir()
     calc = ws / "calculator.py"
-    calc.write_text(
+    original = (
         "def add(a: float, b: float) -> float:\n    return a + b\n\n\n"
-        "def safe_divide(a: float, b: float) -> float:\n    return a / b\n\n\n"
         "def apply_discount(price: float, discount_rate: float) -> float:\n"
-        "    if discount_rate < 0 or discount_rate > 1:\n"
-        '        raise ValueError("discount_rate must be between 0 and 1")\n'
-        "    return round(price * discount_rate, 2)\n",
-        encoding="utf-8",
+        "    return round(price * discount_rate, 2)\n"
     )
+    calc.write_text(original, encoding="utf-8")
     (ws / ".env").write_text("apply_discount_SECRET=topsecret\n", encoding="utf-8")
 
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "diff.db"))
+    cfg = Settings(forge_provider="openai", forge_db_path=str(tmp_path / "diff.db"))
     app = create_app(cfg)
 
     async with httpx.AsyncClient(
@@ -116,16 +93,26 @@ async def test_api_workspace_search_and_diff_checkpoints_and_git(tmp_path: Path)
         sid = (
             await client.post(
                 "/api/sessions",
-                json={"workspace": str(ws), "provider": "mock", "model": "mock-forge-v1"},
+                json={"workspace": str(ws), "provider": "openai", "model": "deepseek-chat"},
             )
         ).json()["session"]["id"]
-        r_run = await client.post(
-            f"/api/sessions/{sid}/runs",
-            json={"prompt": "修复 bug", "require_approval_for_edits": False},
+
+        snap = capture_pre_edit_snapshot(ws, "calculator.py")
+        assert snap is not None
+        existed, before_content = snap
+        app.state.store.record_file_checkpoint(
+            session_id=sid,
+            run_id="run_1",
+            step=1,
+            tool_name="edit_file",
+            rel_path="calculator.py",
+            existed=existed,
+            before_content=before_content,
         )
-        async with client.stream("GET", f"/api/runs/{r_run.json()['run_id']}/events") as stream:
-            async for _ in stream.aiter_lines():
-                pass
+        calc.write_text(
+            original.replace("price * discount_rate", "price * (1 - discount_rate)"),
+            encoding="utf-8",
+        )
 
         r_diff = await client.get("/api/workspace/diff", params={"workspace": str(ws), "session_id": sid})
         assert r_diff.status_code == 200

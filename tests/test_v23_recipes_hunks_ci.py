@@ -61,21 +61,21 @@ async def test_yaml_recipe_parsing_execution_and_verify_gate(tmp_path: Path) -> 
 
     seen_prompts: list[str] = []
 
-    class _RecipeMockLLM:
-        model = "recipe-mock"
+    class _RecipeStubLLM:
+        model = "recipe-stub"
 
         async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], **kwargs: Any) -> LLMResponse:
             user_msgs = [m["content"] for m in messages if m.get("role") == "user"]
             seen_prompts.append(str(user_msgs[-1]))
             return LLMResponse(content=f"Done: {user_msgs[-1]}", prompt_tokens=50, completion_tokens=15, model=self.model)
 
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "rec.db"))
+    cfg = Settings(forge_provider="openai", forge_db_path=str(tmp_path / "rec.db"))
     store = SessionStore(tmp_path / "rec.db")
     res = await run_recipe(
         spec,
         params={"module": "billing.py"},
         cfg=cfg,
-        llm=_RecipeMockLLM(),
+        llm=_RecipeStubLLM(),
         sandbox=LocalSandbox(tmp_path),
         store=store,
     )
@@ -150,7 +150,7 @@ async def test_hunk_level_selective_revert_api(tmp_path: Path) -> None:
     # Verify via FastAPI `/api/workspace/diff/revert-hunk`
     target = tmp_path / "sample.txt"
     target.write_text(after, encoding="utf-8")
-    app = create_app(Settings(forge_provider="mock", forge_db_path=str(tmp_path / "hunk.db")))
+    app = create_app(Settings(forge_provider="openai", forge_db_path=str(tmp_path / "hunk.db")))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
             "/api/workspace/diff/revert-hunk",
@@ -176,15 +176,24 @@ async def test_hunk_level_selective_revert_api(tmp_path: Path) -> None:
 async def test_cross_language_js_eval_tasks(tmp_path: Path) -> None:
     if not shutil.which("node"):
         pytest.skip("Node.js not available on host")
+    from forge_agent.eval.grader import grade_submission
+
     js_tasks = get_tasks(["bug-13-js-rate-window", "bug-14-js-query-parser"])
     assert len(js_tasks) == 2
 
-    runner = EvalRunner(Settings(forge_provider="mock", forge_db_path=str(tmp_path / "js_eval.db")))
-    summary = await runner.run_benchmark(
-        strategy_ids=["full_harness"],
-        task_ids=["bug-13-js-rate-window", "bug-14-js-query-parser"],
-        provider="mock",
-    )
-    assert len(summary.outcomes) == 2
-    for o in summary.outcomes:
-        assert o.passed is True, f"{o.task_id} failed: {o.grader_output}"
+    for task in js_tasks:
+        ws = tmp_path / task.id
+        ws.mkdir()
+        for rel, content in task.files.items():
+            p = ws / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        # Buggy starter must fail grading
+        bad = await grade_submission(task, ws.resolve(), "local", "unused")
+        assert bad.exit_code != 0, f"{task.id} buggy starter unexpectedly passed"
+        # Reference edits must pass both visible & hidden node --test cases
+        for edit in task.reference_edits:
+            p = ws / edit["path"]
+            p.write_text(p.read_text(encoding="utf-8").replace(edit["old_text"], edit["new_text"]), encoding="utf-8")
+        good = await grade_submission(task, ws.resolve(), "local", "unused")
+        assert good.exit_code == 0, f"{task.id} failed: {good.stdout}\n{good.stderr}"

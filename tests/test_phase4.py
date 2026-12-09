@@ -105,7 +105,7 @@ async def test_parallel_readonly_tools_and_otel_span_export(tmp_path: Path) -> N
     shutil.copytree(EXAMPLE_WORKSPACE, ws)
     store = SessionStore(tmp_path / "s.db")
     otel = OTelSpanExporter(jsonl_path=tmp_path / "otel.jsonl")
-    sess = store.create_session(workspace=str(ws), provider="mock", model="batch-test-llm")
+    sess = store.create_session(workspace=str(ws), provider="openai", model="batch-test-llm")
 
     harness = AgentHarness(
         llm=_BatchReadLLM(),
@@ -134,7 +134,8 @@ async def test_api_governance_429_and_telemetry_endpoints(tmp_path: Path) -> Non
     shutil.copytree(EXAMPLE_WORKSPACE, ws)
 
     cfg = Settings(
-        forge_provider="mock",
+        forge_provider="openai",
+        openai_api_key="",
         forge_sandbox_mode="local",
         forge_db_path=str(tmp_path / "gov.db"),
         forge_tenant_rpm_limit=1,
@@ -144,17 +145,18 @@ async def test_api_governance_429_and_telemetry_endpoints(tmp_path: Path) -> Non
 
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         r_sess = await client.post(
-            "/api/sessions", json={"workspace": str(ws), "provider": "mock", "sandbox_mode": "local"}
+            "/api/sessions",
+            json={"workspace": str(ws), "provider": "openai", "model": "deepseek-chat", "sandbox_mode": "local"},
         )
         sid = r_sess.json()["session"]["id"]
 
-        # First request succeeds
+        # First request consumes the 1 RPM slot (returns 400 because API key is empty)
         r1 = await client.post(
             f"/api/sessions/{sid}/runs",
             headers={"X-Tenant-Id": "acme"},
             json={"prompt": "修复 bug", "require_approval_for_edits": False},
         )
-        assert r1.status_code == 200
+        assert r1.status_code == 400
 
         # Immediate second request from same tenant hits 429 RPM quota
         r2 = await client.post(

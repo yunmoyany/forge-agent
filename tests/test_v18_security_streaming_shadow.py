@@ -108,7 +108,7 @@ def test_four_tier_local_permission_modes(tmp_path: Path) -> None:
     assert turbo_hook.evaluate("run_bash", {"command": "rm -rf /"}).action == HookAction.DENY
 
     # 5. Settings API persists permission_mode cleanly
-    cfg = Settings(forge_db_path=str(tmp_path / "perm_mode.db"), forge_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / "perm_mode.db"), forge_provider="openai")
     client = TestClient(create_app(cfg))
     r_upd = client.post("/api/config/settings", json={"permission_mode": "auto"})
     assert r_upd.status_code == 200
@@ -116,7 +116,7 @@ def test_four_tier_local_permission_modes(tmp_path: Path) -> None:
     assert client.get("/api/config/settings").json()["permission_mode"] == "auto"
 
 
-class _ReasoningAndBashMockLLM(LLMClient):
+class _ReasoningAndBashStubLLM(LLMClient):
     model = "deepseek-reasoner"
 
     def __init__(self, bash_cmd: str) -> None:
@@ -188,7 +188,7 @@ async def test_reasoning_chain_and_bash_streaming_and_shadow_git_restore(tmp_pat
         events.append(ev)
 
     harness = AgentHarness(
-        llm=_ReasoningAndBashMockLLM(bash_cmd),
+        llm=_ReasoningAndBashStubLLM(bash_cmd),
         tools=build_default_registry(),
         sandbox=LocalSandbox(tmp_path),
         store=store,
@@ -225,7 +225,7 @@ async def test_reasoning_chain_and_bash_streaming_and_shadow_git_restore(tmp_pat
     snap_id = snaps[0]["id"]
     assert "VALUE = 999" in snaps[0]["diff_preview"]
 
-    cfg = Settings(forge_db_path=str(db_path), forge_provider="mock")
+    cfg = Settings(forge_db_path=str(db_path), forge_provider="openai")
     client = TestClient(create_app(cfg))
     r_list = client.get(f"/api/sessions/{sid}/snapshots")
     assert r_list.status_code == 200

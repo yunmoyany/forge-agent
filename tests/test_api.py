@@ -1,8 +1,7 @@
-"""End-to-end tests for FastAPI REST, SSE streaming, HITL approval, and session fork endpoints."""
+"""Tests for FastAPI REST endpoints: health, sessions CRUD/fork, and runtime LLM/settings config."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import shutil
 from pathlib import Path
@@ -17,12 +16,13 @@ EXAMPLE_WORKSPACE = Path(__file__).resolve().parent.parent / "examples" / "buggy
 
 
 @pytest.mark.asyncio
-async def test_api_sse_hitl_approval_and_fork_flow(tmp_path: Path) -> None:
+async def test_api_session_crud_fork_and_missing_key_rejection(tmp_path: Path) -> None:
     ws = tmp_path / "calc_api"
     shutil.copytree(EXAMPLE_WORKSPACE, ws)
 
     cfg = Settings(
-        forge_provider="mock",
+        forge_provider="openai",
+        openai_api_key="",
         forge_sandbox_mode="local",
         forge_db_path=str(tmp_path / "api.db"),
     )
@@ -38,68 +38,30 @@ async def test_api_sse_hitl_approval_and_fork_flow(tmp_path: Path) -> None:
         r_home = await client.get("/")
         assert r_home.status_code == 200
         assert "ForgeAgent" in r_home.text
+        assert "mock-forge-v1" not in r_home.text
 
         # 2. Create session
         r_sess = await client.post(
             "/api/sessions",
-            json={"workspace": str(ws), "provider": "mock", "sandbox_mode": "local"},
+            json={"workspace": str(ws), "provider": "openai", "model": "deepseek-chat", "sandbox_mode": "local"},
         )
         assert r_sess.status_code == 200
         session_id = r_sess.json()["session"]["id"]
 
-        # 3. Start run with HITL enabled
+        # 3. Starting a run without an API key must fail fast with 400 (no silent offline mock fallback)
         r_run = await client.post(
             f"/api/sessions/{session_id}/runs",
             json={"prompt": "找出并修复 bug", "require_approval_for_edits": True},
         )
-        assert r_run.status_code == 200
-        run_id = r_run.json()["run_id"]
+        assert r_run.status_code == 400
+        assert "OPENAI_API_KEY" in r_run.json()["detail"]
 
-        # 4. Resolve HITL approval concurrently (ASGITransport buffers StreamingResponse until done)
-        approved_ids: list[str] = []
+        # 4. Seed turns and verify session detail & fork branching
+        store = app.state.store
+        store.append_message(session_id, "user", "Inspect calculator.py")
+        store.append_message(session_id, "assistant", "Found divide-by-zero bug.")
+        store.append_message(session_id, "user", "Now fix it.")
 
-        async def approve_when_pending() -> None:
-            for _ in range(100):
-                r_det = await client.get(f"/api/sessions/{session_id}")
-                pending = r_det.json().get("pending_approvals", [])
-                if pending:
-                    apr_id = pending[0]["id"]
-                    approved_ids.append(apr_id)
-                    r_apr = await client.post(
-                        f"/api/approvals/{apr_id}",
-                        json={"approved": True, "comment": "Approved in test"},
-                    )
-                    assert r_apr.status_code == 200
-                    return
-                await asyncio.sleep(0.05)
-            raise AssertionError("Timed out waiting for pending HITL approval")
-
-        approver_task = asyncio.create_task(approve_when_pending())
-
-        seen_events: list[str] = []
-        async with client.stream("GET", f"/api/runs/{run_id}/events") as resp:
-            assert resp.status_code == 200
-            async for line in resp.aiter_lines():
-                if line.startswith("event: "):
-                    seen_events.append(line.removeprefix("event: ").strip())
-
-        await approver_task
-
-        assert "run_started" in seen_events
-        assert "approval_required" in seen_events
-        assert "approval_resolved" in seen_events
-        assert "run_completed" in seen_events
-        assert len(approved_ids) == 1
-
-        # 5. Verify session detail, traces, and stats
-        r_detail = await client.get(f"/api/sessions/{session_id}")
-        assert r_detail.status_code == 200
-        detail = r_detail.json()
-        assert detail["stats"]["llm_calls"] == 5
-        assert detail["stats"]["tool_calls"] == 4
-        assert len(detail["traces"]) >= 9
-
-        # 6. Fork session from seq=2
         r_fork = await client.post(
             f"/api/sessions/{session_id}/fork",
             json={"up_to_seq": 2, "title": "Branched Exploration"},
@@ -112,7 +74,7 @@ async def test_api_sse_hitl_approval_and_fork_flow(tmp_path: Path) -> None:
         assert len(r_fork_detail.json()["messages"]) == 2
         assert r_fork_detail.json()["session"]["parent_session_id"] == session_id
 
-        # 7. Rename & delete forked session
+        # 5. Rename & delete forked session
         r_patch = await client.patch(
             f"/api/sessions/{forked_id}", json={"title": "Renamed Branch"}
         )
@@ -125,9 +87,10 @@ async def test_api_sse_hitl_approval_and_fork_flow(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_api_runtime_llm_config_persistence_and_test(tmp_path: Path) -> None:
+async def test_api_runtime_llm_config_persistence_and_validation(tmp_path: Path) -> None:
     cfg = Settings(
-        forge_provider="mock",
+        forge_provider="openai",
+        openai_api_key="",
         forge_sandbox_mode="local",
         forge_db_path=str(tmp_path / "cfg.db"),
     )
@@ -138,9 +101,18 @@ async def test_api_runtime_llm_config_persistence_and_test(tmp_path: Path) -> No
         r_get = await client.get("/api/config/llm")
         assert r_get.status_code == 200
         data = r_get.json()
-        assert len(data["presets"]) >= 6
+        assert len(data["presets"]) >= 5
+        assert all(p["provider"] == "openai" for p in data["presets"])
 
-        # Save a new runtime config with API key
+        # Testing connectivity without an API key must return ok=False with an error message
+        r_missing = await client.post(
+            "/api/config/llm/test",
+            json={"provider": "openai", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
+        )
+        assert r_missing.status_code == 200
+        assert r_missing.json()["ok"] is False
+
+        # Save a new runtime config with API key (masked in responses)
         r_upd = await client.post(
             "/api/config/llm",
             json={
@@ -156,14 +128,6 @@ async def test_api_runtime_llm_config_persistence_and_test(tmp_path: Path) -> No
         assert updated["has_api_key"] is True
         assert updated["api_key_masked"] == "sk-t****9876"
         assert "sk-test-secret-key-9876" not in json.dumps(updated)
-
-        # Test mock connectivity endpoint
-        r_test = await client.post(
-            "/api/config/llm/test",
-            json={"provider": "mock", "model": "mock-forge-v1"},
-        )
-        assert r_test.status_code == 200
-        assert r_test.json()["ok"] is True
 
     # Verify persistence across fresh app instance (including unified /api/config/settings)
     app2 = create_app(cfg)

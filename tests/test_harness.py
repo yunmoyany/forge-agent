@@ -1,4 +1,7 @@
-"""Unit and end-to-end tests for ForgeAgent core harness, hooks, context, and storage."""
+"""Unit tests for ForgeAgent core harness, hooks, HITL rejection guard, context, and storage.
+
+Note: Full real-LLM bugfix & HITL end-to-end runs live in `tests/test_live_api_e2e.py` (`pytest -m live`).
+"""
 
 from __future__ import annotations
 
@@ -12,7 +15,7 @@ from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import MockLLMClient
+from forge_agent.core.llm import LLMClient, LLMResponse, ToolCall
 from forge_agent.core.loop import AgentHarness
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.sandbox.local import LocalSandbox
@@ -20,6 +23,46 @@ from forge_agent.storage.store import SessionStore
 from forge_agent.tools.builtin import build_default_registry
 
 EXAMPLE_WORKSPACE = Path(__file__).resolve().parent.parent / "examples" / "buggy_calculator"
+
+
+class _SingleEditProtocolStub(LLMClient):
+    """Minimal deterministic protocol stub to verify HITL rejection keeps files untouched."""
+
+    model = "protocol-stub"
+
+    def __init__(self) -> None:
+        self._step = 0
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_delta: Any = None,
+    ) -> LLMResponse:
+        self._step += 1
+        if self._step == 1:
+            return LLMResponse(
+                content="Attempting edit on calculator.py",
+                tool_calls=[
+                    ToolCall(
+                        id="call_edit_1",
+                        name="edit_file",
+                        arguments={
+                            "path": "calculator.py",
+                            "old_text": "return a / b",
+                            "new_text": "return a / b if b else 0",
+                        },
+                    )
+                ],
+                prompt_tokens=100,
+                completion_tokens=30,
+            )
+        return LLMResponse(
+            content="Edit was rejected by user approval gate; workspace left unmodified.",
+            tool_calls=[],
+            prompt_tokens=120,
+            completion_tokens=20,
+        )
 
 
 def test_resolve_safe_path_blocks_traversal(tmp_path: Path) -> None:
@@ -57,7 +100,7 @@ def test_context_spill_to_disk_and_compaction(tmp_path: Path) -> None:
     assert "OUTPUT TRUNCATED" in clipped
 
     store = SessionStore(tmp_path / "test.db")
-    sess = store.create_session(workspace=str(tmp_path), provider="mock", model="mock-v1")
+    sess = store.create_session(workspace=str(tmp_path), provider="openai", model="deepseek-chat")
     for i in range(6):
         store.append_message(sess["id"], "user", f"Turn {i}: " + ("detail " * 30))
         store.append_message(sess["id"], "assistant", f"Answer {i}: " + ("response " * 30))
@@ -70,7 +113,6 @@ def test_context_spill_to_disk_and_compaction(tmp_path: Path) -> None:
     openai_msgs = ctx.to_openai_messages(
         store.get_messages(sess["id"], include_compacted=False), tmp_path, "local"
     )
-    # Compaction summary must precede recent turns
     summary_indices = [
         idx for idx, m in enumerate(openai_msgs) if "Context Compaction Summary" in m.get("content", "")
     ]
@@ -79,7 +121,7 @@ def test_context_spill_to_disk_and_compaction(tmp_path: Path) -> None:
 
 def test_session_store_fork_branching(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "fork.db")
-    s1 = store.create_session(workspace=str(tmp_path), title="Main", provider="mock")
+    s1 = store.create_session(workspace=str(tmp_path), title="Main", provider="openai", model="deepseek-chat")
     store.append_message(s1["id"], "user", "msg 1")
     store.append_message(s1["id"], "assistant", "msg 2")
     store.append_message(s1["id"], "user", "msg 3")
@@ -93,75 +135,23 @@ def test_session_store_fork_branching(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_end_to_end_mock_agent_fixes_bug_with_hitl_approval(tmp_path: Path) -> None:
-    ws = tmp_path / "calc"
-    shutil.copytree(EXAMPLE_WORKSPACE, ws)
-
-    store = SessionStore(tmp_path / "e2e.db")
-    session = store.create_session(workspace=str(ws), provider="mock", model="mock-forge-v1")
-
-    events: list[AgentEvent] = []
-
-    async def on_event(ev: AgentEvent) -> None:
-        events.append(ev)
-
-    approval_requests: list[dict[str, Any]] = []
-
-    async def approve_all(req: dict[str, Any]) -> ApprovalResult:
-        approval_requests.append(req)
-        return ApprovalResult(approved=True, comment="LGTM")
-
-    harness = AgentHarness(
-        llm=MockLLMClient(),
-        tools=build_default_registry(),
-        sandbox=LocalSandbox(ws),
-        store=store,
-        hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=True)]),
-        approval_manager=ApprovalManager(),
-    )
-
-    result = await harness.run(
-        session_id=session["id"],
-        user_input="修复计算器里的 bug 并跑通测试",
-        on_event=on_event,
-        inline_approval_resolver=approve_all,
-    )
-
-    assert result.status == "completed"
-    assert len(approval_requests) == 1
-    assert approval_requests[0]["tool_name"] == "edit_file"
-
-    # Verify the bug is genuinely fixed on disk
-    patched_code = (ws / "calculator.py").read_text(encoding="utf-8")
-    assert "price * (1 - discount_rate)" in patched_code
-    assert "Cannot divide by zero" in patched_code
-
-    # Verify observability traces and event stream
-    event_types = [e.type for e in events]
-    assert EventType.APPROVAL_REQUIRED in event_types
-    assert EventType.APPROVAL_RESOLVED in event_types
-    assert EventType.RUN_COMPLETED in event_types
-
-    stats = store.get_session_stats(session["id"])
-    assert stats["llm_calls"] == 5
-    assert stats["tool_calls"] == 4
-    assert stats["total_tokens"] > 0
-
-
-@pytest.mark.asyncio
 async def test_hitl_rejection_preserves_workspace_file(tmp_path: Path) -> None:
     ws = tmp_path / "calc_reject"
     shutil.copytree(EXAMPLE_WORKSPACE, ws)
     original_code = (ws / "calculator.py").read_text(encoding="utf-8")
 
     store = SessionStore(tmp_path / "reject.db")
-    session = store.create_session(workspace=str(ws), provider="mock", model="mock-forge-v1")
+    session = store.create_session(workspace=str(ws), provider="openai", model="protocol-stub")
+    events: list[AgentEvent] = []
+
+    async def on_event(ev: AgentEvent) -> None:
+        events.append(ev)
 
     async def reject_all(_: dict[str, Any]) -> ApprovalResult:
         return ApprovalResult(approved=False, comment="Do not touch production file")
 
     harness = AgentHarness(
-        llm=MockLLMClient(),
+        llm=_SingleEditProtocolStub(),
         tools=build_default_registry(),
         sandbox=LocalSandbox(ws),
         store=store,
@@ -172,9 +162,12 @@ async def test_hitl_rejection_preserves_workspace_file(tmp_path: Path) -> None:
     result = await harness.run(
         session_id=session["id"],
         user_input="修复计算器里的 bug",
+        on_event=on_event,
         inline_approval_resolver=reject_all,
     )
 
     assert result.status == "completed"
     assert (ws / "calculator.py").read_text(encoding="utf-8") == original_code
-    assert "拒绝" in result.final_answer or "拦截" in result.final_answer
+    ev_types = [e.type for e in events]
+    assert EventType.APPROVAL_REQUIRED in ev_types
+    assert EventType.APPROVAL_RESOLVED in ev_types

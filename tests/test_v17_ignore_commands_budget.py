@@ -92,8 +92,8 @@ def test_custom_slash_commands_registry_and_api(tmp_path: Path) -> None:
 
     cfg = Settings(
         forge_db_path=str(tmp_path / "cmd.db"),
-        forge_provider="mock",
-        forge_model="mock-forge-v1",
+        forge_provider="openai",
+        forge_model="deepseek-chat",
     )
     client = TestClient(create_app(cfg))
 
@@ -171,7 +171,7 @@ async def test_cost_budget_guardrail_and_global_usage_summary(tmp_path: Path) ->
     assert summary["estimated_cost_usd"] >= 0.01
     assert summary["by_model"] and summary["by_model"][0]["model"] == "gpt-4o"
 
-    cfg = Settings(forge_db_path=str(tmp_path / "budget.db"), forge_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / "budget.db"), forge_provider="openai")
     client = TestClient(create_app(cfg))
     resp = client.get("/api/usage/summary")
     assert resp.status_code == 200

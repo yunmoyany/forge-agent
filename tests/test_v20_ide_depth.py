@@ -167,7 +167,7 @@ def test_modes_builtin_custom_and_hook_enforcement(tmp_path: Path) -> None:
     assert reg.get("auditor").denied_tools == ("web_fetch",)
 
     # Assemble harness with custom mode -> blocks edits and denied_tools
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "modes.db"))
+    cfg = Settings(forge_provider="openai", forge_db_path=str(tmp_path / "modes.db"))
     store = SessionStore(tmp_path / "modes.db")
 
     class _DummyLLM:
@@ -246,7 +246,7 @@ async def test_scoped_rules_matching_and_tail_injection(tmp_path: Path) -> None:
                 )
             return LLMResponse(content="Checked SQL safely.", model=self.model)
 
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "rules.db"))
+    cfg = Settings(forge_provider="openai", forge_db_path=str(tmp_path / "rules.db"))
     store = SessionStore(tmp_path / "rules.db")
     sess = store.create_session(workspace=str(tmp_path), title="rules-test")
     harness, _ = assemble_harness(
@@ -317,7 +317,7 @@ async def test_mcp_resources_prompts_and_v20_apis(tmp_path: Path) -> None:
 
     # FastAPI endpoints for modes, rules, diagnostics, and MCP resources/prompts
     (tmp_path / "buggy.py").write_text("def f():\n    return undef_sym\n", encoding="utf-8")
-    app = create_app(Settings(forge_provider="mock", forge_db_path=str(tmp_path / "api.db")))
+    app = create_app(Settings(forge_provider="openai", forge_db_path=str(tmp_path / "api.db")))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         # Diagnostics API
         d_resp = await client.get("/api/workspace/diagnostics", params={"workspace": str(tmp_path), "path": "buggy.py"})

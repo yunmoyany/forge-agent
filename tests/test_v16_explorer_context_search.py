@@ -23,10 +23,10 @@ from forge_agent.sandbox.local import LocalSandbox
 from forge_agent.storage.store import SessionStore
 
 
-class _ParallelExplorerMockLLM(LLMClient):
+class _ParallelExplorerStubLLM(LLMClient):
     """Issues 3 read-only tool calls in a single turn (glob_files + repo_map + .env block test)."""
 
-    model = "mock-parallel-explorer"
+    model = "stub-parallel-explorer"
 
     def __init__(self) -> None:
         self.turn = 0
@@ -67,7 +67,7 @@ async def test_explorer_subagent_parallel_tools_and_readonly_security(tmp_path: 
     reg = build_readonly_explorer_registry()
     assert set(reg.list_names()) == {"read_file", "grep_search", "glob_files", "repo_map", "code_symbols"}
 
-    llm = _ParallelExplorerMockLLM()
+    llm = _ParallelExplorerStubLLM()
     sandbox = LocalSandbox(tmp_path)
     explorer = ExplorerSubagent(llm=llm, sandbox=sandbox, max_steps=4)
     res = await explorer.explore("Find python modules and symbols")
@@ -86,7 +86,7 @@ async def test_explorer_subagent_parallel_tools_and_readonly_security(tmp_path: 
 def test_context_breakdown_and_multi_edit_compaction(tmp_path: Path) -> None:
     (tmp_path / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
     store = SessionStore(tmp_path / "forge.db")
-    sess = store.create_session(title="Breakdown Test", workspace=str(tmp_path), model="mock-forge-v1")
+    sess = store.create_session(title="Breakdown Test", workspace=str(tmp_path), model="deepseek-chat")
     sid = sess["id"]
 
     # Add enough messages including a stale large tool output and a multi_edit call
@@ -152,8 +152,8 @@ def test_context_breakdown_and_full_text_session_search_api(tmp_path: Path) -> N
     (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
     cfg = Settings(
         forge_db_path=str(tmp_path / "api_test.db"),
-        forge_llm_provider="mock",
-        forge_model="mock-forge-v1",
+        forge_llm_provider="openai",
+        forge_model="deepseek-chat",
         forge_default_workspace=str(tmp_path),
     )
     app = create_app(cfg)
