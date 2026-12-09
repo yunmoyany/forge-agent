@@ -65,7 +65,7 @@ flowchart TB
   - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘 + `/context` 分项 Token 透视浮层**（系统/工作区/对话/工具/摘要五色堆叠条）、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
   - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩（LLM 结构化语义摘要 + 规则容灾回退）**、手动 `/compact [focus]` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
 - **PreToolUse / PostToolUse / Stop 全链路确定性钩子、细粒度权限与双重回滚**
-  - `PreToolUse` 安全策略采用**引号感知 Shell 命令子句拆分校验（`parse_shell_command`）**，对 `&&` / `||` / `;` / `|` 逐条独立校验，严防 `pytest && rm` / `$(...)` / `cat .env` / `curl|bash` 绕过；支持 `.forge/permissions.json` 通配符细粒度规则与审批卡一键「始终允许此类」；
+  - `PreToolUse` 安全策略支持**四档本地权限模式（`请求审查 strict` / `默认 default` / `自动 auto` / `Turbo`）**与**引号感知 Shell 命令子句拆分校验（`parse_shell_command`）**，对 `&&` / `||` / `;` / `|` 逐条独立校验，严防 `pytest && rm` / `$(...)` / `cat .env` / `curl|bash` 绕过；支持 `.forge/permissions.json` 通配符细粒度规则与审批卡一键「始终允许此类」；
   - `PostToolUse` & **`Stop` 完成门禁钩子**（`post_hooks.py`）：每次文件变更后自动校验 Python AST / JSON / TOML 语法并运行自定义检查；配置 **`Stop` 门禁钩子**后，Agent 准备结束前自动执行验收命令（如 `pytest -q`），不通过则阻断结束并要求当轮自愈；
   - **后台终端进程管理**：支持 `run_bash(background=True)` 启动常驻服务/构建，搭配 `process_output` / `process_kill` 工具，并在任务结束或取消时自动清理孤儿进程；
   - **双重事务级回滚**：文件级快照（`File Checkpoints` + LIFO Rollback）+ 独立 **Shadow Git 影子仓库整库快照（`shadow_git.py`）**，不污染真实 `.git` 历史即可一键恢复包括 `run_bash` 脚本副作用在内的全部工作区变更；
@@ -125,7 +125,7 @@ uv run forge map examples/buggy_calculator
 ### 5. 运行自动化测试与并发 Mini-SWE-Bench 评测
 
 ```bash
-# 运行全部 70 项离线单元测试与端到端集成测试
+# 运行全部 71 项离线单元测试与端到端集成测试
 uv run pytest -v
 
 # 查看 12 道内置 BugFix 评测题与 4 种策略
