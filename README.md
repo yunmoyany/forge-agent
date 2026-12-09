@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.24.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.25.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.24.0）
+## 核心特性（v0.25.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；

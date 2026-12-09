@@ -2788,8 +2788,8 @@
               </label>
               <label class="opt-pill" id="planModePill" title="切换 Agent 工作模式（Code 编码 / Plan 只读规划 / Debug 根因排障 / Ask 只读问答）" style="gap:4px;padding-right:6px;">
                 <input type="checkbox" id="planModeCheckbox" style="display:none" />
-                <svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-                <select id="agentModeSelect" aria-label="Agent Mode" style="background:transparent;border:none;color:inherit;font:inherit;font-size:12px;outline:none;cursor:pointer;padding-right:2px;">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                <select id="agentModeSelect" aria-label="Agent Mode" style="background:transparent;border:none;color:inherit;font:inherit;font-size:12px;outline:none;box-shadow:none;cursor:pointer;padding-right:2px;">
                   <option value="code">Code 模式</option>
                   <option value="plan">Plan 规划</option>
                   <option value="debug">Debug 排障</option>
@@ -3270,8 +3270,8 @@
                   <div class="set-row-desc">切到其他标签页时，触发 HITL 审批或任务结束自动闪烁标签标题并推送桌面提醒。</div>
                 </div>
                 <div class="set-row-ctrl">
-                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
-                    <input type="checkbox" id="cfgDesktopNotify" />
+                  <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;white-space:nowrap;">
+                    <input type="checkbox" id="cfgDesktopNotify" style="width:16px;height:16px;min-width:16px;margin:0;accent-color:var(--accent);cursor:pointer;" />
                     <span>开启提醒</span>
                   </label>
                 </div>
@@ -4201,11 +4201,14 @@
       { cmd: '/compact', desc: '手动压缩当前会话上下文释放窗口' },
       { cmd: '/map', desc: '查看当前工作区 AST 符号地图（Repo Map）' },
       { cmd: '/doctor', desc: '运行 Harness 环境与配置健康体检' },
+      { cmd: '/problems', desc: '运行工作区静态 / LSP 诊断（AST + ruff/pyright/tsc）' },
+      { cmd: '/recipes', desc: '查看当前工作区与内置 YAML Recipes 多阶段工作流' },
       { cmd: '/files', desc: '打开右侧工作区文件浏览与 FORGE.md' },
       { cmd: '/diff', desc: '打开右侧工作区代码变更 Diff 审阅' },
       { cmd: '/skill', desc: '打开 Skills 技能库' },
       { cmd: '/mcp', desc: '打开 MCP 插件管理' },
       { cmd: '/export', desc: '导出当前对话为 Markdown (.md)' },
+      { cmd: '/replay', desc: '导出当前会话为单文件 HTML 交互式轨迹回放 (.html)' },
       { cmd: '/settings', desc: '打开全局设置中心' },
     ];
     let atMatches = [];
@@ -4278,6 +4281,36 @@
         }
         return true;
       }
+      if (cmd === '/problems' || cmd === '/diagnostics') {
+        try {
+          const d = await api(`/api/workspace/diagnostics?workspace=${encodeURIComponent(currentWorkspacePath())}`);
+          const rep = d.report || {};
+          const errs = rep.error_count || 0;
+          const warns = rep.warning_count || 0;
+          const provs = (rep.providers_used || ['ast']).join(', ');
+          const top = (rep.items || []).slice(0, 5).map(it => `${it.file}:${it.line} [${it.code}] ${it.message}`).join(' · ');
+          const msg = errs === 0 && warns === 0
+            ? `静态诊断通过（0 错误，引擎: ${provs}，${rep.latency_ms || 0}ms）`
+            : `发现 ${errs} 错误 / ${warns} 警告（${provs}）：${top}`;
+          showToast(msg, errs > 0 ? 'err' : 'ok');
+          if (state.activeSessionId && state.messages.length > 0) {
+            appendLiveNode(`<div class="event-chip ${errs > 0 ? 'err' : ''}"><span>🔎 <strong>Diagnostics</strong> · ${esc(msg)}</span></div>`);
+          }
+        } catch (e) {
+          showToast('静态诊断失败: ' + e.message, 'err');
+        }
+        return true;
+      }
+      if (cmd === '/recipes') {
+        try {
+          const d = await api(`/api/recipes?workspace=${encodeURIComponent(currentWorkspacePath())}`);
+          const list = (d.recipes || []).map(r => `${r.name} (${r.steps.length}步/${r.mode})`).join(' · ');
+          showToast(`可用 Recipes：${list || '暂无'}（终端运行 forge recipe run <name>）`, 'ok');
+        } catch (e) {
+          showToast('加载 Recipes 失败: ' + e.message, 'err');
+        }
+        return true;
+      }
       if (cmd === '/files') {
         document.body.classList.add('inspector-open');
         syncDrawerButtons();
@@ -4293,6 +4326,11 @@
       if (cmd === '/skill' || cmd === '/skills') { await openSkillsModal(false); return true; }
       if (cmd === '/mcp') { await openMcpModal('installed'); return true; }
       if (cmd === '/export') { $('exportChatBtn')?.click(); return true; }
+      if (cmd === '/replay') {
+        if (!state.activeSessionId) { showToast('当前尚无会话可导出回放', 'err'); return true; }
+        exportSessionHtmlById(state.activeSessionId);
+        return true;
+      }
       if (cmd === '/settings') { await openSettingsModal('models'); return true; }
       return false;
     }
@@ -5455,6 +5493,12 @@
             <span>导出 Markdown</span>
           </span>
         </button>
+        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); exportSessionHtmlById('${s.id}')">
+          <span class="ctx-item-left">
+            <svg class="ico" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>导出 HTML 轨迹回放</span>
+          </span>
+        </button>
         <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); copySessionWorkspace('${esc(s.workspace.replace(/\\/g, '\\\\'))}')">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -5538,6 +5582,14 @@
       } catch (e) {
         showToast('导出失败: ' + e.message, 'err');
       }
+    };
+
+    window.exportSessionHtmlById = (id) => {
+      const a = document.createElement('a');
+      a.href = `/api/sessions/${encodeURIComponent(id)}/export?format=html`;
+      a.download = `forge_replay_${id}.html`;
+      a.click();
+      showToast(`已开始下载交互式 HTML 回放 (forge_replay_${id}.html)`, 'ok');
     };
 
     window.copySessionWorkspace = async (wsPath) => {

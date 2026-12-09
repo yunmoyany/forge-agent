@@ -329,7 +329,8 @@
             <option value="quick">快速对比 (4 题：含 18 文件大仓库)</option>
             <option value="deep">深度压力集 (6 题：跨文件 + 微服务 + 大日志)</option>
             <option value="hard">仅 Hard 难题 (4 题)</option>
-            <option value="all">全量题库 (12 题)</option>
+            <option value="js">跨语言 JS 专项 (2 题：Node.js ESM)</option>
+            <option value="all">全量题库 (14 题：12 Py + 2 JS)</option>
           </select>
           <select id="evalProviderSelect">
             <option value="mock">mock (离线免费验证)</option>
@@ -488,6 +489,8 @@
         task_ids = ['bug-01-calculator', 'bug-04-lru-cache', 'bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
       } else if (scope === 'hard') {
         task_ids = ['bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
+      } else if (scope === 'js') {
+        task_ids = ['bug-13-js-rate-window', 'bug-14-js-query-parser'];
       }
 
       const provider = $('evalProviderSelect').value;

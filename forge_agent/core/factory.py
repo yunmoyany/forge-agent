@@ -39,16 +39,28 @@ def assemble_harness(
     agent_mode: str = "code",
     permission_mode: str | None = None,
     mcp_manager: MCPManager | None = None,
+    enable_skills: bool = True,
     enable_explorer: bool | None = None,
+    enable_worker_subagent: bool = True,
+    include_todo_tool: bool = True,
     adaptive_file_threshold: int | None = None,
+    compact_threshold_tokens: int | None = None,
+    doom_loop_threshold: int | None = None,
+    max_steps: int | None = None,
     telemetry_exporter: OTelSpanExporter | None = None,
     permission_store: PermissionRuleStore | None = None,
     post_hook_store: PostHookStore | None = None,
+    use_user_permissions: bool = True,
+    use_user_post_hooks: bool = True,
 ) -> tuple[AgentHarness, SkillRegistry]:
-    """Build a fully configured AgentHarness with Skills, MCP, Explorer Subagent, and optional Adaptive Gating."""
+    """Build a fully configured AgentHarness with Skills, MCP, Explorer/Worker Subagents, and Adaptive Gating.
+
+    Shared single source of truth used by Web Server, CLI (`forge run`/`chat`/`recipe`), and Mini-SWE-Bench EvalRunner.
+    """
     workspace_root: Path = sandbox.workspace_root
     registry = build_default_registry()
-    registry.register(build_todo_write_tool(store))
+    if include_todo_tool:
+        registry.register(build_todo_write_tool(store))
 
     threshold = (
         cfg.forge_adaptive_gating_threshold
@@ -69,7 +81,7 @@ def assemble_harness(
         disabled_skills=disabled_skills,
     )
     skills_catalog = ""
-    if is_complex_repo and skill_registry.list_skills():
+    if enable_skills and is_complex_repo and skill_registry.list_skills():
         registry.register(build_load_skill_tool(skill_registry))
         skills_catalog = skill_registry.format_catalog()
 
@@ -85,13 +97,14 @@ def assemble_harness(
                 max_steps=cfg.forge_subagent_max_steps,
             )
         )
-        registry.register(
-            build_worker_subagent_tool(
-                llm=llm,
-                sandbox=sandbox,
-                max_steps=max(6, cfg.forge_subagent_max_steps + 2),
+        if enable_worker_subagent:
+            registry.register(
+                build_worker_subagent_tool(
+                    llm=llm,
+                    sandbox=sandbox,
+                    max_steps=max(6, cfg.forge_subagent_max_steps + 2),
+                )
             )
-        )
 
     # 3. Dynamically mount connected MCP tools (zero changes to AgentHarness loop!)
     if mcp_manager is not None:
@@ -103,8 +116,10 @@ def assemble_harness(
     effective_plan_only = bool(plan_only or active_mode.read_only)
     effective_permission_mode = permission_mode or active_mode.default_permission_mode
 
-    effective_perm_store = permission_store or PermissionRuleStore(
-        cfg.resolved_db_path().parent / "permissions.json"
+    effective_perm_store = (
+        permission_store or PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
+        if use_user_permissions
+        else None
     )
     hooks = HookEngine(
         [
@@ -121,13 +136,17 @@ def assemble_harness(
     )
     context_mgr = ContextManager(
         tool_output_max_chars=cfg.forge_tool_output_max_chars,
-        compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+        compact_threshold_tokens=(
+            cfg.forge_compact_threshold_tokens if compact_threshold_tokens is None else compact_threshold_tokens
+        ),
         skills_catalog=skills_catalog,
         plan_only=effective_plan_only,
         mode_prompt=active_mode.system_prompt,
     )
-    effective_post_hook_store = post_hook_store or PostHookStore(
-        cfg.resolved_db_path().parent / "hooks.json"
+    effective_post_hook_store = (
+        post_hook_store or PostHookStore(cfg.resolved_db_path().parent / "hooks.json")
+        if use_user_post_hooks
+        else None
     )
     harness = AgentHarness(
         llm=llm,
@@ -139,9 +158,11 @@ def assemble_harness(
         context_manager=context_mgr,
         approval_manager=approvals,
         telemetry_exporter=telemetry_exporter,
-        max_steps=cfg.forge_max_steps,
+        max_steps=cfg.forge_max_steps if max_steps is None else max_steps,
         max_token_budget=cfg.forge_max_token_budget,
         max_cost_usd=cfg.forge_max_cost_usd,
-        doom_loop_threshold=cfg.forge_doom_loop_threshold,
+        doom_loop_threshold=(
+            cfg.forge_doom_loop_threshold if doom_loop_threshold is None else doom_loop_threshold
+        ),
     )
     return harness, skill_registry

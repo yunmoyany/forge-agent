@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.24.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.25.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -124,7 +124,8 @@ flowchart TB
 | **v0.21** | ✅ 已完成 | **安全补丁与多代理深水区**：`grep_search` 原生 **`ripgrep (rg)` 加速 + 无缝纯 Python 降级**、**Stale Read Guard**（`mtime + sha256` 冲突保护）、原子多文件 Unified Diff **`apply_patch`**、通用可写 **`WorkerSubagent`（`delegate_task`，支持 `use_worktree=True` 独立 Git Worktree 隔离编码）**、**Anthropic / OpenRouter 显式 `cache_control` 断点注入**与后台标签页审批/完成桌面提醒 |
 | **v0.22** | ✅ 已完成 | **记忆、上下文与交互生态**：**两级跨会话记忆**（全局 `~/.forge/FORGE.md` + 项目 `FORGE.md` + `memory_write` 自主沉淀）、统一 **`@git`/`@diff`/`@problems`/`@map`** 上下文提供器、**单文件自包含 HTML 交互式轨迹回放导出**（`?format=html`）、**终端交互式多轮 REPL（`forge chat`）** |
 | **v0.23** | ✅ 已完成 | **工作流、多语言评测与 CI 现代化**：Goose 风格 **YAML Recipes 多阶段工作流**（`forge recipe run` + `verify_cmd` 门禁）、Skill 目录包 **L3 捆绑资源读取与一键安装**、**Hunk 级局部 Diff 审阅与单块撤销/评论发回**、**14 题跨语言评测（12 Python + 2 JS）与失败根因自动归因**、Node 24 Actions + `ruff` CI 门禁 |
-| **v0.24（当前）** | ✅ 已完成 | **内核精修与零警告收官**：**子代理 Token/美元成本实时汇总进主循环与预算熔断护栏**、AST 级 **`code_symbols`（定义跳转 / 全库引用查找）**、**14/14 评测题 100% 隐藏边界测试（`hidden_tests`）覆盖**、彻底消除 Windows `ProactorEventLoop` 子进程清理警告（**99 项测试 0 报错 0 警告**） |
+| **v0.24** | ✅ 已完成 | **内核精修与零警告收官**：**子代理 Token/美元成本实时汇总进主循环与预算熔断护栏**、AST 级 **`code_symbols`（定义跳转 / 全库引用查找）**、**14/14 评测题 100% 隐藏边界测试（`hidden_tests`）覆盖**、彻底消除 Windows `ProactorEventLoop` 子进程清理警告 |
+| **v0.25（当前）** | ✅ 已完成 | **单一真相源与工作台打磨**：统一 **`EvalRunner` 与生产 `assemble_harness` 装配工厂**（消除评测与生产行为分叉）、Web 工作台补齐 **`/problems` 静态诊断、`/recipes` 列表、`/replay` 与会话菜单一键导出单文件 HTML 轨迹回放**，达成 **102 项测试 0 警告全绿** + 真实浏览器验收 |
 
 ---
 
@@ -181,7 +182,7 @@ forge-agent/
 ├── examples/
 │   ├── buggy_calculator/         # 内置带 Bug 的演示仓库
 │   └── mcp_demo_server.py        # 零依赖参考 stdio MCP Server
-├── tests/                        # 99 项零警告单元测试与端到端集成测试
+├── tests/                        # 102 项零警告单元测试与端到端集成测试
 ├── Dockerfile                    # 多阶段生产容器镜像定义
 └── .github/workflows/ci.yml      # GitHub Actions 持续集成测试流水线
 ```

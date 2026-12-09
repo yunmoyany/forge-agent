@@ -14,19 +14,15 @@ from typing import Any, Awaitable, Callable
 
 from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
-from forge_agent.core.context import ContextManager, count_workspace_files
-from forge_agent.core.hooks import HookEngine, SecurityPolicyHook
+from forge_agent.core.factory import assemble_harness
 from forge_agent.core.llm import LLMClient
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.runtime_config import RuntimeLLMConfig
-from forge_agent.core.subagent import build_explorer_subagent_tool
 from forge_agent.eval.grader import grade_submission
 from forge_agent.eval.mock_llm import BenchmarkMockLLMClient
 from forge_agent.eval.tasks import BenchmarkTask, get_tasks
 from forge_agent.sandbox import create_sandbox
-from forge_agent.skills.loader import SkillRegistry, build_load_skill_tool, default_skill_dirs
 from forge_agent.storage.store import SessionStore
-from forge_agent.tools.builtin import build_default_registry
 
 ProgressCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -196,65 +192,27 @@ class EvalRunner:
             workspace_root=str(workspace_root),
             docker_image=self.settings.forge_docker_image,
         )
-        registry = build_default_registry()
-        skills_catalog = ""
-
-        # Adaptive complexity gating: avoid schema/subagent cold-start overhead on tiny repos
-        is_complex_repo = (
-            strategy.adaptive_file_threshold <= 0
-            or count_workspace_files(workspace_root) > strategy.adaptive_file_threshold
-        )
-        mount_skills = strategy.enable_skills and is_complex_repo
-        mount_explorer = strategy.enable_explorer and is_complex_repo
-
-        if mount_skills:
-            user_skills_dir = self.settings.resolved_db_path().parent / "skills"
-            skill_reg = SkillRegistry(
-                default_skill_dirs(
-                    workspace_root=workspace_root,
-                    extra_dirs=self.settings.parsed_skills_dirs(),
-                    user_skills_dir=user_skills_dir,
-                )
-            )
-            if skill_reg.list_skills():
-                registry.register(build_load_skill_tool(skill_reg))
-                skills_catalog = skill_reg.format_catalog()
-
-        if mount_explorer:
-            registry.register(
-                build_explorer_subagent_tool(
-                    llm=llm,
-                    sandbox=sandbox,
-                    max_steps=self.settings.forge_subagent_max_steps,
-                )
-            )
-
-        # Eval runs inside an isolated ephemeral temp workspace -> auto-approve file edits
-        hooks = HookEngine(
-            [
-                SecurityPolicyHook(
-                    require_approval_for_edits=False,
-                    read_only_tools=registry.read_only_names(),
-                )
-            ]
-        )
-        context_mgr = ContextManager(
-            tool_output_max_chars=self.settings.forge_tool_output_max_chars,
-            compact_threshold_tokens=strategy.compact_threshold_tokens,
-            skills_catalog=skills_catalog,
-        )
-        return AgentHarness(
+        # Share the exact production `assemble_harness` single source of truth so benchmarked
+        # strategies never silently diverge from what users run in Web/CLI.
+        harness, _ = assemble_harness(
+            cfg=self.settings,
             llm=llm,
-            tools=registry,
             sandbox=sandbox,
             store=store,
-            hooks=hooks,
-            context_manager=context_mgr,
-            approval_manager=ApprovalManager(),
-            max_steps=strategy.max_steps,
-            max_token_budget=self.settings.forge_max_token_budget,
+            approvals=ApprovalManager(),
+            require_approval_for_edits=False,
+            enable_skills=strategy.enable_skills,
+            enable_explorer=strategy.enable_explorer,
+            enable_worker_subagent=False,
+            include_todo_tool=False,
+            adaptive_file_threshold=strategy.adaptive_file_threshold,
+            compact_threshold_tokens=strategy.compact_threshold_tokens,
             doom_loop_threshold=strategy.doom_loop_threshold,
+            max_steps=strategy.max_steps,
+            use_user_permissions=False,
+            use_user_post_hooks=False,
         )
+        return harness
 
     async def _run_single(
         self,
