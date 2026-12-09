@@ -1,3 +1,3 @@
 """ForgeAgent: Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness."""
 
-__version__ = "0.28.0"
+__version__ = "0.29.0"

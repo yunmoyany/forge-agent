@@ -25,9 +25,9 @@ class SessionStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
             yield conn
@@ -40,6 +40,8 @@ class SessionStore:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -130,6 +132,15 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_snapshots_session
                     ON workspace_snapshots(session_id, created_at);
+
+                CREATE INDEX IF NOT EXISTS idx_traces_run
+                    ON traces(run_id, id);
+
+                CREATE INDEX IF NOT EXISTS idx_checkpoints_run
+                    ON file_checkpoints(session_id, run_id, id);
+
+                CREATE INDEX IF NOT EXISTS idx_sessions_listing
+                    ON sessions(is_archived, is_pinned, updated_at);
                 """
             )
             # Safe schema migration for existing SQLite databases

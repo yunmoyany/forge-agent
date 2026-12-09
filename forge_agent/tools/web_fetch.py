@@ -1,4 +1,4 @@
-"""SSRF-protected read-only `web_fetch` tool with zero-dependency HTML-to-text extraction."""
+"""SSRF-protected read-only `web_fetch` tool with pre-hop redirect validation, streaming byte cap, and HTML-to-text."""
 
 from __future__ import annotations
 
@@ -7,11 +7,16 @@ import re
 import socket
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from forge_agent import __version__
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult
+
+_MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MB hard download cap to prevent OOM
+_MAX_REDIRECTS = 4
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 _BLOCKED_HOSTNAMES = {
     "localhost",
@@ -118,37 +123,87 @@ def html_to_readable_text(html_str: str) -> str:
     return parser.get_text()
 
 
+async def fetch_url_safely(
+    url: str,
+    *,
+    max_bytes: int = _MAX_FETCH_BYTES,
+    max_redirects: int = _MAX_REDIRECTS,
+    resolve_dns: bool = True,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[str, str, str, bool]:
+    """Fetch a public URL with strict pre-hop redirect SSRF validation and bounded streaming download.
+
+    Returns `(final_url, content_type, decoded_text, truncated_by_bytes)`.
+    Raises `ValueError` on SSRF violation / excessive redirects or `httpx.HTTPError` on network/HTTP failures.
+    """
+    current_url = (url or "").strip()
+    ok, reason = validate_public_url(current_url, resolve_dns=resolve_dns)
+    if not ok:
+        raise ValueError(reason)
+
+    client_kwargs: dict[str, Any] = {
+        "timeout": 15.0,
+        "follow_redirects": False,
+        "headers": {"User-Agent": f"ForgeAgent/{__version__} (+https://github.com/yunmoyany/forge-agent)"},
+    }
+    if transport is not None:
+        client_kwargs["transport"] = transport
+
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        for hop in range(max_redirects + 1):
+            async with client.stream("GET", current_url) as resp:
+                if resp.status_code in _REDIRECT_STATUSES:
+                    loc = (resp.headers.get("location") or "").strip()
+                    if not loc:
+                        raise ValueError(f"Redirect response ({resp.status_code}) missing Location header.")
+                    if hop >= max_redirects:
+                        raise ValueError(f"Too many redirects (exceeded limit of {max_redirects}).")
+                    next_url = urljoin(current_url, loc)
+                    # CRITICAL: Validate redirect destination BEFORE sending the next HTTP hop!
+                    ok_next, reason_next = validate_public_url(next_url, resolve_dns=resolve_dns)
+                    if not ok_next:
+                        raise ValueError(f"Redirect blocked before request — {reason_next}")
+                    current_url = next_url
+                    continue
+
+                resp.raise_for_status()
+                ctype = (resp.headers.get("content-type") or "").lower()
+                buf = bytearray()
+                byte_truncated = False
+                async for chunk in resp.aiter_bytes():
+                    remaining = max_bytes - len(buf)
+                    if remaining <= 0:
+                        byte_truncated = True
+                        break
+                    if len(chunk) > remaining:
+                        buf.extend(chunk[:remaining])
+                        byte_truncated = True
+                        break
+                    buf.extend(chunk)
+                encoding = resp.encoding or "utf-8"
+                raw_text = bytes(buf).decode(encoding, errors="replace")
+                return current_url, ctype, raw_text, byte_truncated
+
+    raise ValueError(f"Too many redirects (exceeded limit of {max_redirects}).")
+
+
 async def _web_fetch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     url = str(args.get("url", "")).strip()
     max_chars = min(16000, max(500, int(args.get("max_chars", 6000))))
-    ok, reason = validate_public_url(url, resolve_dns=True)
-    if not ok:
-        return ToolExecutionResult(output=f"Error: {reason}", is_error=True)
 
     try:
-        async with httpx.AsyncClient(
-            timeout=15.0,
-            follow_redirects=True,
-            max_redirects=4,
-            headers={"User-Agent": "ForgeAgent/0.15 (+https://github.com/yunmoyany/forge-agent)"},
-        ) as client:
-            resp = await client.get(url)
-            final_url = str(resp.url)
-            ok_final, reason_final = validate_public_url(final_url, resolve_dns=True)
-            if not ok_final:
-                return ToolExecutionResult(output=f"Error: Redirect blocked — {reason_final}", is_error=True)
-            resp.raise_for_status()
-            ctype = (resp.headers.get("content-type") or "").lower()
-            raw_text = resp.text
+        final_url, ctype, raw_text, byte_truncated = await fetch_url_safely(url)
+    except ValueError as exc:
+        return ToolExecutionResult(output=f"Error: {exc}", is_error=True)
     except Exception as exc:
         return ToolExecutionResult(output=f"Error fetching '{url}': {exc}", is_error=True)
 
     body = html_to_readable_text(raw_text) if "html" in ctype else raw_text.strip()
-    truncated = len(body) > max_chars
+    truncated = byte_truncated or len(body) > max_chars
     clipped = body[:max_chars] + ("\n... [content truncated]" if truncated else "")
     return ToolExecutionResult(
         output=f"URL: {final_url}\nContent-Type: {ctype or 'unknown'}\n\n{clipped}",
-        metadata={"url": final_url, "chars": len(body), "truncated": truncated},
+        metadata={"url": final_url, "content_type": ctype, "truncated": truncated},
     )
 
 
@@ -156,17 +211,22 @@ def build_web_fetch_tool() -> Tool:
     return Tool(
         name="web_fetch",
         description=(
-            "Fetch a public HTTP/HTTPS documentation page, RFC, or raw text file and return readable text "
-            "(SSRF-protected against localhost/private IPs)."
+            "Fetch a public HTTP/HTTPS web page or documentation URL and return clean readable text. "
+            "Strictly blocks private/loopback/metadata IPs (SSRF protection, including pre-hop redirects) "
+            "and caps download size to 2 MB."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "Public http:// or https:// URL to fetch."},
-                "max_chars": {"type": "integer", "description": "Max readable characters to return (default 6000)."},
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Maximum characters to return (500..16000, default 6000).",
+                    "default": 6000,
+                },
             },
             "required": ["url"],
         },
         handler=_web_fetch,
-        read_only=False,  # Requires domain approval unless user allows `web_fetch:<host>*`
+        read_only=True,
     )
