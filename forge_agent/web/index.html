@@ -2441,7 +2441,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.16.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.17.0</span>
       </button>
     </div>
   </aside>
@@ -3044,6 +3044,13 @@
               </div>
               <div class="set-row">
                 <div class="set-row-info">
+                  <div class="set-row-title">单次美元预算熔断 (USD)</div>
+                  <div class="set-row-desc">单轮任务预估费用达到该上限自动止损（0 表示不限额）。</div>
+                </div>
+                <div class="set-row-ctrl"><input id="cfgMaxCostUsd" type="number" min="0" max="100" step="0.05" /></div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info">
                   <div class="set-row-title">上下文压缩阈值 (compact_threshold)</div>
                   <div class="set-row-desc">估算 Token 达到该阈值触发结构化摘要压缩。</div>
                 </div>
@@ -3107,7 +3114,13 @@
           <!-- Pane 4: Governance & OpenTelemetry -->
           <div class="settings-pane" id="spane-governance">
             <div class="set-page-title">限流与遥测</div>
-            <div class="set-page-sub">管理多租户令牌桶配额与 OpenTelemetry (GenAI) 链路导出。</div>
+            <div class="set-page-sub">查看全局 Token / KV-Cache 成本汇总，管理多租户限流与 OpenTelemetry 链路导出。</div>
+
+            <div class="set-sec-title">全局累计用量与成本（SQLite 实时汇总）</div>
+            <div class="set-card" style="padding:12px 14px;">
+              <div id="usageSummaryGrid" style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;"></div>
+              <div id="usageByModelBox" style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--ink-3);"></div>
+            </div>
 
             <div class="set-sec-title">租户级令牌桶限流</div>
             <div class="set-card">
@@ -3426,6 +3439,7 @@
       activeInspectorTab: 'trace',
       sessionSearchResults: null,
       sessionSearchQuery: '',
+      customCommands: [],
     };
 
     const $ = (id) => document.getElementById(id);
@@ -3638,11 +3652,13 @@
     async function refreshWorkspaceFiles(wsOverride = null) {
       const ws = wsOverride || currentWorkspacePath();
       try {
-        const [filesRes, memRes] = await Promise.all([
+        const [filesRes, memRes, cmdRes] = await Promise.all([
           api(`/api/workspace/files?workspace=${encodeURIComponent(ws)}`),
           api(`/api/workspace/memory?workspace=${encodeURIComponent(ws)}`),
+          api(`/api/commands?workspace=${encodeURIComponent(ws)}`).catch(() => ({ commands: [] })),
         ]);
         state.workspaceFiles = filesRes.files || [];
+        state.customCommands = cmdRes.commands || [];
         renderWorkspaceFilesList();
         const badge = $('forgeMemoryBadge');
         if (badge) {
@@ -3984,16 +4000,31 @@
       // 1. Slash command palette when input starts with /
       if (/^\/[^\s]*$/.test(before) && !val.includes(' ')) {
         const q = before.toLowerCase();
-        atMatches = SLASH_COMMANDS.filter(c => c.cmd.startsWith(q));
+        const promptCmds = (state.customCommands || []).map(c => ({
+          cmd: c.cmd || `/${c.name}`,
+          desc: c.description || '',
+          isPromptTemplate: true,
+          source: c.source || 'builtin',
+        }));
+        const allSlash = [...SLASH_COMMANDS, ...promptCmds];
+        atMatches = allSlash.filter(c => c.cmd.startsWith(q));
         if (!atMatches.length) { closeAtMention(); return; }
         atMode = 'slash';
         atActiveIdx = Math.min(atActiveIdx, atMatches.length - 1);
-        pop.innerHTML = atMatches.map((c, idx) => `
-          <button type="button" class="at-item ${idx === atActiveIdx ? 'active' : ''}" onmousedown="event.preventDefault(); executeSlashCommand('${esc(c.cmd)}')">
-            <span style="font-weight:600;color:var(--warm);">${esc(c.cmd)}</span>
-            <span style="color:var(--ink-3);font-size:11px;font-family:var(--sans);">${esc(c.desc)}</span>
-          </button>
-        `).join('');
+        pop.innerHTML = atMatches.map((c, idx) => {
+          const badge = c.isPromptTemplate
+            ? `<span class="pill" style="font-size:9.5px;padding:1px 5px;margin-left:5px;">${c.source === 'workspace' ? '自定义' : '模板'}</span>`
+            : '';
+          const clickAction = c.isPromptTemplate
+            ? `applyPromptSlashCommand('${esc(c.cmd)}')`
+            : `executeSlashCommand('${esc(c.cmd)}')`;
+          return `
+            <button type="button" class="at-item ${idx === atActiveIdx ? 'active' : ''}" onmousedown="event.preventDefault(); ${clickAction}">
+              <span style="display:inline-flex;align-items:center;font-weight:600;color:var(--warm);">${esc(c.cmd)}${badge}</span>
+              <span style="color:var(--ink-3);font-size:11px;font-family:var(--sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.desc)}</span>
+            </button>
+          `;
+        }).join('');
         pop.classList.add('open');
         return;
       }
@@ -4015,6 +4046,15 @@
       `).join('');
       pop.classList.add('open');
     }
+
+    window.applyPromptSlashCommand = (cmd) => {
+      const box = $('promptInput');
+      if (!box) return;
+      box.value = `${cmd} `;
+      box.selectionStart = box.selectionEnd = box.value.length;
+      box.focus();
+      closeAtMention();
+    };
 
     window.applyAtMention = (relPath) => {
       const box = $('promptInput');
@@ -6187,17 +6227,37 @@
     }
 
     window.openSettingsModal = async (tab = 'general') => {
-      const [cfg, quotas, perms, hooks] = await Promise.all([
+      const [cfg, quotas, perms, hooks, usage] = await Promise.all([
         api('/api/config/settings'),
         api('/api/governance/quotas'),
         api('/api/permissions'),
         api('/api/hooks'),
+        api('/api/usage/summary').catch(() => null),
       ]);
       state.llmConfig = cfg;
       state.permissions = perms || { allow: [], deny: [], presets: [] };
       state.postHooks = hooks || { hooks: [], presets: [] };
       renderPermissionRules();
       renderPostHooks();
+      if (usage && $('usageSummaryGrid')) {
+        const tokLabel = usage.total_tokens >= 1000 ? `${(usage.total_tokens / 1000).toFixed(1)}k` : String(usage.total_tokens || 0);
+        const kpis = [
+          { lbl: '累计会话', val: `${usage.total_sessions || 0}` },
+          { lbl: '累计 Token', val: tokLabel },
+          { lbl: 'KV-Cache 命中', val: `${Number(usage.cache_hit_rate || 0).toFixed(1)}%` },
+          { lbl: '预估总费用', val: `$${Number(usage.estimated_cost_usd || 0).toFixed(4)}` },
+        ];
+        $('usageSummaryGrid').innerHTML = kpis.map(k => `
+          <div style="background:var(--bg-muted);border:1px solid var(--border);border-radius:10px;padding:8px 10px;">
+            <div style="font-size:10.5px;color:var(--ink-3);margin-bottom:3px;">${esc(k.lbl)}</div>
+            <div style="font-family:var(--mono);font-size:15px;font-weight:650;color:var(--ink);">${esc(k.val)}</div>
+          </div>
+        `).join('');
+        const models = usage.by_model || [];
+        $('usageByModelBox').innerHTML = models.length
+          ? models.map(m => `<span class="pill" style="font-family:var(--mono);font-size:11px;">${esc(m.model)} · ${m.calls}次 · ${Number(m.tokens || 0).toLocaleString()} tok · $${Number(m.cost_usd || 0).toFixed(4)}</span>`).join('')
+          : '<span>暂无模型调用统计（完成任一对话后自动汇总）</span>';
+      }
       const presets = cfg.presets || [];
       $('presetGrid').innerHTML = presets.map(p => `
         <button class="preset-btn" data-preset="${esc(p.id)}" type="button">${esc(p.label)}</button>
@@ -6221,6 +6281,7 @@
       $('cfgDockerImage').value = cfg.docker_image || 'python:3.12-slim';
       $('cfgMaxSteps').value = cfg.max_steps ?? 20;
       $('cfgMaxBudget').value = cfg.max_token_budget ?? 64000;
+      if ($('cfgMaxCostUsd')) $('cfgMaxCostUsd').value = cfg.max_cost_usd ?? 0;
       $('cfgCompactThreshold').value = cfg.compact_threshold_tokens ?? 24000;
       $('cfgToolMaxChars').value = cfg.tool_output_max_chars ?? 4000;
       $('cfgDoomThreshold').value = cfg.doom_loop_threshold ?? 3;
@@ -6273,6 +6334,7 @@
           docker_image: $('cfgDockerImage').value.trim(),
           max_steps: parseInt($('cfgMaxSteps').value || '20', 10),
           max_token_budget: parseInt($('cfgMaxBudget').value || '64000', 10),
+          max_cost_usd: parseFloat($('cfgMaxCostUsd')?.value || '0') || 0,
           compact_threshold_tokens: parseInt($('cfgCompactThreshold').value || '24000', 10),
           tool_output_max_chars: parseInt($('cfgToolMaxChars').value || '4000', 10),
           doom_loop_threshold: parseInt($('cfgDoomThreshold').value || '3', 10),
@@ -6667,8 +6729,13 @@
         if (e.key === 'ArrowUp') { e.preventDefault(); atActiveIdx = (atActiveIdx - 1 + atMatches.length) % atMatches.length; updateAtMention(); return; }
         if (e.key === 'Enter' || e.key === 'Tab') {
           e.preventDefault();
-          if (atMode === 'slash') executeSlashCommand(atMatches[atActiveIdx].cmd);
-          else applyAtMention(atMatches[atActiveIdx].path);
+          if (atMode === 'slash') {
+            const item = atMatches[atActiveIdx];
+            if (item && item.isPromptTemplate) applyPromptSlashCommand(item.cmd);
+            else if (item) executeSlashCommand(item.cmd);
+          } else {
+            applyAtMention(atMatches[atActiveIdx].path);
+          }
           return;
         }
         if (e.key === 'Escape') { e.preventDefault(); closeAtMention(); return; }

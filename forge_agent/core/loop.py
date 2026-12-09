@@ -58,6 +58,7 @@ class AgentHarness:
         telemetry_exporter: OTelSpanExporter | None = None,
         max_steps: int = 20,
         max_token_budget: int = 64000,
+        max_cost_usd: float = 0.0,
         doom_loop_threshold: int = 3,
     ) -> None:
         self.llm = llm
@@ -71,6 +72,7 @@ class AgentHarness:
         self.telemetry = telemetry_exporter
         self.max_steps = max_steps
         self.max_token_budget = max_token_budget
+        self.max_cost_usd = max(0.0, float(max_cost_usd))
         self.doom_loop_threshold = doom_loop_threshold
 
     def _record_trace(
@@ -300,15 +302,38 @@ class AgentHarness:
                         estimated_cost_usd=total_cost_usd,
                     )
 
-                # 5. Budget guardrail
+                # 5. Token & USD cost budget guardrails
+                budget_exceeded_msg: str | None = None
                 if total_tokens > self.max_token_budget:
-                    msg = f"Stopped: token budget exceeded ({total_tokens} > {self.max_token_budget})."
+                    budget_exceeded_msg = (
+                        f"Stopped: token budget exceeded ({total_tokens} > {self.max_token_budget})."
+                    )
+                elif self.max_cost_usd > 0.0 and total_cost_usd >= self.max_cost_usd:
+                    budget_exceeded_msg = (
+                        f"Stopped: cost budget exceeded (${total_cost_usd:.4f} >= ${self.max_cost_usd:.4f})."
+                    )
+                if budget_exceeded_msg is not None:
+                    self._record_trace(
+                        session_id=session_id,
+                        run_id=run_id,
+                        step=step,
+                        kind="guard",
+                        name="budget_guardrail",
+                        status="halted",
+                        metadata={
+                            "reason": budget_exceeded_msg,
+                            "total_tokens": total_tokens,
+                            "max_token_budget": self.max_token_budget,
+                            "estimated_cost_usd": round(total_cost_usd, 6),
+                            "max_cost_usd": self.max_cost_usd,
+                        },
+                    )
                     await emit(
                         EventType.RUN_COMPLETED,
                         step,
                         {
                             "status": "budget_exceeded",
-                            "final_answer": msg,
+                            "final_answer": budget_exceeded_msg,
                             "steps": step,
                             "total_tokens": total_tokens,
                             "prompt_tokens": total_prompt_tokens,
@@ -322,7 +347,7 @@ class AgentHarness:
                         run_id=run_id,
                         session_id=session_id,
                         status="budget_exceeded",
-                        final_answer=msg,
+                        final_answer=budget_exceeded_msg,
                         steps=step,
                         total_tokens=total_tokens,
                         prompt_tokens=total_prompt_tokens,

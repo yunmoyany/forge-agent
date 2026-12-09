@@ -160,6 +160,8 @@ class RuntimeLLMConfig:
             ):
                 if isinstance(data.get(key), int):
                     setattr(s, attr, data[key])
+            if isinstance(data.get("max_cost_usd"), (int, float)):
+                s.forge_max_cost_usd = max(0.0, min(100.0, float(data["max_cost_usd"])))
             if isinstance(data.get("otlp_endpoint"), str):
                 s.forge_otlp_endpoint = data["otlp_endpoint"].strip()
         except (OSError, json.JSONDecodeError):
@@ -182,6 +184,7 @@ class RuntimeLLMConfig:
             "docker_image": s.forge_docker_image,
             "max_steps": s.forge_max_steps,
             "max_token_budget": s.forge_max_token_budget,
+            "max_cost_usd": s.forge_max_cost_usd,
             "compact_threshold_tokens": s.forge_compact_threshold_tokens,
             "tool_output_max_chars": s.forge_tool_output_max_chars,
             "doom_loop_threshold": s.forge_doom_loop_threshold,
@@ -205,6 +208,7 @@ class RuntimeLLMConfig:
             "docker_image": s.forge_docker_image,
             "max_steps": s.forge_max_steps,
             "max_token_budget": s.forge_max_token_budget,
+            "max_cost_usd": s.forge_max_cost_usd,
             "compact_threshold_tokens": s.forge_compact_threshold_tokens,
             "tool_output_max_chars": s.forge_tool_output_max_chars,
             "doom_loop_threshold": s.forge_doom_loop_threshold,
@@ -260,6 +264,8 @@ class RuntimeLLMConfig:
             if isinstance(val, int):
                 setattr(s, attr, max(lo, min(hi, val)))
 
+        if isinstance(updates.get("max_cost_usd"), (int, float)):
+            s.forge_max_cost_usd = round(max(0.0, min(100.0, float(updates["max_cost_usd"]))), 4)
         if isinstance(updates.get("otlp_endpoint"), str):
             s.forge_otlp_endpoint = updates["otlp_endpoint"].strip()
 

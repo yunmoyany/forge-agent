@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_agent.core.events import AgentEvent, EventType
+from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
@@ -298,12 +299,7 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     if base.is_file():
         files = [base]
     else:
-        files = []
-        for p in sorted(base.rglob("*")):
-            if any(part in IGNORED_DIRS for part in p.parts):
-                continue
-            if p.is_file():
-                files.append(p)
+        files = [p for _, p in iter_workspace_files(ctx.workspace_root, base=base)]
 
     for file_path in files:
         try:
@@ -343,13 +339,7 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     match_full = "/" in pattern or "\\" in pattern or "**" in pattern
     norm_pat = pattern.replace("\\", "/")
 
-    for p in sorted(base.rglob("*")):
-        rel_from_root = p.relative_to(root)
-        if any(part in IGNORED_DIRS for part in rel_from_root.parts):
-            continue
-        if not p.is_file():
-            continue
-        rel_str = rel_from_root.as_posix()
+    for rel_str, p in iter_workspace_files(root, base=base):
         rel_from_base = p.relative_to(base.resolve()).as_posix()
         matched = (
             p.match(norm_pat) or fnmatch.fnmatchcase(rel_from_base, norm_pat)

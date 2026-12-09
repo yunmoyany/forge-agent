@@ -121,6 +121,7 @@ def assemble_harness(
         telemetry_exporter=telemetry_exporter,
         max_steps=cfg.forge_max_steps,
         max_token_budget=cfg.forge_max_token_budget,
+        max_cost_usd=cfg.forge_max_cost_usd,
         doom_loop_threshold=cfg.forge_doom_loop_threshold,
     )
     return harness, skill_registry
