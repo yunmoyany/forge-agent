@@ -18,12 +18,17 @@ from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
 from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
 from forge_agent.core.mentions import resolve_at_mentions
-from forge_agent.core.post_hooks import PostToolHookRunner, format_post_hook_feedback
+from forge_agent.core.post_hooks import (
+    PostToolHookRunner,
+    format_post_hook_feedback,
+    format_stop_gate_feedback,
+)
 from forge_agent.core.shadow_git import capture_workspace_snapshot, diff_workspace_snapshot
 from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.storage.store import SessionStore
+from forge_agent.tools.process_manager import get_process_manager
 from forge_agent.tools.registry import ToolContext, ToolRegistry
 
 EventCallback = Callable[[AgentEvent], Awaitable[None]]
@@ -124,6 +129,7 @@ class AgentHarness:
         on_event: EventCallback | None = None,
         inline_approval_resolver: ApprovalResolver | None = None,
         run_id: str | None = None,
+        images: list[dict[str, str]] | None = None,
     ) -> RunResult:
         run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
         workspace_root: Path = self.sandbox.workspace_root
@@ -168,6 +174,8 @@ class AgentHarness:
         total_cost_usd = 0.0
         last_prompt_tokens = 0
         final_answer = ""
+        stop_gate_retries = 0
+        max_stop_retries = 2
         stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
         tool_schemas = self.tools.to_openai_schemas()
 
@@ -178,13 +186,14 @@ class AgentHarness:
             for step in range(1, self.max_steps + 1):
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
 
-                # 1. Context Engineering: check if compaction is needed before calling LLM
-                compaction_info = self.context.maybe_compact(
+                # 1. Context Engineering: check if LLM/rule compaction is needed before calling LLM
+                compaction_info = await self.context.maybe_compact_async(
                     store=self.store,
                     session_id=session_id,
                     workspace_root=workspace_root,
                     sandbox_mode=self.sandbox.mode,
                     observed_prompt_tokens=last_prompt_tokens or None,
+                    llm=self.llm,
                 )
                 if compaction_info is not None:
                     self._record_trace(
@@ -207,6 +216,7 @@ class AgentHarness:
                     sandbox_mode=self.sandbox.mode,
                     active_todos=active_todos or None,
                     attached_context=attached_mentions_ctx,
+                    attached_images=images if step == 1 else None,
                 )
 
                 # 3. Call LLM with token & reasoning-chain streaming
@@ -290,8 +300,45 @@ class AgentHarness:
                     tool_calls=[tc.to_openai_dict() for tc in llm_resp.tool_calls] or None,
                 )
 
-                # 4. Termination check: no tool calls -> task complete!
+                # 4. Termination check: no tool calls -> evaluate deterministic `Stop` completion gates first!
                 if not llm_resp.tool_calls:
+                    if stop_gate_retries < max_stop_retries:
+                        stop_results = await self.post_hooks.run_stop_hooks(
+                            workspace_root=workspace_root,
+                            sandbox=self.sandbox,
+                        )
+                        if stop_results:
+                            stop_passed = all(r.passed for r in stop_results)
+                            self._record_trace(
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=step,
+                                kind="hook",
+                                name="stop_gate",
+                                status="ok" if stop_passed else "blocked",
+                                latency_ms=sum(r.latency_ms for r in stop_results),
+                                metadata={"hook_event": "Stop", "results": [r.to_dict() for r in stop_results]},
+                            )
+                            await emit(
+                                EventType.POST_HOOK_RESULT,
+                                step,
+                                {
+                                    "tool_name": "stop_gate",
+                                    "hook_event": "Stop",
+                                    "all_passed": stop_passed,
+                                    "results": [r.to_dict() for r in stop_results],
+                                },
+                            )
+                            if not stop_passed:
+                                stop_gate_retries += 1
+                                feedback = format_stop_gate_feedback(stop_results)
+                                self.store.append_message(
+                                    session_id=session_id,
+                                    role="user",
+                                    content=feedback,
+                                )
+                                continue
+
                     final_answer = llm_resp.content
                     run_cache_rate = _cache_hit_rate(total_cached_tokens, total_prompt_tokens)
                     await emit(
@@ -935,3 +982,5 @@ class AgentHarness:
                 cached_tokens=total_cached_tokens,
                 estimated_cost_usd=total_cost_usd,
             )
+        finally:
+            await get_process_manager().cleanup_run(run_id)

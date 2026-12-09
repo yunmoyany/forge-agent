@@ -6,6 +6,7 @@ import asyncio
 import json
 import platform
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from rich.table import Table
 from forge_agent import __version__
 from forge_agent.config import get_settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
+from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
@@ -51,7 +53,7 @@ def serve(
 
 @app.command()
 def run(
-    prompt: str = typer.Argument(..., help="Task instruction for the agent"),
+    prompt: str | None = typer.Argument(None, help="Task instruction (reads stdin automatically when piped)"),
     workspace: str = typer.Option("examples/buggy_calculator", "--workspace", "-w"),
     provider: str | None = typer.Option(None, "--provider", "-p", help="openai | mock"),
     model: str | None = typer.Option(None, "--model", "-m"),
@@ -62,11 +64,48 @@ def run(
     worktree: str | None = typer.Option(None, "--worktree", help="Create & run inside an isolated Git worktree branch"),
     resume: str | None = typer.Option(None, "--resume", "-r", help="Resume an existing session ID"),
     auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
+    headless: bool = typer.Option(False, "--headless", "--print", help="Non-interactive CI/script mode (never blocks on stdin prompt)"),
+    output_format: str = typer.Option("text", "--output-format", "-f", help="text | json | stream-json"),
+    bare: bool = typer.Option(False, "--bare", help="Minimal deterministic run (skip MCP configs and subagents)"),
 ) -> None:
-    """Run an agent session interactively in the terminal."""
-    asyncio.run(
-        _run_async(prompt, workspace, provider, model, sandbox, mcp_config, not no_explorer, plan, worktree, resume, auto_approve)
+    """Run an agent session interactively or headlessly (supports stdin piping & JSON/NDJSON output)."""
+    piped = ""
+    try:
+        if sys.stdin is not None and not sys.stdin.isatty():
+            piped = sys.stdin.read().strip()
+    except OSError:
+        piped = ""
+
+    parts = [p.strip() for p in (prompt or "", piped) if p and p.strip()]
+    effective_prompt = "\n\n".join(parts).strip()
+    if not effective_prompt:
+        console.print("[red]Error: provide a prompt argument or pipe text via stdin.[/red]")
+        raise typer.Exit(code=1)
+
+    fmt = output_format.strip().lower()
+    if fmt not in {"text", "json", "stream-json"}:
+        console.print(f"[red]Unsupported --output-format '{output_format}'. Use text, json, or stream-json.[/red]")
+        raise typer.Exit(code=1)
+
+    exit_code = asyncio.run(
+        _run_async(
+            effective_prompt,
+            workspace,
+            provider,
+            model,
+            sandbox,
+            None if bare else mcp_config,
+            False if bare else (not no_explorer),
+            plan,
+            worktree,
+            resume,
+            auto_approve,
+            headless or fmt in {"json", "stream-json"},
+            fmt,
+        )
     )
+    if exit_code != 0:
+        raise typer.Exit(code=exit_code)
 
 
 async def _run_async(
@@ -81,23 +120,30 @@ async def _run_async(
     worktree_name: str | None,
     resume_session_id: str | None,
     auto_approve: bool,
-) -> None:
+    headless: bool = False,
+    output_format: str = "text",
+) -> int:
     cfg = get_settings()
     llm_cfg = RuntimeLLMConfig(cfg)
     store = SessionStore(cfg.resolved_db_path())
     perm_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
+    quiet_chrome = headless or output_format in {"json", "stream-json"}
 
     if resume_session_id:
         existing = store.get_session(resume_session_id)
         if not existing:
-            console.print(f"[red]Session '{resume_session_id}' not found.[/red]")
-            raise typer.Exit(code=1)
+            if output_format == "json":
+                print(json.dumps({"error": f"Session '{resume_session_id}' not found."}))
+            else:
+                console.print(f"[red]Session '{resume_session_id}' not found.[/red]")
+            return 1
         session = existing
         ws_path = Path(session["workspace"]).resolve()
         chosen_provider = provider or session["provider"]
         chosen_model = model or session["model"]
         chosen_sandbox = sandbox_mode or session["sandbox_mode"]
-        console.print(f"[cyan]Resuming session:[/cyan] {session['id']} ({session['title']})")
+        if not quiet_chrome:
+            console.print(f"[cyan]Resuming session:[/cyan] {session['id']} ({session['title']})")
     else:
         chosen_provider = provider or llm_cfg.provider
         chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
@@ -106,7 +152,8 @@ async def _run_async(
         if worktree_name:
             wt = await create_worktree(ws_path, worktree_name)
             ws_path = Path(wt.path)
-            console.print(f"[green]Isolated Git Worktree created:[/green] {wt.branch} -> {wt.path}")
+            if not quiet_chrome:
+                console.print(f"[green]Isolated Git Worktree created:[/green] {wt.branch} -> {wt.path}")
         session = store.create_session(
             workspace=str(ws_path),
             title=f"CLI: {prompt[:36]}",
@@ -115,18 +162,27 @@ async def _run_async(
             model=chosen_model,
         )
 
+    # Expand custom slash prompt templates (e.g. `/review src/app.py`) in CLI too
+    run_prompt = prompt
+    if prompt.startswith("/"):
+        sp = prompt.split(None, 1)
+        cmd_obj = SlashCommandRegistry(ws_path).get(sp[0][1:])
+        if cmd_obj is not None:
+            run_prompt = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
+
     llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
 
     mcp_manager = MCPManager()
-    mcp_path_str = mcp_config or cfg.forge_mcp_config.strip()
+    mcp_path_str = mcp_config or ("" if quiet_chrome and mcp_config is None else cfg.forge_mcp_config.strip())
     if mcp_path_str:
         mcp_path = Path(mcp_path_str).resolve()
         if mcp_path.exists():
             res = await mcp_manager.connect_from_file(mcp_path)
-            if res["connected"]:
-                console.print(f"[green]Connected MCP servers:[/green] {', '.join(res['connected'])}")
-            for sname, err in res["errors"].items():
-                console.print(f"[yellow]MCP server '{sname}' skipped:[/yellow] {err}")
+            if not quiet_chrome:
+                if res["connected"]:
+                    console.print(f"[green]Connected MCP servers:[/green] {', '.join(res['connected'])}")
+                for sname, err in res["errors"].items():
+                    console.print(f"[yellow]MCP server '{sname}' skipped:[/yellow] {err}")
 
     try:
         harness, skill_registry = assemble_harness(
@@ -141,13 +197,21 @@ async def _run_async(
             enable_explorer=enable_explorer,
             permission_store=perm_store,
         )
-        mode_tag = " | [yellow]PLAN-ONLY[/yellow]" if plan_only else ""
-        console.print(
-            f"[dim]Session={session['id']} | skills={len(skill_registry.list_skills())} | "
-            f"mcp_tools={len(mcp_manager.list_tools())} | explorer={enable_explorer}[/dim]{mode_tag}"
-        )
+        if not quiet_chrome:
+            mode_tag = " | [yellow]PLAN-ONLY[/yellow]" if plan_only else ""
+            console.print(
+                f"[dim]Session={session['id']} | skills={len(skill_registry.list_skills())} | "
+                f"mcp_tools={len(mcp_manager.list_tools())} | explorer={enable_explorer}[/dim]{mode_tag}"
+            )
 
         async def on_event(ev: AgentEvent) -> None:
+            if output_format == "stream-json":
+                print(ev.model_dump_json(), flush=True)
+                return
+            if output_format == "json":
+                return
+            if headless:
+                return
             if ev.type == EventType.STEP_STARTED:
                 console.print(f"\n[bold cyan]── Step {ev.step} ──[/bold cyan]")
             elif ev.type == EventType.LLM_DELTA:
@@ -178,9 +242,9 @@ async def _run_async(
                 done = sum(1 for t in todos if t.get("status") == "completed")
                 console.print(f"[cyan]📋 Todo Checklist updated:[/cyan] {done}/{len(todos)} completed")
             elif ev.type == EventType.POST_HOOK_RESULT:
-                if not ev.payload.get("passed", True):
+                if not ev.payload.get("all_passed", ev.payload.get("passed", True)):
                     failed = [r["message"] for r in (ev.payload.get("results") or []) if not r.get("passed")]
-                    console.print(f"[yellow]⚠ PostToolUse Verify Warning:[/yellow] {' | '.join(failed)}")
+                    console.print(f"[yellow]⚠ Hook Verify Warning:[/yellow] {' | '.join(failed)}")
             elif ev.type == EventType.DOOM_LOOP_WARNING:
                 console.print(
                     f"[bold red]🛑 Stuck Guard ({ev.payload.get('pattern', 'loop')} · "
@@ -203,6 +267,11 @@ async def _run_async(
         async def resolve_cli_approval(req: dict[str, Any]) -> ApprovalResult:
             if auto_approve:
                 return ApprovalResult(approved=True, comment="auto-approved")
+            if headless:
+                return ApprovalResult(
+                    approved=False,
+                    comment="Blocked in non-interactive headless mode (pass --auto-approve to permit).",
+                )
             derived = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
             console.print(
                 Panel(
@@ -221,12 +290,39 @@ async def _run_async(
                 return ApprovalResult(approved=True, comment=f"Always allowed ({derived})")
             return ApprovalResult(approved=choice in {"y", "yes"}, comment="CLI interactive decision")
 
-        await harness.run(
+        result = await harness.run(
             session_id=session["id"],
-            user_input=prompt,
+            user_input=run_prompt,
             on_event=on_event,
             inline_approval_resolver=resolve_cli_approval,
         )
+        if output_format == "json":
+            print(
+                json.dumps(
+                    {
+                        "session_id": result.session_id,
+                        "run_id": result.run_id,
+                        "status": result.status,
+                        "final_answer": result.final_answer,
+                        "steps": result.steps,
+                        "total_tokens": result.total_tokens,
+                        "prompt_tokens": result.prompt_tokens,
+                        "completion_tokens": result.completion_tokens,
+                        "cached_tokens": result.cached_tokens,
+                        "estimated_cost_usd": result.estimated_cost_usd,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+        elif headless and output_format == "text":
+            print(result.final_answer, flush=True)
+
+        if result.status == "completed":
+            return 0
+        if result.status in {"budget_exceeded", "max_steps_exceeded", "stuck"}:
+            return 2
+        return 1
     finally:
         await mcp_manager.close_all()
 

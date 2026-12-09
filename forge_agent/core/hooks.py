@@ -184,7 +184,11 @@ class SecurityPolicyHook:
         # 2. Read-only inspection, progressive skill loading, isolated explorer subagent,
         #    and any explicitly registered read-only tools (after passing secret-path checks above).
         if (
-            tool_name in {"read_file", "grep_search", "glob_files", "repo_map", "todo_write", "load_skill", "delegate_explore"}
+            tool_name in {
+                "read_file", "grep_search", "glob_files", "repo_map",
+                "todo_write", "load_skill", "delegate_explore",
+                "process_output", "process_kill",
+            }
             or (not tool_name.startswith("mcp__") and tool_name in self.read_only_tools)
         ):
             user_rule = self._check_user_permission_rules(tool_name, arguments)

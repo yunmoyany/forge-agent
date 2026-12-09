@@ -83,6 +83,12 @@ class StartRunRequest(BaseModel):
     require_approval_for_edits: bool = True
     enable_explorer: bool = True
     plan_only: bool = False
+    images: list[dict[str, str]] = Field(default_factory=list)
+
+
+class CompactSessionRequest(BaseModel):
+    focus: str = Field(default="", max_length=300)
+    use_llm: bool = False
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -101,6 +107,7 @@ class CreatePostHookRequest(BaseModel):
     matcher: str = Field(default="edit_file|write_file|multi_edit", max_length=120)
     command: str = Field(min_length=1, max_length=300)
     timeout: int = Field(default=15, ge=2, le=60)
+    event: Literal["PostToolUse", "Stop"] = "PostToolUse"
 
 
 class TogglePostHookRequest(BaseModel):
@@ -1211,7 +1218,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/api/sessions/{session_id}/compact")
-    async def compact_session_now(session_id: str) -> dict[str, Any]:
+    async def compact_session_now(
+        session_id: str,
+        req: CompactSessionRequest | None = None,
+    ) -> dict[str, Any]:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -1219,12 +1229,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tool_output_max_chars=cfg.forge_tool_output_max_chars,
             compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
         )
-        info = cm.maybe_compact(
+        focus = (req.focus if req else "").strip()
+        condense_llm = None
+        if req and req.use_llm:
+            try:
+                condense_llm = llm_config.build_client(provider=session["provider"], model=session["model"])
+            except Exception:
+                condense_llm = None
+        info = await cm.maybe_compact_async(
             store=store,
             session_id=session_id,
             workspace_root=Path(session["workspace"]),
             sandbox_mode=session["sandbox_mode"],
             force=True,
+            llm=condense_llm,
+            focus=focus,
         )
         if info is None:
             return {"compacted": False, "reason": "消息数过少，当前无需压缩。"}
@@ -1483,6 +1502,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if matched_cmd is not None:
                 effective_prompt = matched_cmd.expand(cmd_args)
 
+        # Validate optional multimodal image attachments (max 4, data:image/* only)
+        safe_images: list[dict[str, str]] = []
+        for img in (req.images or [])[:4]:
+            if isinstance(img, dict):
+                url = str(img.get("data_url") or "").strip()
+                if url.startswith("data:image/") and len(url) <= 6_000_000:
+                    safe_images.append({"name": str(img.get("name") or "image")[:80], "data_url": url})
+
         async def _worker() -> None:
             try:
                 result = await harness.run(
@@ -1490,6 +1517,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     user_input=effective_prompt,
                     on_event=channel.publish,
                     run_id=run_id,
+                    images=safe_images or None,
                 )
                 rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
             finally:
@@ -1585,8 +1613,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "hooks": [h.to_dict() for h in post_hook_store.load()],
             "builtin": ["syntax:python (ast)", "syntax:json", "syntax:toml"],
             "presets": [
-                {"name": "Pytest 快速回归", "matcher": "edit_file|write_file|multi_edit", "command": "python -m pytest -q"},
-                {"name": "Ruff 静态检查", "matcher": "edit_file|write_file|multi_edit", "command": "ruff check {path}"},
+                {"name": "Pytest 快速回归", "event": "PostToolUse", "matcher": "edit_file|write_file|multi_edit", "command": "python -m pytest -q"},
+                {"name": "Ruff 静态检查", "event": "PostToolUse", "matcher": "edit_file|write_file|multi_edit", "command": "ruff check {path}"},
+                {"name": "Stop: Pytest 验收门禁", "event": "Stop", "matcher": "*", "command": "python -m pytest -q"},
             ],
         }
 
@@ -1598,6 +1627,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 matcher=req.matcher,
                 command=req.command,
                 timeout=req.timeout,
+                event=req.event,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

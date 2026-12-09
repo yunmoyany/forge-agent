@@ -47,6 +47,7 @@ class CustomPostHook:
     command: str
     timeout: int = 15
     enabled: bool = True
+    event: str = "PostToolUse"  # "PostToolUse" | "Stop"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,15 +57,19 @@ class CustomPostHook:
             "command": self.command,
             "timeout": self.timeout,
             "enabled": self.enabled,
+            "event": self.event,
         }
 
     def matches(self, tool_name: str) -> bool:
-        if not self.enabled or not self.matcher.strip():
+        if not self.enabled or self.event != "PostToolUse" or not self.matcher.strip():
             return False
         try:
             return re.fullmatch(self.matcher.strip(), tool_name) is not None
         except re.error:
             return tool_name in {p.strip() for p in self.matcher.split("|")}
+
+    def matches_stop(self) -> bool:
+        return self.enabled and self.event == "Stop"
 
 
 class PostHookStore:
@@ -88,14 +93,18 @@ class PostHookStore:
             cmd = str(item.get("command", "")).strip()
             if not cmd:
                 continue
+            ev_kind = str(item.get("event") or "PostToolUse").strip()
+            if ev_kind not in {"PostToolUse", "Stop"}:
+                ev_kind = "PostToolUse"
             out.append(
                 CustomPostHook(
                     id=str(item.get("id") or f"hook_{idx}"),
                     name=str(item.get("name") or cmd[:28]).strip(),
-                    matcher=str(item.get("matcher") or "edit_file|write_file|multi_edit").strip(),
+                    matcher=str(item.get("matcher") or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit")).strip(),
                     command=cmd,
                     timeout=min(60, max(2, int(item.get("timeout", 15)))),
                     enabled=bool(item.get("enabled", True)),
+                    event=ev_kind,
                 )
             )
         return out
@@ -113,20 +122,23 @@ class PostHookStore:
         command: str,
         matcher: str = "edit_file|write_file|multi_edit",
         timeout: int = 15,
+        event: str = "PostToolUse",
     ) -> list[CustomPostHook]:
         cmd = command.strip()
         if not cmd:
             raise ValueError("Hook command cannot be empty.")
+        ev_kind = event if event in {"PostToolUse", "Stop"} else "PostToolUse"
         hooks = self.load()
         hook_id = f"hook_{int(time.time() * 1000) % 1000000}"
         hooks.append(
             CustomPostHook(
                 id=hook_id,
                 name=(name.strip() or cmd[:32]),
-                matcher=(matcher.strip() or "edit_file|write_file|multi_edit"),
+                matcher=(matcher.strip() or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit")),
                 command=cmd,
                 timeout=min(60, max(2, int(timeout))),
                 enabled=True,
+                event=ev_kind,
             )
         )
         return self.save(hooks)
@@ -275,6 +287,52 @@ class PostToolHookRunner:
                 )
 
         return results
+
+    async def run_stop_hooks(
+        self,
+        *,
+        workspace_root: Path,
+        sandbox: SandboxBackend,
+    ) -> list[PostHookResult]:
+        """Run deterministic `Stop` completion-gate hooks before letting the agent conclude."""
+        if self.hook_store is None:
+            return []
+        stop_hooks = [h for h in self.hook_store.load() if h.matches_stop()]
+        if not stop_hooks:
+            return []
+        results: list[PostHookResult] = []
+        for hook in stop_hooks:
+            t0 = time.perf_counter()
+            res = await sandbox.run_command(hook.command, timeout=hook.timeout)
+            ms = int((time.perf_counter() - t0) * 1000)
+            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            snippet = combined[:600] + ("..." if len(combined) > 600 else "")
+            passed = res.exit_code == 0 and not res.timed_out
+            msg = (
+                f"{hook.name}: OK ({ms}ms)"
+                if passed
+                else f"{hook.name}: FAILED (exit={res.exit_code})\n{snippet}"
+            )
+            results.append(
+                PostHookResult(
+                    name=f"stop:{hook.name}",
+                    passed=passed,
+                    message=msg,
+                    latency_ms=ms,
+                )
+            )
+        return results
+
+
+def format_stop_gate_feedback(results: list[PostHookResult]) -> str:
+    """Format deterministic Stop-hook failure feedback to instruct the agent to self-heal."""
+    failed = [r for r in results if not r.passed]
+    if not failed:
+        return ""
+    lines = ["[Stop Completion Gate Blocked — fix these verification failures before concluding]"]
+    for r in failed:
+        lines.append(f"- {r.message}")
+    return "\n".join(lines)
 
 
 def format_post_hook_feedback(results: list[PostHookResult]) -> str:
