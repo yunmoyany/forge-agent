@@ -255,7 +255,7 @@ def test_production_adaptive_gating_in_factory(tmp_path: Path) -> None:
     for i in range(6):
         (large_ws / f"mod_{i}.py").write_text(f"VAL = {i}\n", encoding="utf-8")
 
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "db.sqlite"))
+    cfg = Settings(forge_provider="openai", forge_db_path=str(tmp_path / "db.sqlite"))
     store = SessionStore(tmp_path / "db.sqlite")
 
     small_harness, _ = assemble_harness(
@@ -281,29 +281,39 @@ def test_production_adaptive_gating_in_factory(tmp_path: Path) -> None:
     assert "load_skill" in large_harness.tools.list_names()
 
 
-@pytest.mark.asyncio
-async def test_concurrent_eval_runner_and_cost_cache_metrics(tmp_path: Path) -> None:
-    """EvalRunner supports bounded concurrency while keeping deterministic task order and cost/cache analytics."""
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "eval.db"))
-    runner = EvalRunner(cfg, eval_dir=tmp_path / "eval_runs")
-    tasks = ["bug-01-calculator", "bug-04-lru-cache", "bug-11-microservice-order"]
+def test_cost_and_cache_analytics_pricing() -> None:
+    """KV-Cache discount pricing and Markdown report analytics sections work deterministically."""
+    cached_cost = estimate_llm_cost_usd("deepseek-chat", 10000, 1000, cached_tokens=8000)
+    uncached_cost = estimate_llm_cost_usd("deepseek-chat", 10000, 1000, cached_tokens=0)
+    assert cached_cost < uncached_cost
 
-    summary = await runner.run_benchmark(
-        strategy_ids=["baseline_react", "adaptive_harness"],
-        task_ids=tasks,
-        provider="mock",
-        max_concurrency=3,
-    )
-    assert len(summary.aggregates) == 2
-    assert len(summary.outcomes) == 6
-    # Outcomes per strategy must preserve requested task order despite concurrent execution
-    base_outcomes = [o.task_id for o in summary.outcomes if o.strategy_id == "baseline_react"]
-    assert base_outcomes == tasks
-    assert summary.aggregates[1].total_cost_usd >= 0.0
-
-    md = format_markdown_report(summary.to_dict())
+    sample = {
+        "eval_id": "eval_cost01",
+        "created_at": "2026-12-09T00:00:00Z",
+        "provider": "openai",
+        "model": "deepseek-chat",
+        "sandbox_mode": "local",
+        "grading_protocol": "clean-workspace-v1",
+        "strategies": ["adaptive_harness"],
+        "task_ids": [],
+        "aggregates": [
+            {
+                "strategy_id": "adaptive_harness",
+                "label": "Adaptive Harness",
+                "total_tasks": 1,
+                "passed_tasks": 1,
+                "pass_at_1": 100.0,
+                "avg_tokens": 11000.0,
+                "avg_steps": 4.0,
+                "avg_latency_ms": 2500.0,
+                "avg_cache_hit_rate": 80.0,
+                "total_cost_usd": cached_cost,
+                "total_subagent_calls": 0,
+                "total_skills_loaded": 0,
+            }
+        ],
+        "outcomes": [],
+    }
+    md = format_markdown_report(sample)
     assert "KV-Cache 命中率" in md
     assert "总预估成本" in md
-    assert estimate_llm_cost_usd("deepseek-chat", 10000, 1000, cached_tokens=8000) < estimate_llm_cost_usd(
-        "deepseek-chat", 10000, 1000, cached_tokens=0
-    )

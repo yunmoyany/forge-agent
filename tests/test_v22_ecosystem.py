@@ -118,9 +118,9 @@ def test_extended_at_context_providers(tmp_path: Path) -> None:
 
 
 async def test_html_trajectory_replay_export_api(tmp_path: Path) -> None:
-    app = create_app(Settings(forge_provider="mock", forge_db_path=str(tmp_path / "replay.db")))
+    app = create_app(Settings(forge_provider="openai", forge_db_path=str(tmp_path / "replay.db")))
     store = app.state.store
-    sess = store.create_session(workspace=str(tmp_path), title="Replay Demo", provider="mock", model="mock-v1")
+    sess = store.create_session(workspace=str(tmp_path), title="Replay Demo", provider="openai", model="deepseek-chat")
     store.append_message(sess["id"], "user", "Fix bug in app.py")
     store.append_message(
         sess["id"],
@@ -134,7 +134,7 @@ async def test_html_trajectory_replay_export_api(tmp_path: Path) -> None:
         run_id="r1",
         step=1,
         kind="llm",
-        name="mock-v1",
+        name="deepseek-chat",
         status="ok",
         latency_ms=42,
         prompt_tokens=100,
@@ -166,33 +166,33 @@ async def test_html_trajectory_replay_export_api(tmp_path: Path) -> None:
 async def test_cli_repl_commands(tmp_path: Path) -> None:
     (tmp_path / "demo.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
     store = SessionStore(tmp_path / "repl.db")
-    sess = store.create_session(workspace=str(tmp_path), title="REPL", provider="mock", model="mock-v1")
+    sess = store.create_session(workspace=str(tmp_path), title="REPL", provider="openai", model="deepseek-chat")
     store.append_message(sess["id"], "user", "hello")
     state = _ReplState(session_id=sess["id"], mode="code", workspace=tmp_path)
 
     should_exit, help_out = await handle_repl_command(
-        "/help", state=state, store=store, provider="mock", model="mock-v1", sandbox_mode="local"
+        "/help", state=state, store=store, provider="openai", model="deepseek-chat", sandbox_mode="local"
     )
     assert not should_exit and "/export" in help_out
 
     _, mode_out = await handle_repl_command(
-        "/mode debug", state=state, store=store, provider="mock", model="mock-v1", sandbox_mode="local"
+        "/mode debug", state=state, store=store, provider="openai", model="deepseek-chat", sandbox_mode="local"
     )
     assert state.mode == "debug" and "debug" in mode_out
 
     _, ctx_out = await handle_repl_command(
-        "/context", state=state, store=store, provider="mock", model="mock-v1", sandbox_mode="local"
+        "/context", state=state, store=store, provider="openai", model="deepseek-chat", sandbox_mode="local"
     )
     assert "Context Breakdown" in ctx_out
 
     _, map_out = await handle_repl_command(
-        "/map", state=state, store=store, provider="mock", model="mock-v1", sandbox_mode="local"
+        "/map", state=state, store=store, provider="openai", model="deepseek-chat", sandbox_mode="local"
     )
     assert "alpha" in map_out
 
     export_target = tmp_path / "out_replay.html"
     _, exp_out = await handle_repl_command(
-        f"/export {export_target}", state=state, store=store, provider="mock", model="mock-v1", sandbox_mode="local"
+        f"/export {export_target}", state=state, store=store, provider="openai", model="deepseek-chat", sandbox_mode="local"
     )
     assert export_target.is_file()
     assert "<!DOCTYPE html>" in export_target.read_text(encoding="utf-8")
@@ -200,11 +200,11 @@ async def test_cli_repl_commands(tmp_path: Path) -> None:
 
     old_sid = state.session_id
     _, clr_out = await handle_repl_command(
-        "/clear", state=state, store=store, provider="mock", model="mock-v1", sandbox_mode="local"
+        "/clear", state=state, store=store, provider="openai", model="deepseek-chat", sandbox_mode="local"
     )
     assert state.session_id != old_sid and "Started fresh session" in clr_out
 
     should_exit, bye_out = await handle_repl_command(
-        "/exit", state=state, store=store, provider="mock", model="mock-v1", sandbox_mode="local"
+        "/exit", state=state, store=store, provider="openai", model="deepseek-chat", sandbox_mode="local"
     )
     assert should_exit is True and "Bye" in bye_out

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "forge-agent"
-version = "0.25.0"
+version = "0.26.0"
 description = "Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -38,3 +38,6 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "live: end-to-end tests invoking a real cloud or local OpenAI-compatible LLM API",
+]

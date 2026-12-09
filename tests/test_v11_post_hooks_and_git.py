@@ -91,7 +91,7 @@ async def test_custom_post_tool_hook_runs_in_harness_and_emits_event(tmp_path: P
             return LLMResponse(content="Detected JSON error from PostToolUse hook.", tool_calls=[], prompt_tokens=90, completion_tokens=15)
 
     store = SessionStore(tmp_path / "forge.db")
-    session = store.create_session(workspace=str(tmp_path), provider="mock", model="post-hook-stub")
+    session = store.create_session(workspace=str(tmp_path), provider="openai", model="post-hook-stub")
     harness = AgentHarness(
         llm=TwoStepLLM(),  # type: ignore[arg-type]
         tools=build_default_registry(),
@@ -122,7 +122,7 @@ async def test_custom_post_tool_hook_runs_in_harness_and_emits_event(tmp_path: P
 
 @pytest.mark.asyncio
 async def test_api_post_hooks_crud(tmp_path: Path) -> None:
-    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="openai")
     app = create_app(cfg)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -161,7 +161,7 @@ async def test_api_git_diff_stats_discard_and_commit(tmp_path: Path) -> None:
     # Mutate tracked file
     (repo / "app.py").write_text("x = 10\ny = 2\nz = 3\n", encoding="utf-8")
 
-    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="openai")
     app = create_app(cfg)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

@@ -61,7 +61,7 @@ class _CondenserLLM(LLMClient):
 @pytest.mark.asyncio
 async def test_llm_semantic_compaction_with_focus_and_fallback(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "compact.db")
-    sess = store.create_session(title="Compact Test", workspace=str(tmp_path), model="mock-forge-v1")
+    sess = store.create_session(title="Compact Test", workspace=str(tmp_path), model="deepseek-chat")
     sid = sess["id"]
     for i in range(6):
         store.append_message(sid, "user" if i % 2 == 0 else "assistant", f"Turn {i}: investigating auth token.")
@@ -98,7 +98,7 @@ async def test_llm_semantic_compaction_with_focus_and_fallback(tmp_path: Path) -
     assert info_fb["compaction_mode"] == "rule_fallback"
 
     # Verify REST API `/compact` accepts focus body
-    cfg = Settings(forge_db_path=str(tmp_path / "compact.db"), forge_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / "compact.db"), forge_provider="openai")
     client = TestClient(create_app(cfg))
     for i in range(12, 18):
         store.append_message(sid, "user" if i % 2 == 0 else "assistant", f"Turn {i}: more turns.")
@@ -111,7 +111,7 @@ async def test_llm_semantic_compaction_with_focus_and_fallback(tmp_path: Path) -
 class _PrematureStopLLM(LLMClient):
     """Tries to conclude prematurely before writing `verified.ok`, then self-heals after Stop gate blocks it."""
 
-    model = "mock-stop-gate"
+    model = "stub-stop-gate"
 
     def __init__(self) -> None:
         self.turn = 0
@@ -142,7 +142,7 @@ class _PrematureStopLLM(LLMClient):
 @pytest.mark.asyncio
 async def test_stop_completion_gate_blocks_until_verified(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "stop.db")
-    sess = store.create_session(title="Stop Gate Test", workspace=str(tmp_path), model="mock-stop-gate")
+    sess = store.create_session(title="Stop Gate Test", workspace=str(tmp_path), model="stub-stop-gate")
     sid = sess["id"]
 
     hook_store = PostHookStore(tmp_path / ".forge" / "hooks.json")
@@ -215,61 +215,34 @@ async def test_background_process_tools_and_cleanup(tmp_path: Path) -> None:
     assert get_process_manager().get(proc_id) is None
 
 
-def test_cli_headless_json_stream_json_and_stdin_pipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Copy minimal workspace so we don't mutate repo examples
+def test_cli_headless_requires_api_key_without_mock_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Headless CLI fails fast with exit code != 0 when no API key is configured (no offline mock fallback)."""
     ws = tmp_path / "ws"
     ws.mkdir()
-    (ws / "calculator.py").write_text(
-        "def safe_divide(a, b):\n    return a / b\n\n"
-        "def apply_discount(price, discount_rate):\n    return price * discount_rate\n",
-        encoding="utf-8",
-    )
-    (ws / "test_calc.py").write_text(
-        "import pytest\nfrom calculator import safe_divide, apply_discount\n"
-        "def test_ok():\n    assert safe_divide(4, 2) == 2\n",
-        encoding="utf-8",
-    )
+    (ws / "calculator.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     monkeypatch.setenv("FORGE_DB_PATH", str(tmp_path / "cli_headless.db"))
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 
     runner = CliRunner()
-    # 1. Headless JSON mode with piped stdin
-    res_json = runner.invoke(
+    res = runner.invoke(
         cli_app,
         [
             "run",
+            "检查工作区",
             "--workspace", str(ws),
-            "--provider", "mock",
+            "--provider", "openai",
             "--headless",
             "--output-format", "json",
             "--auto-approve",
             "--bare",
         ],
-        input="检查并说明计算器问题",
     )
-    assert res_json.exit_code == 0, res_json.output
-    data = json.loads(res_json.output.strip())
-    assert data["status"] == "completed"
-    assert data["session_id"]
-    assert data["total_tokens"] > 0
-
-    # 2. Stream-JSON NDJSON mode
-    res_ndjson = runner.invoke(
-        cli_app,
-        [
-            "run",
-            "快速检查工作区",
-            "--workspace", str(ws),
-            "--provider", "mock",
-            "--output-format", "stream-json",
-            "--auto-approve",
-            "--bare",
-        ],
-    )
-    assert res_ndjson.exit_code == 0, res_ndjson.output
-    lines = [json.loads(ln) for ln in res_ndjson.output.strip().splitlines() if ln.strip()]
-    ev_types = [ln["type"] for ln in lines]
-    assert "run_started" in ev_types
-    assert "run_completed" in ev_types
+    assert res.exit_code != 0
+    combined = f"{res.output}\n{res.exception or ''}"
+    assert "OPENAI_API_KEY" in combined or "API key" in combined.lower()
 
 
 def test_multimodal_image_attachment_vision_blocks(tmp_path: Path) -> None:

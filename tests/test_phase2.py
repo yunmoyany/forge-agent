@@ -15,8 +15,7 @@ from forge_agent.api.server import create_app
 from forge_agent.config import Settings
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import MockLLMClient
-from forge_agent.core.subagent import ExplorerSubagent, build_readonly_explorer_registry
+from forge_agent.core.subagent import build_readonly_explorer_registry
 from forge_agent.mcp.client import MCPServerConfig, StreamableHttpMCPClient
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox.local import LocalSandbox
@@ -150,7 +149,7 @@ async def test_mcp_streamable_http_client_json_and_sse() -> None:
                     "result": {
                         "protocolVersion": "2025-03-26",
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "mock-http-mcp", "version": "1.0"},
+                        "serverInfo": {"name": "test-http-mcp", "version": "1.0"},
                     },
                 },
             )
@@ -191,7 +190,7 @@ async def test_mcp_streamable_http_client_json_and_sse() -> None:
     client = StreamableHttpMCPClient(cfg, transport=httpx.MockTransport(handler))
     try:
         await client.connect()
-        assert client.server_info["name"] == "mock-http-mcp"
+        assert client.server_info["name"] == "test-http-mcp"
         tools = await client.list_tools()
         assert len(tools) == 1
         assert tools[0].qualified_name == "mcp__remote_http__ping_service"
@@ -206,50 +205,17 @@ async def test_mcp_streamable_http_client_json_and_sse() -> None:
         await client.close()
 
 
-@pytest.mark.asyncio
-async def test_explorer_subagent_context_isolation_and_readonly(tmp_path: Path) -> None:
+def test_explorer_subagent_readonly_tool_registry() -> None:
     # Verify physical read-only tool restriction (zero mutating/shell/network tools)
     ro_registry = build_readonly_explorer_registry()
     assert set(ro_registry.list_names()) == {"read_file", "grep_search", "glob_files", "repo_map", "code_symbols"}
     assert not (set(ro_registry.list_names()) & {"write_file", "edit_file", "multi_edit", "run_bash", "web_fetch"})
 
-    ws = tmp_path / "calc_explore"
-    shutil.copytree(EXAMPLE_WORKSPACE, ws)
-
-    parent_events: list[AgentEvent] = []
-
-    async def capture(ev: AgentEvent) -> None:
-        parent_events.append(ev)
-
-    sandbox = LocalSandbox(ws)
-    explorer = ExplorerSubagent(llm=MockLLMClient(), sandbox=sandbox, max_steps=5)
-    parent_ctx = ToolContext(
-        workspace_root=ws,
-        sandbox=sandbox,
-        session_id="sess_parent",
-        run_id="run_parent",
-        step=1,
-        emit_event=capture,
-    )
-
-    res = await explorer.explore(task="定位 calculator.py 的缺陷", parent_ctx=parent_ctx)
-    assert res.steps >= 2
-    assert res.isolated_messages >= 5
-    assert "calculator.py" in res.files_inspected
-    assert "safe_divide" in res.report
-
-    ev_types = [e.type for e in parent_events]
-    assert EventType.SUBAGENT_STARTED in ev_types
-    assert EventType.SUBAGENT_COMPLETED in ev_types
-
 
 @pytest.mark.asyncio
-async def test_api_phase2_skills_mcp_and_subagent_e2e(tmp_path: Path) -> None:
-    ws = tmp_path / "calc_p2"
-    shutil.copytree(EXAMPLE_WORKSPACE, ws)
-
+async def test_api_phase2_skills_and_demo_mcp_connect(tmp_path: Path) -> None:
     cfg = Settings(
-        forge_provider="mock",
+        forge_provider="openai",
         forge_sandbox_mode="local",
         forge_db_path=str(tmp_path / "p2.db"),
     )
@@ -269,43 +235,6 @@ async def test_api_phase2_skills_mcp_and_subagent_e2e(tmp_path: Path) -> None:
             assert r_mcp.status_code == 200
             assert r_mcp.json()["server"] == "demo-inspector"
             assert any(t["name"] == "repo_metrics" for t in r_mcp.json()["tools"])
-
-            # 3. Create session & run Phase 2 prompt (activates skill + explorer subagent + MCP tool)
-            r_sess = await client.post(
-                "/api/sessions",
-                json={"workspace": str(ws), "provider": "mock", "sandbox_mode": "local"},
-            )
-            session_id = r_sess.json()["session"]["id"]
-
-            r_run = await client.post(
-                f"/api/sessions/{session_id}/runs",
-                json={
-                    "prompt": "请加载 skill 并派发 explore 子代理结合 mcp 分析工作区",
-                    "require_approval_for_edits": True,
-                    "enable_explorer": True,
-                },
-            )
-            assert r_run.status_code == 200
-            run_id = r_run.json()["run_id"]
-
-            seen_events: list[str] = []
-            async with client.stream("GET", f"/api/runs/{run_id}/events") as resp:
-                assert resp.status_code == 200
-                async for line in resp.aiter_lines():
-                    if line.startswith("event: "):
-                        seen_events.append(line.removeprefix("event: ").strip())
-
-            assert "skill_loaded" in seen_events
-            assert "subagent_started" in seen_events
-            assert "subagent_completed" in seen_events
-            assert "run_completed" in seen_events
-
-            # 4. Verify persisted Observability traces include skill, subagent, and mcp spans
-            r_detail = await client.get(f"/api/sessions/{session_id}")
-            trace_kinds = {t["kind"] for t in r_detail.json()["traces"]}
-            assert "skill" in trace_kinds
-            assert "subagent" in trace_kinds
-            assert "mcp" in trace_kinds
         finally:
             await client.delete("/api/mcp/servers/demo-inspector")
 
@@ -313,7 +242,7 @@ async def test_api_phase2_skills_mcp_and_subagent_e2e(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_api_custom_skill_crud_and_mcp_json_import(tmp_path: Path) -> None:
     cfg = Settings(
-        forge_provider="mock",
+        forge_provider="openai",
         forge_sandbox_mode="local",
         forge_db_path=str(tmp_path / "ext.db"),
     )

@@ -188,8 +188,8 @@ async def test_worker_subagent_with_git_worktree_isolation(tmp_path: Path) -> No
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
 
-    class _WorkerMockLLM:
-        model = "worker-mock"
+    class _WorkerStubLLM:
+        model = "worker-stub"
 
         def __init__(self) -> None:
             self.calls = 0
@@ -221,7 +221,7 @@ async def test_worker_subagent_with_git_worktree_isolation(tmp_path: Path) -> No
                 model=self.model,
             )
 
-    tool = build_worker_subagent_tool(llm=_WorkerMockLLM(), sandbox=LocalSandbox(repo), max_steps=4)
+    tool = build_worker_subagent_tool(llm=_WorkerStubLLM(), sandbox=LocalSandbox(repo), max_steps=4)
     ctx = ToolContext(workspace_root=repo, sandbox=LocalSandbox(repo), session_id="s1", run_id="r1")
     res = await tool.handler(
         {"task": "Fix add() bug", "use_worktree": True, "branch_name": "fix-add"},

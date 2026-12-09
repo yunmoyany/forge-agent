@@ -479,9 +479,8 @@ class ContextManager:
         summary_text = rule_summary
         mode = "rule_based"
 
-        # Use LLM semantic distillation when an LLM client is supplied (skip deterministic MockLLMClient)
-        is_mock_client = llm is not None and type(llm).__name__ == "MockLLMClient"
-        if llm is not None and not is_mock_client:
+        # Use LLM semantic distillation whenever an LLM client is supplied
+        if llm is not None:
             transcript_lines: list[str] = []
             for m in older:
                 role = m.get("role", "unknown")

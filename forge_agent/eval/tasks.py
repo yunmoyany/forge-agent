@@ -21,7 +21,7 @@ class BenchmarkTask:
     # Only these original application modules are submitted to the independent grader.
     editable_files: tuple[str, ...]
     test_command: str = "python -m pytest -q"
-    # Reference patch used by deterministic offline benchmark mock (never exposed to real LLMs!)
+    # Ground-truth reference patch for verifying task solvability against visible + holdout tests (never exposed to LLMs!)
     reference_edits: list[dict[str, str]] = field(default_factory=list)
 
     hidden_tests: dict[str, str] = field(default_factory=dict)
@@ -980,7 +980,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
                 "  }\n"
                 "}\n"
             ),
-            "test_rate_window.mjs": (
+            "rate_window.test.mjs": (
                 "import test from 'node:test';\n"
                 "import assert from 'node:assert/strict';\n"
                 "import { SlidingWindowLimiter } from './rate_window.mjs';\n\n"
@@ -994,7 +994,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
             ),
         },
         hidden_tests={
-            "test_rate_window_holdout.mjs": (
+            "rate_window_holdout.test.mjs": (
                 "import test from 'node:test';\n"
                 "import assert from 'node:assert/strict';\n"
                 "import { SlidingWindowLimiter } from './rate_window.mjs';\n\n"
@@ -1025,7 +1025,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         editable_files=("query_parser.mjs",),
         title="[JS] URL Query String Multi-Value & Encoding Parser",
         hidden_tests={
-            "test_query_parser_holdout.mjs": (
+            "query_parser_holdout.test.mjs": (
                 "import test from 'node:test';\n"
                 "import assert from 'node:assert/strict';\n"
                 "import { parseQuery } from './query_parser.mjs';\n\n"
@@ -1057,7 +1057,7 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
                 "  return out;\n"
                 "}\n"
             ),
-            "test_query_parser.mjs": (
+            "query_parser.test.mjs": (
                 "import test from 'node:test';\n"
                 "import assert from 'node:assert/strict';\n"
                 "import { parseQuery } from './query_parser.mjs';\n\n"

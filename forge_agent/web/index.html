@@ -2801,7 +2801,7 @@
               <div class="model-switcher" id="modelSwitcherWrap">
                 <button class="model-trigger" id="modelTriggerBtn" type="button" title="切换模型或配置 API Key">
                   <span class="dot" id="modelStatusDot"></span>
-                  <span id="activeModelName">mock-forge-v1</span>
+                  <span id="activeModelName">deepseek-chat</span>
                   <svg class="ico ico-sm" style="width:12px;height:12px;opacity:.6" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
                 <div class="model-popover" id="modelPopover"></div>
@@ -3146,13 +3146,12 @@
             <div class="set-card">
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">运行模式 (Provider)</div>
-                  <div class="set-row-desc">切换 OpenAI 兼容真实大模型或离线免费演示模式。</div>
+                  <div class="set-row-title">接口协议 (Provider)</div>
+                  <div class="set-row-desc">支持任意 OpenAI 兼容云端 API（DeepSeek / OpenAI / Qwen / OpenRouter）或本地 API（Ollama / vLLM / LM Studio）。</div>
                 </div>
                 <div class="set-row-ctrl">
                   <select id="cfgProvider">
-                    <option value="openai">openai (兼容接口)</option>
-                    <option value="mock">mock (离线演示)</option>
+                    <option value="openai">openai (云端 / 本地兼容 API)</option>
                   </select>
                 </div>
               </div>
@@ -4559,26 +4558,21 @@
     function renderModelTrigger() {
       const cfg = state.llmConfig || {};
       const sess = state.activeSession;
-      const curProvider = sess ? sess.provider : cfg.provider || 'mock';
-      const curModel = sess ? sess.model : (curProvider === 'mock' ? 'mock-forge-v1' : (cfg.model || 'deepseek-chat'));
+      const curModel = (sess && sess.model) || cfg.model || 'deepseek-chat';
       const dot = $('modelStatusDot');
-      if (curProvider === 'mock') {
-        dot.className = 'dot';
-        $('activeModelName').textContent = 'mock-forge-v1';
-      } else if (cfg.has_api_key) {
+      if (cfg.has_api_key) {
         dot.className = 'dot';
         $('activeModelName').textContent = curModel;
       } else {
         dot.className = 'dot warn';
-        $('activeModelName').textContent = `${curModel} · 未填Key`;
+        $('activeModelName').textContent = `${curModel} · 未配置 Key`;
       }
     }
 
     function renderModelPopover() {
       const cfg = state.llmConfig || {};
       const sess = state.activeSession;
-      const curProvider = sess ? sess.provider : cfg.provider || 'mock';
-      const curModel = sess ? sess.model : cfg.model;
+      const curModel = (sess && sess.model) || cfg.model;
       const items = ['<div class="popover-label">切换当前对话模型</div>'];
 
       // Gather available models for the currently configured vendor (current model + vendor preset siblings)
@@ -4587,7 +4581,7 @@
         p => p.provider === 'openai' && p.base_url && cfg.base_url && cfg.base_url.includes(p.base_url.replace(/^https?:\/\//, '').split('/')[0])
       );
       const vendorModels = [];
-      if (cfg.model && cfg.model !== 'mock-forge-v1') vendorModels.push(cfg.model);
+      if (cfg.model) vendorModels.push(cfg.model);
       if (matchedPreset && Array.isArray(matchedPreset.models)) {
         for (const m of matchedPreset.models) {
           if (!vendorModels.includes(m)) vendorModels.push(m);
@@ -4595,10 +4589,10 @@
       }
 
       for (const m of vendorModels) {
-        const active = curProvider === 'openai' && curModel === m;
+        const active = curModel === m;
         const badge = cfg.has_api_key
           ? (active ? '<span class="pill ok">当前</span>' : '')
-          : '<span class="pill warn">未填Key</span>';
+          : '<span class="pill warn">未配置 Key</span>';
         items.push(`
           <button class="popover-item ${active ? 'active' : ''}" onclick="quickSwitchModel('openai', '${esc(m)}')">
             <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;">${esc(m)}</span>
@@ -4610,9 +4604,9 @@
       if (vendorModels.length) items.push('<div class="popover-divider"></div>');
 
       items.push(`
-        <button class="popover-item ${curProvider === 'mock' ? 'active' : ''}" onclick="quickSwitchModel('mock', 'mock-forge-v1')">
-          <span style="font-family:var(--mono);">mock-forge-v1</span>
-          <span class="pill">离线演示</span>
+        <button class="popover-item" onclick="closeModelPopover(); openModelModal();">
+          <span>配置云端 / 本地 API Key 与模型…</span>
+          <span class="pill">设置</span>
         </button>
       `);
       $('modelPopover').innerHTML = items.join('');
@@ -6742,8 +6736,8 @@
       if (state.activeSessionId) return state.activeSessionId;
       const cfg = state.llmConfig || {};
       const workspace = state.draftWorkspace || cfg.default_workspace || 'examples/buggy_calculator';
-      const provider = (cfg.provider === 'openai' && cfg.has_api_key) ? 'openai' : 'mock';
-      const model = provider === 'mock' ? 'mock-forge-v1' : (cfg.model || 'deepseek-chat');
+      const provider = 'openai';
+      const model = cfg.model || 'deepseek-chat';
       const sandbox_mode = state.draftSandbox || cfg.sandbox_mode || 'local';
       const data = await api('/api/sessions', {
         method: 'POST',
@@ -7027,8 +7021,8 @@
           await api(`/api/sessions/${state.activeSessionId}`, {
             method: 'PATCH',
             body: JSON.stringify({
-              provider,
-              model: provider === 'mock' ? 'mock-forge-v1' : model,
+              provider: 'openai',
+              model,
               sandbox_mode: payload.sandbox_mode,
             }),
           });
@@ -7060,7 +7054,7 @@
     }
 
     function syncModalFields() {
-      $('openaiFields').style.display = $('cfgProvider').value === 'mock' ? 'none' : 'block';
+      $('openaiFields').style.display = 'block';
     }
 
     async function testModelConfig() {

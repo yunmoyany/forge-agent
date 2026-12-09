@@ -66,7 +66,7 @@ class CreateSessionRequest(BaseModel):
 
 
 class UpdateSessionRequest(BaseModel):
-    provider: Literal["openai", "mock"] | None = None
+    provider: Literal["openai"] | None = None
     model: str | None = None
     sandbox_mode: Literal["local", "docker"] | None = None
     title: str | None = None
@@ -190,7 +190,7 @@ class ConnectMCPServerRequest(BaseModel):
 
 
 class UpdateLLMConfigRequest(BaseModel):
-    provider: Literal["openai", "mock"] | None = None
+    provider: Literal["openai"] | None = None
     base_url: str | None = None
     model: str | None = None
     api_key: str | None = None
@@ -199,14 +199,14 @@ class UpdateLLMConfigRequest(BaseModel):
 
 
 class TestLLMConfigRequest(BaseModel):
-    provider: Literal["openai", "mock"] | None = None
+    provider: Literal["openai"] | None = None
     base_url: str | None = None
     model: str | None = None
     api_key: str | None = None
 
 
 class UpdateGlobalSettingsRequest(BaseModel):
-    provider: Literal["openai", "mock"] | None = None
+    provider: Literal["openai"] | None = None
     base_url: str | None = None
     model: str | None = None
     api_key: str | None = None
@@ -262,7 +262,7 @@ class SaveWorkspaceMemoryRequest(BaseModel):
 class StartEvalRequest(BaseModel):
     strategies: list[str] = Field(default_factory=lambda: ["baseline_react", "full_harness"])
     task_ids: list[str] | None = None
-    provider: Literal["openai", "mock"] | None = None
+    provider: Literal["openai"] | None = None
     model: str | None = None
     sandbox_mode: Literal["local", "docker"] = "local"
     max_concurrency: int = Field(default=3, ge=1, le=8)
@@ -831,8 +831,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not ws.is_absolute():
             ws = (Path.cwd() / ws).resolve()
         ws.mkdir(parents=True, exist_ok=True)
-        provider = req.provider or llm_config.provider
-        model = req.model or ("mock-forge-v1" if provider == "mock" else llm_config.model)
+        provider = "openai"
+        model = req.model or llm_config.model
         sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
         session = store.create_session(
             workspace=str(ws),
@@ -1939,7 +1939,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if chosen_provider == "openai" and not llm_config.effective_api_key():
             raise HTTPException(
                 status_code=400,
-                detail="OPENAI_API_KEY is empty. Configure an API key first or choose provider='mock'.",
+                detail="OPENAI_API_KEY is empty. Configure your cloud or local OpenAI-compatible API key first.",
             )
         for sid in req.strategies:
             if sid not in EVAL_STRATEGIES:

@@ -16,8 +16,8 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LLM provider settings
-    forge_provider: Literal["openai", "mock"] = Field(default="openai")
+    # LLM provider settings (OpenAI-compatible cloud or local Ollama/vLLM/LM Studio API)
+    forge_provider: Literal["openai"] = Field(default="openai")
     openai_api_key: str = Field(default="")
     openai_base_url: str = Field(default="https://api.deepseek.com/v1")
     forge_model: str = Field(default="deepseek-chat")

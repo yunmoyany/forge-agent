@@ -61,7 +61,7 @@ def serve(
 def run(
     prompt: str | None = typer.Argument(None, help="Task instruction (reads stdin automatically when piped)"),
     workspace: str = typer.Option("examples/buggy_calculator", "--workspace", "-w"),
-    provider: str | None = typer.Option(None, "--provider", "-p", help="openai | mock"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
     model: str | None = typer.Option(None, "--model", "-m"),
     sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
     mcp_config: str | None = typer.Option(None, "--mcp-config", help="Path to mcp_servers.json"),
@@ -154,8 +154,8 @@ async def _run_async(
         if not quiet_chrome:
             console.print(f"[cyan]Resuming session:[/cyan] {session['id']} ({session['title']})")
     else:
-        chosen_provider = provider or llm_cfg.provider
-        chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
+        chosen_provider = "openai"
+        chosen_model = model or llm_cfg.model
         chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
         ws_path = Path(workspace).resolve()
         if worktree_name:
@@ -429,7 +429,7 @@ def doctor(
     table.add_row("Runtime", "[green]OK[/green]", f"Python {platform.python_version()} · {platform.system()}")
     table.add_row(
         "LLM Config",
-        "[green]OK[/green]" if (llm_cfg.provider == "mock" or llm_cfg.effective_api_key()) else "[yellow]WARN[/yellow]",
+        "[green]OK[/green]" if llm_cfg.effective_api_key() else "[yellow]WARN[/yellow]",
         f"provider={llm_cfg.provider} · model={llm_cfg.model} · key={'configured' if llm_cfg.effective_api_key() else 'empty'}",
     )
     table.add_row("SQLite Store", "[green]OK[/green]", f"{db_path} ({len(store.list_sessions(include_archived=True))} sessions)")
@@ -480,7 +480,7 @@ def eval_run(
         "baseline_react,full_harness", "--strategies", help="Comma-separated strategy IDs"
     ),
     tasks: str | None = typer.Option(None, "--tasks", help="Optional comma-separated task IDs"),
-    provider: str | None = typer.Option(None, "--provider", "-p", help="mock | openai"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
     model: str | None = typer.Option(None, "--model", "-m"),
     concurrency: int = typer.Option(3, "--concurrency", "-c", help="Parallel sandbox workers (1-8)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Optional Markdown report path"),
@@ -670,7 +670,7 @@ async def handle_repl_command(
 @app.command()
 def chat(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace directory"),
-    provider: str | None = typer.Option(None, "--provider", "-p", help="openai | mock"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
     model: str | None = typer.Option(None, "--model", "-m"),
     sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
     mode: str = typer.Option("code", "--mode", help="Initial mode: code | plan | debug | ask"),
@@ -696,8 +696,8 @@ async def _chat_repl_async(
     perm_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
 
     ws_path = Path(workspace).resolve()
-    chosen_provider = provider or llm_cfg.provider
-    chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
+    chosen_provider = "openai"
+    chosen_model = model or llm_cfg.model
     chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
 
     if resume_session_id:
@@ -822,7 +822,7 @@ def recipe_run(
     recipe: str = typer.Argument(..., help="Recipe name or path to .yaml file"),
     workspace: str = typer.Option(".", "--workspace", "-w"),
     param: list[str] = typer.Option([], "--param", help="Template parameter key=value (repeatable)"),
-    provider: str | None = typer.Option(None, "--provider", "-p", help="openai | mock"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
     model: str | None = typer.Option(None, "--model", "-m"),
     sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
     auto_approve: bool = typer.Option(True, "--auto-approve/--no-auto-approve"),
@@ -843,8 +843,8 @@ def recipe_run(
         cfg = get_settings()
         llm_cfg = RuntimeLLMConfig(cfg)
         store = SessionStore(cfg.resolved_db_path())
-        chosen_provider = provider or llm_cfg.provider
-        chosen_model = model or ("mock-forge-v1" if chosen_provider == "mock" else llm_cfg.model)
+        chosen_provider = "openai"
+        chosen_model = model or llm_cfg.model
         chosen_sandbox = sandbox or cfg.forge_sandbox_mode
         llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
         sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)

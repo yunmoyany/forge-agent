@@ -105,7 +105,7 @@ async def test_multi_edit_atomic_success_rollback_on_failure_and_ast_guard(tmp_p
 
 
 class _MultiEditToolLLM:
-    model = "mock-v08"
+    model = "stub-v08"
 
     def __init__(self) -> None:
         self.turn = 0
@@ -177,7 +177,7 @@ async def test_api_workspace_files_memory_and_markdown_export(tmp_path: Path) ->
     (ws / "main.py").write_text("print('hello')\n", encoding="utf-8")
     (ws / ".env").write_text("SECRET=12345\n", encoding="utf-8")
 
-    cfg = Settings(forge_provider="mock", forge_db_path=str(tmp_path / "v08.db"))
+    cfg = Settings(forge_provider="openai", forge_db_path=str(tmp_path / "v08.db"))
     app = create_app(cfg)
 
     async with httpx.AsyncClient(
@@ -214,17 +214,11 @@ async def test_api_workspace_files_memory_and_markdown_export(tmp_path: Path) ->
         s_id = (
             await client.post(
                 "/api/sessions",
-                json={"workspace": str(ws), "provider": "mock", "model": "mock-forge-v1"},
+                json={"workspace": str(ws), "provider": "openai", "model": "deepseek-chat"},
             )
         ).json()["session"]["id"]
-        r_run = await client.post(
-            f"/api/sessions/{s_id}/runs",
-            json={"prompt": "检查一下工作区", "require_approval_for_edits": False},
-        )
-        run_id = r_run.json()["run_id"]
-        async with client.stream("GET", f"/api/runs/{run_id}/events") as stream:
-            async for _ in stream.aiter_lines():
-                pass
+        app.state.store.append_message(s_id, "user", "检查一下工作区")
+        app.state.store.append_message(s_id, "assistant", "已检查 main.py。")
 
         r_exp = await client.get(f"/api/sessions/{s_id}/export")
         assert r_exp.status_code == 200

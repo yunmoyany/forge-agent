@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.25.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.26.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -42,7 +42,7 @@ flowchart TB
     subgraph Data["持久化、可观测与评测"]
         SQLite["SQLite SessionStore (树状会话 Fork / File Checkpoints / Traces)"]
         OTel["OpenTelemetry GenAI Span Exporter (JSONL / OTLP HTTP)"]
-        Eval["12-Task Concurrent Mini-SWE-Bench Runner (A/B 策略对比)"]
+        Eval["14-Task Concurrent Mini-SWE-Bench Runner (A/B 策略对比)"]
     end
 
     UI <--> API
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.25.0）
+## 核心特性（v0.26.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
@@ -99,8 +99,9 @@ uv pip install -e ".[dev]"
 
 ```bash
 cp .env.example .env
-# 编辑 .env 填入 OPENAI_API_KEY / OPENAI_BASE_URL / FORGE_MODEL（兼容 DeepSeek / OpenAI / DashScope / Ollama 等）
-# 如需离线零成本体验完整工作流，可设 FORGE_PROVIDER=mock
+# 编辑 .env 填入云端 API Key（DeepSeek / OpenAI / Anthropic / OpenRouter / DashScope 等）
+# 或配置本地 OpenAI 兼容端点（Ollama: http://localhost:11434/v1 · vLLM · LM Studio）
+# 注：ForgeAgent 坚持全真 API 驱动，不包含离线模拟（mock）模型
 ```
 
 ### 3. 启动可观测 Web 工作台
@@ -113,11 +114,8 @@ uv run forge serve --port 8000
 ### 4. 通过 CLI 修复内置示例仓库
 
 ```bash
-# 使用真实模型（需配置 .env）
+# 使用已配置的云端 API Key 或本地 OpenAI 兼容模型（支持 --plan 只读规划与 --resume 续聊）
 uv run forge run "运行 pytest 找出计算器里的所有 bug 并修复，确保测试全部通过" --workspace examples/buggy_calculator
-
-# 离线零成本体验完整流程（含 HITL 审批演示；支持 --plan 只读规划与 --resume 续聊）
-uv run forge run "修复 bug" --workspace examples/buggy_calculator --provider mock
 
 # 一键环境体检 & 终端查看 AST 符号地图
 uv run forge doctor
@@ -126,23 +124,24 @@ uv run forge map examples/buggy_calculator
 
 ### 5. 运行自动化测试与并发 Mini-SWE-Bench 评测
 
-判分协议 `clean-workspace-v1`：Agent 在工作目录里用可见测试调试。最终评分在另一个临时目录进行：只带入题目声明的业务模块，其余文件从题库原样恢复；新增测试、配置和缓存不进入判分目录。目前计算器题还包含非零除法、折扣边界等仅用于判分的用例。这是**测试来源隔离**，不是对不受信任 Python 代码的进程隔离。
-
-旧报告使用工作目录直接判分；比较策略时请在同一协议下重跑。下方离线示例使用参考补丁验证评测流程，不衡量真实模型能力，也不覆盖历史真实模型报告。
+判分协议 `clean-workspace-v1`：Agent 在工作目录里用可见测试调试。最终评分在另一个临时目录进行：只带入题目声明的业务模块，其余文件从题库原样恢复，并同时执行全部 14 道题的独立隐藏边界测试（`hidden_tests`）；新增测试、配置和缓存不进入判分目录。这是**测试来源隔离**，不是对不受信任代码的进程隔离。
 
 ```bash
-# 运行离线单元测试与端到端集成测试
-uv run pytest -v
+# 1. 运行确定性组件与独立判题器测试（不消耗 Token）
+uv run pytest -v -m "not live"
 
-# 查看 12 道内置 BugFix 评测题与 4 种策略
+# 2. 运行真实 LLM 端到端测试（自动读取 .env / OPENAI_API_KEY / 本地 Ollama / .forge/llm_config.json）
+uv run pytest -v -m live
+
+# 3. 查看 14 道内置跨语言 BugFix 评测题（12 Python + 2 JS）与 4 种策略
 uv run forge eval list
 
-# 3 路并发运行多策略 A/B 对比并导出 Markdown 报告
+# 4. 使用真实云端或本地 API 3 路并发运行多策略 A/B 对比并导出 Markdown 报告
 uv run forge eval run \
   --strategies baseline_react,full_harness,adaptive_harness \
   --concurrency 3 \
-  --provider mock \
-  --output mock-benchmark.md
+  --model deepseek-chat \
+  --output benchmark-report.md
 ```
 
 ### 6. Docker 容器化部署

@@ -58,7 +58,7 @@ async def test_harness_injects_at_mentions_without_mutating_frozen_prefix(tmp_pa
             return LLMResponse(content="Saw helper.py directly on step 1!", tool_calls=[], prompt_tokens=60, completion_tokens=15)
 
     store = SessionStore(tmp_path / "forge.db")
-    session = store.create_session(workspace=str(tmp_path), provider="mock", model="capture-stub")
+    session = store.create_session(workspace=str(tmp_path), provider="openai", model="capture-stub")
     harness = AgentHarness(
         llm=CaptureLLM(),  # type: ignore[arg-type]
         tools=build_default_registry(),
@@ -111,11 +111,11 @@ async def test_api_session_rewind_with_checkpoint_rollback(tmp_path: Path) -> No
     target = tmp_path / "calc.py"
     target.write_text("orig = 1\n", encoding="utf-8")
 
-    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="openai")
     app = create_app(cfg)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        sid = (await client.post("/api/sessions", json={"workspace": str(tmp_path), "provider": "mock"})).json()["session"]["id"]
+        sid = (await client.post("/api/sessions", json={"workspace": str(tmp_path), "provider": "openai"})).json()["session"]["id"]
         store = SessionStore(cfg.resolved_db_path())
         store.append_message(sid, role="user", content="turn 1")
         store.append_message(sid, role="assistant", content="reply 1")
@@ -152,7 +152,7 @@ async def test_api_session_rewind_with_checkpoint_rollback(tmp_path: Path) -> No
 
 @pytest.mark.asyncio
 async def test_api_skills_toggle_and_recommended_templates(tmp_path: Path) -> None:
-    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="openai")
     app = create_app(cfg)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -186,7 +186,7 @@ async def test_local_sandbox_preserves_venv_bin_and_doctor_api(tmp_path: Path) -
     assert res.exit_code == 0, f"stderr={res.stderr}"
     assert "pytest" in (res.stdout + res.stderr).lower()
 
-    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="openai")
     app = create_app(cfg)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

@@ -91,7 +91,7 @@ async def test_git_worktree_lifecycle_and_rest_api(tmp_path: Path) -> None:
     assert not Path(wt.path).exists()
 
     # 2. REST API lifecycle
-    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="mock")
+    cfg = Settings(forge_db_path=str(tmp_path / ".forge" / "test.db"), forge_llm_provider="openai")
     app = create_app(cfg)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

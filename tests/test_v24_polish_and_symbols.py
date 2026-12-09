@@ -72,7 +72,7 @@ async def test_subagent_tokens_and_cost_roll_into_parent_run(tmp_path: Path) -> 
             )
 
     cfg = Settings(
-        forge_provider="mock",
+        forge_provider="openai",
         forge_db_path=str(tmp_path / "subcost.db"),
         forge_adaptive_gating_threshold=0,
         forge_enable_explorer_subagent=True,

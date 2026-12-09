@@ -110,7 +110,7 @@ async def test_harness_two_stage_stuck_halt(tmp_path: Path) -> None:
             )
 
     store = SessionStore(tmp_path / "forge.db")
-    session = store.create_session(workspace=str(tmp_path), provider="mock", model="loop-stub")
+    session = store.create_session(workspace=str(tmp_path), provider="openai", model="loop-stub")
     harness = AgentHarness(
         llm=LoopingLLM(),  # type: ignore[arg-type]
         tools=build_default_registry(),
@@ -178,7 +178,7 @@ async def test_todo_write_persistence_and_v10_apis(tmp_path: Path) -> None:
     (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     cfg = Settings(
         forge_db_path=str(tmp_path / ".forge" / "test.db"),
-        forge_llm_provider="mock",
+        forge_llm_provider="openai",
     )
     app = create_app(cfg)
     transport = httpx.ASGITransport(app=app)
@@ -199,7 +199,7 @@ async def test_todo_write_persistence_and_v10_apis(tmp_path: Path) -> None:
         assert "run_bash:pytest*" not in p_del.json()["allow"]
 
         # 3. Session todos & Context Pressure Gauge fields
-        sess_r = await client.post("/api/sessions", json={"workspace": str(tmp_path), "provider": "mock"})
+        sess_r = await client.post("/api/sessions", json={"workspace": str(tmp_path), "provider": "openai"})
         sid = sess_r.json()["session"]["id"]
 
         # Invoke todo_write tool directly against the same SQLite store
