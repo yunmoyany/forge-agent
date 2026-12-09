@@ -180,6 +180,13 @@ class ExplorerSubagent:
                 break
 
             async def _run_sub_tc(tc_item: Any) -> tuple[Any, str]:
+                if isinstance(tc_item.arguments, dict) and "_parse_error" in tc_item.arguments:
+                    raw_snip = str(tc_item.arguments.get("_parse_error", ""))[:200]
+                    return (
+                        tc_item,
+                        f"Error: Malformed JSON arguments for tool '{tc_item.name}' ({raw_snip!r}). "
+                        "Please emit strictly valid JSON matching its schema.",
+                    )
                 # Enforce security hook (strictly blocks .env / private keys even in read-only mode)
                 decision = self.hooks.evaluate_pre_tool(tc_item.name, tc_item.arguments)
                 if decision.action != HookAction.ALLOW:
@@ -517,6 +524,21 @@ class WorkerSubagent:
             )
 
             for tc in resp.tool_calls:
+                if isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments:
+                    raw_snip = str(tc.arguments.get("_parse_error", ""))[:200]
+                    out_text = (
+                        f"Error: Malformed JSON arguments for tool '{tc.name}' ({raw_snip!r}). "
+                        "Please emit strictly valid JSON matching its schema."
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": out_text,
+                        }
+                    )
+                    continue
                 decision = hooks.evaluate_pre_tool(tc.name, tc.arguments)
                 if decision.action != HookAction.ALLOW:
                     out_text = f"Blocked by worker safety policy ({decision.action.value}): {decision.reason}"

@@ -55,6 +55,7 @@ from forge_agent.skills.loader import (
     save_disabled_skills,
 )
 from forge_agent.storage.store import SessionStore
+from forge_agent.tools.process_manager import get_process_manager
 
 
 class CreateSessionRequest(BaseModel):
@@ -491,6 +492,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            pending_tasks = [t for t in list(active_run_tasks.values()) if not t.done()]
+            for t in pending_tasks:
+                t.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            active_run_tasks.clear()
+            await get_process_manager().kill_all()
             await docker_pool.close_all()
             await mcp_manager.close_all()
 
