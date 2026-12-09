@@ -310,16 +310,20 @@ _SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
 class _RunChannel:
-    """Buffers events for a single run and fans them out to any SSE subscribers without race conditions."""
+    """Buffers events for a single run with monotonic IDs, Last-Event-ID resume, and keep-alive heartbeats."""
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
-        self.events: list[AgentEvent] = []
+        self.events: list[tuple[int, AgentEvent]] = []
         self.done: bool = False
-        self._subscribers: list[asyncio.Queue[AgentEvent | None]] = []
+        self._next_id: int = 1
+        self._subscribers: list[asyncio.Queue[tuple[int, AgentEvent] | None]] = []
 
     async def publish(self, event: AgentEvent) -> None:
-        self.events.append(event)
+        ev_id = self._next_id
+        self._next_id += 1
+        item = (ev_id, event)
+        self.events.append(item)
         is_terminal = event.type in {
             EventType.RUN_COMPLETED,
             EventType.RUN_FAILED,
@@ -328,27 +332,61 @@ class _RunChannel:
         if is_terminal:
             self.done = True
         for q in list(self._subscribers):
-            await q.put(event)
+            await q.put(item)
             if is_terminal:
                 await q.put(None)
 
-    async def subscribe(self) -> AsyncIterator[AgentEvent]:
-        q: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
-        # Replay already-emitted events first
-        for past in list(self.events):
-            yield past
-        if self.done:
-            return
-        self._subscribers.append(q)
+    async def subscribe(
+        self,
+        *,
+        after_id: int = 0,
+        heartbeat_sec: float = 15.0,
+    ) -> AsyncIterator[tuple[int, AgentEvent] | None]:
+        """Yield `(event_id, event)` pairs with `event_id > after_id`, or `None` for periodic SSE keepalive pings."""
+        q: asyncio.Queue[tuple[int, AgentEvent] | None] = asyncio.Queue()
+        last_sent = max(0, int(after_id))
+        # Register subscriber BEFORE snapshotting history so zero events are lost in between
+        if not self.done:
+            self._subscribers.append(q)
         try:
+            for ev_id, past in list(self.events):
+                if ev_id > last_sent:
+                    last_sent = ev_id
+                    yield (ev_id, past)
+            if self.done:
+                return
             while True:
-                item = await q.get()
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=max(0.05, heartbeat_sec))
+                except asyncio.TimeoutError:
+                    if self.done:
+                        # Drain any remaining buffered events (including terminal event) before closing
+                        for ev_id, ev in list(self.events):
+                            if ev_id > last_sent:
+                                last_sent = ev_id
+                                yield (ev_id, ev)
+                        break
+                    yield None  # Signal SSE keep-alive comment frame (`: keepalive\n\n`)
+                    continue
                 if item is None:
                     break
-                yield item
+                ev_id, ev = item
+                if ev_id > last_sent:
+                    last_sent = ev_id
+                    yield (ev_id, ev)
         finally:
             if q in self._subscribers:
                 self._subscribers.remove(q)
+
+
+def _prune_completed_channels(channel_map: dict[str, Any], max_entries: int = 128) -> None:
+    """Evict oldest completed channels to keep server memory bounded over long uptimes."""
+    if len(channel_map) <= max_entries:
+        return
+    overflow = len(channel_map) - max_entries
+    removable = [k for k, ch in channel_map.items() if getattr(ch, "done", False)]
+    for k in removable[:overflow]:
+        channel_map.pop(k, None)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -1713,6 +1751,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         channel = _RunChannel(run_id)
         channels[run_id] = channel
+        _prune_completed_channels(channels)
 
         # Auto-title fresh sessions from their first prompt (just like ChatGPT / Claude)
         if len(store.get_messages(session_id, include_compacted=True)) == 0:
@@ -1784,14 +1823,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"run_id": run_id, "status": "cancelling"}
 
     @app.get("/api/runs/{run_id}/events")
-    async def stream_run_events(run_id: str) -> StreamingResponse:
+    async def stream_run_events(
+        run_id: str,
+        after_id: int = 0,
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
         channel = channels.get(run_id)
         if channel is None:
             raise HTTPException(status_code=404, detail="Run not found")
 
+        resume_from = after_id
+        if last_event_id:
+            try:
+                resume_from = max(resume_from, int(last_event_id.strip()))
+            except ValueError:
+                pass
+
         async def event_generator() -> AsyncIterator[str]:
-            async for event in channel.subscribe():
-                yield event.to_sse()
+            async for item in channel.subscribe(after_id=resume_from):
+                if item is None:
+                    yield ": keepalive\n\n"
+                else:
+                    ev_id, event = item
+                    yield event.to_sse(event_id=ev_id)
 
         return StreamingResponse(
             event_generator(),
@@ -1948,6 +2002,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         eval_id = f"eval_{uuid.uuid4().hex[:10]}"
         ch = _EvalChannel(eval_id)
         eval_channels[eval_id] = ch
+        _prune_completed_channels(eval_channels)
 
         async def _eval_worker() -> None:
             try:

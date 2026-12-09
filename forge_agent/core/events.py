@@ -44,5 +44,6 @@ class AgentEvent(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
 
-    def to_sse(self) -> str:
-        return f"event: {self.type.value}\ndata: {self.model_dump_json()}\n\n"
+    def to_sse(self, event_id: int | None = None) -> str:
+        prefix = f"id: {event_id}\n" if event_id is not None else ""
+        return f"{prefix}event: {self.type.value}\ndata: {self.model_dump_json()}\n\n"

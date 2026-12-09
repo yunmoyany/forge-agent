@@ -78,7 +78,7 @@ async def test_web_workbench_html_surface_and_no_offline_mock(tmp_path: Path) ->
         assert 'value="mock"' not in r_eval.text
 
 
-def test_version_is_0_27_0() -> None:
+def test_version_is_0_28_0() -> None:
     import forge_agent
 
-    assert forge_agent.__version__ == "0.27.0"
+    assert forge_agent.__version__ == "0.28.0"
