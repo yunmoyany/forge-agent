@@ -57,9 +57,12 @@ async def test_shadow_git_restore_rejects_non_hex_or_option_injection_sha(tmp_pa
 
 
 def test_cli_eval_rotate_help() -> None:
+    import re
+
     runner = CliRunner()
-    res = runner.invoke(cli_app, ["eval", "rotate", "--help"])
+    res = runner.invoke(cli_app, ["eval", "rotate", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert res.exit_code == 0
-    assert "rotate" in res.output.lower()
-    assert "--count" in res.output
-    assert "--language" in res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "rotate" in plain.lower()
+    assert "--count" in plain
+    assert "--language" in plain
