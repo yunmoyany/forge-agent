@@ -95,7 +95,7 @@ jobs:
             find desktop/src-tauri/target/release/bundle/nsis -name "*.exe" -exec cp {} release-artifacts/ \; || true
             find desktop/src-tauri/target/release/bundle/msi -name "*.msi" -exec cp {} release-artifacts/ \; || true
           else
-            find desktop/src-tauri/target/release/bundle/appimage -name "*.AppImage" -exec cp {} release-artifacts/ \; || true
+            find desktop/src-tauri/target/release/bundle/appimage -maxdepth 1 -name "*.AppImage" -exec cp {} release-artifacts/ \; || true
             find desktop/src-tauri/target/release/bundle/deb -name "*.deb" -exec cp {} release-artifacts/ \; || true
             find desktop/src-tauri/target/release/bundle/rpm -name "*.rpm" -exec cp {} release-artifacts/ \; || true
             cp desktop/src-tauri/binaries/forge-backend-* release-artifacts/ || true
