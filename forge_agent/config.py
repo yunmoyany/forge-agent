@@ -18,11 +18,11 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LLM provider settings (OpenAI-compatible cloud or local Ollama/vLLM/LM Studio API)
+    # LLM provider settings (no hardcoded vendor/model; resolved dynamically from configured providers or env)
     forge_provider: Literal["openai"] = Field(default="openai")
     openai_api_key: str = Field(default="", repr=False)
-    openai_base_url: str = Field(default="https://api.deepseek.com/v1")
-    forge_model: str = Field(default="deepseek-chat")
+    openai_base_url: str = Field(default="")
+    forge_model: str = Field(default="")
     forge_temperature: float = Field(default=0.1)
 
     # Sandbox & permission settings

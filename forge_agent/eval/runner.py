@@ -220,6 +220,7 @@ class EvalRunner:
         provider: str,
         model: str,
         sandbox_mode: str,
+        provider_id: str | None = None,
     ) -> TaskRunOutcome:
         start = time.perf_counter()
         with tempfile.TemporaryDirectory(
@@ -241,7 +242,11 @@ class EvalRunner:
                 model=model,
             )
 
-            llm: LLMClient = self.llm_config.build_client(provider="openai", model=model)
+            llm: LLMClient = self.llm_config.build_client(
+                provider="openai",
+                model=model,
+                provider_id=provider_id,
+            )
 
             harness = self._build_strategy_harness(
                 strategy=strategy,
@@ -372,6 +377,7 @@ class EvalRunner:
         strategy_ids: list[str] | None = None,
         task_ids: list[str] | None = None,
         provider: str | None = None,
+        provider_id: str | None = None,
         model: str | None = None,
         sandbox_mode: str = "local",
         max_concurrency: int = 3,
@@ -388,8 +394,10 @@ class EvalRunner:
         if not tasks:
             raise ValueError("No benchmark tasks matched the requested task_ids.")
 
+        creds = self.llm_config.resolve_credentials(provider_id=provider_id, model=model)
         chosen_provider = "openai"
-        chosen_model = model or self.llm_config.model
+        chosen_provider_id = creds["provider_id"]
+        chosen_model = model or creds["model"]
         eid = eval_id or f"eval_{uuid.uuid4().hex[:10]}"
         concurrency = max(1, min(8, int(max_concurrency)))
 
@@ -441,6 +449,7 @@ class EvalRunner:
                         provider=chosen_provider,
                         model=chosen_model,
                         sandbox_mode=sandbox_mode,
+                        provider_id=chosen_provider_id or None,
                     )
                     async with progress_lock:
                         completed_units += 1

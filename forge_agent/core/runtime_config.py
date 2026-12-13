@@ -1,120 +1,65 @@
-"""Runtime LLM configuration manager with vendor presets and safe local persistence."""
+"""Runtime LLM configuration manager integrating encrypted multi-provider store and settings persistence."""
 
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 from typing import Any
 
 from forge_agent.config import Settings
+from forge_agent.core.crypto import mask_api_key
 from forge_agent.core.llm import LLMClient, OpenAICompatibleClient
+from forge_agent.core.providers import (
+    DEFAULT_COMPLETIONS_PATH,
+    PROVIDER_PRESETS,
+    ProviderStore,
+    is_local_base_url,
+    probe_provider_connection,
+)
 from forge_agent.core.router import ModelRouterClient
 from forge_agent.paths import get_default_workspace
 
+# Backwards-compatible preset view derived from the 15 canonical PROVIDER_PRESETS
 VENDOR_PRESETS: list[dict[str, Any]] = [
     {
-        "id": "deepseek",
-        "label": "DeepSeek",
+        **p,
+        "label": p["name"],
         "provider": "openai",
-        "base_url": "https://api.deepseek.com/v1",
-        "model": "deepseek-chat",
-        "models": ["deepseek-chat", "deepseek-reasoner"],
-        "needs_api_key": True,
-    },
-    {
-        "id": "qianwen_maas",
-        "label": "千问AI平台 (余额按量)",
-        "provider": "openai",
-        "base_url": "https://maas.qianwenaiapi.com/compatible-mode/v1",
-        "model": "deepseek-v4.1-flash-1017",
-        "models": ["deepseek-v4.1-flash-1017", "qwen3.8-max", "qwen-plus"],
-        "needs_api_key": True,
-    },
-    {
-        "id": "qwen",
-        "label": "通义千问 (DashScope)",
-        "provider": "openai",
-        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "model": "qwen-plus",
-        "models": ["qwen-plus", "qwen3-coder-plus", "qwen-max", "qwen-turbo"],
-        "needs_api_key": True,
-    },
-    {
-        "id": "openrouter",
-        "label": "OpenRouter",
-        "provider": "openai",
-        "base_url": "https://openrouter.ai/api/v1",
-        "model": "anthropic/claude-3.7-sonnet",
-        "models": [
-            "anthropic/claude-3.7-sonnet",
-            "openai/gpt-4o",
-            "google/gemini-2.5-pro",
-            "deepseek/deepseek-chat",
-        ],
-        "needs_api_key": True,
-    },
-    {
-        "id": "openai",
-        "label": "OpenAI",
-        "provider": "openai",
-        "base_url": "https://api.openai.com/v1",
-        "model": "gpt-4o-mini",
-        "models": ["gpt-4o-mini", "gpt-4o", "o3-mini"],
-        "needs_api_key": True,
-    },
-    {
-        "id": "zhipu",
-        "label": "智谱 GLM",
-        "provider": "openai",
-        "base_url": "https://open.bigmodel.cn/api/paas/v4",
-        "model": "glm-4-plus",
-        "models": ["glm-4-plus", "glm-4-air", "glm-4-flash"],
-        "needs_api_key": True,
-    },
-    {
-        "id": "kimi",
-        "label": "Kimi (Moonshot)",
-        "provider": "openai",
-        "base_url": "https://api.moonshot.cn/v1",
-        "model": "moonshot-v1-32k",
-        "models": ["moonshot-v1-32k", "moonshot-v1-8k", "kimi-k2-0711-preview"],
-        "needs_api_key": True,
-    },
-    {
-        "id": "ollama",
-        "label": "Ollama / Local OpenAI-Compatible API",
-        "provider": "openai",
-        "base_url": "http://127.0.0.1:11434/v1",
-        "model": "qwen2.5-coder:7b",
-        "models": ["qwen2.5-coder:7b", "deepseek-r1:8b", "llama3.1:8b"],
-        "needs_api_key": False,
-    },
+        "base_url": p["baseUrl"],
+        "model": p["defaultModel"],
+        "needs_api_key": p["requiresApiKey"],
+    }
+    for p in PROVIDER_PRESETS
 ]
 
 
-def mask_api_key(key: str) -> str:
-    if not key:
-        return ""
-    if len(key) <= 8:
-        return "*" * len(key)
-    return f"{key[:4]}****{key[-4:]}"
-
-
 class RuntimeLLMConfig:
-    """Stores active LLM settings in memory + `.forge/llm_config.json` (gitignored) without needing `.env` edits."""
+    """Stores runtime governance settings + connects dynamically to the SQLite encrypted `ProviderStore`.
 
-    def __init__(self, settings: Settings, config_path: Path | None = None) -> None:
+    Strictly avoids hardcoding any default vendor or model name. When no model is explicitly specified,
+    resolution follows the user's configured default enabled provider in `ProviderStore`.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        config_path: Path | None = None,
+        provider_store: ProviderStore | None = None,
+    ) -> None:
         self._settings = settings
-        self.config_path = config_path or (settings.resolved_db_path().parent / "llm_config.json")
+        db_path = settings.resolved_db_path()
+        self.config_path = config_path or (db_path.parent / "llm_config.json")
+        self.providers: ProviderStore = provider_store or ProviderStore(db_path)
+
+        # Legacy single-config override fields (empty unless explicitly provided via env / legacy API)
         self.provider: str = settings.forge_provider
-        self.base_url: str = settings.openai_base_url
-        self.model: str = settings.forge_model
-        self.api_key: str = settings.openai_api_key
+        self.base_url: str = (settings.openai_base_url or "").strip()
+        self.model: str = (settings.forge_model or "").strip()
+        self.api_key: str = (settings.openai_api_key or "").strip()
         self.temperature: float = settings.forge_temperature
-        self.fallback_base_url: str = settings.forge_fallback_base_url
-        self.fallback_model: str = settings.forge_fallback_model
-        self.fallback_api_key: str = settings.forge_fallback_api_key
+        self.fallback_base_url: str = (settings.forge_fallback_base_url or "").strip()
+        self.fallback_model: str = (settings.forge_fallback_model or "").strip()
+        self.fallback_api_key: str = (settings.forge_fallback_api_key or "").strip()
         self.default_workspace: str = get_default_workspace()
         self._load_override()
 
@@ -129,7 +74,7 @@ class RuntimeLLMConfig:
                 self.provider = "openai"
             if isinstance(data.get("base_url"), str):
                 self.base_url = data["base_url"].strip()
-            if isinstance(data.get("model"), str) and data["model"].strip():
+            if isinstance(data.get("model"), str):
                 self.model = data["model"].strip()
             if isinstance(data.get("api_key"), str):
                 self.api_key = data["api_key"].strip()
@@ -198,6 +143,103 @@ class RuntimeLLMConfig:
             "otlp_endpoint": s.forge_otlp_endpoint,
         }
         self.config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def effective_default_provider(self, *, include_secret: bool = False) -> dict[str, Any] | None:
+        return self.providers.get_default_provider(include_secret=include_secret)
+
+    def effective_default_provider_id(self) -> str:
+        dp = self.effective_default_provider()
+        return str(dp["id"]) if dp else ""
+
+    def effective_default_model(self) -> str:
+        dp = self.effective_default_provider()
+        if dp and (dp.get("defaultModel") or dp.get("models")):
+            return str(dp.get("defaultModel") or dp["models"][0])
+        return self.model
+
+    def effective_base_url(self) -> str:
+        dp = self.effective_default_provider()
+        if dp and dp.get("baseUrl"):
+            return str(dp["baseUrl"])
+        return self.base_url
+
+    def effective_api_key(self, base_url_override: str | None = None) -> str:
+        """Return usable API key (supports local Ollama/vLLM endpoints with empty key)."""
+        if base_url_override is None:
+            dp = self.effective_default_provider(include_secret=True)
+            if dp:
+                key = str(dp.get("apiKey") or "").strip()
+                if key:
+                    return key
+                if is_local_base_url(str(dp.get("baseUrl") or ""), str(dp.get("providerType") or "")):
+                    return "ollama-local"
+                return ""
+        if self.api_key:
+            return self.api_key
+        url = (base_url_override if base_url_override is not None else self.base_url).strip()
+        if is_local_base_url(url):
+            return "ollama-local"
+        return ""
+
+    def has_available_llm(self) -> bool:
+        """True if at least one enabled provider is ready OR explicit env/legacy config is ready."""
+        if self.providers.has_available_provider():
+            return True
+        if self.base_url and self.model and self.effective_api_key(self.base_url):
+            return True
+        return False
+
+    def resolve_credentials(
+        self,
+        *,
+        provider_id: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, str]:
+        """Resolve `(api_key, base_url, completions_path, model, provider_id, provider_type)` dynamically."""
+        chosen_pid = (provider_id or "").strip()
+        chosen_model = (model or "").strip()
+
+        prov: dict[str, Any] | None = None
+        if chosen_pid:
+            cand = self.providers.get_provider(chosen_pid, include_secret=True)
+            if cand and cand.get("enabled"):
+                prov = cand
+        if prov is None and chosen_model:
+            prov = self.providers.find_provider_for_model(chosen_model, include_secret=True)
+        if prov is None:
+            prov = self.providers.get_default_provider(include_secret=True)
+
+        if prov is not None:
+            p_url = str(prov.get("baseUrl") or "").strip()
+            p_path = str(prov.get("completionsPath") or DEFAULT_COMPLETIONS_PATH).strip()
+            p_type = str(prov.get("providerType") or "custom").strip()
+            p_key = str(prov.get("apiKey") or "").strip()
+            if not p_key and is_local_base_url(p_url, p_type):
+                p_key = "ollama-local"
+            p_model = chosen_model or str(prov.get("defaultModel") or "") or (
+                str(prov["models"][0]) if prov.get("models") else ""
+            )
+            return {
+                "provider_id": str(prov["id"]),
+                "provider_type": p_type,
+                "base_url": p_url,
+                "completions_path": p_path,
+                "api_key": p_key,
+                "model": p_model,
+            }
+
+        # Fallback to explicit env / legacy single-config override
+        fallback_url = self.base_url
+        fallback_model = chosen_model or self.model
+        fallback_key = self.api_key or ("ollama-local" if is_local_base_url(fallback_url) else "")
+        return {
+            "provider_id": "",
+            "provider_type": "custom",
+            "base_url": fallback_url,
+            "completions_path": DEFAULT_COMPLETIONS_PATH,
+            "api_key": fallback_key,
+            "model": fallback_model,
+        }
 
     def to_full_settings_dict(self) -> dict[str, Any]:
         s = self._settings
@@ -288,7 +330,16 @@ class RuntimeLLMConfig:
         api_key: str | None = None,
         clear_api_key: bool = False,
         temperature: float | None = None,
+        provider_id: str | None = None,
     ) -> dict[str, Any]:
+        if provider_id:
+            target = self.providers.get_provider(provider_id)
+            if target:
+                self.providers.update_provider(
+                    provider_id,
+                    default_model=model.strip() if (model and model.strip()) else None,
+                    is_default=True,
+                )
         if provider == "openai":
             self.provider = "openai"
         if base_url is not None:
@@ -304,37 +355,47 @@ class RuntimeLLMConfig:
         self._save()
         return self.to_public_dict()
 
-    def effective_api_key(self, base_url_override: str | None = None) -> str:
-        """Ollama / local OpenAI-compatible servers accept any dummy token when api_key is blank."""
-        if self.api_key:
-            return self.api_key
-        url = (base_url_override if base_url_override is not None else self.base_url).lower()
-        if any(host in url for host in ("127.0.0.1", "localhost", "0.0.0.0")):
-            return "ollama-local"
-        return ""
-
     def to_public_dict(self) -> dict[str, Any]:
+        dp = self.effective_default_provider()
+        enabled_providers = self.providers.list_providers(include_disabled=False)
+        active_model = self.effective_default_model()
+        active_url = self.effective_base_url()
+        masked = dp["apiKeyMasked"] if dp else mask_api_key(self.api_key)
+        has_key = self.has_available_llm()
         return {
             "provider": self.provider,
-            "base_url": self.base_url,
-            "model": self.model,
+            "default_provider_id": str(dp["id"]) if dp else "",
+            "default_provider_name": str(dp["name"]) if dp else "",
+            "default_provider_type": str(dp["providerType"]) if dp else "",
+            "base_url": active_url,
+            "model": active_model,
             "temperature": self.temperature,
-            "has_api_key": bool(self.effective_api_key()),
-            "api_key_masked": mask_api_key(self.api_key),
+            "has_api_key": has_key,
+            "has_available_provider": has_key,
+            "api_key_masked": masked,
+            "providers_count": len(enabled_providers),
             "presets": VENDOR_PRESETS,
         }
 
-    def build_client(self, provider: str | None = None, model: str | None = None) -> LLMClient:
-        chosen_model = model or self.model
+    def build_client(
+        self,
+        provider: str | None = None,
+        model: str | None = None,
+        provider_id: str | None = None,
+    ) -> LLMClient:
+        creds = self.resolve_credentials(provider_id=provider_id, model=model)
         primary = OpenAICompatibleClient(
-            api_key=self.effective_api_key(),
-            base_url=self.base_url,
-            model=chosen_model,
+            api_key=creds["api_key"],
+            base_url=creds["base_url"],
+            model=creds["model"],
             temperature=self.temperature,
+            completions_path=creds["completions_path"],
         )
         fallbacks: list[LLMClient] = []
         if self.fallback_base_url and self.fallback_model:
-            fb_key = self.fallback_api_key or self.effective_api_key(self.fallback_base_url)
+            fb_key = self.fallback_api_key or (
+                "ollama-local" if is_local_base_url(self.fallback_base_url) else creds["api_key"]
+            )
             if fb_key:
                 fallbacks.append(
                     OpenAICompatibleClient(
@@ -353,37 +414,25 @@ class RuntimeLLMConfig:
         base_url: str | None = None,
         model: str | None = None,
         api_key: str | None = None,
+        completions_path: str | None = None,
+        provider_id: str | None = None,
     ) -> dict[str, Any]:
-        chosen_model = (model or self.model).strip()
-        chosen_url = (base_url if base_url is not None else self.base_url).strip()
-
-        start = time.perf_counter()
-        key_to_use = (api_key or "").strip() or self.effective_api_key(chosen_url)
-        try:
-            client = OpenAICompatibleClient(
-                api_key=key_to_use,
-                base_url=chosen_url,
-                model=chosen_model,
-                temperature=0.0,
-            )
-            resp = await client.complete(
-                messages=[{"role": "user", "content": "Reply with exactly: OK"}],
-                tools=[],
-            )
-            return {
-                "ok": True,
-                "provider": "openai",
-                "base_url": chosen_url,
-                "model": chosen_model,
-                "latency_ms": resp.latency_ms,
-                "reply": (resp.content or "OK")[:120],
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "provider": "openai",
-                "base_url": chosen_url,
-                "model": chosen_model,
-                "latency_ms": int((time.perf_counter() - start) * 1000),
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+        creds = self.resolve_credentials(provider_id=provider_id, model=model)
+        chosen_model = (model or creds["model"]).strip()
+        chosen_url = (base_url if base_url is not None else creds["base_url"]).strip()
+        chosen_path = completions_path or creds["completions_path"]
+        key_to_use = (api_key or "").strip() or (
+            creds["api_key"] if base_url is None else (self.api_key or "")
+        )
+        res = await probe_provider_connection(
+            base_url=chosen_url,
+            completions_path=chosen_path,
+            api_key=key_to_use,
+            model=chosen_model,
+            provider_type=creds["provider_type"],
+        )
+        return {
+            **res,
+            "provider": "openai",
+            "base_url": chosen_url,
+        }

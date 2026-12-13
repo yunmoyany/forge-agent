@@ -50,7 +50,8 @@ class SessionStore:
                     workspace TEXT NOT NULL,
                     sandbox_mode TEXT NOT NULL DEFAULT 'local',
                     provider TEXT NOT NULL DEFAULT 'openai',
-                    model TEXT NOT NULL DEFAULT 'deepseek-chat',
+                    provider_id TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
                     parent_session_id TEXT,
                     forked_from_seq INTEGER,
                     is_pinned INTEGER NOT NULL DEFAULT 0,
@@ -151,6 +152,8 @@ class SessionStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
             if "todos_json" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'")
+            if "provider_id" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''")
 
     def create_session(
         self,
@@ -158,7 +161,8 @@ class SessionStore:
         title: str | None = None,
         sandbox_mode: str = "local",
         provider: str = "openai",
-        model: str = "deepseek-chat",
+        model: str = "",
+        provider_id: str = "",
         parent_session_id: str | None = None,
         forked_from_seq: int | None = None,
     ) -> dict[str, Any]:
@@ -170,9 +174,9 @@ class SessionStore:
             conn.execute(
                 """
                 INSERT INTO sessions (
-                    id, title, workspace, sandbox_mode, provider, model,
+                    id, title, workspace, sandbox_mode, provider, provider_id, model,
                     parent_session_id, forked_from_seq, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -180,7 +184,8 @@ class SessionStore:
                     resolved_workspace,
                     sandbox_mode,
                     provider,
-                    model,
+                    provider_id or "",
+                    model or "",
                     parent_session_id,
                     forked_from_seq,
                     now,
@@ -238,6 +243,7 @@ class SessionStore:
         session_id: str,
         *,
         provider: str | None = None,
+        provider_id: str | None = None,
         model: str | None = None,
         sandbox_mode: str | None = None,
         title: str | None = None,
@@ -248,6 +254,7 @@ class SessionStore:
         if not existing:
             return None
         new_provider = provider if provider is not None else existing["provider"]
+        new_provider_id = provider_id if provider_id is not None else existing.get("provider_id", "")
         new_model = model if model is not None else existing["model"]
         new_sandbox = sandbox_mode if sandbox_mode is not None else existing["sandbox_mode"]
         new_title = title if title is not None else existing["title"]
@@ -258,6 +265,7 @@ class SessionStore:
         # Toggling pin/archive alone should preserve chronological ordering among peers
         metadata_only = (
             provider is None
+            and provider_id is None
             and model is None
             and sandbox_mode is None
             and title is None
@@ -267,10 +275,10 @@ class SessionStore:
             conn.execute(
                 """
                 UPDATE sessions
-                SET provider = ?, model = ?, sandbox_mode = ?, title = ?, is_pinned = ?, is_archived = ?, updated_at = ?
+                SET provider = ?, provider_id = ?, model = ?, sandbox_mode = ?, title = ?, is_pinned = ?, is_archived = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_provider, new_model, new_sandbox, new_title, new_pinned, new_archived, new_updated, session_id),
+                (new_provider, new_provider_id, new_model, new_sandbox, new_title, new_pinned, new_archived, new_updated, session_id),
             )
         return self.get_session(session_id)
 
@@ -484,6 +492,7 @@ class SessionStore:
             title=new_title,
             sandbox_mode=source["sandbox_mode"],
             provider=source["provider"],
+            provider_id=source.get("provider_id", ""),
             model=source["model"],
             parent_session_id=source_session_id,
             forked_from_seq=up_to_seq,

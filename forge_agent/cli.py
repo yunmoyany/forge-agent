@@ -154,13 +154,15 @@ async def _run_async(
         session = existing
         ws_path = Path(session["workspace"]).resolve()
         chosen_provider = provider or session["provider"]
-        chosen_model = model or session["model"]
+        chosen_provider_id = session.get("provider_id") or llm_cfg.effective_default_provider_id()
+        chosen_model = model or session["model"] or llm_cfg.effective_default_model()
         chosen_sandbox = sandbox_mode or session["sandbox_mode"]
         if not quiet_chrome:
             console.print(f"[cyan]Resuming session:[/cyan] {session['id']} ({session['title']})")
     else:
         chosen_provider = "openai"
-        chosen_model = model or llm_cfg.model
+        chosen_provider_id = llm_cfg.effective_default_provider_id()
+        chosen_model = model or llm_cfg.effective_default_model()
         chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
         ws_path = Path(workspace).resolve()
         if worktree_name:
@@ -173,6 +175,7 @@ async def _run_async(
             title=f"CLI: {prompt[:36]}",
             sandbox_mode=chosen_sandbox,
             provider=chosen_provider,
+            provider_id=chosen_provider_id,
             model=chosen_model,
         )
 
@@ -184,7 +187,7 @@ async def _run_async(
         if cmd_obj is not None:
             run_prompt = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
 
-    llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
+    llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
 
     mcp_manager = MCPManager()
     mcp_path_str = mcp_config or ("" if quiet_chrome and mcp_config is None else cfg.forge_mcp_config.strip())
@@ -755,7 +758,7 @@ async def _chat_repl_async(
         )
     )
 
-    llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
+    llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
 
     while True:
         try:
@@ -874,7 +877,7 @@ def recipe_run(
         chosen_provider = "openai"
         chosen_model = model or llm_cfg.model
         chosen_sandbox = sandbox or cfg.forge_sandbox_mode
-        llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model)
+        llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
         sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)
         res = await run_recipe(
             spec,

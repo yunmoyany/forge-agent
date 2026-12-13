@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
+import httpx
 from openai import AsyncOpenAI, BadRequestError
 
 
@@ -241,15 +242,54 @@ class OpenAICompatibleClient:
         base_url: str,
         model: str,
         temperature: float = 0.1,
+        completions_path: str | None = None,
     ) -> None:
-        if not api_key:
+        from forge_agent.core.providers import (
+            DEFAULT_COMPLETIONS_PATH,
+            is_local_base_url,
+            resolve_openai_sdk_base_url,
+        )
+
+        clean_url = (base_url or "").strip()
+        clean_model = (model or "").strip()
+        clean_key = (api_key or "").strip()
+        if not clean_key and is_local_base_url(clean_url):
+            clean_key = "ollama-local"
+        if not clean_key:
             raise ValueError(
-                "OPENAI_API_KEY is empty. Configure your cloud or local OpenAI-compatible API key and base URL in .env or Settings."
+                "尚未配置可用的 API Key。请先在「模型供应商」页面添加并启用供应商，或在环境变量中配置 OPENAI_API_KEY。"
             )
-        self.model = model
-        self.base_url = base_url
+        if not clean_url:
+            raise ValueError("API Base URL 不能为空，请先配置模型供应商的网关地址。")
+        if not clean_model:
+            raise ValueError("尚未指定对话模型，请先在「模型供应商」中配置默认模型或手动选择模型。")
+
+        sdk_base_url, custom_full_url = resolve_openai_sdk_base_url(
+            clean_url, completions_path or DEFAULT_COMPLETIONS_PATH
+        )
+        self.model = clean_model
+        self.base_url = sdk_base_url
+        self.completions_path = completions_path or DEFAULT_COMPLETIONS_PATH
         self.temperature = temperature
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=60.0)
+
+        http_client: httpx.AsyncClient | None = None
+        if custom_full_url:
+            target_url = httpx.URL(custom_full_url)
+
+            async def _rewrite_completions_url(request: httpx.Request) -> None:
+                if request.url.path.endswith("/chat/completions"):
+                    request.url = target_url
+
+            http_client = httpx.AsyncClient(
+                timeout=60.0,
+                event_hooks={"request": [_rewrite_completions_url]},
+            )
+        self._client = AsyncOpenAI(
+            api_key=clean_key,
+            base_url=sdk_base_url,
+            timeout=60.0,
+            http_client=http_client,
+        )
 
     async def complete(
         self,

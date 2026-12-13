@@ -333,7 +333,7 @@
             <option value="all">全量题库 (16 题：13 Py + 3 JS)</option>
           </select>
           <select id="evalProviderSelect">
-            <option value="openai">当前真实模型 API（云端 / 本地兼容接口）</option>
+            <option value="">正在加载已启用的模型供应商…</option>
           </select>
           <select id="evalConcurrencySelect">
             <option value="3">3 路并发</option>
@@ -386,8 +386,37 @@
       return res.json();
     }
 
+    async function loadEvalProviders() {
+      const sel = $('evalProviderSelect');
+      try {
+        const data = await api('/api/providers');
+        const enabled = (data.providers || []).filter(p => p.enabled && p.isReady);
+        const options = [];
+        for (const p of enabled) {
+          const models = (p.models && p.models.length) ? p.models : (p.defaultModel ? [p.defaultModel] : []);
+          for (const m of models) {
+            const isDef = p.id === data.defaultProviderId && m === data.defaultModel;
+            options.push({
+              value: `${p.id}::${m}`,
+              label: `${p.name} — ${m}${isDef ? ' ★' : ''}`,
+              selected: isDef,
+            });
+          }
+        }
+        if (!options.length) {
+          sel.innerHTML = '<option value="">尚未配置可用模型供应商（请先在工作台添加）</option>';
+          $('startEvalBtn').disabled = true;
+        } else {
+          sel.innerHTML = options.map(o => `<option value="${esc(o.value)}" ${o.selected ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+          $('startEvalBtn').disabled = false;
+        }
+      } catch (e) {
+        sel.innerHTML = '<option value="">加载模型供应商失败</option>';
+      }
+    }
+
     async function loadHistory(selectFirst = true) {
-      const [health, runsRes] = await Promise.all([api('/api/health'), api('/api/eval/runs')]);
+      const [health, runsRes] = await Promise.all([api('/api/health'), api('/api/eval/runs'), loadEvalProviders()]);
       $('versionBadge').textContent = 'v' + health.version;
       const runs = runsRes.runs || [];
       const sel = $('evalHistorySelect');
@@ -492,7 +521,18 @@
         task_ids = ['bug-13-js-rate-window', 'bug-14-js-query-parser'];
       }
 
-      const provider = $('evalProviderSelect').value;
+      const rawChoice = $('evalProviderSelect').value || '';
+      if (!rawChoice) {
+        showToast('请先返回工作台配置至少一个可用的模型供应商');
+        return;
+      }
+      let provider_id = null;
+      let model = null;
+      if (rawChoice.includes('::')) {
+        const sep = rawChoice.indexOf('::');
+        provider_id = rawChoice.slice(0, sep);
+        model = rawChoice.slice(sep + 2);
+      }
       const max_concurrency = Number($('evalConcurrencySelect').value || 3);
       $('startEvalBtn').disabled = true;
       $('evalProgressWrap').classList.add('show');
@@ -503,7 +543,7 @@
       try {
         const res = await api('/api/eval/runs', {
           method: 'POST',
-          body: JSON.stringify({ strategies: checked, task_ids, provider, max_concurrency }),
+          body: JSON.stringify({ strategies: checked, task_ids, provider: 'openai', provider_id, model, max_concurrency }),
         });
         if (evalEventSource) evalEventSource.close();
         const es = new EventSource(`/api/eval/runs/${res.eval_id}/events`);

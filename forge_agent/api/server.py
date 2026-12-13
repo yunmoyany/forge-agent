@@ -33,6 +33,14 @@ from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
+from forge_agent.core.providers import (
+    DEFAULT_COMPLETIONS_PATH,
+    PROVIDER_CATEGORIES,
+    PROVIDER_PRESETS,
+    QUICK_PROVIDER_IDS,
+    fetch_remote_models,
+    probe_provider_connection,
+)
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeRegistry
 from forge_agent.core.repomap import build_repo_map
@@ -64,11 +72,13 @@ class CreateSessionRequest(BaseModel):
     workspace: str = Field(default="examples/buggy_calculator")
     sandbox_mode: str | None = None
     provider: str | None = None
+    provider_id: str | None = None
     model: str | None = None
 
 
 class UpdateSessionRequest(BaseModel):
-    provider: Literal["openai"] | None = None
+    provider: str | None = None
+    provider_id: str | None = None
     model: str | None = None
     sandbox_mode: Literal["local", "docker"] | None = None
     title: str | None = None
@@ -193,11 +203,47 @@ class ConnectMCPServerRequest(BaseModel):
 
 class UpdateLLMConfigRequest(BaseModel):
     provider: Literal["openai"] | None = None
+    provider_id: str | None = None
     base_url: str | None = None
     model: str | None = None
     api_key: str | None = None
     clear_api_key: bool = False
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class CreateProviderRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    providerType: str = Field(default="custom", max_length=48)
+    baseUrl: str = Field(min_length=1, max_length=500)
+    completionsPath: str = Field(default=DEFAULT_COMPLETIONS_PATH, max_length=200)
+    apiKey: str = Field(default="", max_length=1000)
+    models: list[str] = Field(default_factory=list)
+    defaultModel: str = Field(default="", max_length=200)
+    enabled: bool = True
+    isDefault: bool | None = None
+
+
+class UpdateProviderRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    providerType: str | None = Field(default=None, max_length=48)
+    baseUrl: str | None = Field(default=None, max_length=500)
+    completionsPath: str | None = Field(default=None, max_length=200)
+    apiKey: str | None = Field(default=None, max_length=1000)
+    clearApiKey: bool = False
+    models: list[str] | None = None
+    defaultModel: str | None = Field(default=None, max_length=200)
+    enabled: bool | None = None
+    isDefault: bool | None = None
+
+
+class FetchProviderModelsRequest(BaseModel):
+    baseUrl: str = Field(min_length=1, max_length=500)
+    apiKey: str = Field(default="", max_length=1000)
+    providerId: str | None = None
+
+
+class TestProviderRequest(BaseModel):
+    model: str | None = None
 
 
 class TestLLMConfigRequest(BaseModel):
@@ -264,7 +310,8 @@ class SaveWorkspaceMemoryRequest(BaseModel):
 class StartEvalRequest(BaseModel):
     strategies: list[str] = Field(default_factory=lambda: ["baseline_react", "full_harness"])
     task_ids: list[str] | None = None
-    provider: Literal["openai"] | None = None
+    provider: str | None = None
+    provider_id: str | None = None
     model: str | None = None
     sandbox_mode: Literal["local", "docker"] = "local"
     max_concurrency: int = Field(default=3, ge=1, le=8)
@@ -549,10 +596,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "ok",
             "version": __version__,
             "default_provider": llm_config.provider,
-            "default_model": llm_config.model,
-            "default_base_url": llm_config.base_url,
+            "default_provider_id": llm_config.effective_default_provider_id(),
+            "default_model": llm_config.effective_default_model(),
+            "default_base_url": llm_config.effective_base_url(),
             "default_sandbox_mode": cfg.forge_sandbox_mode,
-            "has_api_key": bool(llm_config.effective_api_key()),
+            "has_api_key": llm_config.has_available_llm(),
+            "has_available_provider": llm_config.has_available_llm(),
+            "providers_count": len(llm_config.providers.list_providers(include_disabled=False)),
             "skills_count": len(skills.list_skills()),
             "mcp_tools_count": len(mcp_manager.list_tools()),
             "explorer_subagent_enabled": cfg.forge_enable_explorer_subagent,
@@ -577,8 +627,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "runtime": f"Python {platform.python_version()} ({platform.system()})",
             "llm": {
                 "provider": llm_config.provider,
-                "model": llm_config.model,
-                "has_api_key": bool(llm_config.effective_api_key()),
+                "provider_id": llm_config.effective_default_provider_id(),
+                "model": llm_config.effective_default_model(),
+                "has_api_key": llm_config.has_available_llm(),
+                "providers_count": len(llm_config.providers.list_providers(include_disabled=False)),
             },
             "sessions_count": len(store.list_sessions(include_archived=True)),
             "skills": {"enabled": len(enabled_skills), "total": len(all_skills)},
@@ -592,6 +644,100 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "docker_available": has_docker,
         }
 
+    # ==================== MULTI-MODEL PROVIDERS API ====================
+    def _providers_state_payload() -> dict[str, Any]:
+        return {
+            "providers": llm_config.providers.list_providers(include_disabled=True),
+            "defaultProviderId": llm_config.effective_default_provider_id(),
+            "defaultModel": llm_config.effective_default_model(),
+            "hasAvailableProvider": llm_config.has_available_llm(),
+        }
+
+    @app.get("/api/providers/presets")
+    async def get_provider_presets() -> dict[str, Any]:
+        return {
+            "presets": PROVIDER_PRESETS,
+            "quickIds": QUICK_PROVIDER_IDS,
+            "categories": PROVIDER_CATEGORIES,
+        }
+
+    @app.get("/api/providers")
+    async def list_providers() -> dict[str, Any]:
+        return _providers_state_payload()
+
+    @app.post("/api/providers")
+    async def create_provider(req: CreateProviderRequest) -> dict[str, Any]:
+        try:
+            created = llm_config.providers.create_provider(
+                name=req.name,
+                provider_type=req.providerType,
+                base_url=req.baseUrl,
+                completions_path=req.completionsPath,
+                api_key=req.apiKey,
+                models=req.models,
+                default_model=req.defaultModel,
+                enabled=req.enabled,
+                is_default=req.isDefault,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"provider": created, **_providers_state_payload()}
+
+    @app.post("/api/providers/fetch-models")
+    async def fetch_provider_models(req: FetchProviderModelsRequest) -> dict[str, Any]:
+        effective_key = (req.apiKey or "").strip()
+        if not effective_key and req.providerId:
+            existing = llm_config.providers.get_provider(req.providerId, include_secret=True)
+            if existing:
+                effective_key = str(existing.get("apiKey") or "").strip()
+        return await fetch_remote_models(base_url=req.baseUrl, api_key=effective_key)
+
+    @app.put("/api/providers/{provider_id}")
+    async def update_provider(provider_id: str, req: UpdateProviderRequest) -> dict[str, Any]:
+        try:
+            updated = llm_config.providers.update_provider(
+                provider_id,
+                name=req.name,
+                provider_type=req.providerType,
+                base_url=req.baseUrl,
+                completions_path=req.completionsPath,
+                api_key=req.apiKey,
+                clear_api_key=req.clearApiKey,
+                models=req.models,
+                default_model=req.defaultModel,
+                enabled=req.enabled,
+                is_default=req.isDefault,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        return {"provider": updated, **_providers_state_payload()}
+
+    @app.delete("/api/providers/{provider_id}")
+    async def delete_provider(provider_id: str) -> dict[str, Any]:
+        ok = llm_config.providers.delete_provider(provider_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        return {"id": provider_id, "status": "deleted", **_providers_state_payload()}
+
+    @app.post("/api/providers/{provider_id}/test")
+    async def test_provider(provider_id: str, req: TestProviderRequest | None = None) -> dict[str, Any]:
+        prov = llm_config.providers.get_provider(provider_id, include_secret=True)
+        if not prov:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        chosen_model = (req.model if (req and req.model) else "") or prov.get("defaultModel") or (
+            prov["models"][0] if prov.get("models") else ""
+        )
+        res = await probe_provider_connection(
+            base_url=prov["baseUrl"],
+            completions_path=prov["completionsPath"],
+            api_key=prov.get("apiKey") or "",
+            model=chosen_model,
+            provider_type=prov["providerType"],
+        )
+        return {"providerId": provider_id, **res}
+
     @app.get("/api/config/llm")
     async def get_llm_config() -> dict[str, Any]:
         return llm_config.to_public_dict()
@@ -600,6 +746,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def update_llm_config(req: UpdateLLMConfigRequest) -> dict[str, Any]:
         return llm_config.update(
             provider=req.provider,
+            provider_id=req.provider_id,
             base_url=req.base_url,
             model=req.model,
             api_key=req.api_key,
@@ -883,14 +1030,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not ws.is_absolute():
             ws = (Path.cwd() / ws).resolve()
         ws.mkdir(parents=True, exist_ok=True)
-        provider = "openai"
-        model = req.model or llm_config.model
+        provider = req.provider or "openai"
+        provider_id = (req.provider_id or "").strip() or llm_config.effective_default_provider_id()
+        model = (req.model or "").strip() or llm_config.effective_default_model()
         sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
         session = store.create_session(
             workspace=str(ws),
-            title=req.title or f"{ws.name} ({provider})",
+            title=req.title or f"{ws.name} ({model or 'new'})",
             sandbox_mode=sandbox_mode,
             provider=provider,
+            provider_id=provider_id,
             model=model,
         )
         return {"session": session}
@@ -940,6 +1089,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         updated = store.update_session(
             session_id,
             provider=req.provider,
+            provider_id=req.provider_id,
             model=req.model,
             sandbox_mode=req.sandbox_mode,
             title=req.title,
@@ -1503,7 +1653,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         condense_llm = None
         if req and req.use_llm:
             try:
-                condense_llm = llm_config.build_client(provider=session["provider"], model=session["model"])
+                condense_llm = llm_config.build_client(
+                    provider=session["provider"],
+                    provider_id=session.get("provider_id") or None,
+                    model=session["model"] or None,
+                )
             except Exception:
                 condense_llm = None
         info = await cm.maybe_compact_async(
@@ -1734,7 +1888,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
         try:
-            llm = llm_config.build_client(provider=session["provider"], model=session["model"])
+            llm = llm_config.build_client(
+                provider=session["provider"],
+                provider_id=session.get("provider_id") or None,
+                model=session["model"] or None,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2004,10 +2162,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/eval/runs")
     async def start_eval_run(req: StartEvalRequest) -> dict[str, Any]:
         chosen_provider = req.provider or llm_config.provider
-        if chosen_provider == "openai" and not llm_config.effective_api_key():
+        if not llm_config.has_available_llm():
             raise HTTPException(
                 status_code=400,
-                detail="OPENAI_API_KEY is empty. Configure your cloud or local OpenAI-compatible API key first.",
+                detail="尚未配置可用的模型供应商或 API Key，请先添加并启用模型供应商。",
             )
         for sid in req.strategies:
             if sid not in EVAL_STRATEGIES:
@@ -2024,6 +2182,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     strategy_ids=req.strategies,
                     task_ids=req.task_ids,
                     provider=chosen_provider,
+                    provider_id=req.provider_id,
                     model=req.model,
                     sandbox_mode=req.sandbox_mode,
                     max_concurrency=req.max_concurrency,

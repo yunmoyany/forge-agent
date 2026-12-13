@@ -1788,10 +1788,10 @@
 
     /* ==================== MODERN HARNESS SETTINGS CENTER (Antigravity / Linear Style) ==================== */
     .settings-modal-shell {
-      width: 860px;
+      width: 960px;
       max-width: 96vw;
-      height: 620px;
-      max-height: 86vh;
+      height: 680px;
+      max-height: 90vh;
       border-radius: 18px;
       display: grid;
       grid-template-columns: 216px minmax(0, 1fr);
@@ -2590,6 +2590,454 @@
       border-radius: 12px;
       padding: 16px 18px;
     }
+
+    /* ==================== MULTI-MODEL PROVIDERS UI ==================== */
+    .provider-icon-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 9px;
+      flex-shrink: 0;
+      border: 1px solid rgba(24, 24, 27, 0.07);
+      background: #fff;
+      overflow: hidden;
+    }
+    .provider-icon-badge svg {
+      display: block;
+    }
+    .providers-quickbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 10px 12px;
+      margin-bottom: 20px;
+      background: var(--bg-muted);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+    }
+    .providers-quickbar-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-3);
+      padding: 0 4px;
+      margin-right: 2px;
+    }
+    .provider-quick-btn {
+      height: 32px;
+      padding: 0 11px 0 8px;
+      border-radius: 9px;
+      background: #fff;
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink);
+      gap: 7px;
+    }
+    .provider-quick-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-canvas);
+      box-shadow: var(--shadow-xs);
+    }
+    .provider-quick-more {
+      border-style: dashed;
+      color: var(--ink-2);
+    }
+    .providers-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 860px) {
+      .providers-grid { grid-template-columns: 1fr; }
+    }
+    .provider-card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color .15s, box-shadow .15s, opacity .15s;
+    }
+    .provider-card:hover {
+      border-color: var(--border-strong);
+      box-shadow: 0 6px 20px rgba(24, 24, 27, 0.05);
+    }
+    .provider-card.is-default {
+      border-color: var(--warm-border);
+      box-shadow: 0 2px 12px rgba(201, 100, 66, 0.07);
+    }
+    .provider-card.is-disabled {
+      opacity: 0.62;
+      background: #fafafa;
+    }
+    .provider-card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .provider-card-id {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+    }
+    .provider-card-title {
+      font-size: 14.5px;
+      font-weight: 650;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .provider-card-url {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-3);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 340px;
+      margin-top: 2px;
+    }
+    .provider-card-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .provider-models-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 26px;
+    }
+    .provider-model-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      background: var(--bg-subtle);
+      color: var(--ink-2);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: all .14s;
+    }
+    .provider-model-chip:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+    .provider-model-chip.is-default {
+      background: var(--warm-soft);
+      color: var(--warm);
+      border-color: var(--warm-border);
+      font-weight: 600;
+    }
+    .provider-card-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .provider-card-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .provider-card-actions button {
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 8px;
+    }
+    .provider-card-test-msg {
+      display: none;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-code);
+      word-break: break-word;
+    }
+    .provider-card-test-msg.show { display: block; }
+    .provider-card-test-msg.ok { border-color: #a7f3d0; background: var(--emerald-soft); color: var(--emerald); }
+    .provider-card-test-msg.err { border-color: #fecaca; background: var(--rose-soft); color: var(--rose); }
+    .providers-empty-box {
+      grid-column: 1 / -1;
+      text-align: center;
+      padding: 44px 24px;
+      border: 1.5px dashed var(--border-strong);
+      border-radius: 16px;
+      background: var(--bg-muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    /* Two-step Provider Modal (stacks cleanly above Settings Modal) */
+    #providerWizardModal {
+      z-index: 1120;
+    }
+    .provider-wizard-modal {
+      width: 660px;
+      max-width: 96vw;
+      max-height: 88vh;
+    }
+    .provider-cat-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .provider-cat-pill {
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-muted);
+      color: var(--ink-2);
+      font-size: 12px;
+      font-weight: 500;
+      gap: 5px;
+    }
+    .provider-cat-pill:hover {
+      background: var(--bg-subtle);
+      color: var(--ink);
+    }
+    .provider-cat-pill.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+    .provider-cat-count {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      opacity: 0.78;
+    }
+    .provider-preset-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 2px;
+    }
+    @media (max-width: 600px) {
+      .provider-preset-grid { grid-template-columns: 1fr; }
+    }
+    .provider-preset-card {
+      width: 100%;
+      justify-content: flex-start;
+      text-align: left;
+      padding: 12px 13px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: #fff;
+      gap: 11px;
+      align-items: center;
+    }
+    .provider-preset-card:hover {
+      border-color: var(--ink);
+      background: var(--bg-muted);
+      transform: translateY(-1px);
+    }
+    .provider-preset-card.is-custom {
+      border: 1.5px dashed var(--border-strong);
+      background: var(--bg-muted);
+      grid-column: 1 / -1;
+    }
+    .provider-preset-card.is-custom:hover {
+      border-color: var(--warm);
+      background: #fff;
+    }
+    .provider-preset-info {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .provider-preset-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .provider-preset-domain {
+      font-size: 11.5px;
+      color: var(--ink-3);
+      font-family: var(--mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .provider-form-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--bg-muted);
+      border: 1px solid var(--border);
+    }
+    .provider-form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 580px) {
+      .provider-form-grid { grid-template-columns: 1fr; }
+    }
+    .provider-tag-editor {
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 12px;
+      background: var(--bg-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .provider-tag-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 28px;
+    }
+    .provider-edit-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 7px 4px 10px;
+      border-radius: 999px;
+      background: #fff;
+      border: 1px solid var(--border-strong);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink);
+      cursor: pointer;
+      transition: all .14s;
+    }
+    .provider-edit-tag:hover {
+      border-color: var(--ink);
+    }
+    .provider-edit-tag.is-default {
+      background: var(--warm-soft);
+      border-color: var(--warm);
+      color: var(--warm);
+      font-weight: 600;
+    }
+    .provider-edit-tag-x {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      line-height: 1;
+      color: var(--ink-3);
+    }
+    .provider-edit-tag-x:hover {
+      background: rgba(24, 24, 27, 0.1);
+      color: var(--rose);
+    }
+
+    /* Topbar Model Selector & No-Provider Gentle Banner */
+    .topbar-model-switcher {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .topbar-model-btn {
+      height: 30px;
+      padding: 0 10px 0 7px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 550;
+      gap: 6px;
+      max-width: 240px;
+    }
+    .topbar-model-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-muted);
+    }
+    .topbar-model-btn.is-unconfigured {
+      border-color: #fde68a;
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+    .topbar-model-popover {
+      position: absolute;
+      left: 0;
+      top: calc(100% + 8px);
+      width: 310px;
+      max-height: 380px;
+      overflow-y: auto;
+      background: #fff;
+      border-radius: 14px;
+      box-shadow: var(--shadow-float);
+      padding: 6px;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      z-index: 520;
+      animation: popIn .12s ease-out;
+    }
+    .topbar-model-popover.open { display: flex; }
+    .model-popover {
+      width: 310px;
+      max-height: 380px;
+      overflow-y: auto;
+    }
+    .popover-provider-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 9px 3px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-3);
+    }
+    .no-provider-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      margin-bottom: 10px;
+      border-radius: 12px;
+      background: var(--amber-soft);
+      border: 1px solid #fde68a;
+      color: var(--amber);
+      font-size: 12.5px;
+    }
+    .no-provider-banner.show { display: flex; }
+    .no-provider-banner-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .no-provider-banner button {
+      padding: 5px 12px;
+      font-size: 12px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
   </style>
 </head>
 <body>
@@ -2703,6 +3151,14 @@
             </div>
           </div>
         </div>
+        <div class="topbar-model-switcher" id="topbarModelSwitcherWrap">
+          <button class="topbar-model-btn" id="topbarModelTriggerBtn" type="button" title="切换当前对话模型或管理供应商">
+            <span id="topbarModelIcon" style="display:inline-flex;align-items:center;"></span>
+            <span id="topbarModelName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">未配置模型</span>
+            <svg class="ico ico-sm" style="width:11px;height:11px;opacity:.55" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <div class="topbar-model-popover" id="topbarModelPopover"></div>
+        </div>
       </div>
       <div class="topbar-right">
         <div class="ctx-gauge-wrap" id="ctxGaugeWrap">
@@ -2756,6 +3212,13 @@
       </section>
 
       <div class="composer-wrap">
+        <div class="no-provider-banner" id="noProviderBanner">
+          <div class="no-provider-banner-left">
+            <svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span>尚未配置可用的大模型供应商 API Key，添加任意云端或本地 Ollama 供应商后即可开始对话。</span>
+          </div>
+          <button type="button" class="primary" onclick="openProvidersView(true)">立即添加供应商 →</button>
+        </div>
         <div class="queue-strip" id="queueStrip"></div>
         <details class="todo-strip" id="todoStrip">
           <summary>
@@ -2800,9 +3263,10 @@
             </div>
             <div class="composer-right">
               <div class="model-switcher" id="modelSwitcherWrap">
-                <button class="model-trigger" id="modelTriggerBtn" type="button" title="切换模型或配置 API Key">
+                <button class="model-trigger" id="modelTriggerBtn" type="button" title="切换模型或配置模型供应商">
                   <span class="dot" id="modelStatusDot"></span>
-                  <span id="activeModelName">deepseek-chat</span>
+                  <span id="composerModelIcon" style="display:inline-flex;align-items:center;"></span>
+                  <span id="activeModelName">未配置模型</span>
                   <svg class="ico ico-sm" style="width:12px;height:12px;opacity:.6" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
                 <div class="model-popover" id="modelPopover"></div>
@@ -3040,8 +3504,8 @@
         <button type="button" class="settings-nav-item active" data-stab="general" data-kw="通用 权限 turbo hitl 审批 快捷键 enter 工作区 子代理">
           <span>通用</span>
         </button>
-        <button type="button" class="settings-nav-item" data-stab="models" data-kw="模型 provider api key base url deepseek qwen openai fallback 容灾 temperature">
-          <span>模型</span>
+        <button type="button" class="settings-nav-item" data-stab="models" data-kw="模型 供应商 provider api key base url deepseek qwen kimi openai ollama gemini claude fallback 容灾 temperature">
+          <span>模型供应商</span>
         </button>
         <button type="button" class="settings-nav-item" data-stab="guardrails" data-kw="环境 安全 沙箱 docker local 步数 token 预算 压缩 截断 死循环 护栏 权限 规则 allow deny hook 钩子 校验 lint">
           <span>环境与安全</span>
@@ -3136,72 +3600,53 @@
             </div>
           </div>
 
-          <!-- Pane 2: Models & Fallback -->
+          <!-- Pane 2: Models & Providers (Full Multi-Provider Management inside Settings) -->
           <div class="settings-pane" id="spane-models">
-            <div class="set-page-title">模型</div>
-            <div class="set-page-sub">配置主模型接口、API Key 与故障自动切换（保存即热生效，无需重启）。</div>
+            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px;padding-right:34px;">
+              <div>
+                <div class="set-page-title" style="margin-bottom:4px;">模型供应商</div>
+                <div class="set-page-sub" style="margin-bottom:0;">自由接入国内外主流大模型、OneAPI/NewAPI 中转站或本地 Ollama，API Key 经 AES-256-GCM 加密落库。</div>
+              </div>
+              <div class="row" style="gap:6px;flex-shrink:0;">
+                <button type="button" class="icon-btn" id="refreshProvidersBtn" title="刷新供应商列表">
+                  <svg class="ico" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+                <button type="button" class="primary" id="addProviderMainBtn" style="border-radius:999px;padding:7px 14px;font-size:12.5px;">+ 添加供应商</button>
+              </div>
+            </div>
 
-            <div class="set-sec-title">一键厂商预设</div>
-            <div class="preset-grid" id="presetGrid"></div>
+            <!-- Quick Bar: 5 most common vendors + All/Custom entry -->
+            <div class="providers-quickbar" id="providersQuickBar" style="margin-bottom:16px;"></div>
 
-            <div class="set-sec-title">主模型连接</div>
+            <div class="set-sec-title" style="display:flex;align-items:center;justify-content:space-between;margin-top:0;">
+              <span>已配置的供应商</span>
+              <span id="providersCountMeta" style="font-family:var(--mono);font-size:11px;font-weight:500;color:var(--ink-3);">0 个供应商</span>
+            </div>
+            <div class="providers-grid" id="providersCardGrid" style="margin-bottom:18px;"></div>
+
+            <div class="set-sec-title">Agent 默认对话参数</div>
             <div class="set-card">
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">接口协议 (Provider)</div>
-                  <div class="set-row-desc">支持任意 OpenAI 兼容云端 API（DeepSeek / OpenAI / Qwen / OpenRouter）或本地 API（Ollama / vLLM / LM Studio）。</div>
+                  <div class="set-row-title">默认供应商与模型</div>
+                  <div class="set-row-desc">新建对话或未指定模型时，Agent 自动跟随此供应商与模型。</div>
                 </div>
                 <div class="set-row-ctrl">
-                  <select id="cfgProvider">
-                    <option value="openai">openai (云端 / 本地兼容 API)</option>
+                  <select id="cfgAgentDefaultModelSelect" style="font-family:var(--mono);font-size:12px;">
+                    <option value="">（尚未配置可用供应商）</option>
                   </select>
                 </div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">模型名称 (Model)</div>
-                  <div class="set-row-desc">例如 deepseek-chat、qwen-plus、gpt-4o-mini。</div>
+                  <div class="set-row-title">采样温度 (Temperature)</div>
+                  <div class="set-row-desc">代码排障推荐 0.0 – 0.2 以提升确定性。</div>
                 </div>
                 <div class="set-row-ctrl">
-                  <input id="cfgModel" list="modelSuggestions" placeholder="deepseek-chat" style="font-family:var(--mono);" />
-                  <datalist id="modelSuggestions"></datalist>
-                </div>
-              </div>
-              <div id="openaiFields">
-                <div class="set-row" style="border-top:1px solid var(--border);">
-                  <div class="set-row-info">
-                    <div class="set-row-title">API Base URL</div>
-                    <div class="set-row-desc">厂商兼容网关地址，例如 https://api.deepseek.com/v1。</div>
-                  </div>
-                  <div class="set-row-ctrl">
-                    <input id="cfgBaseUrl" placeholder="https://api.deepseek.com/v1" style="font-family:var(--mono);font-size:12px;" />
-                  </div>
-                </div>
-                <div class="set-row">
-                  <div class="set-row-info">
-                    <div class="set-row-title">API Key <span id="cfgKeyHint" style="color:var(--emerald);font-family:var(--mono);font-size:11px;font-weight:500;"></span></div>
-                    <div class="set-row-desc">留空保留已保存 Key（保存在 .forge/llm_config.json，不入 Git）。</div>
-                  </div>
-                  <div class="set-row-ctrl">
-                    <input id="cfgApiKey" type="password" placeholder="粘贴新的 API Key" />
-                  </div>
-                </div>
-                <div class="set-row">
-                  <div class="set-row-info">
-                    <div class="set-row-title">采样温度 (Temperature)</div>
-                    <div class="set-row-desc">代码排障推荐 0.0 – 0.2 以提升确定性。</div>
-                  </div>
-                  <div class="set-row-ctrl">
-                    <input id="cfgTemp" type="number" step="0.1" min="0" max="2" value="0.1" />
-                  </div>
+                  <input id="cfgTemp" type="number" step="0.1" min="0" max="2" value="0.1" />
                 </div>
               </div>
             </div>
-
-            <div class="row" style="margin-top:10px;justify-content:flex-start;">
-              <button id="testModelBtn" type="button">测试主模型连通性</button>
-            </div>
-            <div class="test-box" id="cfgTestResult" style="margin-top:8px;"></div>
 
             <details style="margin-top:16px;">
               <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink-2);user-select:none;">高级：备选容灾模型（Fallback Router & 熔断器）</summary>
@@ -3212,7 +3657,7 @@
                     <div class="set-row-desc">主模型超时或 5xx 熔断时自动切至此网关。</div>
                   </div>
                   <div class="set-row-ctrl">
-                    <input id="cfgFbUrl" placeholder="可选，如阿里云百炼地址" style="font-family:var(--mono);font-size:12px;" />
+                    <input id="cfgFbUrl" placeholder="可选，兼容 OpenAI 网关地址" style="font-family:var(--mono);font-size:12px;" />
                   </div>
                 </div>
                 <div class="set-row">
@@ -3221,7 +3666,7 @@
                     <div class="set-row-desc">故障降级后使用的模型名称。</div>
                   </div>
                   <div class="set-row-ctrl">
-                    <input id="cfgFbModel" placeholder="如 qwen-plus / gpt-4o-mini" style="font-family:var(--mono);" />
+                    <input id="cfgFbModel" placeholder="可选，输入备选模型 ID" style="font-family:var(--mono);" />
                   </div>
                 </div>
                 <div class="set-row">
@@ -3672,6 +4117,90 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: TWO-STEP PROVIDER WIZARD ==================== -->
+  <div class="modal-backdrop" id="providerWizardModal">
+    <div class="modal provider-wizard-modal">
+      <div class="modal-head">
+        <span id="providerWizardTitle">选择模型供应商</span>
+        <button type="button" class="icon-btn" onclick="closeModal('providerWizardModal')" title="关闭 (Esc)">
+          <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <!-- Step 1: Vendor Picker -->
+      <div class="modal-body" id="providerStep1">
+        <div class="skills-search-box" style="width:100%;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+          <input id="providerPresetSearch" style="width:100%;" placeholder="搜索厂商名称、英文标识或域名（如 DeepSeek、qwen、ollama、openai）…" autocomplete="off" />
+        </div>
+        <div class="provider-cat-pills" id="providerCategoryPills"></div>
+        <div class="provider-preset-grid" id="providerPresetGrid"></div>
+      </div>
+
+      <!-- Step 2: Provider Configuration Form -->
+      <div class="modal-body" id="providerStep2" style="display:none;">
+        <div class="provider-form-banner" id="providerFormBanner"></div>
+
+        <div class="provider-form-grid">
+          <div>
+            <label for="provNameInput">供应商名称 *</label>
+            <input id="provNameInput" placeholder="例如：DeepSeek 官方 / 公司中转站" autocomplete="off" />
+          </div>
+          <div>
+            <label for="provTypeSelect">标识类型 (providerType)</label>
+            <select id="provTypeSelect"></select>
+          </div>
+        </div>
+
+        <div class="provider-form-grid">
+          <div>
+            <label for="provBaseUrlInput">API Base URL *</label>
+            <input id="provBaseUrlInput" placeholder="https://api.example.com" style="font-family:var(--mono);font-size:12px;" autocomplete="off" />
+          </div>
+          <div>
+            <label for="provCompletionsPathInput">Completions 路径</label>
+            <input id="provCompletionsPathInput" placeholder="/v1/chat/completions" value="/v1/chat/completions" style="font-family:var(--mono);font-size:12px;" autocomplete="off" />
+          </div>
+        </div>
+
+        <div>
+          <div class="row" style="justify-content:space-between;margin-bottom:5px;">
+            <label for="provApiKeyInput" style="margin-bottom:0;">API Key <span id="provApiKeyHint" style="color:var(--emerald);font-family:var(--mono);font-size:11px;font-weight:500;"></span></label>
+            <button type="button" class="fork-mini" id="provToggleKeyVisBtn" onclick="toggleProvApiKeyVisibility()">显示密钥</button>
+          </div>
+          <input id="provApiKeyInput" type="password" placeholder="粘贴 API Key（本地 Ollama 可留空）" autocomplete="new-password" style="font-family:var(--mono);font-size:12px;" />
+        </div>
+
+        <div>
+          <div class="row" style="justify-content:space-between;margin-bottom:5px;">
+            <label style="margin-bottom:0;">可用模型管理（点击标签设为默认模型 ★）</label>
+            <span id="provModelsCountHint" style="font-size:11px;font-family:var(--mono);color:var(--ink-3);">0 个模型</span>
+          </div>
+          <div class="provider-tag-editor">
+            <div class="row" style="gap:6px;">
+              <input id="provModelTagInput" placeholder="输入模型 ID 回车添加（支持逗号/空格批量添加）" style="font-family:var(--mono);font-size:12px;flex:1;" autocomplete="off" />
+              <button type="button" id="provAddModelTagBtn" style="flex-shrink:0;padding:7px 11px;">添加</button>
+              <button type="button" id="provFetchModelsBtn" style="flex-shrink:0;padding:7px 11px;" title="自动探测 Base URL 的 /v1/models 或 /models 并合并">
+                <svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                <span>自动拉取 /models</span>
+              </button>
+            </div>
+            <div id="provFetchStatus" style="display:none;font-size:11.5px;color:var(--ink-2);line-height:1.45;"></div>
+            <div class="provider-tag-list" id="provModelsTagList"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot" id="providerWizardFoot">
+        <span style="font-size:11.5px;color:var(--ink-3);" id="providerWizardFootHint">API Key 经 AES-256-GCM 加密保存，绝不明文下发前端</span>
+        <div class="row" style="gap:8px;">
+          <button type="button" onclick="closeModal('providerWizardModal')">取消</button>
+          <button type="button" class="primary" id="saveProviderWizardBtn" style="display:none;">保存供应商</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="ctx-menu" id="sessionContextMenu"></div>
   <div class="toast-host" id="toastHost"></div>
 
@@ -3690,6 +4219,15 @@
       postHooks: { hooks: [], presets: [] },
       pendingApprovals: [],
       llmConfig: null,
+      providers: [],
+      providerPresets: [],
+      providerQuickIds: ['deepseek', 'qwen', 'kimi', 'openai', 'ollama'],
+      providerCategories: [],
+      hasAvailableProvider: false,
+      defaultProviderId: '',
+      defaultModel: '',
+      draftProviderId: '',
+      draftModel: '',
       capabilities: null,
       running: false,
       eventSource: null,
@@ -3889,7 +4427,7 @@
         if ($('wsBrowseBtn')) $('wsBrowseBtn').style.display = 'inline-flex';
         if ($('cfgWsBrowseBtn')) $('cfgWsBrowseBtn').style.display = 'inline-flex';
       }
-      await Promise.all([refreshLLMConfig(), refreshCapabilities(), refreshSessions()]);
+      await Promise.all([refreshProviderPresets(), refreshProviders(), refreshLLMConfig(), refreshCapabilities(), refreshSessions()]);
       const firstActive = state.sessions.find(s => !s.is_archived);
       if (firstActive) {
         await selectSession(firstActive.id);
@@ -4563,9 +5101,177 @@
       setTimeout(() => $('promptInput')?.focus(), 30);
     };
 
+    /* ==================== PURE INLINE SVG BRAND ICONS (ProviderIcon) ==================== */
+    const PROVIDER_BRAND_SVGS = {
+      deepseek: {
+        bg: "#f0f4ff",
+        color: "#4d6bfe",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z\" fill=\"#4D6BFE\"></path></svg>",
+      },
+      qwen: {
+        bg: "#f3f1ff",
+        color: "#615ced",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z\" fill=\"#082dff\"></path></svg>",
+      },
+      kimi: {
+        bg: "#f4f4f5",
+        color: "#18181b",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z\" fill=\"#1783FF\"></path><path d=\"M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z\" fill=\"currentColor\"></path></svg>",
+      },
+      doubao: {
+        bg: "#eff6ff",
+        color: "#2b6aff",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M5.31 15.756c.172-3.75 1.883-5.999 2.549-6.739-3.26 2.058-5.425 5.658-6.358 8.308v1.12C1.501 21.513 4.226 24 7.59 24a6.59 6.59 0 002.2-.375c.353-.12.7-.248 1.039-.378.913-.899 1.65-1.91 2.243-2.992-4.877 2.431-7.974.072-7.763-4.5l.002.001z\" fill=\"#1E37FC\"></path><path d=\"M22.57 10.283c-1.212-.901-4.109-2.404-7.397-2.8.295 3.792.093 8.766-2.1 12.773a12.782 12.782 0 01-2.244 2.992c3.764-1.448 6.746-3.457 8.596-5.219 2.82-2.683 3.353-5.178 3.361-6.66a2.737 2.737 0 00-.216-1.084v-.002z\" fill=\"#37E1BE\"></path><path d=\"M14.303 1.867C12.955.7 11.248 0 9.39 0 7.532 0 5.883.677 4.545 1.807 2.791 3.29 1.627 5.557 1.5 8.125v9.201c.932-2.65 3.097-6.25 6.357-8.307.5-.318 1.025-.595 1.569-.829 1.883-.801 3.878-.932 5.746-.706-.222-2.83-.718-5.002-.87-5.617h.001z\" fill=\"#A569FF\"></path><path d=\"M17.305 4.961a199.47 199.47 0 01-1.08-1.094c-.202-.213-.398-.419-.586-.622l-1.333-1.378c.151.615.648 2.786.869 5.617 3.288.395 6.185 1.898 7.396 2.8-1.306-1.275-3.475-3.487-5.266-5.323z\" fill=\"#1E37FC\"></path></svg>",
+      },
+      zhipu: {
+        bg: "#eff6ff",
+        color: "#2563eb",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M11.991 23.503a.24.24 0 00-.244.248.24.24 0 00.244.249.24.24 0 00.245-.249.24.24 0 00-.22-.247l-.025-.001zM9.671 5.365a1.697 1.697 0 011.099 2.132l-.071.172-.016.04-.018.054c-.07.16-.104.32-.104.498-.035.71.47 1.279 1.186 1.314h.366c1.309.053 2.338 1.173 2.286 2.523-.052 1.332-1.152 2.38-2.478 2.327h-.174c-.715.018-1.274.64-1.239 1.368 0 .124.018.23.053.337.209.373.54.658.96.8.75.23 1.517-.125 1.9-.782l.018-.035c.402-.64 1.17-.96 1.92-.711.854.284 1.378 1.226 1.099 2.167a1.661 1.661 0 01-2.077 1.102 1.711 1.711 0 01-.907-.711l-.017-.035c-.2-.323-.463-.58-.851-.711l-.056-.018a1.646 1.646 0 00-1.954.746 1.66 1.66 0 01-1.065.764 1.677 1.677 0 01-1.989-1.279c-.209-.906.332-1.83 1.257-2.043a1.51 1.51 0 01.296-.035h.018c.68-.071 1.151-.622 1.116-1.333a1.307 1.307 0 00-.227-.693 2.515 2.515 0 01-.366-1.403 2.39 2.39 0 01.366-1.208c.14-.195.21-.444.227-.693.018-.71-.506-1.261-1.186-1.332l-.07-.018a1.43 1.43 0 01-.299-.07l-.05-.019a1.7 1.7 0 01-1.047-2.114 1.68 1.68 0 012.094-1.101zm-5.575 10.11c.26-.264.639-.367.994-.27.355.096.633.379.728.74.095.362-.007.748-.267 1.013-.402.41-1.053.41-1.455 0a1.062 1.062 0 010-1.482zm14.845-.294c.359-.09.738.024.992.297.254.274.344.665.237 1.025-.107.36-.396.634-.756.718-.551.128-1.1-.22-1.23-.781a1.05 1.05 0 01.757-1.26zm-.064-4.39c.314.32.49.753.49 1.206 0 .452-.176.886-.49 1.206-.315.32-.74.5-1.185.5-.444 0-.87-.18-1.184-.5a1.727 1.727 0 010-2.412 1.654 1.654 0 012.369 0zm-11.243.163c.364.484.447 1.128.218 1.691a1.665 1.665 0 01-2.188.923c-.855-.36-1.26-1.358-.907-2.228a1.68 1.68 0 011.33-1.038c.593-.08 1.183.169 1.547.652zm11.545-4.221c.368 0 .708.2.892.524.184.324.184.724 0 1.048a1.026 1.026 0 01-.892.524c-.568 0-1.03-.47-1.03-1.048 0-.579.462-1.048 1.03-1.048zm-14.358 0c.368 0 .707.2.891.524.184.324.184.724 0 1.048a1.026 1.026 0 01-.891.524c-.569 0-1.03-.47-1.03-1.048 0-.579.461-1.048 1.03-1.048zm10.031-1.475c.925 0 1.675.764 1.675 1.706s-.75 1.705-1.675 1.705-1.674-.763-1.674-1.705c0-.942.75-1.706 1.674-1.706zm-2.626-.684c.362-.082.653-.356.761-.718a1.062 1.062 0 00-.238-1.028 1.017 1.017 0 00-.996-.294c-.547.14-.881.7-.752 1.257.13.558.675.907 1.225.783zm0 16.876c.359-.087.644-.36.75-.72a1.062 1.062 0 00-.237-1.019 1.018 1.018 0 00-.985-.301 1.037 1.037 0 00-.762.717c-.108.361-.017.754.239 1.028.245.263.606.377.953.305l.043-.01zM17.19 3.5a.631.631 0 00.628-.64c0-.355-.279-.64-.628-.64a.631.631 0 00-.628.64c0 .355.28.64.628.64zm-10.38 0a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64a.631.631 0 00-.628.64c0 .355.279.64.628.64zm-5.182 7.852a.631.631 0 00-.628.64c0 .354.28.639.628.639a.63.63 0 00.627-.606l.001-.034a.62.62 0 00-.628-.64zm5.182 9.13a.631.631 0 00-.628.64c0 .355.279.64.628.64a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64zm10.38.018a.631.631 0 00-.628.64c0 .355.28.64.628.64a.631.631 0 00.628-.64c0-.355-.279-.64-.628-.64zm5.182-9.148a.631.631 0 00-.628.64c0 .354.279.639.628.639a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64zm-.384-4.992a.24.24 0 00.244-.249.24.24 0 00-.244-.249.24.24 0 00-.244.249c0 .142.122.249.244.249zM11.991.497a.24.24 0 00.245-.248A.24.24 0 0011.99 0a.24.24 0 00-.244.249c0 .133.108.236.223.247l.021.001zM2.011 6.36a.24.24 0 00.245-.249.24.24 0 00-.244-.249.24.24 0 00-.244.249.24.24 0 00.244.249zm0 11.263a.24.24 0 00-.243.248.24.24 0 00.244.249.24.24 0 00.244-.249.252.252 0 00-.244-.248zm19.995-.018a.24.24 0 00-.245.248.24.24 0 00.245.25.24.24 0 00.244-.25.252.252 0 00-.244-.248z\" fill=\"#3859FF\" fill-rule=\"nonzero\"></path></svg>",
+      },
+      minimax: {
+        bg: "#fff1f2",
+        color: "#e11d48",
+        svg: "<svg viewBox=\"0 0 24 24\"><defs><linearGradient id=\"lobe-icons-minimax-_R_0_\" x1=\"0%\" x2=\"100.182%\" y1=\"50.057%\" y2=\"50.057%\"><stop offset=\"0%\" stop-color=\"#E2167E\"></stop><stop offset=\"100%\" stop-color=\"#FE603C\"></stop></linearGradient></defs><path d=\"M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z\" fill=\"url(#lobe-icons-minimax-_R_0_)\" fill-rule=\"nonzero\"></path></svg>",
+      },
+      hunyuan: {
+        bg: "#eff6ff",
+        color: "#0052d9",
+        svg: "<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" fill=\"#0055E9\" r=\"12\"></circle><path d=\"M12 0c.518 0 1.028.033 1.528.096A6.188 6.188 0 0112.12 12.28l-.12.001c-2.99 0-5.242 2.179-5.554 5.11-.223 2.086.353 4.412 2.242 6.146C3.672 22.1 0 17.479 0 12 0 5.373 5.373 0 12 0z\" fill=\"#A8DFF5\"></path><path d=\"M5.286 5a2.438 2.438 0 01.682 3.38c-3.962 5.966-3.215 10.743 2.648 15.136C3.636 22.056 0 17.452 0 12c0-1.787.39-3.482 1.09-5.006.253-.435.525-.872.817-1.311A2.438 2.438 0 015.286 5z\" fill=\"#0055E9\"></path><path d=\"M12.98.04c.272.021.543.053.81.093.583.106 1.117.254 1.538.44 6.638 2.927 8.07 10.052 1.748 15.642a4.125 4.125 0 01-5.822-.358c-1.51-1.706-1.3-4.184.357-5.822.858-.848 3.108-1.223 4.045-2.441 1.257-1.634 2.122-6.009-2.523-7.506L12.98.039z\" fill=\"#00BCFF\"></path><path d=\"M13.528.096A6.187 6.187 0 0112 12.281a5.75 5.75 0 00-1.71.255c.147-.905.595-1.784 1.321-2.501.858-.848 3.108-1.223 4.045-2.441 1.27-1.651 2.14-6.104-2.676-7.554.184.014.367.033.548.056z\" fill=\"#ECECEE\"></path></svg>",
+      },
+      qianfan: {
+        bg: "#eef2ff",
+        color: "#2932e1",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M11.32 1.176a1.4 1.4 0 011.36 0l8.64 4.843c.421.234.68.67.68 1.141v9.68c0 .472-.259.908-.68 1.143l-8.64 4.84a1.4 1.4 0 01-1.36 0l-8.64-4.84A1.31 1.31 0 012 16.84V7.159c0-.471.259-.907.68-1.142l8.64-4.84zm7.42 13.839V8.227L12.002 12 12 19.551l6.059-3.394a1.31 1.31 0 00.68-1.142zM12.68 4.833a1.393 1.393 0 00-1.36 0L5.944 7.846c-.421.235-.68.67-.68 1.142v6.027c0 .47.259.905.68 1.142l2.795 1.566V11.09a1.546 1.546 0 00.221.79 1.527 1.527 0 01-.216-.834l.004-.094.02-.15.018-.084.017-.062.039-.117.062-.142.035-.065.081-.13.094-.122.084-.091.08-.075.125-.1.071-.048.134-.076 5.87-3.29-2.796-1.566z\" fill=\"url(#lobe-icons-wenxin-_R_0_)\"></path><path d=\"M12 11.088c0-.875-.73-1.584-1.631-1.584a1.66 1.66 0 00-.855.237c-.027.016-.055.033-.08.05a2.361 2.361 0 00-.123.093c-.022.02-.045.038-.066.059l-.048.045-.063.067c-.014.016-.028.031-.04.048a2.303 2.303 0 00-.094.125l-.042.069a1.7 1.7 0 00-.07.13l-.036.081a.764.764 0 00-.022.06c-.01.03-.02.058-.028.087l-.017.062a.883.883 0 00-.03.16c-.002.025-.007.05-.008.074a1.527 1.527 0 00.213.929c.302.508.85.792 1.414.792.277 0 .558-.068.814-.212l.815-.457v-.914L12 11.088z\" fill=\"#012F8D\"></path><defs><linearGradient id=\"lobe-icons-wenxin-_R_0_\" x1=\"9.155%\" x2=\"90.531%\" y1=\"75.177%\" y2=\"25.028%\"><stop offset=\"0%\" stop-color=\"#0A51C3\"></stop><stop offset=\"100%\" stop-color=\"#23A4FB\"></stop></linearGradient></defs></svg>",
+      },
+      openai: {
+        bg: "#f4f4f5",
+        color: "#18181b",
+        svg: "<svg fill=\"currentColor\" fill-rule=\"evenodd\" viewBox=\"0 0 24 24\"><path d=\"M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z\"></path></svg>",
+      },
+      gemini: {
+        bg: "#f5f3ff",
+        color: "#4f46e5",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z\" fill=\"#3186FF\"></path><path d=\"M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z\" fill=\"url(#lobe-icons-gemini-0-_R_0_)\"></path><path d=\"M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z\" fill=\"url(#lobe-icons-gemini-1-_R_0_)\"></path><path d=\"M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z\" fill=\"url(#lobe-icons-gemini-2-_R_0_)\"></path><defs><linearGradient gradientUnits=\"userSpaceOnUse\" id=\"lobe-icons-gemini-0-_R_0_\" x1=\"7\" x2=\"11\" y1=\"15.5\" y2=\"12\"><stop stop-color=\"#08B962\"></stop><stop offset=\"1\" stop-color=\"#08B962\" stop-opacity=\"0\"></stop></linearGradient><linearGradient gradientUnits=\"userSpaceOnUse\" id=\"lobe-icons-gemini-1-_R_0_\" x1=\"8\" x2=\"11.5\" y1=\"5.5\" y2=\"11\"><stop stop-color=\"#F94543\"></stop><stop offset=\"1\" stop-color=\"#F94543\" stop-opacity=\"0\"></stop></linearGradient><linearGradient gradientUnits=\"userSpaceOnUse\" id=\"lobe-icons-gemini-2-_R_0_\" x1=\"3.5\" x2=\"17.5\" y1=\"13.5\" y2=\"12\"><stop stop-color=\"#FABC12\"></stop><stop offset=\".46\" stop-color=\"#FABC12\" stop-opacity=\"0\"></stop></linearGradient></defs></svg>",
+      },
+      anthropic: {
+        bg: "#fdf2ed",
+        color: "#d97757",
+        svg: "<svg viewBox=\"0 0 24 24\"><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\" fill=\"#D97757\" fill-rule=\"nonzero\"></path></svg>",
+      },
+      openrouter: {
+        bg: "#f4f4f5",
+        color: "#18181b",
+        svg: "<svg fill=\"currentColor\" fill-rule=\"evenodd\" viewBox=\"0 0 24 24\"><path d=\"M18.654 3.87a5.087 5.087 0 110 10.174L23.7 19.09c.64.641.187 1.737-.72 1.737H8.48a8.479 8.479 0 010-16.958h10.175zM8.479 7.26a5.087 5.087 0 100 10.176 5.087 5.087 0 000-10.175z\"></path></svg>",
+      },
+      siliconflow: {
+        bg: "#f5f3ff",
+        color: "#7c3aed",
+        svg: "<svg viewBox=\"0 0 24 24\"><path clip-rule=\"evenodd\" d=\"M22.956 6.521H12.522c-.577 0-1.044.468-1.044 1.044v3.13c0 .577-.466 1.044-1.043 1.044H1.044c-.577 0-1.044.467-1.044 1.044v4.174C0 17.533.467 18 1.044 18h10.434c.577 0 1.044-.467 1.044-1.043v-3.13c0-.578.466-1.044 1.043-1.044h9.391c.577 0 1.044-.467 1.044-1.044V7.565c0-.576-.467-1.044-1.044-1.044z\" fill=\"#6E29F6\" fill-rule=\"evenodd\"></path></svg>",
+      },
+      ollama: {
+        bg: "#f4f4f5",
+        color: "#18181b",
+        svg: "<svg fill=\"currentColor\" fill-rule=\"evenodd\" viewBox=\"0 0 24 24\"><path d=\"M7.905 1.09c.216.085.411.225.588.41.295.306.544.744.734 1.263.191.522.315 1.1.362 1.68a5.054 5.054 0 012.049-.636l.051-.004c.87-.07 1.73.087 2.48.474.101.053.2.11.297.17.05-.569.172-1.134.36-1.644.19-.52.439-.957.733-1.264a1.67 1.67 0 01.589-.41c.257-.1.53-.118.796-.042.401.114.745.368 1.016.737.248.337.434.769.561 1.287.23.934.27 2.163.115 3.645l.053.04.026.019c.757.576 1.284 1.397 1.563 2.35.435 1.487.216 3.155-.534 4.088l-.018.021.002.003c.417.762.67 1.567.724 2.4l.002.03c.064 1.065-.2 2.137-.814 3.19l-.007.01.01.024c.472 1.157.62 2.322.438 3.486l-.006.039a.651.651 0 01-.747.536.648.648 0 01-.54-.742c.167-1.033.01-2.069-.48-3.123a.643.643 0 01.04-.617l.004-.006c.604-.924.854-1.83.8-2.72-.046-.779-.325-1.544-.8-2.273a.644.644 0 01.18-.886l.009-.006c.243-.159.467-.565.58-1.12a4.229 4.229 0 00-.095-1.974c-.205-.7-.58-1.284-1.105-1.683-.595-.454-1.383-.673-2.38-.61a.653.653 0 01-.632-.371c-.314-.665-.772-1.141-1.343-1.436a3.288 3.288 0 00-1.772-.332c-1.245.099-2.343.801-2.67 1.686a.652.652 0 01-.61.425c-1.067.002-1.893.252-2.497.703-.522.39-.878.935-1.066 1.588a4.07 4.07 0 00-.068 1.886c.112.558.331 1.02.582 1.269l.008.007c.212.207.257.53.109.785-.36.622-.629 1.549-.673 2.44-.05 1.018.186 1.902.719 2.536l.016.019a.643.643 0 01.095.69c-.576 1.236-.753 2.252-.562 3.052a.652.652 0 01-1.269.298c-.243-1.018-.078-2.184.473-3.498l.014-.035-.008-.012a4.339 4.339 0 01-.598-1.309l-.005-.019a5.764 5.764 0 01-.177-1.785c.044-.91.278-1.842.622-2.59l.012-.026-.002-.002c-.293-.418-.51-.953-.63-1.545l-.005-.024a5.352 5.352 0 01.093-2.49c.262-.915.777-1.701 1.536-2.269.06-.045.123-.09.186-.132-.159-1.493-.119-2.73.112-3.67.127-.518.314-.95.562-1.287.27-.368.614-.622 1.015-.737.266-.076.54-.059.797.042zm4.116 9.09c.936 0 1.8.313 2.446.855.63.527 1.005 1.235 1.005 1.94 0 .888-.406 1.58-1.133 2.022-.62.375-1.451.557-2.403.557-1.009 0-1.871-.259-2.493-.734-.617-.47-.963-1.13-.963-1.845 0-.707.398-1.417 1.056-1.946.668-.537 1.55-.849 2.485-.849zm0 .896a3.07 3.07 0 00-1.916.65c-.461.37-.722.835-.722 1.25 0 .428.21.829.61 1.134.455.347 1.124.548 1.943.548.799 0 1.473-.147 1.932-.426.463-.28.7-.686.7-1.257 0-.423-.246-.89-.683-1.256-.484-.405-1.14-.643-1.864-.643zm.662 1.21l.004.004c.12.151.095.37-.056.49l-.292.23v.446a.375.375 0 01-.376.373.375.375 0 01-.376-.373v-.46l-.271-.218a.347.347 0 01-.052-.49.353.353 0 01.494-.051l.215.172.22-.174a.353.353 0 01.49.051zm-5.04-1.919c.478 0 .867.39.867.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zm8.706 0c.48 0 .868.39.868.871a.87.87 0 01-.868.871.87.87 0 01-.867-.87.87.87 0 01.867-.872zM7.44 2.3l-.003.002a.659.659 0 00-.285.238l-.005.006c-.138.189-.258.467-.348.832-.17.692-.216 1.631-.124 2.782.43-.128.899-.208 1.404-.237l.01-.001.019-.034c.046-.082.095-.161.148-.239.123-.771.022-1.692-.253-2.444-.134-.364-.297-.65-.453-.813a.628.628 0 00-.107-.09L7.44 2.3zm9.174.04l-.002.001a.628.628 0 00-.107.09c-.156.163-.32.45-.453.814-.29.794-.387 1.776-.23 2.572l.058.097.008.014h.03a5.184 5.184 0 011.466.212c.086-1.124.038-2.043-.128-2.722-.09-.365-.21-.643-.349-.832l-.004-.006a.659.659 0 00-.285-.239h-.004z\"></path></svg>",
+      },
+      custom: {
+        bg: "#f4f4f5",
+        color: "#52525b",
+        svg: "<svg viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M12 22v-5M9 7V3M15 7V3M7 7h10v5a5 5 0 0 1-10 0V7z\" fill=\"currentColor\" fill-opacity=\".12\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+      },
+    };
+
+    function detectProviderBrand({ providerType = '', baseUrl = '', name = '' } = {}) {
+      const pt = String(providerType || '').trim().toLowerCase();
+      if (pt && pt !== 'custom' && PROVIDER_BRAND_SVGS[pt]) return pt;
+
+      const url = String(baseUrl || '').toLowerCase();
+      const label = String(name || '').toLowerCase();
+      const combined = `${url} ${label}`;
+
+      const rules = [
+        ['deepseek', ['deepseek']],
+        ['qwen', ['dashscope', 'aliyuncs', 'qianwen', 'qwen', '通义', '千问', '百炼']],
+        ['kimi', ['moonshot', 'kimi', '月之暗面']],
+        ['doubao', ['volces.com', 'volcengine', 'doubao', 'ark.cn-', '火山', '豆包']],
+        ['zhipu', ['bigmodel.cn', 'zhipu', 'glm', '智谱']],
+        ['minimax', ['minimax', 'minimaxi', 'abab']],
+        ['hunyuan', ['hunyuan', 'tencent', '混元', '腾讯']],
+        ['qianfan', ['qianfan', 'baidubce', 'ernie', '千帆', '百度', '文心']],
+        ['openrouter', ['openrouter']],
+        ['siliconflow', ['siliconflow', '硅基']],
+        ['ollama', ['ollama', ':11434']],
+        ['gemini', ['googleapis.com', 'generativelanguage', 'gemini', 'google']],
+        ['anthropic', ['anthropic', 'claude']],
+        ['openai', ['api.openai.com', 'openai', 'chatgpt']],
+      ];
+      for (const [brand, keywords] of rules) {
+        if (keywords.some(k => combined.includes(k))) return brand;
+      }
+      return 'custom';
+    }
+
+    let _provSvgUid = 0;
+
+    function _scopeSvgIds(svgMarkup, uid) {
+      const ids = [];
+      svgMarkup.replace(/\bid="([^"]+)"/g, (_, id) => {
+        if (!ids.includes(id)) ids.push(id);
+        return '';
+      });
+      if (!ids.length) return svgMarkup;
+      let scoped = svgMarkup;
+      for (const id of ids) {
+        const nextId = `${id}_u${uid}`;
+        scoped = scoped
+          .replaceAll(`id="${id}"`, `id="${nextId}"`)
+          .replaceAll(`url(#${id})`, `url(#${nextId})`)
+          .replaceAll(`href="#${id}"`, `href="#${nextId}"`);
+      }
+      return scoped;
+    }
+
+    function ProviderIcon(info = {}, size = 28) {
+      const brand = detectProviderBrand(info);
+      const spec = PROVIDER_BRAND_SVGS[brand] || PROVIDER_BRAND_SVGS.custom;
+      const svgSize = Math.max(13, Math.round(size * 0.68));
+      const radius = size <= 20 ? 6 : (size <= 28 ? 8 : 10);
+      const uid = ++_provSvgUid;
+      const scopedSvg = _scopeSvgIds(spec.svg, uid).replace('<svg ', `<svg style="width:${svgSize}px;height:${svgSize}px;flex-shrink:0;" `);
+      return `<span class="provider-icon-badge" data-brand="${esc(brand)}" style="width:${size}px;height:${size}px;border-radius:${radius}px;background:${spec.bg};color:${spec.color};">${scopedSvg}</span>`;
+    }
+
+    async function refreshProviderPresets() {
+      const data = await api('/api/providers/presets');
+      state.providerPresets = data.presets || [];
+      state.providerQuickIds = data.quickIds || ['deepseek', 'qwen', 'kimi', 'openai', 'ollama'];
+      state.providerCategories = data.categories || [];
+      renderProvidersQuickBar();
+    }
+
+    async function refreshProviders() {
+      const data = await api('/api/providers');
+      state.providers = data.providers || [];
+      state.defaultProviderId = data.defaultProviderId || '';
+      state.defaultModel = data.defaultModel || '';
+      state.hasAvailableProvider = Boolean(data.hasAvailableProvider);
+
+      const enabledCount = state.providers.filter(p => p.enabled).length;
+      if ($('sbProvidersCount')) $('sbProvidersCount').textContent = String(enabledCount);
+
+      renderProvidersCards();
+      renderModelTrigger();
+      renderNoProviderBanner();
+      renderSettingsProvidersPanel();
+    }
+
     async function refreshLLMConfig() {
       const cfg = await api('/api/config/settings');
       state.llmConfig = cfg;
+      if (typeof cfg.has_available_provider === 'boolean') {
+        state.hasAvailableProvider = cfg.has_available_provider;
+      }
+      if (cfg.default_provider_id !== undefined) state.defaultProviderId = cfg.default_provider_id || '';
+      if (cfg.model !== undefined && !state.defaultModel) state.defaultModel = cfg.model || '';
       if (cfg.default_workspace && !state.draftWorkspace) state.draftWorkspace = cfg.default_workspace;
       if (cfg.sandbox_mode && !state.draftSandbox) state.draftSandbox = cfg.sandbox_mode;
       if (cfg.permission_mode) {
@@ -4575,85 +5281,818 @@
         renderPermModeTrigger();
       }
       renderModelTrigger();
+      renderNoProviderBanner();
       renderWorkspaceBar();
     }
 
-    function renderModelTrigger() {
-      const cfg = state.llmConfig || {};
+    function getEnabledReadyProviders() {
+      return (state.providers || []).filter(p => p.enabled && p.isReady && (p.defaultModel || (p.models && p.models.length)));
+    }
+
+    function getCurrentActiveProviderAndModel() {
       const sess = state.activeSession;
-      const curModel = (sess && sess.model) || cfg.model || 'deepseek-chat';
+      const enabled = (state.providers || []).filter(p => p.enabled);
+      const pid = (sess && sess.provider_id) || state.draftProviderId || state.defaultProviderId || '';
+      let prov = enabled.find(p => p.id === pid) || null;
+      const rawModel = (sess && sess.model) || state.draftModel || '';
+
+      if (!prov && rawModel) {
+        prov = enabled.find(p => p.defaultModel === rawModel || (p.models || []).includes(rawModel)) || null;
+      }
+      if (!prov) {
+        prov = enabled.find(p => p.isDefault && p.isReady) || enabled.find(p => p.isReady) || enabled[0] || null;
+      }
+      const model = rawModel || (prov && (prov.defaultModel || (prov.models && prov.models[0]))) || state.defaultModel || (state.llmConfig && state.llmConfig.model) || '';
+      return { provider: prov, model };
+    }
+
+    function renderNoProviderBanner() {
+      const hasReady = Boolean(state.hasAvailableProvider || (state.llmConfig && state.llmConfig.has_api_key));
+      const banner = $('noProviderBanner');
+      if (banner) banner.classList.toggle('show', !hasReady);
+      const setBanner = $('settingsNoProviderNotice');
+      if (setBanner) setBanner.classList.toggle('show', !hasReady);
+    }
+
+    function renderModelTrigger() {
+      const hasReady = Boolean(state.hasAvailableProvider || (state.llmConfig && state.llmConfig.has_api_key));
+      const { provider, model } = getCurrentActiveProviderAndModel();
+      const brandInfo = provider
+        ? { providerType: provider.providerType, baseUrl: provider.baseUrl, name: provider.name }
+        : { providerType: 'custom', baseUrl: (state.llmConfig && state.llmConfig.base_url) || '', name: '' };
+
+      // Composer model trigger
       const dot = $('modelStatusDot');
-      if (cfg.has_api_key) {
-        dot.className = 'dot';
-        $('activeModelName').textContent = curModel;
+      const cIcon = $('composerModelIcon');
+      const cName = $('activeModelName');
+      if (hasReady && model) {
+        if (dot) dot.className = 'dot';
+        if (cIcon) cIcon.innerHTML = ProviderIcon(brandInfo, 18);
+        if (cName) cName.textContent = model;
       } else {
-        dot.className = 'dot warn';
-        $('activeModelName').textContent = `${curModel} · 未配置 Key`;
+        if (dot) dot.className = 'dot warn';
+        if (cIcon) cIcon.innerHTML = ProviderIcon({ providerType: 'custom' }, 18);
+        if (cName) cName.textContent = '未配置模型 · 去添加';
+      }
+
+      // Chat topbar model trigger
+      const tBtn = $('topbarModelTriggerBtn');
+      const tIcon = $('topbarModelIcon');
+      const tName = $('topbarModelName');
+      if (tBtn && tIcon && tName) {
+        tBtn.classList.toggle('is-unconfigured', !(hasReady && model));
+        if (hasReady && model) {
+          tIcon.innerHTML = ProviderIcon(brandInfo, 18);
+          tName.textContent = provider ? `${provider.name} · ${model}` : model;
+          tBtn.title = `${provider ? provider.name + ' / ' : ''}${model}（点击切换模型）`;
+        } else {
+          tIcon.innerHTML = ProviderIcon({ providerType: 'custom' }, 18);
+          tName.textContent = '未配置模型供应商';
+          tBtn.title = '点击添加模型供应商';
+        }
       }
     }
 
-    function renderModelPopover() {
-      const cfg = state.llmConfig || {};
-      const sess = state.activeSession;
-      const curModel = (sess && sess.model) || cfg.model;
-      const items = ['<div class="popover-label">切换当前对话模型</div>'];
+    function buildModelPopoverHtml(closeFnName) {
+      const enabled = (state.providers || []).filter(p => p.enabled);
+      const { provider: curProv, model: curModel } = getCurrentActiveProviderAndModel();
+      const items = ['<div class="popover-label">切换对话模型（按已启用供应商）</div>'];
 
-      // Gather available models for the currently configured vendor (current model + vendor preset siblings)
-      const presetList = cfg.presets || [];
-      const matchedPreset = presetList.find(
-        p => p.provider === 'openai' && p.base_url && cfg.base_url && cfg.base_url.includes(p.base_url.replace(/^https?:\/\//, '').split('/')[0])
-      );
-      const vendorModels = [];
-      if (cfg.model) vendorModels.push(cfg.model);
-      if (matchedPreset && Array.isArray(matchedPreset.models)) {
-        for (const m of matchedPreset.models) {
-          if (!vendorModels.includes(m)) vendorModels.push(m);
+      let totalOptions = 0;
+      for (const p of enabled) {
+        const models = (p.models && p.models.length) ? p.models : (p.defaultModel ? [p.defaultModel] : []);
+        if (!models.length) continue;
+        items.push(`
+          <div class="popover-provider-head">
+            ${ProviderIcon(p, 16)}
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.name)}</span>
+            ${p.isDefault ? '<span class="pill warm" style="font-size:9.5px;padding:0 5px;">默认</span>' : ''}
+            ${!p.isReady ? '<span class="pill warn" style="font-size:9.5px;padding:0 5px;">缺 Key</span>' : ''}
+          </div>
+        `);
+        for (const m of models) {
+          totalOptions += 1;
+          const active = (curModel === m) && (!curProv || curProv.id === p.id);
+          const isDefModel = p.defaultModel === m;
+          const badge = !p.isReady
+            ? '<span class="pill warn">未配置 Key</span>'
+            : (active ? '<span class="pill ok">当前</span>' : (isDefModel ? '<span class="pill warm">★</span>' : ''));
+          items.push(`
+            <button type="button" class="popover-item ${active ? 'active' : ''}" onclick="quickSwitchProviderModel('${esc(p.id)}', '${esc(m)}')">
+              <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(m)}</span>
+              ${badge}
+            </button>
+          `);
         }
       }
 
-      for (const m of vendorModels) {
-        const active = curModel === m;
-        const badge = cfg.has_api_key
-          ? (active ? '<span class="pill ok">当前</span>' : '')
-          : '<span class="pill warn">未配置 Key</span>';
+      if (totalOptions === 0) {
         items.push(`
-          <button class="popover-item ${active ? 'active' : ''}" onclick="quickSwitchModel('openai', '${esc(m)}')">
-            <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;">${esc(m)}</span>
-            ${badge}
-          </button>
+          <div style="padding:12px 10px;font-size:12px;color:var(--ink-3);text-align:center;line-height:1.5;">
+            尚未配置可用的模型供应商
+          </div>
         `);
       }
 
-      if (vendorModels.length) items.push('<div class="popover-divider"></div>');
-
+      items.push('<div class="popover-divider"></div>');
       items.push(`
-        <button class="popover-item" onclick="closeModelPopover(); openModelModal();">
-          <span>配置云端 / 本地 API Key 与模型…</span>
-          <span class="pill">设置</span>
+        <button type="button" class="popover-item" onclick="${closeFnName}(); openProvidersView(${totalOptions === 0 ? 'true' : 'false'});">
+          <span>${totalOptions === 0 ? '+ 添加第一个模型供应商…' : '管理模型供应商与 API Key…'}</span>
+          <span class="pill">供应商</span>
         </button>
       `);
-      $('modelPopover').innerHTML = items.join('');
+      return items.join('');
     }
 
-    window.closeModelPopover = () => $('modelPopover').classList.remove('open');
+    function renderModelPopover() {
+      const pop = $('modelPopover');
+      if (pop) pop.innerHTML = buildModelPopoverHtml('closeModelPopover');
+    }
 
-    window.quickSwitchModel = async (provider, model) => {
+    function renderTopbarModelPopover() {
+      const pop = $('topbarModelPopover');
+      if (pop) pop.innerHTML = buildModelPopoverHtml('closeTopbarModelPopover');
+    }
+
+    window.closeModelPopover = () => $('modelPopover')?.classList.remove('open');
+    window.closeTopbarModelPopover = () => $('topbarModelPopover')?.classList.remove('open');
+
+    window.quickSwitchProviderModel = async (providerId, model) => {
       closeModelPopover();
-      if (provider === 'openai' && state.llmConfig && !state.llmConfig.has_api_key) {
-        openModelModal();
+      closeTopbarModelPopover();
+      const prov = (state.providers || []).find(p => p.id === providerId);
+      if (prov && !prov.isReady) {
+        openEditProviderModal(providerId);
+        showToast('请先为该供应商配置 API Key', 'err');
         return;
       }
-      await api('/api/config/llm', { method: 'POST', body: JSON.stringify({ provider, model }) });
-      if (state.activeSessionId) {
-        await api(`/api/sessions/${state.activeSessionId}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ provider, model }),
+      state.draftProviderId = providerId;
+      state.draftModel = model;
+      try {
+        await api('/api/config/llm', {
+          method: 'POST',
+          body: JSON.stringify({ provider: 'openai', provider_id: providerId, model }),
         });
-        await selectSession(state.activeSessionId);
+        if (state.activeSessionId) {
+          await api(`/api/sessions/${state.activeSessionId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ provider: 'openai', provider_id: providerId, model }),
+          });
+          await selectSession(state.activeSessionId);
+        }
+        await Promise.all([refreshProviders(), refreshLLMConfig(), refreshSessions()]);
+        showToast(`已切换模型为 ${model}`, 'ok');
+      } catch (e) {
+        showToast('切换模型失败: ' + e.message, 'err');
       }
-      await refreshLLMConfig();
-      await refreshSessions();
     };
+
+    /* ==================== PROVIDERS PAGE & TWO-STEP WIZARD ==================== */
+    let providerWizardState = {
+      mode: 'create', // 'create' | 'edit'
+      editingId: null,
+      step: 1,
+      selectedCategory: 'all',
+      searchQuery: '',
+      models: [],
+      defaultModel: '',
+      apiKeyMasked: '',
+      requiresApiKey: true,
+    };
+
+    window.openProvidersView = async (openWizard = false) => {
+      if (!state.providerPresets.length) await refreshProviderPresets();
+      await openSettingsModal('models');
+      if (openWizard) openProviderWizard();
+    };
+
+    function renderProvidersQuickBar() {
+      const box = $('providersQuickBar');
+      if (!box) return;
+      const presets = state.providerPresets || [];
+      const quickIds = state.providerQuickIds || ['deepseek', 'qwen', 'kimi', 'openai', 'ollama'];
+      const quickPresets = quickIds.map(id => presets.find(p => p.providerType === id)).filter(Boolean);
+
+      box.innerHTML =
+        '<span class="providers-quickbar-label">快速接入</span>' +
+        quickPresets.map(p => `
+          <button type="button" class="provider-quick-btn" onclick="openProviderStep2FromPreset('${esc(p.providerType)}')">
+            ${ProviderIcon(p, 20)}
+            <span>${esc(p.name.split('/')[0].split('（')[0].trim())}</span>
+          </button>
+        `).join('') +
+        `
+          <button type="button" class="provider-quick-btn provider-quick-more" onclick="openProviderWizard()">
+            ${ProviderIcon({ providerType: 'custom' }, 20)}
+            <span>全部厂商 / 自定义…</span>
+          </button>
+        `;
+    }
+
+    function renderProvidersCards() {
+      const grid = $('providersCardGrid');
+      if (!grid) return;
+      const list = state.providers || [];
+      const enabledCnt = list.filter(p => p.enabled).length;
+      if ($('providersCountMeta')) {
+        $('providersCountMeta').textContent = `${list.length} 个供应商 · ${enabledCnt} 个已启用`;
+      }
+
+      if (!list.length) {
+        grid.innerHTML = `
+          <div class="providers-empty-box">
+            ${ProviderIcon({ providerType: 'custom' }, 44)}
+            <div style="font-size:15px;font-weight:650;color:var(--ink);">还没有配置任何模型供应商</div>
+            <div style="font-size:12.5px;color:var(--ink-3);max-width:420px;line-height:1.6;">
+              点击上方快捷厂商按钮或「+ 添加供应商」，自由接入 DeepSeek、通义千问、Kimi、OpenAI、OneAPI/NewAPI 中转站或本地 Ollama。
+            </div>
+            <button type="button" class="primary" style="margin-top:4px;border-radius:999px;" onclick="openProviderWizard()">+ 添加供应商</button>
+          </div>
+        `;
+        return;
+      }
+
+      grid.innerHTML = list.map(p => {
+        const keyBadge = p.hasApiKey
+          ? `<span class="pill ok">Key: ${esc(p.apiKeyMasked)}</span>`
+          : (!p.requiresApiKey
+              ? '<span class="pill ok">本地免密</span>'
+              : '<span class="pill warn">未配置 API Key</span>');
+        const models = p.models || [];
+        const modelTagsHtml = models.length
+          ? models.map(m => {
+              const isDef = p.defaultModel === m;
+              return `<button type="button" class="provider-model-chip ${isDef ? 'is-default' : ''}" title="${isDef ? '当前默认模型' : '点击设为该供应商默认模型'}" onclick="setProviderDefaultModelQuick('${esc(p.id)}', '${esc(m)}')">${isDef ? '★ ' : ''}${esc(m)}</button>`;
+            }).join('')
+          : '<span style="font-size:12px;color:var(--ink-4);">尚未添加模型，点击「编辑」添加或自动拉取 /models</span>';
+
+        return `
+          <div class="provider-card ${p.isDefault ? 'is-default' : ''} ${p.enabled ? '' : 'is-disabled'}" data-provider-id="${esc(p.id)}">
+            <div class="provider-card-head">
+              <div class="provider-card-id">
+                ${ProviderIcon(p, 38)}
+                <div style="min-width:0;">
+                  <div class="provider-card-title">
+                    <span>${esc(p.name)}</span>
+                    ${p.isDefault ? '<span class="pill warm">默认供应商</span>' : ''}
+                    ${!p.enabled ? '<span class="pill">已停用</span>' : ''}
+                  </div>
+                  <div class="provider-card-url" title="${esc(p.baseUrl)} · ${esc(p.completionsPath)}">${esc(p.baseUrl)}</div>
+                </div>
+              </div>
+              <label class="codex-switch" title="${p.enabled ? '停用该供应商' : '启用该供应商'}">
+                <input type="checkbox" ${p.enabled ? 'checked' : ''} onchange="toggleProviderEnabled('${esc(p.id)}', this.checked)" />
+                <span class="codex-slider"></span>
+              </label>
+            </div>
+
+            <div class="provider-card-meta">
+              ${keyBadge}
+              <span class="pill">${esc(p.providerType)}</span>
+              <span class="pill" title="Completions 路径">${esc(p.completionsPath)}</span>
+            </div>
+
+            <div class="provider-models-wrap">${modelTagsHtml}</div>
+
+            <div class="provider-card-test-msg" id="provTestMsg_${esc(p.id)}"></div>
+
+            <div class="provider-card-foot">
+              <div class="provider-card-actions">
+                ${(!p.isDefault && p.enabled) ? `<button type="button" onclick="setDefaultProviderCard('${esc(p.id)}')">设为默认</button>` : ''}
+                <button type="button" id="provTestBtn_${esc(p.id)}" onclick="testProviderCard('${esc(p.id)}')">测试连通</button>
+                <button type="button" onclick="openEditProviderModal('${esc(p.id)}')">编辑</button>
+              </div>
+              <button type="button" class="reject" style="padding:5px 10px;font-size:12px;border-radius:8px;" onclick="deleteProviderCard('${esc(p.id)}', '${esc(p.name)}')">删除</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderProviderWizardStep1() {
+      const presets = state.providerPresets || [];
+      const cats = state.providerCategories || [
+        { id: 'all', label: '全部' },
+        { id: 'domestic', label: '国内厂商' },
+        { id: 'international', label: '国际厂商' },
+        { id: 'aggregator_local', label: '聚合与本地' },
+        { id: 'custom', label: '自定义' },
+      ];
+      const q = (providerWizardState.searchQuery || '').trim().toLowerCase();
+      const cat = providerWizardState.selectedCategory || 'all';
+
+      // Category pills with counts (computed against search filter so user sees live matches)
+      const searchFiltered = presets.filter(p => {
+        if (!q) return true;
+        const hay = `${p.name} ${p.providerType} ${p.domain} ${p.description} ${p.baseUrl}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      const pillsBox = $('providerCategoryPills');
+      if (pillsBox) {
+        pillsBox.innerHTML = cats.map(c => {
+          const cnt = c.id === 'all'
+            ? searchFiltered.length
+            : searchFiltered.filter(p => p.category === c.id).length;
+          return `
+            <button type="button" class="provider-cat-pill ${cat === c.id ? 'active' : ''}" onclick="selectProviderCategory('${esc(c.id)}')">
+              <span>${esc(c.label)}</span>
+              <span class="provider-cat-count">${cnt}</span>
+            </button>
+          `;
+        }).join('');
+      }
+
+      const visible = cat === 'all' ? searchFiltered : searchFiltered.filter(p => p.category === cat);
+      // Keep custom card at the bottom of the grid
+      const normalCards = visible.filter(p => p.providerType !== 'custom');
+      const customCard = visible.find(p => p.providerType === 'custom');
+
+      const grid = $('providerPresetGrid');
+      if (!grid) return;
+      if (!normalCards.length && !customCard) {
+        grid.innerHTML = `
+          <div style="grid-column:1 / -1;text-align:center;padding:24px 12px;color:var(--ink-3);font-size:12.5px;">
+            未匹配到预置厂商，可直接选择「自定义 OpenAI 兼容」接入任意网关。
+            <div style="margin-top:10px;">
+              <button type="button" class="primary" onclick="openProviderStep2FromPreset('custom')">使用自定义 OpenAI 兼容</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      const html = normalCards.map(p => `
+        <button type="button" class="provider-preset-card" onclick="openProviderStep2FromPreset('${esc(p.providerType)}')">
+          ${ProviderIcon(p, 36)}
+          <div class="provider-preset-info">
+            <div class="provider-preset-name">
+              <span>${esc(p.name)}</span>
+              ${!p.requiresApiKey ? '<span class="pill ok" style="font-size:10px;padding:1px 6px;">免 Key</span>' : ''}
+            </div>
+            <div class="provider-preset-domain">${esc(p.domain)}</div>
+          </div>
+        </button>
+      `);
+
+      if (customCard) {
+        html.push(`
+          <button type="button" class="provider-preset-card is-custom" onclick="openProviderStep2FromPreset('custom')">
+            ${ProviderIcon(customCard, 36)}
+            <div class="provider-preset-info">
+              <div class="provider-preset-name"><span>${esc(customCard.name)}</span></div>
+              <div class="provider-preset-domain">${esc(customCard.domain)} — ${esc(customCard.description)}</div>
+            </div>
+          </button>
+        `);
+      }
+      grid.innerHTML = html.join('');
+    }
+
+    function updateProviderFormBanner() {
+      const banner = $('providerFormBanner');
+      if (!banner) return;
+      const info = {
+        providerType: $('provTypeSelect')?.value || 'custom',
+        baseUrl: $('provBaseUrlInput')?.value || '',
+        name: $('provNameInput')?.value || '',
+      };
+      const preset = (state.providerPresets || []).find(p => p.providerType === info.providerType);
+      const displayName = ($('provNameInput')?.value || '').trim() || (preset ? preset.name : '自定义 OpenAI 兼容');
+      const subtitle = preset ? preset.description : '兼容 OpenAI 协议接口';
+      const backBtn = providerWizardState.mode === 'create'
+        ? '<button type="button" style="padding:5px 11px;font-size:12px;" onclick="backToProviderStep1()">← 更换厂商</button>'
+        : '<span class="pill">编辑配置</span>';
+      banner.innerHTML = `
+        <div class="row" style="gap:11px;min-width:0;">
+          ${ProviderIcon(info, 40)}
+          <div style="min-width:0;">
+            <div style="font-size:14px;font-weight:650;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(displayName)}</div>
+            <div style="font-size:11.5px;color:var(--ink-3);">${esc(subtitle)}</div>
+          </div>
+        </div>
+        ${backBtn}
+      `;
+    }
+
+    function renderWizardModelTags() {
+      const listBox = $('provModelsTagList');
+      const cntEl = $('provModelsCountHint');
+      const models = providerWizardState.models || [];
+      if (cntEl) cntEl.textContent = `${models.length} 个模型`;
+      if (!listBox) return;
+      if (!models.length) {
+        listBox.innerHTML = '<span style="font-size:12px;color:var(--ink-4);padding:3px 2px;">暂无模型，请输入模型 ID 回车添加或点击「自动拉取 /models」</span>';
+        return;
+      }
+      listBox.innerHTML = models.map(m => {
+        const isDef = providerWizardState.defaultModel === m;
+        return `
+          <span class="provider-edit-tag ${isDef ? 'is-default' : ''}" onclick="setWizardDefaultModel('${esc(m)}')" title="${isDef ? '默认模型' : '点击设为该供应商默认模型'}">
+            <span>${isDef ? '★ ' : ''}${esc(m)}</span>
+            <span class="provider-edit-tag-x" title="移除模型" onclick="event.stopPropagation(); removeWizardModel('${esc(m)}')">×</span>
+          </span>
+        `;
+      }).join('');
+    }
+
+    function populateProviderTypeSelect(selectedType = 'custom') {
+      const sel = $('provTypeSelect');
+      if (!sel) return;
+      const presets = state.providerPresets || [];
+      sel.innerHTML = presets.map(p => `<option value="${esc(p.providerType)}">${esc(p.providerType)} — ${esc(p.name)}</option>`).join('');
+      if (!Array.from(sel.options).some(o => o.value === selectedType)) {
+        sel.innerHTML += `<option value="${esc(selectedType)}">${esc(selectedType)}</option>`;
+      }
+      sel.value = selectedType;
+    }
+
+    function setWizardStep(step) {
+      providerWizardState.step = step;
+      $('providerStep1').style.display = step === 1 ? 'flex' : 'none';
+      $('providerStep2').style.display = step === 2 ? 'flex' : 'none';
+      $('saveProviderWizardBtn').style.display = step === 2 ? 'inline-flex' : 'none';
+      if (step === 1) {
+        $('providerWizardTitle').textContent = '选择模型供应商';
+      } else {
+        $('providerWizardTitle').textContent = providerWizardState.mode === 'edit' ? '编辑模型供应商' : '配置模型供应商';
+      }
+    }
+
+    window.openProviderWizard = async () => {
+      if (!state.providerPresets.length) await refreshProviderPresets();
+      providerWizardState = {
+        mode: 'create',
+        editingId: null,
+        step: 1,
+        selectedCategory: 'all',
+        searchQuery: '',
+        models: [],
+        defaultModel: '',
+        apiKeyMasked: '',
+        requiresApiKey: true,
+      };
+      if ($('providerPresetSearch')) $('providerPresetSearch').value = '';
+      renderProviderWizardStep1();
+      setWizardStep(1);
+      $('providerWizardModal').classList.add('open');
+      setTimeout(() => $('providerPresetSearch')?.focus(), 40);
+    };
+
+    window.backToProviderStep1 = () => {
+      setWizardStep(1);
+      renderProviderWizardStep1();
+    };
+
+    window.selectProviderCategory = (cat) => {
+      providerWizardState.selectedCategory = cat;
+      renderProviderWizardStep1();
+    };
+
+    window.openProviderStep2FromPreset = async (providerType) => {
+      if (!state.providerPresets.length) await refreshProviderPresets();
+      const preset = (state.providerPresets || []).find(p => p.providerType === providerType)
+        || (state.providerPresets || []).find(p => p.providerType === 'custom')
+        || { name: '自定义 OpenAI 兼容', providerType: 'custom', baseUrl: '', completionsPath: '/v1/chat/completions', defaultModel: '', models: [], requiresApiKey: true };
+
+      providerWizardState.mode = 'create';
+      providerWizardState.editingId = null;
+      providerWizardState.models = [...(preset.models || [])];
+      providerWizardState.defaultModel = preset.defaultModel || (providerWizardState.models[0] || '');
+      providerWizardState.apiKeyMasked = '';
+      providerWizardState.requiresApiKey = preset.requiresApiKey !== false;
+
+      populateProviderTypeSelect(preset.providerType);
+      $('provNameInput').value = preset.providerType === 'custom' ? '' : preset.name;
+      $('provBaseUrlInput').value = preset.baseUrl || '';
+      $('provCompletionsPathInput').value = preset.completionsPath || '/v1/chat/completions';
+      $('provApiKeyInput').value = '';
+      $('provApiKeyInput').type = 'password';
+      $('provToggleKeyVisBtn').textContent = '显示密钥';
+      $('provApiKeyInput').placeholder = preset.requiresApiKey === false
+        ? '本地模型可留空（无需 API Key）'
+        : '粘贴该供应商的 API Key';
+      $('provApiKeyHint').textContent = preset.requiresApiKey === false ? '(本地免密)' : '';
+      $('provModelTagInput').value = '';
+      $('provFetchStatus').style.display = 'none';
+      $('provFetchStatus').textContent = '';
+
+      updateProviderFormBanner();
+      renderWizardModelTags();
+      setWizardStep(2);
+      $('providerWizardModal').classList.add('open');
+      setTimeout(() => {
+        if (preset.providerType === 'custom') $('provNameInput')?.focus();
+        else if (preset.requiresApiKey !== false) $('provApiKeyInput')?.focus();
+      }, 40);
+    };
+
+    window.openEditProviderModal = async (providerId) => {
+      if (!state.providerPresets.length) await refreshProviderPresets();
+      const prov = (state.providers || []).find(p => p.id === providerId);
+      if (!prov) return;
+
+      providerWizardState.mode = 'edit';
+      providerWizardState.editingId = prov.id;
+      providerWizardState.models = [...(prov.models || [])];
+      providerWizardState.defaultModel = prov.defaultModel || (providerWizardState.models[0] || '');
+      providerWizardState.apiKeyMasked = prov.apiKeyMasked || '';
+      providerWizardState.requiresApiKey = prov.requiresApiKey !== false;
+
+      populateProviderTypeSelect(prov.providerType || 'custom');
+      $('provNameInput').value = prov.name || '';
+      $('provBaseUrlInput').value = prov.baseUrl || '';
+      $('provCompletionsPathInput').value = prov.completionsPath || '/v1/chat/completions';
+      $('provApiKeyInput').value = '';
+      $('provApiKeyInput').type = 'password';
+      $('provToggleKeyVisBtn').textContent = '显示密钥';
+      $('provApiKeyInput').placeholder = prov.hasApiKey
+        ? `留空保持原密钥不变（已保存: ${prov.apiKeyMasked}）`
+        : (!prov.requiresApiKey ? '本地模型可留空' : '粘贴新的 API Key');
+      $('provApiKeyHint').textContent = prov.hasApiKey
+        ? `(已加密保存: ${prov.apiKeyMasked})`
+        : (!prov.requiresApiKey ? '(本地免密)' : '(未配置)');
+      $('provModelTagInput').value = '';
+      $('provFetchStatus').style.display = 'none';
+      $('provFetchStatus').textContent = '';
+
+      updateProviderFormBanner();
+      renderWizardModelTags();
+      setWizardStep(2);
+      $('providerWizardModal').classList.add('open');
+    };
+
+    window.toggleProvApiKeyVisibility = () => {
+      const inp = $('provApiKeyInput');
+      const btn = $('provToggleKeyVisBtn');
+      if (!inp || !btn) return;
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      btn.textContent = show ? '隐藏密钥' : '显示密钥';
+    };
+
+    function addModelsFromInput() {
+      const inp = $('provModelTagInput');
+      if (!inp) return;
+      const raw = inp.value.trim();
+      if (!raw) return;
+      const tokens = raw.split(/[\s,，;；\n]+/).map(s => s.trim()).filter(Boolean);
+      let added = 0;
+      for (const m of tokens) {
+        if (!providerWizardState.models.includes(m)) {
+          providerWizardState.models.push(m);
+          added += 1;
+        }
+      }
+      if (!providerWizardState.defaultModel && providerWizardState.models.length) {
+        providerWizardState.defaultModel = providerWizardState.models[0];
+      }
+      inp.value = '';
+      renderWizardModelTags();
+      if (added > 0) showToast(`已添加 ${added} 个模型`, 'ok');
+    }
+
+    window.setWizardDefaultModel = (model) => {
+      providerWizardState.defaultModel = model;
+      renderWizardModelTags();
+    };
+
+    window.removeWizardModel = (model) => {
+      providerWizardState.models = providerWizardState.models.filter(m => m !== model);
+      if (providerWizardState.defaultModel === model) {
+        providerWizardState.defaultModel = providerWizardState.models[0] || '';
+      }
+      renderWizardModelTags();
+    };
+
+    async function fetchModelsForWizard() {
+      const baseUrl = ($('provBaseUrlInput')?.value || '').trim();
+      const apiKey = ($('provApiKeyInput')?.value || '').trim();
+      const btn = $('provFetchModelsBtn');
+      const status = $('provFetchStatus');
+      if (!baseUrl) {
+        showToast('请先填写 API Base URL', 'err');
+        return;
+      }
+      btn.disabled = true;
+      status.style.display = 'block';
+      status.style.color = 'var(--ink-2)';
+      status.textContent = '正在探测 /v1/models 与 /models 接口…';
+      try {
+        const res = await api('/api/providers/fetch-models', {
+          method: 'POST',
+          body: JSON.stringify({
+            baseUrl,
+            apiKey,
+            providerId: providerWizardState.editingId || null,
+          }),
+        });
+        if (res.ok && Array.isArray(res.models) && res.models.length) {
+          let mergedCount = 0;
+          for (const m of res.models) {
+            if (!providerWizardState.models.includes(m)) {
+              providerWizardState.models.push(m);
+              mergedCount += 1;
+            }
+          }
+          if (!providerWizardState.defaultModel && providerWizardState.models.length) {
+            providerWizardState.defaultModel = providerWizardState.models[0];
+          }
+          renderWizardModelTags();
+          status.style.color = 'var(--emerald)';
+          status.textContent = `✓ 成功从 ${res.sourceUrl || '/models'} 拉取 ${res.models.length} 个模型（新增 ${mergedCount} 个并已合并）`;
+        } else {
+          status.style.color = 'var(--amber)';
+          status.textContent = res.message || '该供应商暂不支持自动拉取 /models，请在上方手动输入模型 ID 添加。';
+        }
+      } catch (e) {
+        status.style.color = 'var(--rose)';
+        status.textContent = `✕ 拉取失败: ${e.message}，您仍可手动输入模型 ID 回车添加。`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function saveProviderWizard() {
+      // Auto-commit any pending text typed into the model input box before saving
+      if (($('provModelTagInput')?.value || '').trim()) addModelsFromInput();
+
+      const name = ($('provNameInput')?.value || '').trim();
+      const providerType = ($('provTypeSelect')?.value || 'custom').trim();
+      const baseUrl = ($('provBaseUrlInput')?.value || '').trim();
+      const completionsPath = ($('provCompletionsPathInput')?.value || '/v1/chat/completions').trim() || '/v1/chat/completions';
+      const apiKey = ($('provApiKeyInput')?.value || '').trim();
+      const models = [...(providerWizardState.models || [])];
+      const defaultModel = providerWizardState.defaultModel || (models[0] || '');
+
+      if (!name) { showToast('请填写供应商名称', 'err'); $('provNameInput')?.focus(); return; }
+      if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+        showToast('API Base URL 必须以 http:// 或 https:// 开头', 'err');
+        $('provBaseUrlInput')?.focus();
+        return;
+      }
+
+      const btn = $('saveProviderWizardBtn');
+      btn.disabled = true;
+      try {
+        if (providerWizardState.mode === 'edit' && providerWizardState.editingId) {
+          const payload = { name, providerType, baseUrl, completionsPath, models, defaultModel };
+          if (apiKey) payload.apiKey = apiKey; // Blank keeps existing encrypted key!
+          await api(`/api/providers/${encodeURIComponent(providerWizardState.editingId)}`, {
+            method: 'PUT',
+            body: JSON.stringify(payload),
+          });
+          showToast(`已更新供应商「${name}」`, 'ok');
+        } else {
+          await api('/api/providers', {
+            method: 'POST',
+            body: JSON.stringify({ name, providerType, baseUrl, completionsPath, apiKey, models, defaultModel, enabled: true }),
+          });
+          showToast(`已添加供应商「${name}」`, 'ok');
+        }
+        closeModal('providerWizardModal');
+        await Promise.all([refreshProviders(), refreshLLMConfig()]);
+      } catch (e) {
+        showToast('保存供应商失败: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    window.setProviderDefaultModelQuick = async (providerId, model) => {
+      try {
+        await api(`/api/providers/${encodeURIComponent(providerId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ defaultModel: model }),
+        });
+        await Promise.all([refreshProviders(), refreshLLMConfig()]);
+        showToast(`已将 ${model} 设为默认模型`, 'ok');
+      } catch (e) {
+        showToast('设置默认模型失败: ' + e.message, 'err');
+      }
+    };
+
+    window.toggleProviderEnabled = async (providerId, enabled) => {
+      try {
+        await api(`/api/providers/${encodeURIComponent(providerId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ enabled }),
+        });
+        await Promise.all([refreshProviders(), refreshLLMConfig()]);
+        showToast(enabled ? '已启用该供应商' : '已停用该供应商', 'ok');
+      } catch (e) {
+        showToast('更新状态失败: ' + e.message, 'err');
+        await refreshProviders();
+      }
+    };
+
+    window.setDefaultProviderCard = async (providerId) => {
+      try {
+        await api(`/api/providers/${encodeURIComponent(providerId)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ isDefault: true, enabled: true }),
+        });
+        await Promise.all([refreshProviders(), refreshLLMConfig()]);
+        showToast('已切换默认模型供应商', 'ok');
+      } catch (e) {
+        showToast('设置默认供应商失败: ' + e.message, 'err');
+      }
+    };
+
+    window.testProviderCard = async (providerId) => {
+      const btn = $(`provTestBtn_${providerId}`);
+      const msgBox = $(`provTestMsg_${providerId}`);
+      if (btn) btn.disabled = true;
+      if (msgBox) {
+        msgBox.className = 'provider-card-test-msg show';
+        msgBox.textContent = '正在发送最小 Token 探活请求…';
+      }
+      try {
+        const res = await api(`/api/providers/${encodeURIComponent(providerId)}/test`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        const ms = res.latencyMs ?? res.latency_ms ?? 0;
+        if (res.ok) {
+          if (msgBox) {
+            msgBox.className = 'provider-card-test-msg show ok';
+            msgBox.textContent = `✓ 连通成功 · 模型 ${res.model} · 耗时 ${ms} ms`;
+          }
+          showToast(`连通成功 (${res.model}, ${ms} ms)`, 'ok');
+        } else {
+          if (msgBox) {
+            msgBox.className = 'provider-card-test-msg show err';
+            msgBox.textContent = `✕ 连通失败 (${ms} ms): ${res.error || '未知错误'}`;
+          }
+        }
+      } catch (e) {
+        if (msgBox) {
+          msgBox.className = 'provider-card-test-msg show err';
+          msgBox.textContent = `✕ 请求异常: ${e.message}`;
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+
+    window.deleteProviderCard = async (providerId, name) => {
+      if (!confirm(`确认删除模型供应商「${name}」吗？其加密存储的 API Key 将一并移除。`)) return;
+      try {
+        await api(`/api/providers/${encodeURIComponent(providerId)}`, { method: 'DELETE' });
+        await Promise.all([refreshProviders(), refreshLLMConfig()]);
+        showToast(`已删除供应商「${name}」`, 'ok');
+      } catch (e) {
+        showToast('删除失败: ' + e.message, 'err');
+      }
+    };
+
+    function renderSettingsProvidersPanel() {
+      const summary = $('settingsProvidersSummary');
+      const sel = $('cfgAgentDefaultModelSelect');
+      const enabled = (state.providers || []).filter(p => p.enabled);
+
+      if (summary) {
+        if (!state.providers.length) {
+          summary.innerHTML = '<div style="padding:12px 14px;border:1px dashed var(--border-strong);border-radius:11px;font-size:12.5px;color:var(--ink-3);text-align:center;">暂无已配置的供应商，点击上方「+ 添加供应商」接入任意大模型 API。</div>';
+        } else {
+          summary.innerHTML = state.providers.map(p => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid var(--border);border-radius:11px;background:${p.enabled ? '#fff' : '#fafafa'};opacity:${p.enabled ? '1' : '0.6'};">
+              <div class="row" style="gap:9px;min-width:0;">
+                ${ProviderIcon(p, 28)}
+                <div style="min-width:0;">
+                  <div style="font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;">
+                    <span>${esc(p.name)}</span>
+                    ${p.isDefault ? '<span class="pill warm" style="font-size:10px;">默认</span>' : ''}
+                    ${p.hasApiKey ? `<span class="pill ok" style="font-size:10px;">${esc(p.apiKeyMasked)}</span>` : (!p.requiresApiKey ? '<span class="pill ok" style="font-size:10px;">本地免密</span>' : '<span class="pill warn" style="font-size:10px;">缺 Key</span>')}
+                  </div>
+                  <div style="font-size:11px;font-family:var(--mono);color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.defaultModel || '未设默认模型')} · ${(p.models || []).length} 个模型</div>
+                </div>
+              </div>
+              <button type="button" style="padding:4px 9px;font-size:11.5px;border-radius:7px;" onclick="openEditProviderModal('${esc(p.id)}')">编辑</button>
+            </div>
+          `).join('');
+        }
+      }
+
+      if (sel) {
+        const opts = [];
+        for (const p of enabled) {
+          const models = (p.models && p.models.length) ? p.models : (p.defaultModel ? [p.defaultModel] : []);
+          for (const m of models) {
+            opts.push({
+              value: `${p.id}::${m}`,
+              label: `${p.name} — ${m}${p.defaultModel === m ? ' ★' : ''}`,
+              isCur: p.id === state.defaultProviderId && m === state.defaultModel,
+            });
+          }
+        }
+        if (!opts.length) {
+          sel.innerHTML = '<option value="">（尚未配置可用供应商）</option>';
+        } else {
+          sel.innerHTML = opts.map(o => `<option value="${esc(o.value)}" ${o.isCur ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+        }
+      }
+    }
 
     async function refreshCapabilities() {
       const cap = await api('/api/capabilities');
@@ -6368,6 +7807,11 @@
       if (!text && !attachedImgs.length) return;
       const finalPrompt = text || '请分析我附上的图片并给出诊断建议。';
       if (finalPrompt.startsWith('/') && !attachedImgs.length && await executeSlashCommand(finalPrompt)) return;
+      if (!state.hasAvailableProvider && !(state.llmConfig && state.llmConfig.has_api_key)) {
+        showToast('尚未配置可用的模型供应商，请先添加供应商后再开始对话', 'err');
+        openProvidersView(true);
+        return;
+      }
       closeAtMention();
       if (!state.activeSessionId) {
         await ensureSessionForDraft();
@@ -6759,12 +8203,14 @@
       if (state.activeSessionId) return state.activeSessionId;
       const cfg = state.llmConfig || {};
       const workspace = state.draftWorkspace || cfg.default_workspace || 'examples/buggy_calculator';
+      const { provider: activeProv, model: activeModel } = getCurrentActiveProviderAndModel();
       const provider = 'openai';
-      const model = cfg.model || 'deepseek-chat';
+      const provider_id = (activeProv && activeProv.id) || state.draftProviderId || state.defaultProviderId || '';
+      const model = activeModel || '';
       const sandbox_mode = state.draftSandbox || cfg.sandbox_mode || 'local';
       const data = await api('/api/sessions', {
         method: 'POST',
-        body: JSON.stringify({ workspace, provider, model, sandbox_mode }),
+        body: JSON.stringify({ workspace, provider, provider_id, model, sandbox_mode }),
       });
       state.activeSessionId = data.session.id;
       state.activeSession = data.session;
@@ -6948,20 +8394,16 @@
           ? models.map(m => `<span class="pill" style="font-family:var(--mono);font-size:11px;">${esc(m.model)} · ${m.calls}次 · ${Number(m.tokens || 0).toLocaleString()} tok · $${Number(m.cost_usd || 0).toFixed(4)}</span>`).join('')
           : '<span>暂无模型调用统计（完成任一对话后自动汇总）</span>';
       }
-      const presets = cfg.presets || [];
-      $('presetGrid').innerHTML = presets.map(p => `
-        <button class="preset-btn" data-preset="${esc(p.id)}" type="button">${esc(p.label)}</button>
-      `).join('');
-      $('presetGrid').querySelectorAll('.preset-btn').forEach(btn => {
-        btn.onclick = () => applyPreset(btn.dataset.preset);
-      });
+      await Promise.all([
+        state.providerPresets.length ? Promise.resolve() : refreshProviderPresets(),
+        refreshProviders(),
+      ]);
+      renderProvidersQuickBar();
+      renderProvidersCards();
+      renderSettingsProvidersPanel();
+      renderNoProviderBanner();
 
-      $('cfgProvider').value = cfg.provider || 'openai';
-      $('cfgModel').value = cfg.model || 'deepseek-chat';
-      $('cfgBaseUrl').value = cfg.base_url || '';
-      $('cfgApiKey').value = '';
       $('cfgTemp').value = cfg.temperature ?? 0.1;
-      $('cfgKeyHint').textContent = cfg.api_key_masked ? `(已保存: ${cfg.api_key_masked})` : '(未配置)';
       $('cfgFbUrl').value = cfg.fallback_base_url || '';
       $('cfgFbModel').value = cfg.fallback_model || '';
       $('cfgFbKey').value = '';
@@ -6994,31 +8436,34 @@
           }).join('')
         : `<span style="color:var(--ink-3)">暂无活跃租户消耗（默认配额 RPM ${quotas.defaults.rpm_limit}/min · TPM ${quotas.defaults.tpm_limit.toLocaleString()}/min）</span>`;
 
-      $('cfgTestResult').className = 'test-box';
-      $('cfgTestResult').textContent = '';
       if ($('settingsSearchInput')) {
         $('settingsSearchInput').value = '';
         document.querySelectorAll('.settings-nav-item[data-stab]').forEach(btn => btn.classList.remove('hidden'));
         document.querySelectorAll('#settingsModal .set-row.search-hit').forEach(r => r.classList.remove('search-hit'));
       }
-      syncModalFields();
       setSettingsTab(tab);
       $('settingsModal').classList.add('open');
     };
 
-    window.openModelModal = () => openSettingsModal('models');
+    window.openModelModal = () => openProvidersView(false);
 
     async function saveAllSettings() {
       const btn = $('saveSettingsBtn');
       btn.disabled = true;
       try {
-        const provider = $('cfgProvider').value;
-        const model = $('cfgModel').value.trim();
+        const chosenPair = ($('cfgAgentDefaultModelSelect')?.value || '').trim();
+        let chosenProviderId = '';
+        let chosenModel = '';
+        if (chosenPair && chosenPair.includes('::')) {
+          const sepIdx = chosenPair.indexOf('::');
+          chosenProviderId = chosenPair.slice(0, sepIdx);
+          chosenModel = chosenPair.slice(sepIdx + 2);
+          await api(`/api/providers/${encodeURIComponent(chosenProviderId)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ defaultModel: chosenModel, isDefault: true, enabled: true }),
+          });
+        }
         const payload = {
-          provider,
-          base_url: $('cfgBaseUrl').value.trim(),
-          model,
-          api_key: $('cfgApiKey').value.trim() || null,
           temperature: parseFloat($('cfgTemp').value || '0.1'),
           fallback_base_url: $('cfgFbUrl').value.trim(),
           fallback_model: $('cfgFbModel').value.trim(),
@@ -7041,71 +8486,20 @@
         await api('/api/config/settings', { method: 'POST', body: JSON.stringify(payload) });
 
         if (state.activeSessionId) {
+          const patchBody = { sandbox_mode: payload.sandbox_mode };
+          if (chosenProviderId) patchBody.provider_id = chosenProviderId;
+          if (chosenModel) patchBody.model = chosenModel;
           await api(`/api/sessions/${state.activeSessionId}`, {
             method: 'PATCH',
-            body: JSON.stringify({
-              provider: 'openai',
-              model,
-              sandbox_mode: payload.sandbox_mode,
-            }),
+            body: JSON.stringify(patchBody),
           });
           await selectSession(state.activeSessionId);
         }
-        await refreshLLMConfig();
-        await refreshSessions();
+        await Promise.all([refreshProviders(), refreshLLMConfig(), refreshSessions()]);
         closeModal('settingsModal');
         showToast('全部设置已保存并立即生效', 'ok');
       } catch (e) {
         showToast('保存配置失败: ' + e.message, 'err');
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    function applyPreset(presetId) {
-      const presets = (state.llmConfig && state.llmConfig.presets) || [];
-      const p = presets.find(x => x.id === presetId);
-      if (!p) return;
-      $('presetGrid').querySelectorAll('.preset-btn').forEach(b => {
-        b.classList.toggle('active', b.dataset.preset === presetId);
-      });
-      $('cfgProvider').value = p.provider;
-      $('cfgBaseUrl').value = p.base_url;
-      $('cfgModel').value = p.model;
-      $('modelSuggestions').innerHTML = (p.models || []).map(m => `<option value="${esc(m)}"></option>`).join('');
-      syncModalFields();
-    }
-
-    function syncModalFields() {
-      $('openaiFields').style.display = 'block';
-    }
-
-    async function testModelConfig() {
-      const btn = $('testModelBtn');
-      const box = $('cfgTestResult');
-      btn.disabled = true;
-      box.className = 'test-box show';
-      box.textContent = '正在验证模型接口连通性…';
-      try {
-        const res = await api('/api/config/llm/test', {
-          method: 'POST',
-          body: JSON.stringify({
-            provider: $('cfgProvider').value,
-            base_url: $('cfgBaseUrl').value.trim(),
-            model: $('cfgModel').value.trim(),
-            api_key: $('cfgApiKey').value.trim() || null,
-          }),
-        });
-        if (res.ok) {
-          box.className = 'test-box show ok';
-          box.textContent = `✓ 连通成功 (${res.latency_ms} ms) — ${res.reply}`;
-        } else {
-          box.className = 'test-box show err';
-          box.textContent = `✕ 连接失败 (${res.latency_ms} ms): ${res.error}`;
-        }
-      } catch (e) {
-        box.className = 'test-box show err';
-        box.textContent = `✕ 请求异常: ${e.message}`;
       } finally {
         btn.disabled = false;
       }
@@ -7134,6 +8528,27 @@
     $('openNewSessionBtn').onclick = () => startNewDraftChat();
     $('openSkillsModalBtn').onclick = () => openSkillsModal(false);
     $('openMcpModalBtn').onclick = () => openMcpModal('installed');
+    $('addProviderMainBtn').onclick = () => openProviderWizard();
+    $('refreshProvidersBtn').onclick = async () => {
+      await refreshProviders();
+      showToast('已刷新模型供应商列表', 'ok');
+    };
+    $('providerPresetSearch')?.addEventListener('input', (e) => {
+      providerWizardState.searchQuery = e.target.value || '';
+      renderProviderWizardStep1();
+    });
+    $('provTypeSelect')?.addEventListener('change', () => updateProviderFormBanner());
+    $('provBaseUrlInput')?.addEventListener('input', () => updateProviderFormBanner());
+    $('provNameInput')?.addEventListener('input', () => updateProviderFormBanner());
+    $('provAddModelTagBtn')?.addEventListener('click', addModelsFromInput);
+    $('provModelTagInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addModelsFromInput();
+      }
+    });
+    $('provFetchModelsBtn')?.addEventListener('click', fetchModelsForWizard);
+    $('saveProviderWizardBtn')?.addEventListener('click', saveProviderWizard);
     $('newSkillFormBtn').onclick = () => startNewSkillForm(null);
     $('refreshSkillsBtn').onclick = async () => {
       await refreshSkillsGallery();
@@ -7265,13 +8680,23 @@
     };
     $('modelTriggerBtn').onclick = (e) => {
       e.stopPropagation();
+      closeTopbarModelPopover();
       const pop = $('modelPopover');
       if (pop.classList.contains('open')) pop.classList.remove('open');
       else { renderModelPopover(); pop.classList.add('open'); }
     };
+    $('topbarModelTriggerBtn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeModelPopover();
+      const pop = $('topbarModelPopover');
+      if (pop.classList.contains('open')) pop.classList.remove('open');
+      else { renderTopbarModelPopover(); pop.classList.add('open'); }
+    });
     document.addEventListener('click', (e) => {
       const wrap = $('modelSwitcherWrap');
       if (wrap && !wrap.contains(e.target)) closeModelPopover();
+      const topModelWrap = $('topbarModelSwitcherWrap');
+      if (topModelWrap && !topModelWrap.contains(e.target)) closeTopbarModelPopover();
       const permWrap = $('permModeSwitcherWrap');
       if (permWrap && !permWrap.contains(e.target)) closePermModePopover();
       const wsWrap = $('wsSwitcherWrap');
@@ -7311,8 +8736,6 @@
         setSettingsTab(btn.dataset.stab);
       };
     });
-    $('cfgProvider').onchange = syncModalFields;
-    $('testModelBtn').onclick = testModelConfig;
     $('saveSettingsBtn').onclick = saveAllSettings;
     $('addPermRuleBtn').onclick = () => {
       const rule = ($('permRuleInput')?.value || '').trim();
@@ -7516,6 +8939,7 @@
         { group: '快捷操作', label: '切换只读规划模式（Plan Mode）', sub: 'plan_only', run: () => { const cb = $('planModeCheckbox'); if (cb) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); showToast(cb.checked ? '已开启只读规划模式' : '已关闭只读规划模式', 'ok'); } } },
         { group: '快捷操作', label: '打开 Skills 技能库', sub: '/skill', run: () => openSkillsModal(false) },
         { group: '快捷操作', label: '打开 MCP 插件管理', sub: '/mcp', run: () => openMcpModal('installed') },
+        { group: '快捷操作', label: '管理模型供应商与 API Key', sub: '/providers', run: () => openProvidersView(false) },
         { group: '快捷操作', label: '打开全局设置中心', sub: '/settings', run: () => openSettingsModal('general') },
         { group: '快捷操作', label: '打开独立评测工作台', sub: '/eval', run: () => window.open('/eval', '_blank') },
       ];
@@ -7610,10 +9034,16 @@
         return;
       }
       if (e.key === 'Escape') {
+        const provWiz = $('providerWizardModal');
+        if (provWiz && provWiz.classList.contains('open')) {
+          provWiz.classList.remove('open');
+          return;
+        }
         document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
         closeSkillSheet();
         closeMcpSheet();
         closeModelPopover();
+        closeTopbarModelPopover();
         closePermModePopover();
         closeWsPopover();
         closeContextBreakdownPopover();
