@@ -32,10 +32,10 @@ class _UnusedLLMClient(LLMClient):
         raise AssertionError("_UnusedLLMClient should never be invoked in harness assembly unit tests")
 
 
-def test_benchmark_suite_has_14_diverse_tasks() -> None:
-    assert len(BENCHMARK_TASKS) == 14
+def test_benchmark_suite_has_16_diverse_tasks() -> None:
+    assert len(BENCHMARK_TASKS) == 16
     ids = [t.id for t in BENCHMARK_TASKS]
-    assert len(set(ids)) == 14
+    assert len(set(ids)) == 16
     difficulties = {t.difficulty for t in BENCHMARK_TASKS}
     assert difficulties == {"easy", "medium", "hard"}
     for task in BENCHMARK_TASKS:
@@ -147,7 +147,7 @@ async def test_api_eval_catalog_and_missing_key_guard(tmp_path: Path) -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         r_tasks = await client.get("/api/eval/tasks")
         assert r_tasks.status_code == 200
-        assert len(r_tasks.json()["tasks"]) == 14
+        assert len(r_tasks.json()["tasks"]) == 16
         assert len(r_tasks.json()["strategies"]) == 4
 
         r_runs = await client.get("/api/eval/runs")

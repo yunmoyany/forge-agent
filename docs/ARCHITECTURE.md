@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.31.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.32.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -131,7 +131,8 @@ flowchart TB
 | **v0.28** | ✅ 已完成 | **生产级通信、路由与历史完整性加固**：`ModelRouterClient` 智能错误分级（`401/402/403/404` 零等待秒切备用并即时熔断、`overflow` 透传压缩自愈不污染熔断器、`429` 遵循 `Retry-After`）、`ContextManager` 新增 **`sanitize_tool_call_history` 工具调用配对净化器**（消除分叉/取消/崩溃后的孤儿 `tool` 消息与 API 400）、SSE 通道升级 **`id:` + `Last-Event-ID` 断线续传、15s `: keepalive` 保活心跳与有界通道清理**、`read_file`/`edit_file` 二进制与超大文件安全拦截 |
 | **v0.29** | ✅ 已完成 | **纵深安全、存储并发与停机资源治理**：修复 `web_fetch` 的 **HTTP 302 跳转 SSRF 隐患**（改为 `follow_redirects=False` 逐跳发包前校验目标 IP/Host）并引入 **2 MB 流式下载内存封顶**；SQLite 持久化层升级一次性 WAL + `synchronous=NORMAL` + `busy_timeout=10s` + `traces`/`checkpoints`/`sessions` 复合索引；FastAPI `lifespan` 补齐停机取消在途任务与后台进程 `kill_all()` 零残留清理；`ExplorerSubagent` / `WorkerSubagent` 补齐畸形工具参数自纠偏护栏 |
 | **v0.30** | ✅ 已完成 | **凭证防泄露脱敏与无 Shell 只读 Git 探测**：新增零依赖 **全链路敏感凭证脱敏引擎（`redaction.py`）**，在工具输出进入 LLM 上下文、SQLite、OTel Span 与导出 HTML 轨迹回放前自动脱敏 API Key / GitHub / AWS / Slack / 私钥 / Bearer / URL 密码；`SecurityPolicyHook` 敏感路径拦截扩展至 `grep_search`/`lsp_diagnostics`/`code_symbols`/`git_inspect`；新增零 Shell 注入只读 **`git_inspect`** 工具（`status`/`diff`/`log`/`show`/`branch`，含选项与路径穿越防护，Plan/Ask/Debug 模式直通）；`DockerSandbox` 补齐 Windows 子进程句柄零警告清理 |
-| **v0.31（当前）** | ✅ 已完成 | **不重复轮换真机测试引擎与子进程句柄全栈收口**：新增持久化全池轮换抽题器 **`select_rotating_tasks()`** 与 **`forge eval rotate`** CLI 命令，连续运行自动轮换 14 题（Python + JS）不重复；`@pytest.mark.live` 扩展至 **9 项真实 API 端到端测试**（含轮换 Python / JS 评测与 `git_inspect` + 凭证脱敏实测）；`Shadow Git` 补齐十六进制 SHA 选项注入校验、构建产物排除与 Windows 管道清理，`StdioMCPClient` 补齐 Windows 管道句柄零警告关闭 |
+| **v0.31** | ✅ 已完成 | **不重复轮换真机测试引擎与子进程句柄全栈收口**：新增持久化全池轮换抽题器 **`select_rotating_tasks()`** 与 **`forge eval rotate`** CLI 命令，连续运行自动轮换 14 题（Python + JS）不重复；`@pytest.mark.live` 扩展至 **9 项真实 API 端到端测试**（含轮换 Python / JS 评测与 `git_inspect` + 凭证脱敏实测）；`Shadow Git` 补齐十六进制 SHA 选项注入校验、构建产物排除与 Windows 管道清理，`StdioMCPClient` 补齐 Windows 管道句柄零警告关闭 |
+| **v0.32（当前）** | ✅ 已完成 | **Recipe 自愈重试、16 题 Hard 跨语言题库扩容与全子系统真机验收**：YAML Recipes 引擎新增阶段级 **`max_retries` 验证失败自动回传自愈循环**；`worktree.py` 补齐超时强杀与 Windows 句柄零警告清理；评测题库扩至 **16 题（13 Python + 3 JS，100% `hidden_tests`）**，新增 Hard 并发题 `bug-15-async-race-cache` 与多文件 JS 状态机题 `bug-16-js-workflow-state`；`@pytest.mark.live` 扩展至 **12 项真实云端 API 端到端测试**（新增 YAML Recipe 门禁、Stdio MCP Server 工具调用、隔离 Git Worktree `WorkerSubagent` 真机实测） |
 
 ---
 
@@ -166,7 +167,7 @@ forge-agent/
 │   │   ├── client.py             # 标准 JSON-RPC 2.0 MCP Client (Stdio & Streamable HTTP)
 │   │   └── manager.py            # 多 MCP Server 生命周期管理与 ToolRegistry 动态挂载
 │   ├── eval/
-│   │   ├── tasks.py              # 14 道内置跨语言 Mini-SWE-Bench 评测题库 (含 100% hidden_tests)
+│   │   ├── tasks.py              # 16 道内置跨语言 Mini-SWE-Bench 评测题库 (13 Py + 3 JS, 100% hidden_tests)
 │   │   ├── grader.py             # clean-workspace-v1 独立隔离判题器
 │   │   ├── runner.py             # 并发多策略隔离沙箱评测引擎 (统一生产 assemble_harness 装配)
 │   │   └── report.py             # Markdown 策略对比报告生成器

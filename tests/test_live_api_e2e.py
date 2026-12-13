@@ -437,3 +437,151 @@ async def test_live_api_git_inspect_plan_mode_and_secret_redaction(
     assert fake_secret not in res.final_answer
     for msg in store.get_messages(sess["id"]):
         assert fake_secret not in str(msg.get("content") or "")
+
+
+@pytest.mark.asyncio
+async def test_live_api_yaml_recipe_with_verify_gate_and_self_heal(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM executes a 2-stage YAML Recipe (plan -> code + pytest verify_cmd + max_retries)."""
+    from forge_agent.core.recipes import parse_recipe_yaml, run_recipe
+
+    ws = tmp_path / "recipe_ws"
+    _seed_buggy_workspace(ws)
+    recipe_yaml = """
+name: live-bugfix-pipeline
+description: Two-stage diagnose and fix workflow with deterministic pytest verify gate.
+parameters:
+  - name: target_file
+    required: true
+steps:
+  - id: diagnose
+    mode: plan
+    max_steps: 4
+    prompt: "Read {{target_file}} and test_calculator.py and briefly state the two bugs without editing."
+  - id: fix
+    mode: code
+    max_steps: 8
+    max_retries: 1
+    verify_cmd: "python -m pytest -q"
+    prompt: "Fix both bugs in {{target_file}} so pytest passes."
+"""
+    spec = parse_recipe_yaml(recipe_yaml)
+    cfg = make_live_settings(live_llm_config, tmp_path / "recipe.db")
+    store = SessionStore(tmp_path / "recipe.db")
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    res = await run_recipe(
+        spec,
+        params={"target_file": "calculator.py"},
+        cfg=cfg,
+        llm=llm,
+        sandbox=LocalSandbox(ws),
+        store=store,
+        auto_approve=True,
+    )
+    assert res.status == "completed", res.to_dict()
+    assert len(res.step_outcomes) == 2
+    assert res.step_outcomes[1].verify_exit_code == 0
+    assert res.total_tokens > 0
+
+
+@pytest.mark.asyncio
+async def test_live_api_stdio_mcp_demo_server_tool_call(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM connects to the bundled Stdio MCP server and invokes `mcp__demo_inspector__repo_metrics`."""
+    import sys
+
+    from forge_agent.core.factory import assemble_harness
+    from forge_agent.mcp.client import MCPServerConfig
+    from forge_agent.mcp.manager import MCPManager
+
+    ws = tmp_path / "mcp_ws"
+    _seed_buggy_workspace(ws)
+
+    mcp_mgr = MCPManager()
+    demo_script = REPO_ROOT / "examples" / "mcp_demo_server.py"
+    await mcp_mgr.connect_server(
+        MCPServerConfig(
+            name="demo-inspector",
+            transport="stdio",
+            command=sys.executable,
+            args=[str(demo_script)],
+        )
+    )
+    try:
+        cfg = make_live_settings(live_llm_config, tmp_path / "mcp_live.db", forge_max_steps=6)
+        store = SessionStore(tmp_path / "mcp_live.db")
+        sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+        llm = OpenAICompatibleClient(
+            api_key=live_llm_config.api_key,
+            base_url=live_llm_config.base_url,
+            model=live_llm_config.model,
+            temperature=0.0,
+        )
+        harness, _ = assemble_harness(
+            cfg=cfg,
+            llm=llm,
+            sandbox=LocalSandbox(ws),
+            store=store,
+            approvals=ApprovalManager(),
+            require_approval_for_edits=False,
+            mcp_manager=mcp_mgr,
+            enable_explorer=False,
+        )
+        res = await harness.run(
+            sess["id"],
+            f"Call the MCP tool `mcp__demo_inspector__repo_metrics` on workspace_path='{ws}' and report the file count.",
+        )
+        assert res.status == "completed", res
+        traces = store.get_traces(sess["id"])
+        assert any(t["kind"] == "mcp" and t["status"] == "ok" for t in traces), traces
+    finally:
+        await mcp_mgr.close_all()
+
+
+@pytest.mark.asyncio
+async def test_live_api_worker_subagent_isolated_git_worktree(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM WorkerSubagent fixes calculator.py inside an isolated Git Worktree, leaving main tree untouched."""
+    from forge_agent.core.subagent import WorkerSubagent
+    from forge_agent.sandbox.worktree import remove_worktree
+
+    repo = tmp_path / "wt_repo"
+    _seed_buggy_workspace(repo)
+    original_calc = (repo / "calculator.py").read_text(encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "wt@forge.local"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ForgeWT"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init buggy calc"], cwd=repo, check=True, capture_output=True)
+
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    worker = WorkerSubagent(llm=llm, sandbox=LocalSandbox(repo), max_steps=10)
+    res = await worker.execute_task(
+        task="Run pytest, fix both bugs in calculator.py so all tests pass.",
+        use_worktree=True,
+        branch_name="live-wt-fix",
+    )
+    try:
+        assert res.worktree_path and Path(res.worktree_path).is_dir()
+        assert res.total_tokens > 0
+        # Main working tree MUST remain 100% untouched!
+        assert (repo / "calculator.py").read_text(encoding="utf-8") == original_calc
+        # Isolated worktree MUST pass pytest!
+        wt_check = await LocalSandbox(Path(res.worktree_path)).run_command("python -m pytest -q", timeout=20)
+        assert wt_check.exit_code == 0, wt_check.stdout + wt_check.stderr
+    finally:
+        if res.worktree_path:
+            await remove_worktree(repo, res.worktree_path, force=True)

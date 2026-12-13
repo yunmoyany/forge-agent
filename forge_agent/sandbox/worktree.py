@@ -41,7 +41,22 @@ async def _run_git(cwd: Path, *args: str, timeout: float = 12.0) -> tuple[int, s
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+            await proc.communicate()
+        except ProcessLookupError:
+            pass
+        raise
+    finally:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
     return (
         proc.returncode if proc.returncode is not None else -1,
         out_b.decode("utf-8", errors="replace").strip(),

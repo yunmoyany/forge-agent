@@ -1102,6 +1102,265 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
             }
         ],
     ),
+    BenchmarkTask(
+        id="bug-15-async-race-cache",
+        editable_files=("async_cache.py",),
+        title="[Py] Async Single-Flight Coalescing Cache & Error Recovery",
+        category="concurrency",
+        difficulty="hard",
+        test_command="python -m pytest -q",
+        prompt=(
+            "Run `python -m pytest -q`, diagnose the async single-flight stampede and error-poisoning "
+            "bugs in `async_cache.py`, apply a clean minimal fix, and verify all tests pass."
+        ),
+        files={
+            "async_cache.py": (
+                "from __future__ import annotations\n\n"
+                "import asyncio\n"
+                "from typing import Awaitable, Callable, TypeVar\n\n"
+                "T = TypeVar('T')\n\n\n"
+                "class AsyncCoalescingCache:\n"
+                "    \"\"\"TTL cache that should coalesce concurrent misses for the same key into one upstream call.\"\"\"\n\n"
+                "    def __init__(self, ttl_sec: float = 5.0, clock: Callable[[], float] | None = None) -> None:\n"
+                "        self.ttl_sec = ttl_sec\n"
+                "        self._clock = clock or (lambda: asyncio.get_running_loop().time())\n"
+                "        self._values: dict[str, tuple[float, object]] = {}\n"
+                "        self._inflight: dict[str, asyncio.Future[object]] = {}\n\n"
+                "    async def get_or_load(self, key: str, loader: Callable[[], Awaitable[T]]) -> T:\n"
+                "        now = self._clock()\n"
+                "        cached = self._values.get(key)\n"
+                "        if cached is not None and cached[0] > now:\n"
+                "            return cached[1]  # type: ignore[return-value]\n\n"
+                "        # Bug 1: does not register an in-flight Future before awaiting loader(), causing cache stampede\n"
+                "        # Bug 2: does not clean up _inflight on loader failure or cancel\n"
+                "        value = await loader()\n"
+                "        self._values[key] = (self._clock() + self.ttl_sec, value)\n"
+                "        return value\n"
+            ),
+            "test_async_cache.py": (
+                "import asyncio\n"
+                "import pytest\n"
+                "from async_cache import AsyncCoalescingCache\n\n\n"
+                "def test_coalesces_concurrent_same_key_misses() -> None:\n"
+                "    async def run() -> None:\n"
+                "        now = [100.0]\n"
+                "        cache = AsyncCoalescingCache(ttl_sec=10.0, clock=lambda: now[0])\n"
+                "        calls = 0\n\n"
+                "        async def load() -> str:\n"
+                "            nonlocal calls\n"
+                "            calls += 1\n"
+                "            await asyncio.sleep(0.03)\n"
+                "            return f'val-{calls}'\n\n"
+                "        res = await asyncio.gather(*(cache.get_or_load('k1', load) for _ in range(5)))\n"
+                "        assert calls == 1\n"
+                "        assert res == ['val-1'] * 5\n\n"
+                "    asyncio.run(run())\n\n\n"
+                "def test_failed_loader_does_not_poison_subsequent_retries() -> None:\n"
+                "    async def run() -> None:\n"
+                "        cache = AsyncCoalescingCache(ttl_sec=10.0, clock=lambda: 100.0)\n"
+                "        attempt = 0\n\n"
+                "        async def flaky() -> str:\n"
+                "            nonlocal attempt\n"
+                "            attempt += 1\n"
+                "            await asyncio.sleep(0.01)\n"
+                "            if attempt == 1:\n"
+                "                raise RuntimeError('upstream 503')\n"
+                "            return 'recovered'\n\n"
+                "        with pytest.raises(RuntimeError, match='upstream 503'):\n"
+                "            await cache.get_or_load('k2', flaky)\n"
+                "        assert await cache.get_or_load('k2', flaky) == 'recovered'\n"
+                "        assert attempt == 2\n\n"
+                "    asyncio.run(run())\n"
+            ),
+        },
+        hidden_tests={
+            "test_async_cache_holdout.py": (
+                "import asyncio\n"
+                "import pytest\n"
+                "from async_cache import AsyncCoalescingCache\n\n\n"
+                "def test_concurrent_waiters_receive_error_and_ttl_expiry_reloads() -> None:\n"
+                "    async def run() -> None:\n"
+                "        now = [10.0]\n"
+                "        cache = AsyncCoalescingCache(ttl_sec=5.0, clock=lambda: now[0])\n"
+                "        calls = 0\n\n"
+                "        async def fail_once() -> str:\n"
+                "            nonlocal calls\n"
+                "            calls += 1\n"
+                "            await asyncio.sleep(0.02)\n"
+                "            if calls == 1:\n"
+                "                raise ValueError('boom')\n"
+                "            return f'ok-{calls}'\n\n"
+                "        r = await asyncio.gather(\n"
+                "            cache.get_or_load('x', fail_once),\n"
+                "            cache.get_or_load('x', fail_once),\n"
+                "            return_exceptions=True,\n"
+                "        )\n"
+                "        assert calls == 1\n"
+                "        assert all(isinstance(item, ValueError) for item in r)\n\n"
+                "        assert await cache.get_or_load('x', fail_once) == 'ok-2'\n"
+                "        assert await cache.get_or_load('x', fail_once) == 'ok-2'\n"
+                "        assert calls == 2\n\n"
+                "        now[0] = 15.1\n"
+                "        assert await cache.get_or_load('x', fail_once) == 'ok-3'\n"
+                "        assert calls == 3\n\n"
+                "    asyncio.run(run())\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "async_cache.py",
+                "old_text": (
+                    "        # Bug 1: does not register an in-flight Future before awaiting loader(), causing cache stampede\n"
+                    "        # Bug 2: does not clean up _inflight on loader failure or cancel\n"
+                    "        value = await loader()\n"
+                    "        self._values[key] = (self._clock() + self.ttl_sec, value)\n"
+                    "        return value"
+                ),
+                "new_text": (
+                    "        existing = self._inflight.get(key)\n"
+                    "        if existing is not None:\n"
+                    "            return await asyncio.shield(existing)  # type: ignore[return-value]\n\n"
+                    "        loop = asyncio.get_running_loop()\n"
+                    "        fut: asyncio.Future[object] = loop.create_future()\n"
+                    "        self._inflight[key] = fut\n"
+                    "        try:\n"
+                    "            value = await loader()\n"
+                    "            self._values[key] = (self._clock() + self.ttl_sec, value)\n"
+                    "            if not fut.done():\n"
+                    "                fut.set_result(value)\n"
+                    "            return value\n"
+                    "        except BaseException as exc:\n"
+                    "            if not fut.done():\n"
+                    "                fut.set_exception(exc)\n"
+                    "            raise\n"
+                    "        finally:\n"
+                    "            if self._inflight.get(key) is fut:\n"
+                    "                self._inflight.pop(key, None)"
+                ),
+            }
+        ],
+    ),
+    BenchmarkTask(
+        id="bug-16-js-workflow-state",
+        editable_files=("transitions.mjs", "engine.mjs"),
+        title="[JS] Multi-File Workflow State Machine Atomic Transition & Guard Bug",
+        category="javascript",
+        difficulty="hard",
+        test_command="node --test",
+        prompt=(
+            "Run `node --test`, diagnose the multi-file state transition table and atomic guard "
+            "bugs across `transitions.mjs` and `engine.mjs`, apply a clean fix, and verify all tests pass."
+        ),
+        files={
+            "transitions.mjs": (
+                "export const TRANSITIONS = {\n"
+                "  draft: ['review', 'cancelled'],\n"
+                "  review: ['approved', 'draft'],\n"
+                "  approved: ['published'],\n"
+                "  published: [],\n"
+                "  cancelled: [],\n"
+                "};\n\n"
+                "export function canTransition(fromState, toState) {\n"
+                "  const allowed = TRANSITIONS[fromState];\n"
+                "  if (!allowed) return false;\n"
+                "  return allowed.includes(toState);\n"
+                "}\n"
+            ),
+            "engine.mjs": (
+                "import { canTransition } from './transitions.mjs';\n\n"
+                "export class WorkflowEngine {\n"
+                "  constructor(initialState = 'draft') {\n"
+                "    this.state = initialState;\n"
+                "    this.history = [initialState];\n"
+                "  }\n\n"
+                "  transition(nextState, { guard } = {}) {\n"
+                "    if (!canTransition(this.state, nextState)) {\n"
+                "      throw new Error(`Invalid transition: ${this.state} -> ${nextState}`);\n"
+                "    }\n"
+                "    // Bug: mutates state and history BEFORE running guard, corrupting state when guard fails!\n"
+                "    this.state = nextState;\n"
+                "    this.history.push(nextState);\n"
+                "    if (typeof guard === 'function' && !guard(this.state, nextState)) {\n"
+                "      throw new Error(`Guard rejected transition to ${nextState}`);\n"
+                "    }\n"
+                "    return this.state;\n"
+                "  }\n"
+                "}\n"
+            ),
+            "workflow.test.mjs": (
+                "import test from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "import { WorkflowEngine } from './engine.mjs';\n\n"
+                "test('supports cancelling an approved workflow and preserves atomic state on guard failure', () => {\n"
+                "  const wf = new WorkflowEngine('draft');\n"
+                "  wf.transition('review');\n"
+                "  wf.transition('approved');\n"
+                "  assert.throws(\n"
+                "    () => wf.transition('published', { guard: (from, to) => from === 'approved' && false }),\n"
+                "    /Guard rejected/\n"
+                "  );\n"
+                "  // State and history must remain unchanged after rejected guard\n"
+                "  assert.equal(wf.state, 'approved');\n"
+                "  assert.deepEqual(wf.history, ['draft', 'review', 'approved']);\n"
+                "  // Approved workflow must be allowed to transition to cancelled\n"
+                "  assert.equal(wf.transition('cancelled'), 'cancelled');\n"
+                "  assert.deepEqual(wf.history, ['draft', 'review', 'approved', 'cancelled']);\n"
+                "});\n"
+            ),
+        },
+        hidden_tests={
+            "workflow_holdout.test.mjs": (
+                "import test from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "import { WorkflowEngine } from './engine.mjs';\n\n"
+                "test('passes previous state to guard and preserves state if guard throws', () => {\n"
+                "  const wf = new WorkflowEngine('draft');\n"
+                "  let seen = null;\n"
+                "  wf.transition('review', {\n"
+                "    guard: (from, to) => {\n"
+                "      seen = [from, to];\n"
+                "      return true;\n"
+                "    },\n"
+                "  });\n"
+                "  assert.deepEqual(seen, ['draft', 'review']);\n"
+                "  assert.throws(() => {\n"
+                "    wf.transition('approved', {\n"
+                "      guard: () => {\n"
+                "        throw new Error('guard crash');\n"
+                "      },\n"
+                "    });\n"
+                "  }, /guard crash/);\n"
+                "  assert.equal(wf.state, 'review');\n"
+                "  assert.deepEqual(wf.history, ['draft', 'review']);\n"
+                "});\n"
+            ),
+        },
+        reference_edits=[
+            {
+                "path": "transitions.mjs",
+                "old_text": "  approved: ['published'],",
+                "new_text": "  approved: ['published', 'cancelled'],",
+            },
+            {
+                "path": "engine.mjs",
+                "old_text": (
+                    "    // Bug: mutates state and history BEFORE running guard, corrupting state when guard fails!\n"
+                    "    this.state = nextState;\n"
+                    "    this.history.push(nextState);\n"
+                    "    if (typeof guard === 'function' && !guard(this.state, nextState)) {\n"
+                    "      throw new Error(`Guard rejected transition to ${nextState}`);\n"
+                    "    }"
+                ),
+                "new_text": (
+                    "    if (typeof guard === 'function' && !guard(this.state, nextState)) {\n"
+                    "      throw new Error(`Guard rejected transition to ${nextState}`);\n"
+                    "    }\n"
+                    "    this.state = nextState;\n"
+                    "    this.history.push(nextState);"
+                ),
+            },
+        ],
+    ),
 ]
 
 

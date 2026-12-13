@@ -49,6 +49,7 @@ class RecipeStep:
     mode: str = ""
     verify_cmd: str = ""
     max_steps: int = 0
+    max_retries: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +58,7 @@ class RecipeStep:
             "mode": self.mode,
             "verify_cmd": self.verify_cmd,
             "max_steps": self.max_steps,
+            "max_retries": self.max_retries,
         }
 
 
@@ -108,6 +110,7 @@ class RecipeStepOutcome:
     cost_usd: float
     verify_exit_code: int | None = None
     verify_output: str = ""
+    attempts: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +122,7 @@ class RecipeStepOutcome:
             "cost_usd": self.cost_usd,
             "verify_exit_code": self.verify_exit_code,
             "verify_output": self.verify_output,
+            "attempts": self.attempts,
         }
 
 
@@ -187,6 +191,7 @@ def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "
                     mode=str(st.get("mode") or "").strip().lower(),
                     verify_cmd=str(st.get("verify_cmd") or "").strip(),
                     max_steps=max(0, int(st.get("max_steps", 0) or 0)),
+                    max_retries=max(0, min(5, int(st.get("max_retries", st.get("verify_retries", 0)) or 0))),
                 )
             )
     if not steps:
@@ -321,36 +326,60 @@ async def run_recipe(
         if step_spec.max_steps > 0:
             harness.max_steps = step_spec.max_steps
 
-        res = await harness.run(
-            session_id=session["id"],
-            user_input=rendered_prompt,
-            inline_approval_resolver=_auto_resolve,
-        )
-        total_tokens += res.total_tokens
-        total_cost += res.estimated_cost_usd
-
+        step_tokens = 0
+        step_cost = 0.0
+        step_agent_steps = 0
         verify_exit: int | None = None
         verify_out = ""
-        st_status = "completed" if res.status == "completed" else "failed"
+        st_status = "failed"
+        final_answer = ""
+        attempts = 0
+        current_prompt = rendered_prompt
+        max_attempts = 1 + max(0, step_spec.max_retries)
 
-        if st_status == "completed" and step_spec.verify_cmd:
+        while attempts < max_attempts:
+            attempts += 1
+            res = await harness.run(
+                session_id=session["id"],
+                user_input=current_prompt,
+                inline_approval_resolver=_auto_resolve,
+            )
+            step_tokens += res.total_tokens
+            step_cost = round(step_cost + res.estimated_cost_usd, 6)
+            step_agent_steps += res.steps
+            final_answer = res.final_answer
+            st_status = "completed" if res.status == "completed" else "failed"
+            if st_status != "completed" or not step_spec.verify_cmd:
+                break
+
             vcmd = render_recipe_template(step_spec.verify_cmd, resolved_params)
             vres = await sandbox.run_command(vcmd, timeout=30)
             verify_exit = vres.exit_code
             verify_out = ((vres.stdout or "") + ("\n" + vres.stderr if vres.stderr else "")).strip()[:600]
-            if vres.exit_code != 0 or vres.timed_out:
-                st_status = "verify_failed"
+            if vres.exit_code == 0 and not vres.timed_out:
+                st_status = "completed"
+                break
+            st_status = "verify_failed"
+            if attempts < max_attempts:
+                current_prompt = (
+                    f"Verification command `{vcmd}` failed (exit={vres.exit_code}). "
+                    f"Diagnose and fix the issue based on this output:\n{verify_out}"
+                )
+
+        total_tokens += step_tokens
+        total_cost += step_cost
 
         outcomes.append(
             RecipeStepOutcome(
                 step_id=step_spec.id,
                 status=st_status,
-                final_answer=res.final_answer,
-                agent_steps=res.steps,
-                tokens=res.total_tokens,
-                cost_usd=res.estimated_cost_usd,
+                final_answer=final_answer,
+                agent_steps=step_agent_steps,
+                tokens=step_tokens,
+                cost_usd=step_cost,
                 verify_exit_code=verify_exit,
                 verify_output=verify_out,
+                attempts=attempts,
             )
         )
         if st_status != "completed":
