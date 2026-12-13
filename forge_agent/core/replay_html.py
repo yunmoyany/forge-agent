@@ -11,9 +11,11 @@ import html
 import json
 from typing import Any
 
+from forge_agent.core.redaction import redact_text
+
 
 def _esc(val: Any) -> str:
-    return html.escape(str(val if val is not None else ""), quote=True)
+    return html.escape(redact_text(str(val if val is not None else "")), quote=True)
 
 
 def _render_diff_or_code(text: str) -> str:

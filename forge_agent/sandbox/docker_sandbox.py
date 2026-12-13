@@ -13,6 +13,18 @@ from forge_agent.sandbox.base import CommandResult, OutputCallback
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
 
+def _close_proc_transport(proc: asyncio.subprocess.Process | None) -> None:
+    """Close Windows ProactorEventLoop subprocess pipe transport cleanly to avoid ResourceWarning."""
+    if proc is None:
+        return
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+
 class DockerSandbox:
     """Executes shell commands inside a hardened, network-isolated Docker container.
 
@@ -137,7 +149,10 @@ class DockerSandbox:
                     timed_out=False,
                     duration_ms=int((time.perf_counter() - t0) * 1000),
                 )
-            stdout_b, stderr_b = await proc.communicate()
+            try:
+                stdout_b, stderr_b = await proc.communicate()
+            finally:
+                _close_proc_transport(proc)
             if proc.returncode != 0:
                 return CommandResult(
                     exit_code=proc.returncode if proc.returncode is not None else 1,
@@ -156,6 +171,7 @@ class DockerSandbox:
         if not self._started:
             return
         self._started = False
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker",
@@ -168,6 +184,8 @@ class DockerSandbox:
             await asyncio.wait_for(proc.wait(), timeout=10.0)
         except Exception:
             pass
+        finally:
+            _close_proc_transport(proc)
 
     async def run_command(
         self,
@@ -255,6 +273,8 @@ class DockerSandbox:
                 timed_out=True,
                 duration_ms=duration_ms,
             )
+        finally:
+            _close_proc_transport(proc)
 
 
 class DockerSandboxPool:

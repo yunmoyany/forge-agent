@@ -1,0 +1,99 @@
+"""Zero-dependency Secret & Credential Redaction Engine.
+
+Scrubs API keys, cloud credentials, private keys, Bearer tokens, URL passwords, and sensitive
+environment assignments before tool outputs enter cloud LLM prompts, SQLite logs, OTel spans,
+or exported HTML trajectory replays.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# Ordered from most specific/multi-line to general patterns
+_SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "private_key",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED:private_key]",
+    ),
+    (
+        "github_token",
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+        "[REDACTED:github_token]",
+    ),
+    (
+        "aws_key",
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        "[REDACTED:aws_key]",
+    ),
+    (
+        "slack_token",
+        re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+        "[REDACTED:slack_token]",
+    ),
+    (
+        "google_api_key",
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        "[REDACTED:google_api_key]",
+    ),
+    (
+        "api_key",
+        re.compile(r"\bsk-(?:proj-|ant-api\d+-|sp-|live-|test-)?[A-Za-z0-9._-]{20,}\b"),
+        "[REDACTED:api_key]",
+    ),
+    (
+        "bearer_token",
+        re.compile(r"(\bBearer\s+)(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}\b", re.IGNORECASE),
+        r"\1[REDACTED:bearer_token]",
+    ),
+    (
+        "url_credentials",
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)(?!\[REDACTED:)([^/\s@]{4,})(@)"),
+        r"\1[REDACTED:url_credentials]\3",
+    ),
+    (
+        "env_secret",
+        re.compile(
+            r"(\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|CLIENT_SECRET)\b\s*[:=]\s*['\"]?)(?!\[REDACTED:)([^'\"\s\r\n]{8,})(['\"]?)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED:env_secret]\3",
+    ),
+)
+
+
+def redact_secrets(text: str) -> tuple[str, int]:
+    """Redact known secrets and credentials from `text`.
+
+    Returns `(redacted_text, total_replacements)`. Idempotent on already-redacted text.
+    """
+    if not text:
+        return text, 0
+    out = text
+    total = 0
+    for _kind, pattern, repl in _SECRET_RULES:
+        out, n = pattern.subn(repl, out)
+        total += n
+    return out, total
+
+
+def redact_text(text: str) -> str:
+    """Convenience wrapper returning only the redacted string."""
+    cleaned, _ = redact_secrets(text)
+    return cleaned
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively redact secrets inside strings, dicts, and lists (for trace/OTel metadata)."""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {k: redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(v) for v in value)
+    return value

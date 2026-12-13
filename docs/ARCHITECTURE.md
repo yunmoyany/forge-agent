@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.29.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.30.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -129,7 +129,8 @@ flowchart TB
 | **v0.26** | ✅ 已完成 | **全真 API 驱动与彻底清除离线 Mock**：从产品内核、CLI、Web UI 与评测引擎彻底移除离线 `MockLLMClient` / `BenchmarkMockLLMClient`，所有运行与评测均走真实云端或本地 OpenAI 兼容 API Key；新增 `@pytest.mark.live` 真实 API 端到端测试套件（覆盖连接流式、HITL 修复、只读子代理、FastAPI SSE、Clean-Workspace 评测与 Headless CLI）与双轨 GitHub Actions CI |
 | **v0.27** | ✅ 已完成 | **长会话韧性与 14 题跨语言真机基准刷新**：新增 **上下文超限自动应急压缩自愈（`context_length_exceeded` Recovery）**、**工具调用畸形 JSON 确定性修复与结构化自纠偏反馈**、**`apply_patch` 多文件事务级 Checkpoint 快照与一键 LIFO 回滚**、异常/取消步数精准记账、`examples/buggy_calculator` 示例复原，并实跑 **真实 `deepseek-chat` 14 题跨语言（12 Py + 2 JS）`clean-workspace-v1` + 100% 隐藏测试 28/28 100% Pass@1** 刷新评测报告（Adaptive 较 Baseline 节省 **18.6% Token / 18.4% 成本 / 22.3% 步数**，KV-Cache 命中率 **91.3%**） |
 | **v0.28** | ✅ 已完成 | **生产级通信、路由与历史完整性加固**：`ModelRouterClient` 智能错误分级（`401/402/403/404` 零等待秒切备用并即时熔断、`overflow` 透传压缩自愈不污染熔断器、`429` 遵循 `Retry-After`）、`ContextManager` 新增 **`sanitize_tool_call_history` 工具调用配对净化器**（消除分叉/取消/崩溃后的孤儿 `tool` 消息与 API 400）、SSE 通道升级 **`id:` + `Last-Event-ID` 断线续传、15s `: keepalive` 保活心跳与有界通道清理**、`read_file`/`edit_file` 二进制与超大文件安全拦截 |
-| **v0.29（当前）** | ✅ 已完成 | **纵深安全、存储并发与停机资源治理**：修复 `web_fetch` 的 **HTTP 302 跳转 SSRF 隐患**（改为 `follow_redirects=False` 逐跳发包前校验目标 IP/Host）并引入 **2 MB 流式下载内存封顶**；SQLite 持久化层升级一次性 WAL + `synchronous=NORMAL` + `busy_timeout=10s` + `traces`/`checkpoints`/`sessions` 复合索引；FastAPI `lifespan` 补齐停机取消在途任务与后台进程 `kill_all()` 零残留清理；`ExplorerSubagent` / `WorkerSubagent` 补齐畸形工具参数自纠偏护栏 |
+| **v0.29** | ✅ 已完成 | **纵深安全、存储并发与停机资源治理**：修复 `web_fetch` 的 **HTTP 302 跳转 SSRF 隐患**（改为 `follow_redirects=False` 逐跳发包前校验目标 IP/Host）并引入 **2 MB 流式下载内存封顶**；SQLite 持久化层升级一次性 WAL + `synchronous=NORMAL` + `busy_timeout=10s` + `traces`/`checkpoints`/`sessions` 复合索引；FastAPI `lifespan` 补齐停机取消在途任务与后台进程 `kill_all()` 零残留清理；`ExplorerSubagent` / `WorkerSubagent` 补齐畸形工具参数自纠偏护栏 |
+| **v0.30（当前）** | ✅ 已完成 | **凭证防泄露脱敏与无 Shell 只读 Git 探测**：新增零依赖 **全链路敏感凭证脱敏引擎（`redaction.py`）**，在工具输出进入 LLM 上下文、SQLite、OTel Span 与导出 HTML 轨迹回放前自动脱敏 API Key / GitHub / AWS / Slack / 私钥 / Bearer / URL 密码；`SecurityPolicyHook` 敏感路径拦截扩展至 `grep_search`/`lsp_diagnostics`/`code_symbols`/`git_inspect`；新增零 Shell 注入只读 **`git_inspect`** 工具（`status`/`diff`/`log`/`show`/`branch`，含选项与路径穿越防护，Plan/Ask/Debug 模式直通）；`DockerSandbox` 补齐 Windows 子进程句柄零警告清理 |
 
 ---
 

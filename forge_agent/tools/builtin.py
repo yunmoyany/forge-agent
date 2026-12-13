@@ -983,6 +983,107 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     )
 
 
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@:{}-]{1,120}$")
+
+
+async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    """Shell-free, read-only Git inspection tool safe for Plan/Ask/Debug/Code modes."""
+    action = str(args.get("action", "status")).strip().lower()
+    if action not in {"status", "diff", "log", "show", "branch"}:
+        return ToolExecutionResult(
+            output=f"Error: unsupported action '{action}'. Use one of: status, diff, log, show, branch.",
+            is_error=True,
+        )
+
+    ref = str(args.get("ref", "")).strip()
+    if ref:
+        if ref.startswith("-") or not _SAFE_GIT_REF_RE.match(ref):
+            return ToolExecutionResult(
+                output=f"Error: invalid or unsafe git ref '{ref}' (must not start with '-').",
+                is_error=True,
+            )
+
+    rel_path = str(args.get("path", "")).strip()
+    safe_rel = ""
+    if rel_path and rel_path != ".":
+        try:
+            target = resolve_safe_path(ctx.workspace_root, rel_path)
+            safe_rel = str(target.relative_to(ctx.workspace_root.resolve())).replace("\\", "/")
+        except (PermissionError, ValueError) as exc:
+            return ToolExecutionResult(output=f"Error: invalid path '{rel_path}': {exc}", is_error=True)
+
+    staged = bool(args.get("staged", False))
+    max_count = max(1, min(50, int(args.get("max_count", 15))))
+
+    cmd: list[str] = ["git", "-C", str(ctx.workspace_root)]
+    if action == "status":
+        cmd.extend(["status", "--short", "--branch"])
+        if safe_rel:
+            cmd.extend(["--", safe_rel])
+    elif action == "diff":
+        cmd.append("diff")
+        if staged:
+            cmd.append("--cached")
+        if ref:
+            cmd.append(ref)
+        if safe_rel:
+            cmd.extend(["--", safe_rel])
+    elif action == "log":
+        cmd.extend(["log", f"-n{max_count}", "--oneline", "--decorate"])
+        if ref:
+            cmd.append(ref)
+        if safe_rel:
+            cmd.extend(["--", safe_rel])
+    elif action == "show":
+        cmd.extend(["show", "--stat", ref or "HEAD"])
+        if safe_rel:
+            cmd.extend(["--", safe_rel])
+    elif action == "branch":
+        cmd.extend(["branch", "--list", "--verbose"])
+
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+    except FileNotFoundError:
+        return ToolExecutionResult(output="Error: `git` CLI is not installed on this host.", is_error=True)
+    except asyncio.TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.communicate()
+            except ProcessLookupError:
+                pass
+        return ToolExecutionResult(output=f"Error: git {action} timed out after 15s.", is_error=True)
+    finally:
+        if proc is not None:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+
+    stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
+    stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        return ToolExecutionResult(
+            output=f"git {action} failed (exit {proc.returncode}): {stderr_s or stdout_s}",
+            is_error=True,
+            metadata={"action": action, "exit_code": proc.returncode},
+        )
+    if not stdout_s:
+        stdout_s = f"(no output for `git {action}`)"
+    return ToolExecutionResult(
+        output=stdout_s,
+        metadata={"action": action, "ref": ref, "path": safe_rel},
+    )
+
+
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -1266,6 +1367,43 @@ def build_default_registry() -> ToolRegistry:
                 "required": ["symbol"],
             },
             handler=_code_symbols,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="git_inspect",
+            description=(
+                "Shell-free, read-only Git repository inspection (`status`, `diff`, `log`, `show`, `branch`). "
+                "Safe in Plan/Ask/Debug/Code modes without invoking `run_bash`."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "diff", "log", "show", "branch"],
+                        "description": "Read-only git operation to perform (default 'status').",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional relative file or directory path filter.",
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Optional git commit SHA, branch, or range (e.g. 'HEAD~1', 'main..HEAD').",
+                    },
+                    "staged": {
+                        "type": "boolean",
+                        "description": "For action='diff', inspect staged index changes (`--cached`).",
+                    },
+                    "max_count": {
+                        "type": "integer",
+                        "description": "For action='log', number of commits to show (1..50, default 15).",
+                    },
+                },
+            },
+            handler=_git_inspect,
             read_only=True,
         )
     )

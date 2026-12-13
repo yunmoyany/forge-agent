@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.29.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.30.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.29.0）
+## 核心特性（v0.30.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
@@ -66,7 +66,7 @@ flowchart TB
   - 直接解析 DeepSeek `prompt_cache_hit_tokens` 与 OpenAI `cached_tokens`，在顶栏**上下文占用仪表盘 + `/context` 分项 Token 透视浮层**（系统/工作区/对话/工具/摘要五色堆叠条）、Trace 瀑布图与独立 `/eval` 评测工作台实时展示 **KV-Cache 命中率（实测 84.6%–90.8%）** 与 **预估美元成本**；
   - 支持超大工具输出自动落盘（Spill-to-Disk）、**60% 压力门控两级自动压缩（LLM 结构化语义摘要 + 规则容灾回退）**、**上下文超限自动应急压缩与无缝重试自愈（`context_length_exceeded` Recovery）**、**工具调用畸形 JSON 容错修复与结构化自纠偏反馈**、手动 `/compact [focus]` 与跨压缩持久化的 **`todo_write` 结构化任务清单**。
 - **PreToolUse / PostToolUse / Stop 全链路确定性钩子、细粒度权限与双重回滚**
-  - `PreToolUse` 安全策略支持**四档本地权限模式（`请求审查 strict` / `默认 default` / `自动 auto` / `Turbo`）**与**引号感知 Shell 命令子句拆分校验（`parse_shell_command`）**，对 `&&` / `||` / `;` / `|` 逐条独立校验，严防 `pytest && rm` / `$(...)` / `cat .env` / `curl|bash` 绕过；支持 `.forge/permissions.json` 通配符细粒度规则与审批卡一键「始终允许此类」；
+  - `PreToolUse` 安全策略支持**四档本地权限模式（`请求审查 strict` / `默认 default` / `自动 auto` / `Turbo`）**、**全链路敏感凭证自动脱敏引擎（`redaction.py`：在工具输出进入 LLM 上下文、SQLite、OTel Span 与导出 HTML 回放前自动脱敏 API Key / GitHub / AWS / 私钥 / Bearer / URL 密码）**、**无 Shell 注入只读 `git_inspect` 工具**（支持 `status`/`diff`/`log`/`show`/`branch`，Plan/Ask/Debug 模式直通）与**引号感知 Shell 命令子句拆分校验（`parse_shell_command`）**，对 `&&` / `||` / `;` / `|` 逐条独立校验，严防 `pytest && rm` / `$(...)` / `cat .env` / `curl|bash` 绕过；支持 `.forge/permissions.json` 通配符细粒度规则与审批卡一键「始终允许此类」；
   - `PostToolUse` & **`Stop` 完成门禁钩子**（`post_hooks.py`）+ **LSP / 静态诊断与符号导航（`diagnostics.py`、`symbols.py`）**：内置零依赖 Python AST 未定义符号/语法诊断并自动发现本机 `ruff` / `pyright` / `tsc`，提供按需 **`lsp_diagnostics`** 与 **`code_symbols`（定义跳转 / 全库引用查找）**只读工具，并在每次文件变更后自动把精准行列号报错反馈给模型；配置 **`Stop` 门禁钩子**后，Agent 准备结束前自动执行验收命令（如 `pytest -q`），不通过则阻断结束并要求当轮自愈；
   - **后台终端进程管理**：支持 `run_bash(background=True)` 启动常驻服务/构建，搭配 `process_output` / `process_kill` 工具，并在任务结束或取消时自动清理孤儿进程；
   - **双重事务级回滚**：文件级快照（`File Checkpoints` + LIFO Rollback）+ 独立 **Shadow Git 影子仓库整库快照（`shadow_git.py`）**，不污染真实 `.git` 历史即可一键恢复包括 `run_bash` 脚本副作用在内的全部工作区变更；

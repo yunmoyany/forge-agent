@@ -12,6 +12,8 @@ from typing import Any
 
 import httpx
 
+from forge_agent.core.redaction import redact_text
+
 
 def _trace_id_from_run(run_id: str) -> str:
     return hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:32]
@@ -72,7 +74,9 @@ class OTelSpanExporter:
 
         if metadata:
             for k, v in metadata.items():
-                if isinstance(v, (str, int, float, bool)):
+                if isinstance(v, str):
+                    attrs[f"forge.meta.{k}"] = redact_text(v)
+                elif isinstance(v, (int, float, bool)):
                     attrs[f"forge.meta.{k}"] = v
 
         return {

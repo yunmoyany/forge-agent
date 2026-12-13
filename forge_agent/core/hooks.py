@@ -229,8 +229,11 @@ class SecurityPolicyHook:
                 risk_level="medium",
             )
 
-        # 1. Check secret file access across file tools (including multi-file apply_patch)
-        if tool_name in {"read_file", "write_file", "edit_file", "multi_edit"}:
+        # 1. Check secret file access across file & inspection tools (including multi-file apply_patch)
+        if tool_name in {
+            "read_file", "write_file", "edit_file", "multi_edit",
+            "grep_search", "lsp_diagnostics", "code_symbols", "git_inspect",
+        }:
             path = str(arguments.get("path", ""))
             for pat in self.DENY_PATH_PATTERNS:
                 if pat.search(path):
@@ -259,7 +262,7 @@ class SecurityPolicyHook:
         if (
             tool_name in {
                 "read_file", "grep_search", "glob_files", "repo_map",
-                "lsp_diagnostics", "code_symbols", "mcp_read_resource",
+                "lsp_diagnostics", "code_symbols", "git_inspect", "mcp_read_resource",
                 "todo_write", "load_skill", "delegate_explore",
                 "process_output", "process_kill",
             }

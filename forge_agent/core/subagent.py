@@ -13,6 +13,7 @@ from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
+from forge_agent.core.redaction import redact_text
 from forge_agent.sandbox import create_sandbox
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.sandbox.worktree import create_worktree
@@ -197,7 +198,7 @@ class ExplorerSubagent:
                         files_inspected.append(p)
                 exec_res = await self.tools.execute(tc_item.name, tc_item.arguments, child_tool_ctx)
                 out_str, _ = self.context.truncate_or_spill(
-                    exec_res.output, workspace_root=workspace_root, tool_call_id=tc_item.id
+                    redact_text(exec_res.output), workspace_root=workspace_root, tool_call_id=tc_item.id
                 )
                 return tc_item, out_str
 
@@ -546,7 +547,7 @@ class WorkerSubagent:
                     child_ctx.tool_call_id = tc.id
                     res = await self.tools.execute(tc.name, tc.arguments, child_ctx)
                     out_text, _ = self.context.truncate_or_spill(
-                        res.output, workspace_root=workspace_root, tool_call_id=tc.id
+                        redact_text(res.output), workspace_root=workspace_root, tool_call_id=tc.id
                     )
                     if not res.is_error:
                         if tc.name in {"write_file", "edit_file", "multi_edit"}:

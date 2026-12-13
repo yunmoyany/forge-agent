@@ -18,6 +18,7 @@ from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
 from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd, is_context_overflow_error
 from forge_agent.core.mentions import resolve_at_mentions
+from forge_agent.core.redaction import redact_secrets, redact_value
 from forge_agent.core.post_hooks import (
     PostToolHookRunner,
     format_post_hook_feedback,
@@ -498,8 +499,9 @@ class AgentHarness:
                     t_ms: int,
                     parallel_batch_size: int = 1,
                 ) -> None:
+                    safe_output, redaction_count = redact_secrets(exec_res.output)
                     clipped_output, spill_meta = self.context.truncate_or_spill(
-                        exec_res.output, workspace_root=workspace_root, tool_call_id=tc_item.id
+                        safe_output, workspace_root=workspace_root, tool_call_id=tc_item.id
                     )
                     if tc_item.name in {"read_file", "write_file", "edit_file", "multi_edit", "lsp_diagnostics"}:
                         rel_p = str(tc_item.arguments.get("path") or "").strip()
@@ -510,10 +512,12 @@ class AgentHarness:
                             if rp:
                                 touched_files.add(str(rp).replace("\\", "/"))
                     trace_meta: dict[str, Any] = {
-                        **exec_res.metadata,
+                        **redact_value(exec_res.metadata),
                         **spill_meta,
-                        "arguments": tc_item.arguments,
+                        "arguments": redact_value(tc_item.arguments),
                     }
+                    if redaction_count > 0:
+                        trace_meta["secrets_redacted"] = redaction_count
                     if parallel_batch_size > 1:
                         trace_meta["parallel_batch"] = parallel_batch_size
 
