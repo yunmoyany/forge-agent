@@ -401,6 +401,12 @@ class StdioMCPClient:
                         await self._proc.wait()
                     except Exception:
                         pass
+            transport = getattr(self._proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
             self._proc = None
 
 

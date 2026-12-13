@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.30.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.31.0-18181b.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
@@ -53,7 +53,7 @@ flowchart TB
 
 ---
 
-## 核心特性（v0.30.0）
+## 核心特性（v0.31.0）
 
 - **白盒异步 Agent Loop（波次并发 + 多模式 Stuck Detector + 优雅中断 + 全链路 OTel）**
   - 手写事件驱动主循环，支持**混合轮次段级波次并发调度**（同一轮连续只读工具自动 `asyncio.gather` 并发，变更/审批工具严格保序）、**原生 `reasoning_content` 深度思考链实时流式透传与折叠展示**（兼容 DeepSeek-R1 / QwQ / o3 / OpenRouter）以及 **`run_bash` 实时逐行流式终端输出**（`tool_output_delta`）；
@@ -130,13 +130,16 @@ uv run forge map examples/buggy_calculator
 # 1. 运行确定性组件与独立判题器测试（不消耗 Token）
 uv run pytest -v -m "not live"
 
-# 2. 运行真实 LLM 端到端测试（自动读取 .env / OPENAI_API_KEY / 本地 Ollama / .forge/llm_config.json）
+# 2. 运行真实 LLM 端到端测试（自动读取 .env / OPENAI_API_KEY / 本地 Ollama / .forge/llm_config.json；内置 Python + JS 轮换抽题）
 uv run pytest -v -m live
 
-# 3. 查看 14 道内置跨语言 BugFix 评测题（12 Python + 2 JS）与 4 种策略
+# 3. 持续不重复轮换评测（每轮自动从未测题池抽取新题，跑完 14 题自动开启下一轮）
+uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
+
+# 4. 查看 14 道内置跨语言 BugFix 评测题（12 Python + 2 JS）与 4 种策略
 uv run forge eval list
 
-# 4. 使用真实云端或本地 API 3 路并发运行多策略 A/B 对比并导出 Markdown 报告
+# 5. 使用真实云端或本地 API 3 路并发运行多策略 A/B 对比并导出 Markdown 报告
 uv run forge eval run \
   --strategies baseline_react,full_harness,adaptive_harness \
   --concurrency 3 \

@@ -8,6 +8,8 @@ real test execution inside a fresh temporary sandbox.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -1108,3 +1110,77 @@ def get_tasks(task_ids: list[str] | None = None) -> list[BenchmarkTask]:
         return list(BENCHMARK_TASKS)
     wanted = set(task_ids)
     return [t for t in BENCHMARK_TASKS if t.id in wanted]
+
+
+def select_rotating_tasks(
+    count: int = 3,
+    *,
+    state_path: str | Path | None = None,
+    language: str | None = None,
+    difficulty: str | None = None,
+    seed: int | None = None,
+) -> list[BenchmarkTask]:
+    """Select `count` non-repeating benchmark tasks across consecutive runs (full-pool rotation).
+
+    Persists visited task IDs in `state_path` (default `.forge/eval_rotation.json`) so repeated test
+    or eval runs continuously rotate through different bugs and never repeat until the entire pool
+    has been exercised.
+    """
+    import json
+    import random
+    from pathlib import Path as _Path
+
+    pool = list(BENCHMARK_TASKS)
+    if language:
+        lang = language.strip().lower()
+        if lang in {"js", "javascript", "node"}:
+            pool = [t for t in pool if t.category == "javascript"]
+        elif lang in {"py", "python"}:
+            pool = [t for t in pool if t.category != "javascript"]
+    if difficulty:
+        diff = difficulty.strip().lower()
+        pool = [t for t in pool if t.difficulty == diff]
+    if not pool:
+        return []
+
+    want = max(1, min(int(count), len(pool)))
+    s_path = _Path(state_path) if state_path is not None else (_Path(".forge") / "eval_rotation.json")
+    bucket_key = f"{language or 'all'}:{difficulty or 'all'}"
+    state: dict[str, Any] = {}
+    if s_path.is_file():
+        try:
+            loaded = json.loads(s_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except (OSError, json.JSONDecodeError):
+            state = {}
+
+    seen_ids = set(state.get(bucket_key, []))
+    unseen = [t for t in pool if t.id not in seen_ids]
+    rng = random.Random(seed)
+
+    picked: list[BenchmarkTask] = []
+    if len(unseen) >= want:
+        rng.shuffle(unseen)
+        picked = unseen[:want]
+        new_seen = list(seen_ids | {t.id for t in picked})
+    else:
+        # Exhaust remaining unseen tasks first, then start a fresh cycle for the remainder
+        rng.shuffle(unseen)
+        picked.extend(unseen)
+        remainder_pool = [t for t in pool if t.id not in {p.id for p in picked}]
+        rng.shuffle(remainder_pool)
+        extra = remainder_pool[: max(0, want - len(picked))]
+        picked.extend(extra)
+        new_seen = [t.id for t in extra]
+
+    if len(new_seen) >= len(pool):
+        new_seen = []
+
+    state[bucket_key] = new_seen
+    try:
+        s_path.parent.mkdir(parents=True, exist_ok=True)
+        s_path.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return picked

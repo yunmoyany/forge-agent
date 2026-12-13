@@ -22,6 +22,15 @@ VENDOR_PRESETS: list[dict[str, Any]] = [
         "needs_api_key": True,
     },
     {
+        "id": "qianwen_maas",
+        "label": "千问AI平台 (余额按量)",
+        "provider": "openai",
+        "base_url": "https://maas.qianwenaiapi.com/compatible-mode/v1",
+        "model": "deepseek-v4.1-flash-1017",
+        "models": ["deepseek-v4.1-flash-1017", "qwen3.8-max", "qwen-plus"],
+        "needs_api_key": True,
+    },
+    {
         "id": "qwen",
         "label": "通义千问 (DashScope)",
         "provider": "openai",

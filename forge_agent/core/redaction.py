@@ -41,7 +41,7 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "api_key",
-        re.compile(r"\bsk-(?:proj-|ant-api\d+-|sp-|live-|test-)?[A-Za-z0-9._-]{20,}\b"),
+        re.compile(r"\bsk-(?:proj-|ant-api\d+-|sp-|ws-|live-|test-)?[A-Za-z0-9._-]{20,}\b"),
         "[REDACTED:api_key]",
     ),
     (

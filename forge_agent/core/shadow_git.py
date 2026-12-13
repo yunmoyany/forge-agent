@@ -9,8 +9,11 @@ scripts—without ever touching or polluting the project's real `.git/` history.
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 from pathlib import Path
+
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 _SHADOW_EXCLUDES = """.git/
 .forge/
@@ -23,12 +26,28 @@ __pycache__/
 .ruff_cache/
 dist/
 build/
+target/
+.next/
+*.pyc
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
 .env
 .env.*
 """
+
+
+def _close_proc_transport(proc: asyncio.subprocess.Process | None) -> None:
+    if proc is None:
+        return
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
 
 
 def _git_available() -> bool:
@@ -74,6 +93,8 @@ async def _run_shadow_git(
         except ProcessLookupError:
             pass
         return -1, "", "shadow git command timed out"
+    finally:
+        _close_proc_transport(proc)
     return (
         proc.returncode if proc.returncode is not None else -1,
         out_b.decode("utf-8", errors="replace"),
@@ -98,7 +119,10 @@ async def _ensure_shadow_repo(workspace_root: Path) -> Path | None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        finally:
+            _close_proc_transport(proc)
         if proc.returncode != 0:
             return None
     exclude_file = shadow_dir / "info" / "exclude"
@@ -142,7 +166,7 @@ async def restore_workspace_snapshot(workspace_root: Path, target_tree_sha: str)
     if shadow_dir is None:
         return False, "Git is not available for shadow snapshot restore."
     sha = target_tree_sha.strip()
-    if not sha:
+    if not sha or not _HEX_SHA_RE.match(sha):
         return False, "Invalid snapshot SHA."
     ws = workspace_root.resolve()
     # Stage current files first so read-tree --reset -u cleanly detects & removes newly added files too

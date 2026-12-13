@@ -8,6 +8,9 @@ No offline/mock LLM is used anywhere.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +28,11 @@ from forge_agent.core.loop import AgentHarness
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.core.subagent import ExplorerSubagent
 from forge_agent.eval.runner import EvalRunner
+from forge_agent.eval.tasks import select_rotating_tasks
 from forge_agent.sandbox.local import LocalSandbox
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.builtin import build_default_registry
-from tests.conftest import LiveLLMConfig, make_live_settings
+from tests.conftest import LiveLLMConfig, REPO_ROOT, make_live_settings
 
 pytestmark = pytest.mark.live
 
@@ -334,3 +338,102 @@ def test_live_api_cli_headless_json_and_stream_json(
     ev_types = [ln["type"] for ln in lines]
     assert "run_started" in ev_types
     assert "run_completed" in ev_types
+
+
+@pytest.mark.asyncio
+async def test_live_api_rotating_python_benchmark_task(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Continuously rotates across all 12 Python Mini-SWE-Bench tasks (no repeats across consecutive runs)."""
+    rot_file = REPO_ROOT / ".forge" / "live_pytest_rotation.json"
+    seed_raw = os.getenv("FORGE_TEST_SEED")
+    seed = int(seed_raw) if seed_raw and seed_raw.isdigit() else None
+    picked = select_rotating_tasks(count=1, state_path=rot_file, language="python", seed=seed)
+    assert len(picked) == 1
+    task = picked[0]
+
+    cfg = make_live_settings(live_llm_config, tmp_path / "rot_py.db", forge_max_steps=14)
+    runner = EvalRunner(cfg, eval_dir=tmp_path / "eval_runs")
+    summary = await runner.run_benchmark(
+        strategy_ids=["adaptive_harness"],
+        task_ids=[task.id],
+        provider="openai",
+        model=live_llm_config.model,
+    )
+    assert len(summary.outcomes) == 1
+    outcome = summary.outcomes[0]
+    assert outcome.passed is True, f"Rotating Python task {task.id} failed: {outcome.grader_output}"
+    assert outcome.total_tokens > 0
+
+
+@pytest.mark.asyncio
+async def test_live_api_rotating_js_benchmark_task(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Continuously rotates across cross-language JavaScript/Node.js benchmark tasks (`node --test` + hidden tests)."""
+    if not shutil.which("node"):
+        pytest.skip("Node.js not available on host")
+    rot_file = REPO_ROOT / ".forge" / "live_pytest_rotation.json"
+    seed_raw = os.getenv("FORGE_TEST_SEED")
+    seed = int(seed_raw) if seed_raw and seed_raw.isdigit() else None
+    picked = select_rotating_tasks(count=1, state_path=rot_file, language="js", seed=seed)
+    assert len(picked) == 1
+    task = picked[0]
+
+    cfg = make_live_settings(live_llm_config, tmp_path / "rot_js.db", forge_max_steps=14)
+    runner = EvalRunner(cfg, eval_dir=tmp_path / "eval_runs")
+    summary = await runner.run_benchmark(
+        strategy_ids=["adaptive_harness"],
+        task_ids=[task.id],
+        provider="openai",
+        model=live_llm_config.model,
+    )
+    assert len(summary.outcomes) == 1
+    outcome = summary.outcomes[0]
+    assert outcome.passed is True, f"Rotating JS task {task.id} failed: {outcome.grader_output}"
+    assert outcome.total_tokens > 0
+
+
+@pytest.mark.asyncio
+async def test_live_api_git_inspect_plan_mode_and_secret_redaction(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM uses read-only `git_inspect` in Plan Mode while secret redaction scrubs credentials end-to-end."""
+    repo = tmp_path / "git_live_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "live@forge.local"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ForgeLive"], cwd=repo, check=True, capture_output=True)
+    (repo / "service.py").write_text("TIMEOUT = 10\n", encoding="utf-8")
+    fake_secret = "sk-proj-LiveRedactionTestSecret1234567890"
+    (repo / "notes.txt").write_text(f"service=api\nOPENAI_API_KEY={fake_secret}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "seed repo"], cwd=repo, check=True, capture_output=True)
+    (repo / "service.py").write_text("TIMEOUT = 30\n", encoding="utf-8")
+
+    store = SessionStore(tmp_path / "live_redact.db")
+    sess = store.create_session(workspace=str(repo), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    harness = AgentHarness(
+        llm=llm,
+        tools=build_default_registry(),
+        sandbox=LocalSandbox(repo),
+        store=store,
+        hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=True, plan_only=True)]),
+        max_steps=8,
+    )
+    res = await harness.run(
+        sess["id"],
+        "Use git_inspect (action='diff') to inspect uncommitted changes and read_file on notes.txt, then summarize concisely.",
+    )
+    assert res.status == "completed", res
+    assert "30" in res.final_answer or "TIMEOUT" in res.final_answer
+    # Raw secret must NEVER appear in persisted messages or final LLM answer!
+    assert fake_secret not in res.final_answer
+    for msg in store.get_messages(sess["id"]):
+        assert fake_secret not in str(msg.get("content") or "")

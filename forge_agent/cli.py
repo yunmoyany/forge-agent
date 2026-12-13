@@ -32,7 +32,7 @@ from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.eval.report import format_markdown_report
 from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
-from forge_agent.eval.tasks import BENCHMARK_TASKS
+from forge_agent.eval.tasks import BENCHMARK_TASKS, select_rotating_tasks
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox import create_sandbox
 from forge_agent.sandbox.worktree import create_worktree
@@ -487,6 +487,29 @@ def eval_run(
 ) -> None:
     """Run Mini-SWE-Bench across strategies and print quantitative comparison table."""
     asyncio.run(_eval_run_async(strategies, tasks, provider, model, concurrency, output))
+
+
+@eval_app.command("rotate")
+def eval_rotate(
+    count: int = typer.Option(3, "--count", "-n", help="Number of rotating tasks to sample (1-14)"),
+    strategies: str = typer.Option(
+        "adaptive_harness", "--strategies", help="Comma-separated strategy IDs"
+    ),
+    language: str | None = typer.Option(None, "--language", "-l", help="Filter pool: python | js"),
+    difficulty: str | None = typer.Option(None, "--difficulty", "-d", help="Filter pool: easy | medium | hard"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    model: str | None = typer.Option(None, "--model", "-m"),
+    concurrency: int = typer.Option(3, "--concurrency", "-c", help="Parallel sandbox workers (1-8)"),
+    output: str | None = typer.Option(None, "--output", "-o", help="Optional Markdown report path"),
+) -> None:
+    """Continuously rotate through unvisited Mini-SWE-Bench tasks without repeating until full cycle completes."""
+    picked = select_rotating_tasks(count=count, language=language, difficulty=difficulty)
+    if not picked:
+        console.print("[red]No tasks matched the requested filters.[/red]")
+        raise typer.Exit(code=1)
+    ids_csv = ",".join(t.id for t in picked)
+    console.print(f"[bold cyan]Rotating Eval Batch ({len(picked)} tasks):[/bold cyan] {ids_csv}")
+    asyncio.run(_eval_run_async(strategies, ids_csv, provider, model, concurrency, output))
 
 
 async def _eval_run_async(
