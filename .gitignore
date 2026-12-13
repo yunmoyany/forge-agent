@@ -10,8 +10,10 @@ htmlcov/
 .forge/
 *.db
 *.sqlite3
-dist/
-build/
+/dist/
+/build/
+!desktop/dist/
+!desktop/dist/**
 *.egg-info/
 .DS_Store
 Thumbs.db
@@ -20,3 +22,9 @@ Thumbs.db
 
 # Keep local personal notes out of public repository
 docs/INTERVIEW_GUIDE.md
+
+# Desktop (Tauri + PyInstaller sidecar) build artifacts
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/forge-backend*
+*.spec

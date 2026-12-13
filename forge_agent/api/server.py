@@ -46,6 +46,7 @@ from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
 from forge_agent.eval.tasks import BENCHMARK_TASKS
 from forge_agent.mcp.client import MCPServerConfig
 from forge_agent.mcp.manager import MCPManager
+from forge_agent.paths import get_bundle_root, get_web_dir, is_desktop_mode, is_frozen
 from forge_agent.sandbox import DockerSandboxPool, create_sandbox, resolve_safe_path
 from forge_agent.sandbox.worktree import create_worktree, list_worktrees, remove_worktree
 from forge_agent.skills.loader import (
@@ -417,9 +418,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         '<path d="M17.5 5L8 18h7.5l-1 9L24 14h-7.5l1-9z" fill="#fff"/>'
         "</svg>"
     )
-    web_index_path = Path(__file__).resolve().parent.parent / "web" / "index.html"
-    web_eval_path = Path(__file__).resolve().parent.parent / "web" / "eval.html"
-    repo_root = Path(__file__).resolve().parent.parent.parent
+    web_dir = get_web_dir()
+    web_index_path = web_dir / "index.html"
+    web_eval_path = web_dir / "eval.html"
+    repo_root = get_bundle_root()
     data_dir = cfg.resolved_db_path().parent
     user_skills_dir = data_dir / "skills"
     user_mcp_path = data_dir / "mcp_servers.json"
@@ -554,6 +556,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "skills_count": len(skills.list_skills()),
             "mcp_tools_count": len(mcp_manager.list_tools()),
             "explorer_subagent_enabled": cfg.forge_enable_explorer_subagent,
+            "desktop_mode": is_desktop_mode(),
+            "default_workspace": llm_config.default_workspace,
+            "data_dir": str(data_dir),
         }
 
     @app.get("/api/doctor")
@@ -801,10 +806,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         demo_script = repo_root / "examples" / "mcp_demo_server.py"
         if not demo_script.exists():
             raise HTTPException(status_code=404, detail="Bundled MCP demo server script not found")
+        python_cmd = (shutil.which("python3") or shutil.which("python") or "python") if is_frozen() else sys.executable
         server_cfg = MCPServerConfig(
             name="demo-inspector",
             transport="stdio",
-            command=sys.executable,
+            command=python_cmd,
             args=[str(demo_script)],
             cwd=str(repo_root),
         )

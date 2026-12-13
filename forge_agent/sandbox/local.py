@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from forge_agent.paths import is_frozen
 from forge_agent.sandbox.base import CommandResult, OutputCallback
 
 
@@ -30,12 +31,14 @@ class LocalSandbox:
         env = os.environ.copy()
         # Preserve the venv bin/Scripts dir WITHOUT resolving symlinks: on Linux `uv venv`,
         # `.venv/bin/python` symlinks to a base Python outside the venv that lacks pytest/deps!
-        venv_bin = str(Path(sys.executable).parent)
-        path_key = next((k for k in env if k.lower() == "path"), "PATH")
-        current_path = env.get(path_key, "")
-        path_parts = [p for p in current_path.split(os.pathsep) if p]
-        if not path_parts or os.path.normcase(path_parts[0]) != os.path.normcase(venv_bin):
-            env[path_key] = f"{venv_bin}{os.pathsep}{current_path}" if current_path else venv_bin
+        # Skip in frozen sidecar binaries where `sys.executable` is the bundled app binary itself.
+        if not is_frozen():
+            venv_bin = str(Path(sys.executable).parent)
+            path_key = next((k for k in env if k.lower() == "path"), "PATH")
+            current_path = env.get(path_key, "")
+            path_parts = [p for p in current_path.split(os.pathsep) if p]
+            if not path_parts or os.path.normcase(path_parts[0]) != os.path.normcase(venv_bin):
+                env[path_key] = f"{venv_bin}{os.pathsep}{current_path}" if current_path else venv_bin
         env["PYTHONUTF8"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"

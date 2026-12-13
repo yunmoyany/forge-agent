@@ -2677,7 +2677,8 @@
             <div>
               <label style="margin-bottom:4px;">工作区路径 (Workspace)</label>
               <div class="row" style="gap:6px;">
-                <input id="wsQuickInput" placeholder="examples/buggy_calculator 或绝对路径" style="font-family:var(--mono);font-size:12px;padding:6px 9px;" />
+                <input id="wsQuickInput" placeholder="输入本地项目路径或点击浏览" style="font-family:var(--mono);font-size:12px;padding:6px 9px;" />
+                <button type="button" id="wsBrowseBtn" style="display:none;padding:6px 9px;font-size:12px;flex-shrink:0;" title="选择本地文件夹">浏览</button>
                 <button class="primary" id="wsApplyBtn" style="padding:6px 11px;font-size:12px;flex-shrink:0;">应用</button>
               </div>
             </div>
@@ -3127,8 +3128,9 @@
                   <div class="set-row-title">默认工作区目录</div>
                   <div class="set-row-desc">新建对话默认指向的本地项目目录（CLI 与 Web 共享）。</div>
                 </div>
-                <div class="set-row-ctrl">
+                <div class="set-row-ctrl" style="display:flex;gap:6px;align-items:center;">
                   <input id="cfgDefaultWs" placeholder="examples/buggy_calculator" style="font-family:var(--mono);font-size:12px;" />
+                  <button type="button" id="cfgWsBrowseBtn" style="display:none;padding:6px 10px;font-size:12px;flex-shrink:0;">浏览</button>
                 </div>
               </div>
             </div>
@@ -3860,12 +3862,33 @@
 
     window.closeModal = (id) => $(id)?.classList.remove('open');
 
+    function hasTauriDesktop() {
+      return !!(window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function');
+    }
+
+    async function pickDesktopFolder(initialPath = '') {
+      if (!hasTauriDesktop()) return null;
+      try {
+        const chosen = await window.__TAURI__.core.invoke('pick_workspace_folder', {
+          initialPath: initialPath || null,
+        });
+        return typeof chosen === 'string' && chosen.trim() ? chosen.trim() : null;
+      } catch (e) {
+        showToast('打开文件夹选择器失败: ' + (e?.message || e), 'err');
+        return null;
+      }
+    }
+
     async function init() {
       loadLocalUiPrefs();
       const health = await api('/api/health');
-      $('sbVersionTag').textContent = 'v' + health.version;
-      state.draftWorkspace = 'examples/buggy_calculator';
+      $('sbVersionTag').textContent = 'v' + health.version + (health.desktop_mode ? ' · Desktop' : '');
+      state.draftWorkspace = health.default_workspace || 'examples/buggy_calculator';
       state.draftSandbox = health.default_sandbox_mode || 'local';
+      if (hasTauriDesktop()) {
+        if ($('wsBrowseBtn')) $('wsBrowseBtn').style.display = 'inline-flex';
+        if ($('cfgWsBrowseBtn')) $('cfgWsBrowseBtn').style.display = 'inline-flex';
+      }
       await Promise.all([refreshLLMConfig(), refreshCapabilities(), refreshSessions()]);
       const firstActive = state.sessions.find(s => !s.is_archived);
       if (firstActive) {
@@ -7183,6 +7206,21 @@
     $('wsChipBtn').onclick = toggleWsPopover;
     $('sandboxBadge').onclick = toggleWsPopover;
     $('wsApplyBtn').onclick = () => applyWorkspaceChoice($('wsQuickInput').value);
+    if ($('wsBrowseBtn')) {
+      $('wsBrowseBtn').onclick = async () => {
+        const picked = await pickDesktopFolder($('wsQuickInput').value || currentWorkspacePath());
+        if (picked) {
+          $('wsQuickInput').value = picked;
+          applyWorkspaceChoice(picked);
+        }
+      };
+    }
+    if ($('cfgWsBrowseBtn')) {
+      $('cfgWsBrowseBtn').onclick = async () => {
+        const picked = await pickDesktopFolder($('cfgDefaultWs').value || currentWorkspacePath());
+        if (picked) $('cfgDefaultWs').value = picked;
+      };
+    }
     $('wsCreateWorktreeBtn').onclick = async () => {
       const name = ($('wsWorktreeNameInput')?.value || '').trim();
       if (!name) { showToast('请输入隔离分支短名（如 fix-auth）', 'err'); return; }

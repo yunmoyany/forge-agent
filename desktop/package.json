@@ -1,0 +1,16 @@
+{
+  "name": "forge-agent-desktop",
+  "version": "0.33.0",
+  "private": true,
+  "description": "ForgeAgent cross-platform desktop shell (Tauri 2 + Rust + Python Sidecar)",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:sidecar": "python ../scripts/build_sidecar.py",
+    "build:all": "python ../scripts/build_sidecar.py && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

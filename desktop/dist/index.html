@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ForgeAgent — 正在启动</title>
+  <style>
+    :root {
+      --bg: #f6f4ef;
+      --card: #ffffff;
+      --text: #1c1917;
+      --muted: #6b6560;
+      --accent: #c96442;
+      --border: #e7e2d8;
+      --err: #b91c1c;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #171614;
+        --card: #21201d;
+        --text: #f3f1ec;
+        --muted: #a69f96;
+        --accent: #d97757;
+        --border: #33302b;
+        --err: #f87171;
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      user-select: none;
+    }
+    .shell {
+      width: 100%;
+      max-width: 460px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 36px 32px;
+      text-align: center;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.08);
+    }
+    .logo {
+      width: 60px;
+      height: 60px;
+      margin: 0 auto 18px;
+      border-radius: 16px;
+      background: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 8px 20px rgba(201, 100, 66, 0.32);
+    }
+    h1 {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+    .status {
+      font-size: 13.5px;
+      color: var(--muted);
+      margin-bottom: 22px;
+      line-height: 1.5;
+    }
+    .spinner {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 3px solid var(--border);
+      border-top-color: var(--accent);
+      margin: 0 auto;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .err-box {
+      display: none;
+      margin-top: 18px;
+      text-align: left;
+      background: rgba(185, 28, 28, 0.08);
+      border: 1px solid rgba(185, 28, 28, 0.25);
+      border-radius: 10px;
+      padding: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--err);
+      max-height: 180px;
+      overflow: auto;
+      white-space: pre-wrap;
+      user-select: text;
+    }
+    .retry-btn {
+      display: none;
+      margin-top: 16px;
+      padding: 8px 18px;
+      border-radius: 9px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .retry-btn:hover { opacity: 0.92; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="logo" aria-hidden="true">
+      <svg width="34" height="34" viewBox="0 0 32 32" fill="none">
+        <path d="M17.5 4L7.5 18H15L14 28L24.5 14H17L17.5 4Z" fill="#ffffff" />
+      </svg>
+    </div>
+    <h1>ForgeAgent Desktop</h1>
+    <p class="status" id="statusText">正在启动本地 AI Agent 运行底座，首次冷启动可能需要数秒…</p>
+    <div class="spinner" id="spinner"></div>
+    <pre class="err-box" id="errorBox"></pre>
+    <button class="retry-btn" id="retryBtn" type="button">重新启动后端</button>
+  </div>
+
+  <script>
+    const statusText = document.getElementById('statusText');
+    const spinner = document.getElementById('spinner');
+    const errorBox = document.getElementById('errorBox');
+    const retryBtn = document.getElementById('retryBtn');
+
+    function showError(message, logs) {
+      statusText.textContent = message || '本地后端服务未能启动';
+      spinner.style.display = 'none';
+      errorBox.style.display = 'block';
+      errorBox.textContent = logs || '未捕获到额外日志，请检查本机杀毒软件拦截或端口权限。';
+      retryBtn.style.display = 'inline-block';
+    }
+
+    async function pollStatus() {
+      const tauri = window.__TAURI__;
+      if (!tauri || !tauri.core || typeof tauri.core.invoke !== 'function') {
+        return;
+      }
+      try {
+        const info = await tauri.core.invoke('get_backend_status');
+        if (info && info.ready && info.url) {
+          statusText.textContent = '底座已就绪，正在进入工作台…';
+          window.location.replace(info.url);
+          return;
+        }
+        if (info && info.error) {
+          showError(info.error, (info.logs || []).join('\n'));
+          return;
+        }
+      } catch (err) {
+        // Ignore transient IPC errors while initializing
+      }
+      setTimeout(pollStatus, 400);
+    }
+
+    retryBtn.addEventListener('click', async () => {
+      retryBtn.style.display = 'none';
+      errorBox.style.display = 'none';
+      spinner.style.display = 'block';
+      statusText.textContent = '正在重新启动本地后端…';
+      try {
+        await window.__TAURI__.core.invoke('restart_backend');
+      } catch (err) {
+        showError('重启失败: ' + err, '');
+        return;
+      }
+      setTimeout(pollStatus, 400);
+    });
+
+    pollStatus();
+  </script>
+</body>
+</html>

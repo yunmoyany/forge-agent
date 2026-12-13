@@ -26,6 +26,9 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
 ]
+desktop = [
+    "pyinstaller>=6.10.0",
+]
 
 [project.scripts]
 forge = "forge_agent.cli:app"

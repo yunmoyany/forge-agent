@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from forge_agent.paths import get_bundled_skills_dir
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult
 
@@ -232,8 +233,7 @@ def default_skill_dirs(
     user_skills_dir: Path | None = None,
 ) -> list[Path]:
     """Return ordered skill discovery directories (built-in -> user-managed -> extra -> workspace-local)."""
-    package_repo_root = Path(__file__).resolve().parent.parent.parent
-    dirs: list[Path] = [package_repo_root / "skills"]
+    dirs: list[Path] = [get_bundled_skills_dir()]
     if user_skills_dir is not None:
         dirs.append(user_skills_dir)
     for raw in extra_dirs or []:

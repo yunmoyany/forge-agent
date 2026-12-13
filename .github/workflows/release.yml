@@ -1,0 +1,128 @@
+name: Build & Release Desktop (Windows & Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+          - platform: linux-x64
+            runner: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux Tauri 2 system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libfuse2 \
+            patchelf
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 & desktop bundling deps
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12
+          uv pip install -e ".[desktop]"
+
+      - name: Build Python backend sidecar (PyInstaller)
+        run: uv run python scripts/build_sidecar.py
+
+      - name: Install Tauri CLI dependencies
+        working-directory: desktop
+        run: npm install
+
+      - name: Build Tauri desktop installers (Windows)
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        run: npx tauri build --bundles nsis,msi
+
+      - name: Build Tauri desktop installers (Linux)
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: npx tauri build --bundles deb,appimage
+
+      - name: Collect distributable artifacts
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            find desktop/src-tauri/target/release/bundle/nsis -name "*.exe" -exec cp {} release-artifacts/ \; || true
+            find desktop/src-tauri/target/release/bundle/msi -name "*.msi" -exec cp {} release-artifacts/ \; || true
+          else
+            find desktop/src-tauri/target/release/bundle/appimage -name "*.AppImage" -exec cp {} release-artifacts/ \; || true
+            find desktop/src-tauri/target/release/bundle/deb -name "*.deb" -exec cp {} release-artifacts/ \; || true
+            find desktop/src-tauri/target/release/bundle/rpm -name "*.rpm" -exec cp {} release-artifacts/ \; || true
+            cp desktop/src-tauri/binaries/forge-backend-* release-artifacts/ || true
+          fi
+          ls -lh release-artifacts
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-agent-${{ matrix.platform }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release with installers
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: all-artifacts/*

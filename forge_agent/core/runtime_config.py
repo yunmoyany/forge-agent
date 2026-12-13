@@ -10,6 +10,7 @@ from typing import Any
 from forge_agent.config import Settings
 from forge_agent.core.llm import LLMClient, OpenAICompatibleClient
 from forge_agent.core.router import ModelRouterClient
+from forge_agent.paths import get_default_workspace
 
 VENDOR_PRESETS: list[dict[str, Any]] = [
     {
@@ -114,7 +115,7 @@ class RuntimeLLMConfig:
         self.fallback_base_url: str = settings.forge_fallback_base_url
         self.fallback_model: str = settings.forge_fallback_model
         self.fallback_api_key: str = settings.forge_fallback_api_key
-        self.default_workspace: str = "examples/buggy_calculator"
+        self.default_workspace: str = get_default_workspace()
         self._load_override()
 
     def _load_override(self) -> None:

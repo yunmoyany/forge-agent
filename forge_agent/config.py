@@ -8,6 +8,8 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from forge_agent.paths import get_app_data_dir, is_desktop_mode
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -61,12 +63,20 @@ class Settings(BaseSettings):
         return [p.strip() for p in self.forge_skills_dirs.split(",") if p.strip()]
 
     def resolved_db_path(self) -> Path:
-        path = Path(self.forge_db_path)
-        if not path.is_absolute():
-            path = Path.cwd() / path
+        raw = self.forge_db_path.strip()
+        if is_desktop_mode() and raw in {"", ".forge/forge.db", ".forge\\forge.db"}:
+            path = get_app_data_dir() / "forge.db"
+        else:
+            path = Path(raw or ".forge/forge.db")
+            if not path.is_absolute():
+                path = Path.cwd() / path
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
 
 def get_settings() -> Settings:
+    if is_desktop_mode():
+        app_env = get_app_data_dir() / ".env"
+        if app_env.is_file():
+            return Settings(_env_file=app_env)
     return Settings()
