@@ -18,7 +18,7 @@ class Settings(BaseSettings):
 
     # LLM provider settings (OpenAI-compatible cloud or local Ollama/vLLM/LM Studio API)
     forge_provider: Literal["openai"] = Field(default="openai")
-    openai_api_key: str = Field(default="")
+    openai_api_key: str = Field(default="", repr=False)
     openai_base_url: str = Field(default="https://api.deepseek.com/v1")
     forge_model: str = Field(default="deepseek-chat")
     forge_temperature: float = Field(default=0.1)
@@ -28,12 +28,12 @@ class Settings(BaseSettings):
     forge_permission_mode: Literal["strict", "default", "auto", "turbo"] = Field(default="default")
     forge_docker_image: str = Field(default="python:3.12-slim")
 
-    # Harness guardrails & context engineering
-    forge_max_steps: int = Field(default=20, ge=1, le=100)
-    forge_max_token_budget: int = Field(default=64000, ge=2000)
+    # Harness guardrails & context engineering (tuned from real 90+ file multi-language repo runs)
+    forge_max_steps: int = Field(default=25, ge=1, le=100)
+    forge_max_token_budget: int = Field(default=400000, ge=2000)
     forge_max_cost_usd: float = Field(default=0.0, ge=0.0, le=100.0)
-    forge_compact_threshold_tokens: int = Field(default=24000, ge=1000)
-    forge_tool_output_max_chars: int = Field(default=4000, ge=500)
+    forge_compact_threshold_tokens: int = Field(default=64000, ge=1000)
+    forge_tool_output_max_chars: int = Field(default=12000, ge=500)
     forge_doom_loop_threshold: int = Field(default=3, ge=2, le=10)
 
     # Phase 2 extensions: Progressive Skills, MCP Client, Explorer Subagent
@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     forge_adaptive_gating_threshold: int = Field(default=0, ge=0, le=500)
 
     # Phase 4 enterprise governance: Fallback Router, Rate Limiter, OpenTelemetry
-    forge_fallback_api_key: str = Field(default="")
+    forge_fallback_api_key: str = Field(default="", repr=False)
     forge_fallback_base_url: str = Field(default="")
     forge_fallback_model: str = Field(default="")
     forge_tenant_rpm_limit: int = Field(default=30, ge=1, le=10000)

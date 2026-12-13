@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.32.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.33.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -132,7 +132,8 @@ flowchart TB
 | **v0.29** | ✅ 已完成 | **纵深安全、存储并发与停机资源治理**：修复 `web_fetch` 的 **HTTP 302 跳转 SSRF 隐患**（改为 `follow_redirects=False` 逐跳发包前校验目标 IP/Host）并引入 **2 MB 流式下载内存封顶**；SQLite 持久化层升级一次性 WAL + `synchronous=NORMAL` + `busy_timeout=10s` + `traces`/`checkpoints`/`sessions` 复合索引；FastAPI `lifespan` 补齐停机取消在途任务与后台进程 `kill_all()` 零残留清理；`ExplorerSubagent` / `WorkerSubagent` 补齐畸形工具参数自纠偏护栏 |
 | **v0.30** | ✅ 已完成 | **凭证防泄露脱敏与无 Shell 只读 Git 探测**：新增零依赖 **全链路敏感凭证脱敏引擎（`redaction.py`）**，在工具输出进入 LLM 上下文、SQLite、OTel Span 与导出 HTML 轨迹回放前自动脱敏 API Key / GitHub / AWS / Slack / 私钥 / Bearer / URL 密码；`SecurityPolicyHook` 敏感路径拦截扩展至 `grep_search`/`lsp_diagnostics`/`code_symbols`/`git_inspect`；新增零 Shell 注入只读 **`git_inspect`** 工具（`status`/`diff`/`log`/`show`/`branch`，含选项与路径穿越防护，Plan/Ask/Debug 模式直通）；`DockerSandbox` 补齐 Windows 子进程句柄零警告清理 |
 | **v0.31** | ✅ 已完成 | **不重复轮换真机测试引擎与子进程句柄全栈收口**：新增持久化全池轮换抽题器 **`select_rotating_tasks()`** 与 **`forge eval rotate`** CLI 命令，连续运行自动轮换 14 题（Python + JS）不重复；`@pytest.mark.live` 扩展至 **9 项真实 API 端到端测试**（含轮换 Python / JS 评测与 `git_inspect` + 凭证脱敏实测）；`Shadow Git` 补齐十六进制 SHA 选项注入校验、构建产物排除与 Windows 管道清理，`StdioMCPClient` 补齐 Windows 管道句柄零警告关闭 |
-| **v0.32（当前）** | ✅ 已完成 | **Recipe 自愈重试、16 题 Hard 跨语言题库扩容与全子系统真机验收**：YAML Recipes 引擎新增阶段级 **`max_retries` 验证失败自动回传自愈循环**；`worktree.py` 补齐超时强杀与 Windows 句柄零警告清理；评测题库扩至 **16 题（13 Python + 3 JS，100% `hidden_tests`）**，新增 Hard 并发题 `bug-15-async-race-cache` 与多文件 JS 状态机题 `bug-16-js-workflow-state`；`@pytest.mark.live` 扩展至 **12 项真实云端 API 端到端测试**（新增 YAML Recipe 门禁、Stdio MCP Server 工具调用、隔离 Git Worktree `WorkerSubagent` 真机实测） |
+| **v0.32** | ✅ 已完成 | **Recipe 自愈重试、16 题 Hard 跨语言题库扩容与全子系统真机验收**：YAML Recipes 引擎新增阶段级 **`max_retries` 验证失败自动回传自愈循环**；`worktree.py` 补齐超时强杀与 Windows 句柄零警告清理；评测题库扩至 **16 题（13 Python + 3 JS，100% `hidden_tests`）**，新增 Hard 并发题 `bug-15-async-race-cache` 与多文件 JS 状态机题 `bug-16-js-workflow-state`；`@pytest.mark.live` 扩展至 **12 项真实云端 API 端到端测试**（新增 YAML Recipe 门禁、Stdio MCP Server 工具调用、隔离 Git Worktree `WorkerSubagent` 真机实测） |
+| **v0.33（当前）** | ✅ 已完成 | **真实 92 文件 Java+Vue 全栈项目实战反哺**：在实战自主审计并优化 `yunmo-edu-platform`（15 个 Java 文件改造 + 62 项 JUnit 5 测试 100% `mvn test` 通过）过程中捕获并修复 2 项真实大仓痛点——修复 `cli.py` 非 TTY 环境下传入位置 `prompt` 时阻塞读 `sys.stdin.read()` 的死锁 Bug；将默认上下文与预算阈值面向现代 128k+ 模型与真实多文件仓库调优为 `tool_output_max_chars=12000` / `compact_threshold_tokens=64000` / `max_token_budget=400000` / `max_steps=25` |
 
 ---
 

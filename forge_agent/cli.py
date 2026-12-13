@@ -77,13 +77,18 @@ def run(
 ) -> None:
     """Run an agent session interactively or headlessly (supports stdin piping & JSON/NDJSON output)."""
     piped = ""
-    try:
-        if sys.stdin is not None and not sys.stdin.isatty():
-            piped = sys.stdin.read().strip()
-    except OSError:
-        piped = ""
+    # Only block reading stdin when no positional prompt was provided (or prompt == "-"),
+    # preventing deadlocks under non-TTY runners (CI, subprocesses, background shells) whose stdin stays open.
+    want_stdin = not (prompt and prompt.strip()) or (prompt and prompt.strip() == "-")
+    if want_stdin:
+        try:
+            if sys.stdin is not None and not sys.stdin.isatty():
+                piped = sys.stdin.read().strip()
+        except OSError:
+            piped = ""
 
-    parts = [p.strip() for p in (prompt or "", piped) if p and p.strip()]
+    clean_prompt = "" if (prompt and prompt.strip() == "-") else (prompt or "")
+    parts = [p.strip() for p in (clean_prompt, piped) if p and p.strip()]
     effective_prompt = "\n\n".join(parts).strip()
     if not effective_prompt:
         console.print("[red]Error: provide a prompt argument or pipe text via stdin.[/red]")
