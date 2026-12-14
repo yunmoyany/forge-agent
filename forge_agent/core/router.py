@@ -111,6 +111,7 @@ class ModelRouterClient:
     ) -> None:
         self.clients: list[LLMClient] = [primary, *(fallbacks or [])]
         self.model: str = primary.model
+        self.base_url: str = str(getattr(primary, "base_url", "") or "")
         self.max_retries_per_provider = max(0, max_retries_per_provider)
         self.base_backoff_sec = base_backoff_sec
         self.circuit_failure_threshold = max(1, circuit_failure_threshold)
@@ -119,6 +120,16 @@ class ModelRouterClient:
         # Track consecutive failures & open-until timestamp per client index
         self._consecutive_failures: dict[int, int] = {}
         self._open_until: dict[int, float] = {}
+
+    async def aclose(self) -> None:
+        """Close all wrapped primary/fallback LLM client connection pools cleanly."""
+        for client in self.clients:
+            closer = getattr(client, "aclose", None)
+            if callable(closer):
+                try:
+                    await closer()
+                except Exception:
+                    pass
 
     def _is_circuit_open(self, idx: int, now: float) -> bool:
         open_until = self._open_until.get(idx, 0.0)

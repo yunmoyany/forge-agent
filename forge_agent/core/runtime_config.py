@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 from forge_agent.config import Settings
-from forge_agent.core.crypto import mask_api_key
+from forge_agent.core.crypto import is_encrypted_secret, mask_api_key
 from forge_agent.core.llm import LLMClient, OpenAICompatibleClient
 from forge_agent.core.providers import (
     DEFAULT_COMPLETIONS_PATH,
@@ -15,6 +16,7 @@ from forge_agent.core.providers import (
     ProviderStore,
     is_local_base_url,
     probe_provider_connection,
+    same_origin,
 )
 from forge_agent.core.router import ModelRouterClient
 from forge_agent.paths import get_default_workspace
@@ -77,7 +79,14 @@ class RuntimeLLMConfig:
             if isinstance(data.get("model"), str):
                 self.model = data["model"].strip()
             if isinstance(data.get("api_key"), str):
-                self.api_key = data["api_key"].strip()
+                raw_k = data["api_key"].strip()
+                if is_encrypted_secret(raw_k):
+                    try:
+                        self.api_key = self.providers.cipher.decrypt(raw_k)
+                    except ValueError:
+                        self.api_key = ""
+                else:
+                    self.api_key = raw_k
             if isinstance(data.get("temperature"), (int, float)):
                 self.temperature = float(data["temperature"])
             if isinstance(data.get("fallback_base_url"), str):
@@ -85,7 +94,14 @@ class RuntimeLLMConfig:
             if isinstance(data.get("fallback_model"), str):
                 self.fallback_model = data["fallback_model"].strip()
             if isinstance(data.get("fallback_api_key"), str):
-                self.fallback_api_key = data["fallback_api_key"].strip()
+                raw_fk = data["fallback_api_key"].strip()
+                if is_encrypted_secret(raw_fk):
+                    try:
+                        self.fallback_api_key = self.providers.cipher.decrypt(raw_fk)
+                    except ValueError:
+                        self.fallback_api_key = ""
+                else:
+                    self.fallback_api_key = raw_fk
             if isinstance(data.get("default_workspace"), str) and data["default_workspace"].strip():
                 self.default_workspace = data["default_workspace"].strip()
             # Apply persisted runtime guardrails / governance settings onto Settings instance
@@ -118,15 +134,17 @@ class RuntimeLLMConfig:
     def _save(self) -> None:
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         s = self._settings
+        enc_api_key = self.providers.cipher.encrypt(self.api_key) if self.api_key else ""
+        enc_fb_key = self.providers.cipher.encrypt(self.fallback_api_key) if self.fallback_api_key else ""
         payload = {
             "provider": self.provider,
             "base_url": self.base_url,
             "model": self.model,
-            "api_key": self.api_key,
+            "api_key": enc_api_key,
             "temperature": self.temperature,
             "fallback_base_url": self.fallback_base_url,
             "fallback_model": self.fallback_model,
-            "fallback_api_key": self.fallback_api_key,
+            "fallback_api_key": enc_fb_key,
             "default_workspace": self.default_workspace,
             "sandbox_mode": s.forge_sandbox_mode,
             "permission_mode": s.forge_permission_mode,
@@ -143,6 +161,10 @@ class RuntimeLLMConfig:
             "otlp_endpoint": s.forge_otlp_endpoint,
         }
         self.config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(self.config_path, 0o600)
+        except OSError:
+            pass
 
     def effective_default_provider(self, *, include_secret: bool = False) -> dict[str, Any] | None:
         return self.providers.get_default_provider(include_secret=include_secret)
@@ -393,9 +415,15 @@ class RuntimeLLMConfig:
         )
         fallbacks: list[LLMClient] = []
         if self.fallback_base_url and self.fallback_model:
-            fb_key = self.fallback_api_key or (
-                "ollama-local" if is_local_base_url(self.fallback_base_url) else creds["api_key"]
-            )
+            if self.fallback_api_key:
+                fb_key = self.fallback_api_key
+            elif is_local_base_url(self.fallback_base_url):
+                fb_key = "ollama-local"
+            elif same_origin(self.fallback_base_url, creds["base_url"]):
+                # Only reuse primary credential when fallback targets the exact same origin
+                fb_key = creds["api_key"]
+            else:
+                fb_key = ""
             if fb_key:
                 fallbacks.append(
                     OpenAICompatibleClient(
@@ -421,9 +449,16 @@ class RuntimeLLMConfig:
         chosen_model = (model or creds["model"]).strip()
         chosen_url = (base_url if base_url is not None else creds["base_url"]).strip()
         chosen_path = completions_path or creds["completions_path"]
-        key_to_use = (api_key or "").strip() or (
-            creds["api_key"] if base_url is None else (self.api_key or "")
-        )
+        explicit_key = (api_key or "").strip()
+        if explicit_key:
+            key_to_use = explicit_key
+        elif base_url is None or same_origin(chosen_url, creds["base_url"]):
+            key_to_use = creds["api_key"]
+        elif self.base_url and same_origin(chosen_url, self.base_url):
+            key_to_use = self.api_key
+        else:
+            # Never exfiltrate stored API keys to an unrelated caller-supplied base_url
+            key_to_use = ""
         res = await probe_provider_connection(
             base_url=chosen_url,
             completions_path=chosen_path,

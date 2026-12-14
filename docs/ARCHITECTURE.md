@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.33.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.36.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -10,14 +10,15 @@
 ```mermaid
 flowchart TB
     subgraph UI["交互层 (Interfaces)"]
-        Web["Codex-Style Web Workbench (/) & Decoupled Eval Studio (/eval)<br/>(单轮合并流 / Ctrl+K 命令面板 / Skills & MCP 双列画廊 / Diff & 回滚)"]
-        CLI["Terminal CLI<br/>(forge run --plan --resume / serve / doctor / map / eval / skills / sessions)"]
+        Web["Observable Web Workbench (/) & Decoupled Eval Studio (/eval)<br/>(深浅色主题 / 动态工作模式 / Ctrl+K 命令面板 / Skills & MCP 双列画廊 / Hunk Diff)"]
+        Desktop["Tauri 2 Desktop App (Windows & Linux)<br/>(原生窗口 + PyInstaller 后端 Sidecar + 进程树清理)"]
+        CLI["Terminal CLI<br/>(forge run / chat / serve / doctor / map / recipe / eval / skills / sessions)"]
     end
 
     subgraph API["服务与治理层 (FastAPI + SSE)"]
-        Rest["REST API<br/>Sessions / Rewind / Fork / Permissions / PostHooks / RepoMap / Git / Approvals"]
-        SSE["Replay-Buffered SSE Event Stream<br/>(Typed AgentEvent)"]
-        Gov["Governance<br/>(Tenant RPM/TPM 令牌桶限流 + ModelRouter 熔断与 Fallback)"]
+        Rest["REST API & Security Guard<br/>(Host DNS-Rebinding 防护 / CSRF Origin 拦截 / 可选 FORGE_API_TOKEN / Recipes API)"]
+        SSE["Replay-Buffered SSE Event Stream<br/>(Last-Event-ID 续传 + 15s Keepalive + Typed AgentEvent)"]
+        Gov["Governance & Providers<br/>(AES-256-GCM 多供应商密钥库 + Tenant RPM/TPM 限流 + ModelRouter 熔断与 Fallback)"]
     end
 
     subgraph Harness["核心代理底座 (Agent Harness)"]
@@ -29,18 +30,19 @@ flowchart TB
     end
 
     subgraph Execution["工具、扩展与隔离执行层"]
-        Registry["Tool Registry & Dispatch Map<br/>(read / write / edit / multi_edit / grep / glob_files / repo_map / todo_write / bash / MCP / Skills / Explorer)"]
-        Local["LocalSandbox<br/>(路径逃逸防护 + 超时与编码治理)"]
-        Docker["DockerSandbox<br/>(--network=none / cap-drop=ALL / CPU & RAM & PID 限额)"]
+        Registry["Tool Registry & Dispatch Map<br/>(read/write/edit/multi_edit/apply_patch/grep/glob/repo_map/git_inspect/code_symbols/lsp_diagnostics/web_fetch/bash/process_*/MCP/Skills/Explorer/Worker)"]
+        Local["LocalSandbox<br/>(路径逃逸防护 + 进程树强杀 + 敏感环境变量擦除 + 流式分块读取)"]
+        Docker["DockerSandboxPool<br/>(--network=none / cap-drop=ALL / 常驻复用池 / 超时容器强杀)"]
     end
 
     subgraph Persist["持久化、可观测与评测"]
-        SQLite["SQLite SessionStore<br/>(Sessions / Messages 树 / Traces / Approvals / Checkpoints)"]
+        SQLite["SQLite SessionStore<br/>(WAL · Sessions/Fork · Encrypted Providers · Messages+Reasoning · Traces · Checkpoints)"]
         OTel["OTelSpanExporter<br/>(OpenTelemetry GenAI JSONL / OTLP HTTP)"]
-        Eval["Mini-SWE-Bench EvalRunner<br/>(12 题并发沙箱评测与多策略 A/B 对比)"]
+        Eval["Mini-SWE-Bench EvalRunner<br/>(16 题跨语言并发沙箱评测与多策略 A/B 对比)"]
     end
 
     Web <--> Rest
+    Desktop <--> Rest
     Web <-- SSE --> SSE
     CLI <--> Loop
     Rest <--> Gov
@@ -133,7 +135,10 @@ flowchart TB
 | **v0.30** | ✅ 已完成 | **凭证防泄露脱敏与无 Shell 只读 Git 探测**：新增零依赖 **全链路敏感凭证脱敏引擎（`redaction.py`）**，在工具输出进入 LLM 上下文、SQLite、OTel Span 与导出 HTML 轨迹回放前自动脱敏 API Key / GitHub / AWS / Slack / 私钥 / Bearer / URL 密码；`SecurityPolicyHook` 敏感路径拦截扩展至 `grep_search`/`lsp_diagnostics`/`code_symbols`/`git_inspect`；新增零 Shell 注入只读 **`git_inspect`** 工具（`status`/`diff`/`log`/`show`/`branch`，含选项与路径穿越防护，Plan/Ask/Debug 模式直通）；`DockerSandbox` 补齐 Windows 子进程句柄零警告清理 |
 | **v0.31** | ✅ 已完成 | **不重复轮换真机测试引擎与子进程句柄全栈收口**：新增持久化全池轮换抽题器 **`select_rotating_tasks()`** 与 **`forge eval rotate`** CLI 命令，连续运行自动轮换 14 题（Python + JS）不重复；`@pytest.mark.live` 扩展至 **9 项真实 API 端到端测试**（含轮换 Python / JS 评测与 `git_inspect` + 凭证脱敏实测）；`Shadow Git` 补齐十六进制 SHA 选项注入校验、构建产物排除与 Windows 管道清理，`StdioMCPClient` 补齐 Windows 管道句柄零警告关闭 |
 | **v0.32** | ✅ 已完成 | **Recipe 自愈重试、16 题 Hard 跨语言题库扩容与全子系统真机验收**：YAML Recipes 引擎新增阶段级 **`max_retries` 验证失败自动回传自愈循环**；`worktree.py` 补齐超时强杀与 Windows 句柄零警告清理；评测题库扩至 **16 题（13 Python + 3 JS，100% `hidden_tests`）**，新增 Hard 并发题 `bug-15-async-race-cache` 与多文件 JS 状态机题 `bug-16-js-workflow-state`；`@pytest.mark.live` 扩展至 **12 项真实云端 API 端到端测试**（新增 YAML Recipe 门禁、Stdio MCP Server 工具调用、隔离 Git Worktree `WorkerSubagent` 真机实测） |
-| **v0.33（当前）** | ✅ 已完成 | **真实 92 文件 Java+Vue 全栈项目实战反哺**：在实战自主审计并优化 `yunmo-edu-platform`（15 个 Java 文件改造 + 62 项 JUnit 5 测试 100% `mvn test` 通过）过程中捕获并修复 2 项真实大仓痛点——修复 `cli.py` 非 TTY 环境下传入位置 `prompt` 时阻塞读 `sys.stdin.read()` 的死锁 Bug；将默认上下文与预算阈值面向现代 128k+ 模型与真实多文件仓库调优为 `tool_output_max_chars=12000` / `compact_threshold_tokens=64000` / `max_token_budget=400000` / `max_steps=25` |
+| **v0.33** | ✅ 已完成 | **真实 92 文件 Java+Vue 全栈项目实战反哺**：在实战自主审计并优化 `yunmo-edu-platform`（15 个 Java 文件改造 + 62 项 JUnit 5 测试 100% `mvn test` 通过）过程中捕获并修复 2 项真实大仓痛点——修复 `cli.py` 非 TTY 环境下传入位置 `prompt` 时阻塞读 `sys.stdin.read()` 的死锁 Bug；将默认上下文与预算阈值面向现代 128k+ 模型与真实多文件仓库调优为 `tool_output_max_chars=12000` / `compact_threshold_tokens=64000` / `max_token_budget=400000` / `max_steps=25` |
+| **v0.34** | ✅ 已完成 | **AES-256-GCM 多模型供应商管理 & Tauri 2 桌面客户端**：移除硬编码默认模型，内置 15 家主流/聚合/本地预置供应商、AES-256-GCM 加密密钥落库、`/models` 自动探测、真实最小 Token 探活、纯内联矢量品牌图标、以及 Windows/Linux **Tauri 2 + PyInstaller Sidecar** 跨平台桌面端 |
+| **v0.35** | ✅ 已完成 | **全栈安全、推理模型与可靠性深度加固**：修复 Stale Read Guard 跨工具指纹接线；完善 `reasoning_content` 持久化与 DeepSeek/OpenAI 线缆协议隔离（`o1`/`o3`/`o4` 自动省略 `temperature`）；`web_fetch` & `providers` 纵深 SSRF 防护（拦截 CGNAT/云元数据 IPv4/IPv6-mapped/十六进制及跨源跳转泄漏）；`LocalSandbox`/后台进程跨平台进程树强杀与 8 KiB 分块流式读取；SQLite 历史库平滑迁移与原子 `fork_session`；CLI `chat`/`recipe`/`/compact` 全链路修复；Web/Eval/Tauri 健壮性加固 |
+| **v0.36（当前）** | ✅ 已完成 | **Agentic 工具人体工学、后端安全中间件、深色主题与生态打磨**：`edit_file` 支持 `replace_all` + 多命中行号 + `difflib` 近似行提示；`grep_search` 支持 `glob`/`case_insensitive`/`fixed_strings`/`context_lines`/`files_only`（`rg` 与 Python 双引擎对齐）；新增 `process_list` 与 `process_output(since_line)` 增量游标、`git_inspect(blame / show --patch)`、`read_file` 超长压缩行截断；MCP 64 字符工具名确定性截断 + 图像块摘要 + 流式有界 SSE 与 `DELETE` 会话释放；`DockerSandbox` 超时孤儿容器强杀；`RepoMap` 查询优先排序与 Java/Rust 符号增强；FastAPI DNS-Rebinding `Host` / Cross-Origin CSRF / 可选 `FORGE_API_TOKEN` 安全中间件 + `POST /api/recipes/run`；Web & Eval Studio 同步深浅色主题与动态 `/api/modes` 选择器；Tauri Windows 进程树清理与非 root 生产 `Dockerfile` |
 
 ---
 
@@ -143,27 +148,46 @@ flowchart TB
 forge-agent/
 ├── docs/
 │   ├── ARCHITECTURE.md           # 系统架构设计文档
-│   └── BENCHMARK_REPORT.md       # 真实大模型 Mini-SWE-Bench 评测报告
+│   ├── BENCHMARK_REPORT.md       # 真实大模型 Mini-SWE-Bench 评测报告
+│   └── INTERVIEW_GUIDE.md        # 简历 STAR + 白板讲解 + 高频技术追问指南
+├── desktop/                      # Tauri 2 跨平台桌面端壳 (Rust + PyInstaller Sidecar)
+├── scripts/
+│   └── build_sidecar.py          # PyInstaller Sidecar 打包脚本 (含 cryptography / MCP demo)
 ├── skills/                       # 内置 SKILL.md 渐进式技能库 (python-debugging / code-review / test-writing)
 ├── mcp_servers.example.json      # 标准 MCP Server 配置示例
 ├── forge_agent/
-│   ├── config.py                 # 环境变量与运行配置 (Pydantic Settings)
+│   ├── config.py                 # 环境变量与运行配置 (Pydantic Settings, 含 FORGE_API_TOKEN / ALLOWED_HOSTS)
+│   ├── paths.py                  # 开发/冻结打包/桌面数据目录统一路径适配
+│   ├── desktop_entry.py          # 桌面端 Sidecar 启动入口
 │   ├── core/
 │   │   ├── events.py             # 类型化 AgentEvent 定义
-│   │   ├── llm.py                # OpenAI 兼容异步流式客户端 (云端/本地 API) + KV-Cache/成本统计
-│   │   ├── router.py             # 多模型路由、重试、Fallback 与熔断器 (Circuit Breaker)
+│   │   ├── crypto.py             # AES-256-GCM 密钥管理与加解密 (.forge/.secret.key)
+│   │   ├── providers.py          # 15 家预置厂商、SQLite 加密供应商库、/models 探测与探活
+│   │   ├── redaction.py          # 全链路零依赖敏感凭证脱敏引擎
+│   │   ├── llm.py                # OpenAI 兼容异步流式客户端 (云端/本地 API) + KV-Cache/reasoning/成本统计
+│   │   ├── router.py             # 多模型路由、错误分级、重试、Fallback 与熔断器 (Circuit Breaker)
 │   │   ├── ratelimit.py          # 租户级单调时钟 RPM/TPM 双令牌桶限流器
-│   │   ├── runtime_config.py     # 运行时 LLM 配置持久化与热重载
-│   │   ├── context.py            # 冻结前缀 / FORGE.md / Spill-to-Disk / 两级压缩
-│   │   ├── hooks.py              # PreToolUse 安全策略引擎 (含 Plan-Only & MCP readOnlyHint)
+│   │   ├── runtime_config.py     # 运行时 LLM 配置加密持久化与热重载
+│   │   ├── context.py            # 冻结前缀 / FORGE.md / Spill-to-Disk / 两级压缩 / 工具配对净化
+│   │   ├── repomap.py            # 零原生依赖 AST Repo Map (Py/JS/TS/Go/Rust/Java) 与查询优先排序
+│   │   ├── ignore.py             # .gitignore / .forgeignore 统一遍历剪枝与软链防逃逸
+│   │   ├── modes.py              # 多工作模式 (Code/Plan/Debug/Ask + .forge/modes.json)
+│   │   ├── rules.py              # 条件触发规则 (.forge/rules/*.md)
+│   │   ├── recipes.py            # 多阶段 YAML Recipes 工作流与自愈重试引擎
+│   │   ├── diagnostics.py        # AST + ruff/pyright/tsc 静态诊断引擎
+│   │   ├── hooks.py              # PreToolUse 安全策略引擎 (引号感知 Shell 拆分 / 敏感路径 / Plan-Only)
+│   │   ├── post_hooks.py         # PostToolUse 与 Stop 完成门禁钩子引擎
+│   │   ├── permissions.py        # 细粒度通配符权限持久化 (.forge/permissions.json)
 │   │   ├── approval.py           # 异步 HITL 审批挂起与恢复管理器
 │   │   ├── checkpoints.py        # 文件变更前快照采集与 LIFO 事务回滚
+│   │   ├── shadow_git.py         # 独立 Shadow Git 整库影子快照引擎
+│   │   ├── diff_hunks.py         # Unified Diff Hunk 解析与局部撤销
 │   │   ├── telemetry.py          # OpenTelemetry GenAI Span 导出器 (JSONL / OTLP HTTP)
-│   │   ├── subagent.py           # 物理只读 Explorer Subagent (上下文隔离)
-│   │   ├── factory.py            # 运行时装配工厂与自适应复杂度门控
-│   │   └── loop.py               # 核心 AgentHarness 主循环 (波次并发 / 熔断 / 优雅取消)
+│   │   ├── subagent.py           # 物理只读 Explorer & 隔离 Worktree Worker 子代理
+│   │   ├── factory.py            # 生产与评测统一装配工厂与自适应复杂度门控
+│   │   └── loop.py               # 核心 AgentHarness 主循环 (波次并发 / Stale Read Guard / 熔断 / 优雅取消)
 │   ├── skills/
-│   │   └── loader.py             # SKILL.md YAML 前置元数据发现 + load_skill 按需加载
+│   │   └── loader.py             # SKILL.md L1-L3 渐进式发现、加载与安装
 │   ├── mcp/
 │   │   ├── client.py             # 标准 JSON-RPC 2.0 MCP Client (Stdio & Streamable HTTP)
 │   │   └── manager.py            # 多 MCP Server 生命周期管理与 ToolRegistry 动态挂载
@@ -174,23 +198,25 @@ forge-agent/
 │   │   └── report.py             # Markdown 策略对比报告生成器
 │   ├── tools/
 │   │   ├── registry.py           # Tool 协议与 Dispatch Map
-│   │   └── builtin.py            # read / write / edit / multi_edit / grep / bash + AST 语法守卫
+│   │   ├── builtin.py            # read/write/edit/multi_edit/apply_patch/grep/glob/git_inspect/code_symbols/lsp/bash/process_*
+│   │   ├── process_manager.py    # 后台终端进程生命周期、增量输出游标与进程树强杀
+│   │   └── web_fetch.py          # 纵深 SSRF 防护只读网页抓取工具
 │   ├── sandbox/
 │   │   ├── base.py               # SandboxBackend 抽象与路径穿越防护
-│   │   ├── local.py              # 本地受限工作区沙箱
-│   │   └── docker_sandbox.py     # 最小权限加固 Docker 隔离沙箱
+│   │   ├── local.py              # 本地受限工作区沙箱 (进程树清理 + 环境变量脱敏)
+│   │   └── docker_sandbox.py     # 最小权限加固 Docker 沙箱与会话常驻复用池
 │   ├── storage/
-│   │   └── store.py              # SQLite 会话、消息树、Fork、Traces、Approvals 与 Checkpoints
+│   │   └── store.py              # SQLite WAL 存储 (Sessions/Fork/Providers/Traces/Approvals/Checkpoints)
 │   ├── api/
-│   │   └── server.py             # FastAPI REST + Replay-Buffered SSE + 工作区与治理接口
+│   │   └── server.py             # FastAPI REST + 安全中间件 + Replay-Buffered SSE + Recipes/Worktree/Eval 接口
 │   ├── web/
-│   │   ├── index.html            # 零构建单页可观测 Web 工作台
-│   │   └── eval.html             # 独立评测看板视图
-│   └── cli.py                    # 命令行入口 (forge run / serve / eval / skills / sessions)
+│   │   ├── index.html            # 零构建单页可观测 Web 工作台 (深浅色主题 / 动态 Modes / HTML 轨迹回放)
+│   │   └── eval.html             # 独立评测看板视图 (深浅色主题)
+│   └── cli.py                    # 命令行入口 (forge run / chat / serve / recipe / eval / doctor / map / skills)
 ├── examples/
 │   ├── buggy_calculator/         # 内置带 Bug 的演示仓库
 │   └── mcp_demo_server.py        # 零依赖参考 stdio MCP Server
-├── tests/                        # 102 项零警告单元测试与端到端集成测试
-├── Dockerfile                    # 多阶段生产容器镜像定义
+├── tests/                        # 160+ 项自动化单元与集成测试 (+ 12 项 @pytest.mark.live 真机测试)
+├── Dockerfile                    # 多阶段非 root 生产容器镜像定义
 └── .github/workflows/ci.yml      # GitHub Actions 持续集成测试流水线
 ```

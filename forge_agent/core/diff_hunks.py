@@ -53,17 +53,29 @@ def parse_diff_hunks(diff_text: str) -> list[DiffHunk]:
         new_count = int(m.group(4)) if m.group(4) is not None else 1
         i += 1
         h_lines: list[str] = []
-        while i < n:
+        rem_old = old_count
+        rem_new = new_count
+        while i < n and (rem_old > 0 or rem_new > 0):
             cur = lines[i]
-            if _HUNK_RE.match(cur) or cur.startswith(("diff --git ", "--- ", "+++ ")):
+            if _HUNK_RE.match(cur) or cur.startswith("diff --git "):
                 break
             if cur.startswith("\\ No newline at end of file"):
                 i += 1
                 continue
-            if cur.startswith((" ", "+", "-")):
+            if cur.startswith(" ") and rem_old > 0 and rem_new > 0:
                 h_lines.append(cur)
-            elif cur == "":
+                rem_old -= 1
+                rem_new -= 1
+            elif cur.startswith("-") and rem_old > 0:
+                h_lines.append(cur)
+                rem_old -= 1
+            elif cur.startswith("+") and rem_new > 0:
+                h_lines.append(cur)
+                rem_new -= 1
+            elif cur == "" and rem_old > 0 and rem_new > 0:
                 h_lines.append(" ")
+                rem_old -= 1
+                rem_new -= 1
             else:
                 break
             i += 1

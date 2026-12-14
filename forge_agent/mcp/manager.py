@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -120,9 +121,23 @@ class MCPManager:
         return tools
 
     def save_configs_to_file(self, config_path: Path) -> None:
-        """Persist currently connected MCP server configs in standard `{"mcpServers": {...}}` JSON."""
+        """Persist connected MCP configs while preserving temporarily unreachable/failed configs on disk."""
         config_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_map: dict[str, Any] = {}
+        if config_path.is_file():
+            try:
+                raw_old = json.loads(config_path.read_text(encoding="utf-8"))
+                if isinstance(raw_old, dict) and isinstance(raw_old.get("mcpServers"), dict):
+                    existing_map = dict(raw_old["mcpServers"])
+            except (OSError, json.JSONDecodeError):
+                existing_map = {}
+
         servers_map: dict[str, Any] = {}
+        # Preserve failed servers' saved definitions so a transient outage never wipes user config
+        for failed_name in self._failed:
+            if failed_name in existing_map:
+                servers_map[failed_name] = existing_map[failed_name]
+
         for name, entry in self._servers.items():
             c = entry.config
             if c.transport == "http":
@@ -151,6 +166,10 @@ class MCPManager:
             json.dumps({"mcpServers": servers_map}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        try:
+            os.chmod(config_path, 0o600)
+        except OSError:
+            pass
 
     async def connect_from_dict(self, raw: dict[str, Any]) -> dict[str, Any]:
         """Connect MCP servers from a parsed `{"mcpServers": {...}}` JSON object."""

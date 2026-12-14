@@ -14,6 +14,8 @@ from __future__ import annotations
 import ast
 import json
 import re
+import shlex
+import sys
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -21,7 +23,18 @@ from pathlib import Path
 from typing import Any
 
 from forge_agent.core.diagnostics import run_diagnostics
+from forge_agent.core.redaction import redact_text
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
+
+
+def _quote_shell_path(raw_path: str) -> str:
+    clean = str(raw_path or "").strip()
+    if not clean:
+        return ""
+    if sys.platform == "win32":
+        escaped = clean.replace('"', "")
+        return f'"{escaped}"' if any(c in escaped for c in " \t&|^<>()") else escaped
+    return shlex.quote(clean)
 
 
 @dataclass(slots=True)
@@ -297,10 +310,10 @@ class PostToolHookRunner:
                 if not hook.matches(tool_name):
                     continue
                 t0 = time.perf_counter()
-                cmd = hook.command.replace("{path}", str(arguments.get("path", "")))
+                cmd = hook.command.replace("{path}", _quote_shell_path(str(arguments.get("path", ""))))
                 res = await sandbox.run_command(cmd, timeout=hook.timeout)
                 ms = int((time.perf_counter() - t0) * 1000)
-                combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+                combined = redact_text(((res.stdout or "") + "\n" + (res.stderr or "")).strip())
                 snippet = combined[:600] + ("..." if len(combined) > 600 else "")
                 passed = res.exit_code == 0 and not res.timed_out
                 msg = (
@@ -336,7 +349,7 @@ class PostToolHookRunner:
             t0 = time.perf_counter()
             res = await sandbox.run_command(hook.command, timeout=hook.timeout)
             ms = int((time.perf_counter() - t0) * 1000)
-            combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            combined = redact_text(((res.stdout or "") + "\n" + (res.stderr or "")).strip())
             snippet = combined[:600] + ("..." if len(combined) > 600 else "")
             passed = res.exit_code == 0 and not res.timed_out
             msg = (

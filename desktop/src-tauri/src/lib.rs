@@ -19,13 +19,30 @@ enum ManagedChild {
     Std(std::process::Child),
 }
 
+#[cfg(target_os = "windows")]
+fn kill_pid_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn kill_pid_tree(_pid: u32) {}
+
 impl ManagedChild {
     fn kill(self) {
         match self {
             ManagedChild::Sidecar(child) => {
+                kill_pid_tree(child.pid());
                 let _ = child.kill();
             }
             ManagedChild::Std(mut child) => {
+                kill_pid_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -105,18 +122,25 @@ fn is_backend_healthy(port: u16) -> bool {
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 256];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    if n == 0 {
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
         return false;
     }
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.lines()
+    let head = String::from_utf8_lossy(&buf[..total]);
+    let status_ok = head
+        .lines()
         .next()
         .map(|line| line.contains(" 200 "))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    status_ok && (head.contains("\"desktop_mode\"") || head.contains("\"status\":\"ok\""))
 }
 
 fn stop_backend_inner(state: &SharedBackend) {
@@ -158,7 +182,16 @@ fn try_spawn_dev_fallback(port: u16) -> Result<std::process::Child, String> {
 
 fn launch_backend(app: &AppHandle, state: &SharedBackend) -> Result<(), String> {
     stop_backend_inner(state);
-    let port = find_free_port()?;
+    let port = match find_free_port() {
+        Ok(p) => p,
+        Err(err) => {
+            if let Ok(mut guard) = state.lock() {
+                guard.push_log(err.clone());
+                guard.error = Some(err.clone());
+            }
+            return Err(err);
+        }
+    };
     let url = format!("http://127.0.0.1:{port}/");
 
     let generation = {
@@ -217,11 +250,14 @@ fn launch_backend(app: &AppHandle, state: &SharedBackend) -> Result<(), String> 
                                 "[sidecar exited] code={:?} signal={:?}",
                                 payload.code, payload.signal
                             ));
-                            if !guard.ready && guard.error.is_none() {
-                                guard.error = Some(format!(
-                                    "后端服务提前退出（退出码 {:?}）",
-                                    payload.code
-                                ));
+                            let was_ready = guard.ready;
+                            guard.ready = false;
+                            if guard.error.is_none() {
+                                guard.error = Some(if was_ready {
+                                    format!("后端服务意外中断（退出码 {:?}），请点击重试重启服务。", payload.code)
+                                } else {
+                                    format!("后端服务提前退出（退出码 {:?}）", payload.code)
+                                });
                             }
                             break;
                         }

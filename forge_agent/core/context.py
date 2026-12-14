@@ -31,11 +31,11 @@ Operating principles:
 9. Provide concise, structured final summaries including root cause, exact changes, and verification results."""
 
 
-def count_workspace_files(workspace_root: Path) -> int:
+def count_workspace_files(workspace_root: Path, limit: int | None = None) -> int:
     """Count non-ignored regular files in the workspace for adaptive complexity gating."""
     if not workspace_root.exists():
         return 0
-    return sum(1 for _ in iter_workspace_files(workspace_root))
+    return sum(1 for _ in iter_workspace_files(workspace_root, limit=limit))
 
 
 def _workspace_file_preview(workspace_root: Path, max_files: int = 40) -> str:
@@ -286,6 +286,8 @@ class ContextManager:
                 continue
             if role == "assistant" and m.get("tool_calls"):
                 entry["tool_calls"] = m["tool_calls"]
+                if m.get("reasoning_content"):
+                    entry["reasoning_content"] = str(m["reasoning_content"])
             elif role == "tool":
                 entry["tool_call_id"] = m.get("tool_call_id") or ""
                 if m.get("name"):

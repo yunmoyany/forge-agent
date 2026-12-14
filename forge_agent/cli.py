@@ -62,6 +62,7 @@ def run(
     prompt: str | None = typer.Argument(None, help="Task instruction (reads stdin automatically when piped)"),
     workspace: str = typer.Option("examples/buggy_calculator", "--workspace", "-w"),
     provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID from SQLite provider store"),
     model: str | None = typer.Option(None, "--model", "-m"),
     sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
     mcp_config: str | None = typer.Option(None, "--mcp-config", help="Path to mcp_servers.json"),
@@ -115,6 +116,7 @@ def run(
             auto_approve,
             headless or fmt in {"json", "stream-json"},
             fmt,
+            provider_id,
         )
     )
     if exit_code != 0:
@@ -136,6 +138,7 @@ async def _run_async(
     auto_approve: bool,
     headless: bool = False,
     output_format: str = "text",
+    provider_id: str | None = None,
 ) -> int:
     cfg = get_settings()
     llm_cfg = RuntimeLLMConfig(cfg)
@@ -154,14 +157,14 @@ async def _run_async(
         session = existing
         ws_path = Path(session["workspace"]).resolve()
         chosen_provider = provider or session["provider"]
-        chosen_provider_id = session.get("provider_id") or llm_cfg.effective_default_provider_id()
+        chosen_provider_id = provider_id or session.get("provider_id") or llm_cfg.effective_default_provider_id()
         chosen_model = model or session["model"] or llm_cfg.effective_default_model()
         chosen_sandbox = sandbox_mode or session["sandbox_mode"]
         if not quiet_chrome:
             console.print(f"[cyan]Resuming session:[/cyan] {session['id']} ({session['title']})")
     else:
         chosen_provider = "openai"
-        chosen_provider_id = llm_cfg.effective_default_provider_id()
+        chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
         chosen_model = model or llm_cfg.effective_default_model()
         chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
         ws_path = Path(workspace).resolve()
@@ -342,6 +345,9 @@ async def _run_async(
             return 2
         return 1
     finally:
+        closer = getattr(llm, "aclose", None)
+        if callable(closer):
+            await closer()
         await mcp_manager.close_all()
 
 
@@ -437,8 +443,8 @@ def doctor(
     table.add_row("Runtime", "[green]OK[/green]", f"Python {platform.python_version()} · {platform.system()}")
     table.add_row(
         "LLM Config",
-        "[green]OK[/green]" if llm_cfg.effective_api_key() else "[yellow]WARN[/yellow]",
-        f"provider={llm_cfg.provider} · model={llm_cfg.model} · key={'configured' if llm_cfg.effective_api_key() else 'empty'}",
+        "[green]OK[/green]" if llm_cfg.has_available_llm() else "[yellow]WARN[/yellow]",
+        f"provider={llm_cfg.effective_default_provider_id() or llm_cfg.provider} · model={llm_cfg.effective_default_model() or '(none)'} · key={'configured' if llm_cfg.has_available_llm() else 'empty'}",
     )
     table.add_row("SQLite Store", "[green]OK[/green]", f"{db_path} ({len(store.list_sessions(include_archived=True))} sessions)")
     table.add_row(
@@ -489,23 +495,25 @@ def eval_run(
     ),
     tasks: str | None = typer.Option(None, "--tasks", help="Optional comma-separated task IDs"),
     provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID"),
     model: str | None = typer.Option(None, "--model", "-m"),
     concurrency: int = typer.Option(3, "--concurrency", "-c", help="Parallel sandbox workers (1-8)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Optional Markdown report path"),
 ) -> None:
     """Run Mini-SWE-Bench across strategies and print quantitative comparison table."""
-    asyncio.run(_eval_run_async(strategies, tasks, provider, model, concurrency, output))
+    asyncio.run(_eval_run_async(strategies, tasks, provider, model, concurrency, output, provider_id))
 
 
 @eval_app.command("rotate")
 def eval_rotate(
-    count: int = typer.Option(3, "--count", "-n", help="Number of rotating tasks to sample (1-14)"),
+    count: int = typer.Option(3, "--count", "-n", help="Number of rotating tasks to sample (1-16)"),
     strategies: str = typer.Option(
         "adaptive_harness", "--strategies", help="Comma-separated strategy IDs"
     ),
     language: str | None = typer.Option(None, "--language", "-l", help="Filter pool: python | js"),
     difficulty: str | None = typer.Option(None, "--difficulty", "-d", help="Filter pool: easy | medium | hard"),
     provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID"),
     model: str | None = typer.Option(None, "--model", "-m"),
     concurrency: int = typer.Option(3, "--concurrency", "-c", help="Parallel sandbox workers (1-8)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Optional Markdown report path"),
@@ -517,7 +525,7 @@ def eval_rotate(
         raise typer.Exit(code=1)
     ids_csv = ",".join(t.id for t in picked)
     console.print(f"[bold cyan]Rotating Eval Batch ({len(picked)} tasks):[/bold cyan] {ids_csv}")
-    asyncio.run(_eval_run_async(strategies, ids_csv, provider, model, concurrency, output))
+    asyncio.run(_eval_run_async(strategies, ids_csv, provider, model, concurrency, output, provider_id))
 
 
 async def _eval_run_async(
@@ -527,6 +535,7 @@ async def _eval_run_async(
     model: str | None,
     concurrency: int,
     output_path: str | None,
+    provider_id: str | None = None,
 ) -> None:
     cfg = get_settings()
     runner = EvalRunner(cfg)
@@ -548,6 +557,7 @@ async def _eval_run_async(
         strategy_ids=strat_ids,
         task_ids=task_ids,
         provider=provider,
+        provider_id=provider_id,
         model=model,
         max_concurrency=concurrency,
         on_progress=on_progress,
@@ -663,10 +673,17 @@ async def handle_repl_command(
 
     if cmd == "/compact":
         ctx_mgr = ContextManager(compact_threshold_tokens=compact_threshold)
-        info = ctx_mgr.force_compact(store=store, session_id=state.session_id, focus=arg)
+        info = ctx_mgr.maybe_compact(
+            store=store,
+            session_id=state.session_id,
+            workspace_root=state.workspace,
+            sandbox_mode=sandbox_mode,
+            force=True,
+            focus=arg,
+        )
         if info is None:
             return False, "Conversation is too short to compact."
-        return False, f"Compacted {info['compacted_count']} older messages (focus={arg or 'default'})."
+        return False, f"Compacted {info['compacted_messages']} older messages (focus={arg or 'default'})."
 
     if cmd == "/clear":
         new_sess = store.create_session(
@@ -702,6 +719,7 @@ async def handle_repl_command(
 def chat(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace directory"),
     provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID"),
     model: str | None = typer.Option(None, "--model", "-m"),
     sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
     mode: str = typer.Option("code", "--mode", help="Initial mode: code | plan | debug | ask"),
@@ -709,7 +727,7 @@ def chat(
     auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
 ) -> None:
     """Start an interactive multi-turn terminal REPL session (`forge chat`)."""
-    asyncio.run(_chat_repl_async(workspace, provider, model, sandbox, mode, resume, auto_approve))
+    asyncio.run(_chat_repl_async(workspace, provider, model, sandbox, mode, resume, auto_approve, provider_id))
 
 
 async def _chat_repl_async(
@@ -720,6 +738,7 @@ async def _chat_repl_async(
     initial_mode: str,
     resume_session_id: str | None,
     auto_approve: bool,
+    provider_id: str | None = None,
 ) -> None:
     cfg = get_settings()
     llm_cfg = RuntimeLLMConfig(cfg)
@@ -728,7 +747,8 @@ async def _chat_repl_async(
 
     ws_path = Path(workspace).resolve()
     chosen_provider = "openai"
-    chosen_model = model or llm_cfg.model
+    chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
+    chosen_model = model or llm_cfg.effective_default_model()
     chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
 
     if resume_session_id:
@@ -738,12 +758,17 @@ async def _chat_repl_async(
             raise typer.Exit(code=1)
         session = existing
         ws_path = Path(session["workspace"]).resolve()
+        chosen_provider = provider or session["provider"]
+        chosen_provider_id = provider_id or session.get("provider_id") or chosen_provider_id
+        chosen_model = model or session["model"] or chosen_model
+        chosen_sandbox = sandbox_mode or session["sandbox_mode"]
     else:
         session = store.create_session(
             workspace=str(ws_path),
             title=f"REPL: {ws_path.name}",
             sandbox_mode=chosen_sandbox,
             provider=chosen_provider,
+            provider_id=chosen_provider_id,
             model=chosen_model,
         )
 
@@ -759,77 +784,81 @@ async def _chat_repl_async(
     )
 
     llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
-
-    while True:
-        try:
-            line = console.input(f"\n[bold cyan]forge[/bold cyan]([yellow]{repl_state.mode}[/yellow])> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            console.print("\n[dim]Bye.[/dim]")
-            break
-        if not line:
-            continue
-
-        if line.startswith("/"):
-            should_exit, msg = await handle_repl_command(
-                line,
-                state=repl_state,
-                store=store,
-                provider=chosen_provider,
-                model=chosen_model,
-                sandbox_mode=chosen_sandbox,
-                compact_threshold=cfg.forge_compact_threshold_tokens,
-            )
-            if msg:
-                console.print(msg)
-            if should_exit:
+    try:
+        while True:
+            try:
+                line = console.input(f"\n[bold cyan]forge[/bold cyan]([yellow]{repl_state.mode}[/yellow])> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]Bye.[/dim]")
                 break
-            if msg:
+            if not line:
                 continue
-            # Otherwise expand custom workspace slash prompt template
-            sp = line.split(None, 1)
-            cmd_obj = SlashCommandRegistry(ws_path).get(sp[0][1:])
-            if cmd_obj is not None:
-                line = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
 
-        harness, _ = assemble_harness(
-            cfg=cfg,
-            llm=llm,
-            sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
-            store=store,
-            approvals=ApprovalManager(),
-            require_approval_for_edits=not auto_approve,
-            agent_mode=repl_state.mode,
-            permission_store=perm_store,
-        )
+            if line.startswith("/"):
+                should_exit, msg = await handle_repl_command(
+                    line,
+                    state=repl_state,
+                    store=store,
+                    provider=chosen_provider,
+                    model=chosen_model,
+                    sandbox_mode=chosen_sandbox,
+                    compact_threshold=cfg.forge_compact_threshold_tokens,
+                )
+                if msg:
+                    console.print(msg)
+                if should_exit:
+                    break
+                if msg:
+                    continue
+                # Otherwise expand custom workspace slash prompt template
+                sp = line.split(None, 1)
+                cmd_obj = SlashCommandRegistry(ws_path).get(sp[0][1:])
+                if cmd_obj is not None:
+                    line = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
 
-        async def _on_event(ev: AgentEvent) -> None:
-            if ev.type == EventType.LLM_DELTA:
-                console.print(ev.payload.get("delta", ""), end="")
-            elif ev.type == EventType.LLM_COMPLETED:
-                console.print()
-            elif ev.type == EventType.TOOL_CALL:
-                console.print(f"[dim]  -> {ev.payload.get('name')}({json.dumps(ev.payload.get('arguments', {}), ensure_ascii=False)[:100]})[/dim]")
+            harness, _ = assemble_harness(
+                cfg=cfg,
+                llm=llm,
+                sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
+                store=store,
+                approvals=ApprovalManager(),
+                require_approval_for_edits=not auto_approve,
+                agent_mode=repl_state.mode,
+                permission_store=perm_store,
+            )
 
-        async def _resolver(req: dict[str, Any]) -> ApprovalResult:
-            if auto_approve:
-                return ApprovalResult(approved=True)
-            console.print(f"[yellow]Approval required:[/yellow] {req['tool_name']} — {req['reason']}")
-            ans = console.input("[bold yellow]Approve? [y/N/a(always)]: [/bold yellow]").strip().lower()
-            if ans in {"a", "always"}:
-                rule = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
-                perm_store.add_rule("allow", rule)
-                return ApprovalResult(approved=True, remember_rule=True)
-            return ApprovalResult(approved=ans in {"y", "yes"})
+            async def _on_event(ev: AgentEvent) -> None:
+                if ev.type == EventType.LLM_DELTA:
+                    console.print(ev.payload.get("delta", ""), end="")
+                elif ev.type == EventType.LLM_COMPLETED:
+                    console.print()
+                elif ev.type == EventType.TOOL_CALL_REQUESTED:
+                    console.print(f"[dim]  -> {ev.payload.get('name')}({json.dumps(ev.payload.get('arguments', {}), ensure_ascii=False)[:100]})[/dim]")
 
-        res = await harness.run(
-            session_id=repl_state.session_id,
-            user_input=line,
-            on_event=_on_event,
-            inline_approval_resolver=_resolver,
-        )
-        console.print(
-            f"[dim][{res.status} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
-        )
+            async def _resolver(req: dict[str, Any]) -> ApprovalResult:
+                if auto_approve:
+                    return ApprovalResult(approved=True)
+                console.print(f"[yellow]Approval required:[/yellow] {req['tool_name']} — {req['reason']}")
+                ans = console.input("[bold yellow]Approve? [y/N/a(always)]: [/bold yellow]").strip().lower()
+                if ans in {"a", "always"}:
+                    rule = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
+                    perm_store.add_rule("allow", rule)
+                    return ApprovalResult(approved=True, comment=f"Always allowed ({rule})")
+                return ApprovalResult(approved=ans in {"y", "yes"})
+
+            res = await harness.run(
+                session_id=repl_state.session_id,
+                user_input=line,
+                on_event=_on_event,
+                inline_approval_resolver=_resolver,
+            )
+            console.print(
+                f"[dim][{res.status} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
+            )
+    finally:
+        closer = getattr(llm, "aclose", None)
+        if callable(closer):
+            await closer()
 
 
 @recipe_app.command("list")
@@ -854,6 +883,7 @@ def recipe_run(
     workspace: str = typer.Option(".", "--workspace", "-w"),
     param: list[str] = typer.Option([], "--param", help="Template parameter key=value (repeatable)"),
     provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID"),
     model: str | None = typer.Option(None, "--model", "-m"),
     sandbox: str | None = typer.Option(None, "--sandbox", "-s", help="local | docker"),
     auto_approve: bool = typer.Option(True, "--auto-approve/--no-auto-approve"),
@@ -875,28 +905,34 @@ def recipe_run(
         llm_cfg = RuntimeLLMConfig(cfg)
         store = SessionStore(cfg.resolved_db_path())
         chosen_provider = "openai"
-        chosen_model = model or llm_cfg.model
+        chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
+        chosen_model = model or llm_cfg.effective_default_model()
         chosen_sandbox = sandbox or cfg.forge_sandbox_mode
         llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
-        sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)
-        res = await run_recipe(
-            spec,
-            params=parsed_params,
-            cfg=cfg,
-            llm=llm,
-            sandbox=sb,
-            store=store,
-            auto_approve=auto_approve,
-        )
-        console.print(
-            Panel(
-                f"Recipe: [cyan]{res.recipe_name}[/cyan] | Status: [bold]{res.status}[/bold]\n"
-                f"Session: {res.session_id} | Steps: {len(res.step_outcomes)} | "
-                f"Tokens: {res.total_tokens} | Cost: ${res.estimated_cost_usd:.4f}",
-                border_style="green" if res.status == "completed" else "red",
+        try:
+            sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)
+            res = await run_recipe(
+                spec,
+                params=parsed_params,
+                cfg=cfg,
+                llm=llm,
+                sandbox=sb,
+                store=store,
+                auto_approve=auto_approve,
             )
-        )
-        return 0 if res.status == "completed" else 1
+            console.print(
+                Panel(
+                    f"Recipe: [cyan]{res.recipe_name}[/cyan] | Status: [bold]{res.status}[/bold]\n"
+                    f"Session: {res.session_id} | Steps: {len(res.step_outcomes)} | "
+                    f"Tokens: {res.total_tokens} | Cost: ${res.estimated_cost_usd:.4f}",
+                    border_style="green" if res.status == "completed" else "red",
+                )
+            )
+            return 0 if res.status == "completed" else 1
+        finally:
+            closer = getattr(llm, "aclose", None)
+            if callable(closer):
+                await closer()
 
     code = asyncio.run(_exec())
     if code != 0:

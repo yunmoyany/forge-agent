@@ -40,7 +40,8 @@ def canonical_target_for_tool(tool_name: str, arguments: dict[str, Any]) -> str:
     if tool_name == "web_fetch":
         parsed = urlparse(str(arguments.get("url", "")).strip())
         host = (parsed.hostname or "").lower()
-        return f"{host}{parsed.path}" if host else str(arguments.get("url", "")).strip()
+        path = parsed.path or "/"
+        return f"{host}{path}" if host else str(arguments.get("url", "")).strip()
     return "*"
 
 
@@ -85,6 +86,16 @@ def rule_matches(rule: str, tool_name: str, arguments: dict[str, Any]) -> bool:
             return False
         target = canonical_target_for_tool(tool_name, arguments)
         pat = rule_pat.strip()
+        # Enforce strict hostname boundary for web_fetch rules so `web_fetch:docs.python.org*`
+        # never matches lookalike domains like `docs.python.org.evil.com/pwn`.
+        if tool_name == "web_fetch" and pat != "*":
+            t_host, _, t_path = target.partition("/")
+            if "/" in pat:
+                p_host, _, p_path = pat.partition("/")
+                return fnmatch.fnmatchcase(t_host, p_host) and fnmatch.fnmatchcase(t_path, p_path)
+            if pat.endswith("*") and "*" not in pat[:-1] and "?" not in pat[:-1]:
+                return t_host == pat[:-1]
+            return fnmatch.fnmatchcase(t_host, pat)
         # Match both exact prefix without trailing args (e.g. `pytest*` matches `pytest` and `pytest -q`)
         return fnmatch.fnmatchcase(target, pat)
     return fnmatch.fnmatchcase(tool_name, clean)

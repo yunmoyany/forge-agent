@@ -1,4 +1,4 @@
-# Multi-stage production Dockerfile for ForgeAgent v0.9.0
+# Multi-stage production Dockerfile for ForgeAgent v0.36.0
 FROM python:3.12-slim AS builder
 
 WORKDIR /app
@@ -14,6 +14,11 @@ RUN uv venv /opt/venv && \
 
 FROM python:3.12-slim AS runtime
 
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends git nodejs ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd -m -u 10001 forge
+
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -26,7 +31,8 @@ COPY skills ./skills
 COPY examples ./examples
 COPY .env.example ./
 
-RUN mkdir -p /data
+RUN mkdir -p /data && chown -R forge:forge /app /data
+USER forge
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

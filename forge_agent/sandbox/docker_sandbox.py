@@ -86,17 +86,21 @@ class DockerSandbox:
             "/workspace",
         ]
 
-    def build_docker_args(self, command: str) -> list[str]:
+    def build_docker_args(self, command: str, *, container_name: str | None = None) -> list[str]:
         """Build hardened, least-privilege ephemeral `docker run` invocation flags."""
-        return [
-            "docker",
-            "run",
-            *self._security_flags(),
-            self.image,
-            "sh",
-            "-c",
-            command,
-        ]
+        args = ["docker", "run"]
+        if container_name:
+            args.extend(["--name", container_name])
+        args.extend(
+            [
+                *self._security_flags(),
+                self.image,
+                "sh",
+                "-c",
+                command,
+            ]
+        )
+        return args
 
     def build_start_args(self) -> list[str]:
         """Build hardened `docker run -d` args to launch a warm session container."""
@@ -150,7 +154,14 @@ class DockerSandbox:
                     duration_ms=int((time.perf_counter() - t0) * 1000),
                 )
             try:
-                stdout_b, stderr_b = await proc.communicate()
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                try:
+                    proc.kill()
+                    await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                except Exception:
+                    pass
+                raise
             finally:
                 _close_proc_transport(proc)
             if proc.returncode != 0:
@@ -196,13 +207,31 @@ class DockerSandbox:
         start = time.perf_counter()
         self.last_used_at = time.monotonic()
 
+        ephemeral_name: str | None = None
         if self.persistent:
             start_err = await self.ensure_started()
             if start_err is not None:
                 return start_err
             docker_args = self.build_exec_args(command)
         else:
-            docker_args = self.build_docker_args(command)
+            ephemeral_name = f"forge-eph-{uuid.uuid4().hex[:10]}"
+            docker_args = self.build_docker_args(command, container_name=ephemeral_name)
+
+        async def _rm_ephemeral() -> None:
+            if not ephemeral_name:
+                return
+            rm_proc = None
+            try:
+                rm_proc = await asyncio.create_subprocess_exec(
+                    "docker", "rm", "-f", ephemeral_name,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(rm_proc.wait(), timeout=5.0)
+            except Exception:
+                pass
+            finally:
+                _close_proc_transport(rm_proc)
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -223,16 +252,33 @@ class DockerSandbox:
         stderr_chunks: list[str] = []
 
         async def _pump(stream: asyncio.StreamReader | None, bucket: list[str]) -> None:
+            """Chunked stream reader immune to asyncio's 64 KiB readline() ValueError limit."""
             if stream is None:
                 return
+            pending = ""
             while True:
-                line_b = await stream.readline()
-                if not line_b:
+                raw = await stream.read(8192)
+                if not raw:
                     break
-                text = line_b.decode("utf-8", errors="replace")
-                bucket.append(text)
+                text = pending + raw.decode("utf-8", errors="replace")
+                if "\n" in text:
+                    parts = text.splitlines(keepends=True)
+                    pending = parts.pop() if (parts and not parts[-1].endswith("\n")) else ""
+                    for seg in parts:
+                        bucket.append(seg)
+                        if on_output is not None:
+                            await on_output(seg)
+                elif len(text) >= 4096:
+                    bucket.append(text)
+                    if on_output is not None:
+                        await on_output(text)
+                    pending = ""
+                else:
+                    pending = text
+            if pending:
+                bucket.append(pending)
                 if on_output is not None:
-                    await on_output(text)
+                    await on_output(pending)
 
         try:
             if on_output is None:
@@ -259,16 +305,25 @@ class DockerSandbox:
                 timed_out=False,
                 duration_ms=duration_ms,
             )
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except Exception:
+                pass
+            await _rm_ephemeral()
+            raise
         except asyncio.TimeoutError:
             try:
                 proc.kill()
-                await proc.communicate()
-            except ProcessLookupError:
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except Exception:
                 pass
+            await _rm_ephemeral()
             duration_ms = int((time.perf_counter() - start) * 1000)
             return CommandResult(
                 exit_code=-1,
-                stdout="",
+                stdout="".join(stdout_chunks),
                 stderr=f"Docker command timed out after {timeout}s.",
                 timed_out=True,
                 duration_ms=duration_ms,
@@ -299,11 +354,21 @@ class DockerSandboxPool:
         ):
             existing.last_used_at = time.monotonic()
             return existing
+        if existing is not None:
+            # Schedule asynchronous teardown of replaced container & give new sandbox a non-colliding suffix
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(existing.close())
+            except RuntimeError:
+                pass
+            sid_tag = f"{session_id}-{uuid.uuid4().hex[:6]}"
+        else:
+            sid_tag = session_id
         sb = DockerSandbox(
             workspace_root=resolved_ws,
             image=image,
             persistent=True,
-            session_id=session_id,
+            session_id=sid_tag,
             idle_timeout_sec=self.idle_timeout_sec,
         )
         self._sandboxes[session_id] = sb

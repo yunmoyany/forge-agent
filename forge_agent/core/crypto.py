@@ -49,12 +49,32 @@ class SecretCipher:
                 decoded = base64.urlsafe_b64decode(raw_text.encode("ascii"))
                 if len(decoded) == 32:
                     return decoded
-            except Exception:
-                pass
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Existing encryption key file '{self.key_path}' is corrupted; "
+                    "refusing to overwrite to prevent permanent loss of encrypted API keys."
+                ) from exc
+            raise RuntimeError(
+                f"Existing encryption key file '{self.key_path}' has invalid key length; "
+                "refusing to overwrite to prevent permanent loss of encrypted API keys."
+            )
 
         key_bytes = os.urandom(32)
         encoded = base64.urlsafe_b64encode(key_bytes).decode("ascii")
-        self.key_path.write_text(encoded, encoding="utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        try:
+            fd = os.open(str(self.key_path), flags, 0o600)
+            try:
+                os.write(fd, encoded.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except FileExistsError:
+            # Another concurrent process created the key file first — load it instead of overwriting.
+            raw_text = self.key_path.read_text(encoding="utf-8").strip()
+            decoded = base64.urlsafe_b64decode(raw_text.encode("ascii"))
+            if len(decoded) != 32:
+                raise RuntimeError(f"Concurrent key file '{self.key_path}' is invalid.")
+            return decoded
         try:
             os.chmod(self.key_path, 0o600)
         except OSError:

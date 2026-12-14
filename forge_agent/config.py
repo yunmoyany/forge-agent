@@ -46,13 +46,15 @@ class Settings(BaseSettings):
     # >0 enables production Adaptive Complexity Gating (mount Skills/Explorer only when workspace files > threshold)
     forge_adaptive_gating_threshold: int = Field(default=0, ge=0, le=500)
 
-    # Phase 4 enterprise governance: Fallback Router, Rate Limiter, OpenTelemetry
+    # Phase 4 enterprise governance: Fallback Router, Rate Limiter, OpenTelemetry, Optional API Auth
     forge_fallback_api_key: str = Field(default="", repr=False)
     forge_fallback_base_url: str = Field(default="")
     forge_fallback_model: str = Field(default="")
     forge_tenant_rpm_limit: int = Field(default=30, ge=1, le=10000)
     forge_tenant_tpm_limit: int = Field(default=200_000, ge=1000)
     forge_otlp_endpoint: str = Field(default="")
+    forge_api_token: str = Field(default="", repr=False)
+    forge_allowed_hosts: str = Field(default="")
 
     # Persistence
     forge_db_path: str = Field(default=".forge/forge.db")

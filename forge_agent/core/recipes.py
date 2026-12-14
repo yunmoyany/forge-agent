@@ -18,7 +18,9 @@ import yaml
 from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.factory import assemble_harness
+from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient
+from forge_agent.core.redaction import redact_text
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.storage.store import SessionStore
 
@@ -175,7 +177,7 @@ def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "
                 name=str(item["name"]).strip(),
                 description=str(item.get("description") or "").strip(),
                 required=bool(item.get("required", False)),
-                default=str(item.get("default") or ""),
+                default="" if item.get("default") is None else str(item.get("default")),
             )
         )
 
@@ -353,9 +355,21 @@ async def run_recipe(
                 break
 
             vcmd = render_recipe_template(step_spec.verify_cmd, resolved_params)
+            verify_policy = SecurityPolicyHook(
+                require_approval_for_edits=not auto_approve,
+                permission_mode="turbo" if auto_approve else "default",
+            )
+            vdecision = verify_policy.evaluate("run_bash", {"command": vcmd})
+            if vdecision.action == HookAction.DENY:
+                verify_exit = -1
+                verify_out = f"Verification command blocked by security policy: {vdecision.reason}"
+                st_status = "verify_failed"
+                break
             vres = await sandbox.run_command(vcmd, timeout=30)
             verify_exit = vres.exit_code
-            verify_out = ((vres.stdout or "") + ("\n" + vres.stderr if vres.stderr else "")).strip()[:600]
+            verify_out = redact_text(
+                ((vres.stdout or "") + ("\n" + vres.stderr if vres.stderr else "")).strip()
+            )[:600]
             if vres.exit_code == 0 and not vres.timed_out:
                 st_status = "completed"
                 break

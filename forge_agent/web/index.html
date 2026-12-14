@@ -4,8 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ForgeAgent · AI Agent Harness</title>
+  <script>
+    (function () {
+      try {
+        const pref = localStorage.getItem('forge_theme') || 'auto';
+        const isDark = pref === 'dark' || (pref === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
+      color-scheme: light;
       /* Crisp Pure White Light Palette */
       --bg-canvas: #ffffff;
       --bg-sidebar: #f8f9fa;
@@ -26,28 +36,119 @@
       /* Restrained Obsidian + Terracotta Accent */
       --primary: #18181b;
       --primary-hover: #27272a;
+      --primary-ink: #ffffff;
       --warm: #c96442;
       --warm-soft: rgba(201, 100, 66, 0.1);
       --warm-border: rgba(201, 100, 66, 0.28);
 
       --emerald: #059669;
       --emerald-soft: #ecfdf5;
+      --ok: #059669;
       --amber: #b45309;
       --amber-soft: #fffbeb;
       --rose: #dc2626;
       --rose-soft: #fef2f2;
+      --err: #dc2626;
+      --accent: #c96442;
       --sky: #0284c7;
       --violet: #7c3aed;
 
       --shadow-xs: 0 1px 2px rgba(24, 24, 27, 0.04);
       --shadow-card: 0 2px 12px rgba(24, 24, 27, 0.06), 0 0 0 1px rgba(24, 24, 27, 0.09);
       --shadow-float: 0 10px 32px rgba(24, 24, 27, 0.11), 0 0 0 1px rgba(24, 24, 27, 0.08);
+      --shadow-lg: 0 16px 40px rgba(24, 24, 27, 0.14), 0 0 0 1px rgba(24, 24, 27, 0.08);
       --shadow-modal: 0 24px 64px rgba(24, 24, 27, 0.18), 0 0 0 1px rgba(24, 24, 27, 0.08);
 
       --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       --serif: "Iowan Old Style", "Georgia", "Songti SC", "STSong", serif;
       --mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
+
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg-canvas: #111216;
+      --bg-sidebar: #16171c;
+      --bg-surface: #1b1d24;
+      --bg-muted: #21242d;
+      --bg-subtle: #282c37;
+      --bg-hover: rgba(255, 255, 255, 0.065);
+      --bg-code: #14161b;
+
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.18);
+
+      --ink: #f4f4f5;
+      --ink-2: #a1a1aa;
+      --ink-3: #8b8f9c;
+      --ink-4: #626675;
+
+      --primary: #f4f4f5;
+      --primary-hover: #e4e4e7;
+      --primary-ink: #111216;
+      --warm: #e07a57;
+      --warm-soft: rgba(224, 122, 87, 0.16);
+      --warm-border: rgba(224, 122, 87, 0.36);
+
+      --emerald: #34d399;
+      --emerald-soft: rgba(16, 185, 129, 0.15);
+      --ok: #34d399;
+      --amber: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --rose: #f87171;
+      --rose-soft: rgba(239, 68, 68, 0.15);
+      --err: #f87171;
+      --accent: #e07a57;
+      --sky: #38bdf8;
+      --violet: #a78bfa;
+
+      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.32);
+      --shadow-card: 0 2px 14px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --shadow-float: 0 12px 34px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.10);
+      --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.10);
+      --shadow-modal: 0 26px 70px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.12);
+    }
+
+    [data-theme="dark"] ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); }
+    [data-theme="dark"] ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+    [data-theme="dark"] .diff-add { color: #86efac; background: rgba(22, 163, 74, 0.18); }
+    [data-theme="dark"] .diff-del { color: #fca5a5; background: rgba(220, 38, 38, 0.18); }
+    [data-theme="dark"] .approval-card {
+      border-color: rgba(245, 158, 11, 0.55);
+      background: linear-gradient(180deg, rgba(245, 158, 11, 0.14) 0%, var(--bg-surface) 100%);
+    }
+    [data-theme="dark"] .queue-strip {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+    [data-theme="dark"] .ctx-gauge-pill.warn {
+      color: var(--amber);
+      border-color: rgba(245, 158, 11, 0.42);
+      background: var(--amber-soft);
+    }
+    [data-theme="dark"] .ctx-gauge-pill.crit {
+      color: var(--rose);
+      border-color: rgba(248, 113, 113, 0.42);
+      background: var(--rose-soft);
+    }
+    [data-theme="dark"] .event-chip.skill {
+      border-color: rgba(52, 211, 153, 0.35);
+      background: var(--emerald-soft);
+      color: #6ee7b7;
+    }
+    [data-theme="dark"] .event-chip.subagent {
+      border-color: var(--warm-border);
+      background: var(--warm-soft);
+      color: #fdba74;
+    }
+    [data-theme="dark"] .event-chip.err {
+      border-color: rgba(248, 113, 113, 0.38);
+      background: var(--rose-soft);
+      color: var(--rose);
+    }
+    [data-theme="dark"] .seg-btn:hover { background: rgba(255, 255, 255, 0.08); }
+    [data-theme="dark"] .sb-search-input { background: var(--bg-surface); }
+    [data-theme="dark"] .modal-close-floating { background: rgba(27, 29, 36, 0.92); }
+    [data-theme="dark"] .send-btn.is-stop { color: #ffffff; }
 
     * { box-sizing: border-box; }
     html, body { height: 100%; margin: 0; }
@@ -115,7 +216,7 @@
     button.primary {
       background: var(--primary);
       border-color: var(--primary);
-      color: #fff;
+      color: var(--primary-ink);
     }
     button.primary:hover:not(:disabled) { background: var(--primary-hover); }
 
@@ -156,7 +257,7 @@
     }
     button.approve:hover:not(:disabled) { background: #047857; }
     button.reject {
-      background: #fff;
+      background: var(--bg-surface);
       border-color: #fecaca;
       color: var(--rose);
     }
@@ -171,7 +272,7 @@
     }
     input, select, textarea {
       width: 100%;
-      background: #fff;
+      background: var(--bg-surface);
       color: var(--ink);
       border: 1px solid var(--border-strong);
       border-radius: 9px;
@@ -253,7 +354,7 @@
       font-weight: 600;
     }
     .sb-nav-btn.active .sb-nav-icon {
-      background: #fff;
+      background: var(--bg-surface);
       color: var(--warm);
     }
 
@@ -269,7 +370,7 @@
       top: calc(100% + 8px);
       left: 0;
       width: 360px;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border-strong);
       border-radius: 13px;
       box-shadow: var(--shadow-lg);
@@ -316,7 +417,7 @@
     }
     .seg-btn.active {
       background: var(--ink);
-      color: #fff;
+      color: var(--primary-ink);
       border-color: var(--ink);
     }
 
@@ -435,7 +536,7 @@
       font-size: 12.5px;
     }
     .split-item:hover { background: var(--bg-hover); }
-    .split-item.active { background: #fff; border-color: var(--border); box-shadow: var(--shadow-xs); font-weight: 600; }
+    .split-item.active { background: var(--bg-surface); border-color: var(--border); box-shadow: var(--shadow-xs); font-weight: 600; }
     .split-editor {
       padding: 16px 18px;
       overflow-y: auto;
@@ -525,7 +626,7 @@
       gap: 8px;
     }
     .eval-card.winner {
-      background: #fff;
+      background: var(--bg-surface);
       border-color: var(--warm-border);
       box-shadow: var(--shadow-card);
     }
@@ -684,7 +785,7 @@
       display: none;
       position: fixed;
       min-width: 196px;
-      background: #ffffff;
+      background: var(--bg-surface);
       border: 1px solid var(--border-strong);
       border-radius: 12px;
       box-shadow: 0 10px 30px rgba(24, 24, 27, 0.12), 0 2px 6px rgba(24, 24, 27, 0.05);
@@ -812,7 +913,7 @@
       top: calc(100% + 8px);
       right: 0;
       width: 348px;
-      background: #ffffff;
+      background: var(--bg-surface);
       border: 1px solid var(--border-strong);
       border-radius: 13px;
       box-shadow: var(--shadow-lg);
@@ -980,7 +1081,7 @@
       height: 34px;
       padding: 0 13px;
       border-radius: 999px;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border);
       color: var(--ink-2);
       font-size: 12.5px;
@@ -988,7 +1089,7 @@
       box-shadow: var(--shadow-xs);
     }
     .starter-chip:hover {
-      background: #fff;
+      background: var(--bg-surface);
       border-color: var(--border-strong);
       color: var(--ink);
       transform: translateY(-1px);
@@ -1100,7 +1201,7 @@
     .md hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
     .md table {
       width: 100%; border-collapse: collapse; margin: 10px 0;
-      font-size: 13px; background: #fff;
+      font-size: 13px; background: var(--bg-surface);
       border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
     }
     .md th, .md td {
@@ -1120,7 +1221,7 @@
       margin-left: 38px;
       display: inline-flex; align-items: center; gap: 8px;
       padding: 6px 12px; border-radius: 999px;
-      background: #fff; border: 1px solid var(--border);
+      background: var(--bg-surface); border: 1px solid var(--border);
       font-size: 12px; color: var(--ink-2);
       box-shadow: var(--shadow-xs);
     }
@@ -1264,7 +1365,7 @@
       bottom: calc(100% + 10px);
       left: 0;
       width: 288px;
-      background: #ffffff;
+      background: var(--bg-surface);
       border: 1px solid var(--border-strong);
       border-radius: 16px;
       box-shadow: 0 12px 34px rgba(24, 24, 27, 0.13), 0 2px 6px rgba(24, 24, 27, 0.05);
@@ -1364,7 +1465,7 @@
     .toast {
       pointer-events: auto;
       padding: 9px 15px; border-radius: 999px;
-      background: var(--ink); color: #fff;
+      background: var(--ink); color: var(--primary-ink);
       font-size: 12.5px; font-weight: 500;
       box-shadow: var(--shadow-float);
       display: inline-flex; align-items: center; gap: 7px;
@@ -1393,7 +1494,7 @@
     /* Sleek Collapsible Tool Steps (Claude Tool Use Style) */
     .tool-card {
       margin-left: 38px;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 12px;
       overflow: hidden;
@@ -1432,7 +1533,7 @@
       display: inline-flex; align-items: center; gap: 7px;
       padding: 6px 12px; border-radius: 10px;
       font-size: 12px; color: var(--ink-2);
-      background: #fff; border: 1px solid var(--border);
+      background: var(--bg-surface); border: 1px solid var(--border);
     }
     .event-chip.skill { border-color: #a7f3d0; background: #ecfdf5; color: #065f46; }
     .event-chip.subagent { border-color: var(--warm-border); background: var(--warm-soft); color: #9a3412; }
@@ -1470,7 +1571,7 @@
       position: relative;
       max-width: 740px;
       margin: 0 auto;
-      background: #ffffff;
+      background: var(--bg-surface);
       border-radius: 22px;
       padding: 12px 14px 10px;
       box-shadow: var(--shadow-card);
@@ -1484,7 +1585,7 @@
       bottom: calc(100% + 8px);
       max-height: 290px;
       overflow-y: auto;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border-strong);
       border-radius: 12px;
       box-shadow: var(--shadow-float);
@@ -1600,7 +1701,7 @@
       right: 0;
       bottom: calc(100% + 10px);
       width: 276px;
-      background: #fff;
+      background: var(--bg-surface);
       border-radius: 14px;
       box-shadow: var(--shadow-float);
       padding: 6px;
@@ -1632,7 +1733,7 @@
       border-radius: 999px;
       background: var(--primary);
       border: none;
-      color: #fff;
+      color: var(--primary-ink);
       font-size: 12px;
       gap: 5px;
     }
@@ -1643,7 +1744,7 @@
 
     /* ==================== SLIDE-OVER RIGHT INSPECTOR DRAWER ==================== */
     .inspector {
-      background: #ffffff;
+      background: var(--bg-surface);
       border-left: 1px solid var(--border);
       box-shadow: -8px 0 28px rgba(24, 24, 27, 0.04);
       display: flex;
@@ -1670,7 +1771,7 @@
       color: var(--ink-2); padding: 5px 8px; font-size: 12px; border-radius: 7px;
     }
     .seg-btn:hover { color: var(--ink); background: rgba(255,255,255,0.5); }
-    .seg-btn.active { background: #fff; color: var(--ink); font-weight: 600; box-shadow: var(--shadow-xs); }
+    .seg-btn.active { background: var(--bg-surface); color: var(--ink); font-weight: 600; box-shadow: var(--shadow-xs); }
 
     .tab-pane { flex: 1; display: none; flex-direction: column; overflow: hidden; }
     .tab-pane.active { display: flex; }
@@ -1727,7 +1828,7 @@
     .waterfall-bar.err { background: var(--rose); }
     .trace-detail {
       display: none; margin-top: 8px; padding: 8px; border-radius: 7px;
-      background: #fff; border: 1px solid var(--border);
+      background: var(--bg-surface); border: 1px solid var(--border);
       font-family: var(--mono); font-size: 10.5px; color: var(--ink-2);
       white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto;
     }
@@ -1766,7 +1867,7 @@
     .modal {
       width: 540px; max-width: 100%; max-height: 86vh;
       display: flex; flex-direction: column;
-      background: #fff; border-radius: 16px;
+      background: var(--bg-surface); border-radius: 16px;
       box-shadow: var(--shadow-modal); overflow: hidden;
       animation: popIn .14s ease-out;
     }
@@ -1777,12 +1878,12 @@
     .modal-head {
       padding: 15px 18px; border-bottom: 1px solid var(--border);
       display: flex; align-items: center; justify-content: space-between;
-      font-size: 14.5px; font-weight: 650; flex-shrink: 0; background: #fff;
+      font-size: 14.5px; font-weight: 650; flex-shrink: 0; background: var(--bg-surface);
     }
     .modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 13px; overflow-y: auto; flex: 1; min-height: 0; }
     .modal-foot {
       padding: 12px 22px; border-top: 1px solid var(--border);
-      background: #fff; flex-shrink: 0; position: relative; z-index: 2;
+      background: var(--bg-surface); flex-shrink: 0; position: relative; z-index: 2;
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
     }
 
@@ -1796,7 +1897,7 @@
       display: grid;
       grid-template-columns: 216px minmax(0, 1fr);
       overflow: hidden;
-      background: #fff;
+      background: var(--bg-surface);
       box-shadow: 0 24px 60px rgba(24, 24, 27, 0.18), 0 4px 14px rgba(24, 24, 27, 0.06);
       position: relative;
     }
@@ -1820,7 +1921,7 @@
       width: 100%;
     }
     .settings-search:focus {
-      background: #fff;
+      background: var(--bg-surface);
       border-color: var(--border-strong);
       box-shadow: none;
     }
@@ -1868,7 +1969,7 @@
       display: flex;
       flex-direction: column;
       min-height: 0;
-      background: #fff;
+      background: var(--bg-surface);
       position: relative;
     }
     .settings-close-btn {
@@ -1923,7 +2024,7 @@
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 13px 15px;
-      background: #fff;
+      background: var(--bg-surface);
       cursor: pointer;
       text-align: left;
       display: flex;
@@ -1953,7 +2054,7 @@
     .set-card {
       border: 1px solid var(--border);
       border-radius: 12px;
-      background: #fff;
+      background: var(--bg-surface);
       overflow: hidden;
     }
     .set-row {
@@ -2008,7 +2109,7 @@
       cursor: pointer;
     }
     .pill-switch button.active {
-      background: #fff;
+      background: var(--bg-surface);
       color: var(--ink);
       font-weight: 600;
       box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
@@ -2028,7 +2129,7 @@
       padding: 8px 6px; font-size: 11.5px;
       background: var(--bg-muted); border-color: var(--border); border-radius: 9px;
     }
-    .preset-btn.active { background: var(--ink); border-color: var(--ink); color: #fff; }
+    .preset-btn.active { background: var(--ink); border-color: var(--ink); color: var(--primary-ink); }
     .test-box {
       display: none; padding: 10px 12px; border-radius: 10px;
       font-size: 12px; font-family: var(--mono);
@@ -2054,7 +2155,7 @@
       padding: 0 9px;
       border-radius: 999px;
       border: 1px solid var(--border);
-      background: #fff;
+      background: var(--bg-surface);
       font-family: var(--mono);
       font-size: 11px;
       color: var(--ink-2);
@@ -2083,7 +2184,7 @@
     .todo-strip {
       display: none;
       margin-bottom: 8px;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 7px 12px;
@@ -2156,7 +2257,7 @@
       font-family: var(--mono);
       font-size: 10.5px;
       line-height: 1.5;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 8px 9px;
@@ -2191,7 +2292,7 @@
     /* v0.12.0: Global Ctrl+K Command Palette & @file Mention Pills */
     .cmd-palette-shell {
       width: min(560px, 92vw);
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border-strong);
       border-radius: 16px;
       box-shadow: 0 24px 64px rgba(24, 24, 27, 0.22);
@@ -2337,7 +2438,7 @@
       padding: 0 12px 0 31px;
       border-radius: 999px;
       border: 1px solid var(--border);
-      background: #fff;
+      background: var(--bg-surface);
       font-size: 12.5px;
       color: var(--ink);
     }
@@ -2382,7 +2483,7 @@
       .skills-grid { grid-template-columns: 1fr; }
     }
     .skill-card {
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 15px 16px;
@@ -2531,7 +2632,7 @@
     .skill-install-btn:hover {
       background: var(--ink);
       border-color: var(--ink);
-      color: #fff;
+      color: var(--primary-ink);
     }
 
     /* Slide-Over Skill Detail & Editor Sheet */
@@ -2548,7 +2649,7 @@
     .skill-sheet {
       width: min(560px, 94vw);
       height: 100%;
-      background: #fff;
+      background: var(--bg-surface);
       border-left: 1px solid var(--border);
       box-shadow: -16px 0 48px rgba(24, 24, 27, 0.14);
       display: flex;
@@ -2599,7 +2700,7 @@
       border-radius: 9px;
       flex-shrink: 0;
       border: 1px solid rgba(24, 24, 27, 0.07);
-      background: #fff;
+      background: var(--bg-surface);
       overflow: hidden;
     }
     .provider-icon-badge svg {
@@ -2627,7 +2728,7 @@
       height: 32px;
       padding: 0 11px 0 8px;
       border-radius: 9px;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border);
       font-size: 12.5px;
       font-weight: 500;
@@ -2652,7 +2753,7 @@
       .providers-grid { grid-template-columns: 1fr; }
     }
     .provider-card {
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 16px;
@@ -2817,7 +2918,7 @@
     .provider-cat-pill.active {
       background: var(--primary);
       border-color: var(--primary);
-      color: #fff;
+      color: var(--primary-ink);
     }
     .provider-cat-count {
       font-family: var(--mono);
@@ -2840,7 +2941,7 @@
       padding: 12px 13px;
       border-radius: 12px;
       border: 1px solid var(--border);
-      background: #fff;
+      background: var(--bg-surface);
       gap: 11px;
       align-items: center;
     }
@@ -2856,7 +2957,7 @@
     }
     .provider-preset-card.is-custom:hover {
       border-color: var(--warm);
-      background: #fff;
+      background: var(--bg-surface);
     }
     .provider-preset-info {
       min-width: 0;
@@ -2920,7 +3021,7 @@
       gap: 5px;
       padding: 4px 7px 4px 10px;
       border-radius: 999px;
-      background: #fff;
+      background: var(--bg-surface);
       border: 1px solid var(--border-strong);
       font-family: var(--mono);
       font-size: 11.5px;
@@ -2964,7 +3065,7 @@
       padding: 0 10px 0 7px;
       border-radius: 9px;
       border: 1px solid var(--border);
-      background: #fff;
+      background: var(--bg-surface);
       color: var(--ink);
       font-size: 12px;
       font-weight: 550;
@@ -2987,7 +3088,7 @@
       width: 310px;
       max-height: 380px;
       overflow-y: auto;
-      background: #fff;
+      background: var(--bg-surface);
       border-radius: 14px;
       box-shadow: var(--shadow-float);
       padding: 6px;
@@ -3102,7 +3203,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.19.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.36.0</span>
       </button>
     </div>
   </aside>
@@ -3182,6 +3283,9 @@
         </div>
         <button class="icon-btn" id="exportChatBtn" title="导出当前对话为 Markdown (.md)" style="display:none;">
           <svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </button>
+        <button class="icon-btn" id="themeToggleBtn" title="切换深色 / 浅色主题">
+          <svg class="ico" id="themeToggleIco" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
         <button class="icon-btn" id="toggleFocusBtn" title="专注模式（收起/恢复两侧栏）">
           <svg class="ico" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
@@ -4236,6 +4340,7 @@
       sessionSearchResults: null,
       sessionSearchQuery: '',
       customCommands: [],
+      workspaceModes: [],
       attachedImages: [],
       permissionMode: 'default',
       settingsPermissionMode: 'default',
@@ -4246,7 +4351,8 @@
     function esc(s) {
       return String(s ?? '')
         .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function showToast(msg, kind = 'info') {
@@ -4288,8 +4394,9 @@
 
     function renderMarkdown(raw) {
       const text = String(raw ?? '');
+      const tok = `MD_${Math.random().toString(36).slice(2, 10)}`;
       const blocks = [];
-      const placeholder = text.replace(/```([\w-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+      const placeholder = text.replace(/```([^\s`]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
         const idx = blocks.length;
         const cleanCode = code.replace(/\n$/, '');
         const langLabel = lang || 'code';
@@ -4301,22 +4408,24 @@
           `<div class="code-wrap-head"><span>${esc(langLabel)}</span><button class="code-copy-btn" onclick="copyCodeBlock(this)">复制</button></div>` +
           `<pre><code>${inner}</code></pre></div>`
         );
-        return `@@CODEBLOCK_${idx}@@`;
+        return `@@${tok}_CB_${idx}@@`;
       });
 
       const lines = placeholder.split(/\r?\n/);
       let html = '', inUl = false, inOl = false;
+      const icRe = new RegExp(`@@${tok}_IC_(\\d+)@@`, 'g');
+      const cbRe = new RegExp(`^@@${tok}_CB_(\\d+)@@$`);
       const inline = (s) => {
         const inlineCodes = [];
         let safe = esc(s).replace(/`([^`]+)`/g, (_, code) => {
           const idx = inlineCodes.length;
           inlineCodes.push(`<code>${code}</code>`);
-          return `@@IC_${idx}@@`;
+          return `@@${tok}_IC_${idx}@@`;
         });
         safe = safe
           .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
           .replace(/(^|[\s(（【\[])\*([^\s*](?:[^*]*?[^\s*])?)\*(?=$|[\s.,;:!?。，；：！？)）】\]])/g, '$1<em>$2</em>');
-        return safe.replace(/@@IC_(\d+)@@/g, (_, idx) => inlineCodes[Number(idx)]);
+        return safe.replace(icRe, (match, idx) => inlineCodes[Number(idx)] ?? match);
       };
       const closeLists = () => {
         if (inUl) { html += '</ul>'; inUl = false; }
@@ -4325,8 +4434,8 @@
 
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const m = line.trim().match(/^@@CODEBLOCK_(\d+)@@$/);
-        if (m) { closeLists(); html += blocks[Number(m[1])]; continue; }
+        const m = line.trim().match(cbRe);
+        if (m) { closeLists(); html += blocks[Number(m[1])] ?? ''; continue; }
 
         // Markdown table detection
         if (
@@ -4472,13 +4581,18 @@
     async function refreshWorkspaceFiles(wsOverride = null) {
       const ws = wsOverride || currentWorkspacePath();
       try {
-        const [filesRes, memRes, cmdRes] = await Promise.all([
+        const [filesRes, memRes, cmdRes, modesRes] = await Promise.all([
           api(`/api/workspace/files?workspace=${encodeURIComponent(ws)}`),
           api(`/api/workspace/memory?workspace=${encodeURIComponent(ws)}`),
           api(`/api/commands?workspace=${encodeURIComponent(ws)}`).catch(() => ({ commands: [] })),
+          api(`/api/modes?workspace=${encodeURIComponent(ws)}`).catch(() => ({ modes: [] })),
         ]);
         state.workspaceFiles = filesRes.files || [];
         state.customCommands = cmdRes.commands || [];
+        if (modesRes && Array.isArray(modesRes.modes) && modesRes.modes.length) {
+          state.workspaceModes = modesRes.modes;
+          renderAgentModeSelect(modesRes.modes);
+        }
         renderWorkspaceFilesList();
         const badge = $('forgeMemoryBadge');
         if (badge) {
@@ -7074,11 +7188,23 @@
       try {
         await api(`/api/sessions/${id}`, { method: 'DELETE' });
         if (state.activeSessionId === id) {
+          if (state.eventSource) {
+            state.eventSource.close();
+            state.eventSource = null;
+          }
+          setRunState(false);
+          state.activeRunId = null;
+          state.queuedPrompts = [];
+          renderQueueStrip();
           state.activeSessionId = null;
           state.activeSession = null;
           state.messages = [];
           state.traces = [];
           state.stats = {};
+          state.todos = [];
+          state.checkpoints = [];
+          state.snapshots = [];
+          state.pendingApprovals = [];
         }
         await refreshSessions();
         if (state.activeSessionId) {
@@ -7086,10 +7212,7 @@
         } else if (state.sessions.length > 0) {
           await selectSession(state.sessions[0].id);
         } else {
-          $('activeTitle').textContent = 'examples/buggy_calculator';
-          $('sandboxBadge').style.display = 'none';
-          setEmptyStage(true);
-          renderTraces();
+          startNewDraftChat();
         }
         showToast('已删除对话', 'ok');
       } catch (e) {
@@ -7104,6 +7227,9 @@
         state.eventSource.close();
         state.eventSource = null;
       }
+      setThinkingIndicator(null);
+      setRunState(false);
+      state.activeRunId = null;
       state.activeSessionId = id;
       const data = await api(`/api/sessions/${id}`);
       state.activeSession = data.session;
@@ -7125,6 +7251,11 @@
       renderTodoStrip();
       renderTraces();
       refreshWorkspaceDiff();
+      if (data.active_run_id) {
+        state.activeRunId = data.active_run_id;
+        setRunState(true, '运行中…');
+        listenRun(data.active_run_id);
+      }
     }
 
     window.runStarter = async (promptText) => {
@@ -7245,6 +7376,17 @@
           if (m.is_compacted) hasCompacted = true;
           if (m.role === 'assistant') {
             const isIntermediate = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+            if (m.reasoning_content) {
+              innerParts.push(`
+                <details class="reasoning-card">
+                  <summary>
+                    <span class="reasoning-label">思考过程 · ${m.reasoning_content.length} 字</span>
+                    <span style="font-size:11px;color:var(--ink-3);">点击展开/收起</span>
+                  </summary>
+                  <div class="reasoning-body">${esc(m.reasoning_content)}</div>
+                </details>
+              `);
+            }
             if (m.content) {
               lastAssistantWithText = m;
               if (isIntermediate) {
@@ -7799,7 +7941,7 @@
           showToast('已加入后续发送队列，本轮结束后自动执行', 'ok');
           return;
         }
-        await cancelActiveRun();
+        showToast('任务正在运行，如需中断请点击右侧「停止」按钮', 'info');
         return;
       }
       const text = (explicitText !== null ? String(explicitText) : $('promptInput').value).trim();
@@ -7836,7 +7978,7 @@
             require_approval_for_edits: state.permissionMode === 'strict' || state.permissionMode === 'default',
             permission_mode: state.permissionMode || 'default',
             enable_explorer: $('explorerCheckbox').checked,
-            plan_only: $('planModeCheckbox')?.checked || ($('agentModeSelect')?.value === 'plan') || ($('agentModeSelect')?.value === 'ask'),
+            plan_only: $('planModeCheckbox')?.checked || isSelectedModeReadOnly(),
             agent_mode: $('agentModeSelect')?.value || 'code',
             images: attachedImgs,
           }),
@@ -8111,13 +8253,22 @@
         }
       });
 
-      const finish = async (wasCancelled = false) => {
+      let finished = false;
+      const finish = async (wasCancelled = false, terminalBannerHtml = '') => {
+        if (finished) return;
+        finished = true;
         es.close();
         state.eventSource = null;
+        state.activeRunId = null;
         setThinkingIndicator(null);
         setRunState(false);
         await refreshSessions();
-        await selectSession(state.activeSessionId);
+        if (state.activeSessionId) {
+          await selectSession(state.activeSessionId);
+          if (terminalBannerHtml) {
+            appendLiveNode(terminalBannerHtml);
+          }
+        }
         if (!wasCancelled && state.queuedPrompts.length > 0) {
           const nextPrompt = state.queuedPrompts.shift();
           renderQueueStrip();
@@ -8142,15 +8293,26 @@
         finish(false);
       });
       es.addEventListener('run_cancelled', () => {
-        appendLiveNode(`<div class="event-chip">运行已由用户手动终止</div>`, liveBody);
-        finish(true);
+        const banner = `<div class="event-chip">运行已由用户手动终止</div>`;
+        appendLiveNode(banner, liveBody);
+        finish(true, banner);
       });
       es.addEventListener('run_failed', (ev) => {
         const d = JSON.parse(ev.data);
-        appendLiveNode(`<div class="event-chip err">运行失败：${esc(d.payload.error)}</div>`, liveBody);
+        const banner = `<div class="event-chip err">运行失败：${esc(d.payload?.error || '未知错误')}</div>`;
+        appendLiveNode(banner, liveBody);
         notifyBackgroundEvent('[运行异常]', `ForgeAgent 运行失败：${d.payload?.error || ''}`);
-        finish(true);
+        finish(true, banner);
       });
+      es.onerror = () => {
+        if (finished) return;
+        if (es.readyState === EventSource.CLOSED) {
+          const banner = `<div class="event-chip err">实时事件流已断开，请检查后端服务状态后重试。</div>`;
+          appendLiveNode(banner, liveBody);
+          showToast('实时连接已断开', 'err');
+          finish(true, banner);
+        }
+      };
     }
 
     const _BASE_DOC_TITLE = document.title || 'ForgeAgent';
@@ -8799,14 +8961,85 @@
       syncDrawerButtons();
       setInspectorTab('trace');
     };
+    function resolveEffectiveTheme(pref) {
+      const p = pref || 'auto';
+      if (p === 'dark' || p === 'light') return p;
+      return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+    }
+    function syncThemeToggleUi() {
+      const btn = $('themeToggleBtn');
+      const ico = $('themeToggleIco');
+      if (!btn || !ico) return;
+      const eff = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      const pref = localStorage.getItem('forge_theme') || 'auto';
+      btn.title = eff === 'dark'
+        ? `当前深色主题（${pref === 'auto' ? '跟随系统' : '手动'}），点击切换浅色`
+        : `当前浅色主题（${pref === 'auto' ? '跟随系统' : '手动'}），点击切换深色`;
+      ico.innerHTML = eff === 'dark'
+        ? '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>'
+        : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+    }
+    function applyTheme(pref) {
+      try { localStorage.setItem('forge_theme', pref); } catch (_) {}
+      document.documentElement.dataset.theme = resolveEffectiveTheme(pref);
+      syncThemeToggleUi();
+    }
+    function toggleTheme() {
+      const eff = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      const next = eff === 'dark' ? 'light' : 'dark';
+      applyTheme(next);
+      showToast(next === 'dark' ? '已切换至深色主题' : '已切换至浅色主题', 'ok');
+    }
+    if ($('themeToggleBtn')) $('themeToggleBtn').onclick = toggleTheme;
+    try {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+        if ((localStorage.getItem('forge_theme') || 'auto') === 'auto') applyTheme('auto');
+      });
+    } catch (_) {}
+    syncThemeToggleUi();
+
+    const BUILTIN_MODE_LABELS = {
+      code: 'Code 模式',
+      plan: 'Plan 规划',
+      debug: 'Debug 排障',
+      ask: 'Ask 问答',
+    };
+    function isSelectedModeReadOnly() {
+      const sel = $('agentModeSelect');
+      if (!sel) return false;
+      const opt = sel.options[sel.selectedIndex];
+      if (opt && opt.dataset && opt.dataset.readOnly === '1') return true;
+      return sel.value === 'plan' || sel.value === 'ask';
+    }
+    function renderAgentModeSelect(modes) {
+      const sel = $('agentModeSelect');
+      if (!sel || !Array.isArray(modes) || !modes.length) return;
+      const prev = sel.value || 'code';
+      sel.innerHTML = modes.map(m => {
+        const id = String(m.id || 'code');
+        const label = BUILTIN_MODE_LABELS[id] || (m.source === 'workspace' ? `${m.label || id} · 自定义` : (m.label || id));
+        const desc = m.description || '';
+        const ro = m.read_only ? '1' : '0';
+        return `<option value="${esc(id)}" data-read-only="${ro}" title="${esc(desc)}">${esc(label)}</option>`;
+      }).join('');
+      const hasPrev = modes.some(m => m.id === prev);
+      sel.value = hasPrev ? prev : 'code';
+      syncAgentModeUi();
+    }
+
     $('explorerCheckbox').onchange = () => $('explorerPill').classList.toggle('on', $('explorerCheckbox').checked);
     const syncAgentModeUi = () => {
       const sel = $('agentModeSelect');
       const cb = $('planModeCheckbox');
       if (!sel || !cb) return;
       const mode = sel.value || 'code';
-      cb.checked = (mode === 'plan' || mode === 'ask');
+      const ro = isSelectedModeReadOnly();
+      cb.checked = ro;
       $('planModePill').classList.toggle('on', mode !== 'code');
+      const matched = (state.workspaceModes || []).find(m => m.id === mode);
+      if (matched && matched.description) {
+        $('planModePill').title = `${matched.label || mode}：${matched.description}`;
+      }
     };
     $('agentModeSelect')?.addEventListener('change', syncAgentModeUi);
     $('planModeCheckbox').onchange = () => {
@@ -8936,6 +9169,7 @@
         { group: '快捷操作', label: '打开工作区变更审阅（Diff）', sub: '/diff', run: () => executeSlashCommand('/diff') },
         { group: '快捷操作', label: '打开工作区文件与 FORGE.md', sub: '/files', run: () => executeSlashCommand('/files') },
         { group: '快捷操作', label: '手动压缩当前对话上下文', sub: '/compact', run: () => executeSlashCommand('/compact') },
+        { group: '快捷操作', label: '切换深色 / 浅色主题', sub: 'theme', run: () => toggleTheme() },
         { group: '快捷操作', label: '切换只读规划模式（Plan Mode）', sub: 'plan_only', run: () => { const cb = $('planModeCheckbox'); if (cb) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); showToast(cb.checked ? '已开启只读规划模式' : '已关闭只读规划模式', 'ok'); } } },
         { group: '快捷操作', label: '打开 Skills 技能库', sub: '/skill', run: () => openSkillsModal(false) },
         { group: '快捷操作', label: '打开 MCP 插件管理', sub: '/mcp', run: () => openMcpModal('installed') },

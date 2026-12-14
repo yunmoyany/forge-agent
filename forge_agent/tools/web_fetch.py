@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import socket
@@ -28,13 +29,19 @@ _BLOCKED_HOSTNAMES = {
 }
 
 
+_SHORTHAND_IPV4_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]*|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]*|\d+)){0,3}$", re.IGNORECASE)
+
+
 def _is_unsafe_ip(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return bool(
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -44,7 +51,7 @@ def _is_unsafe_ip(ip_str: str) -> bool:
 
 
 def validate_public_url(url: str, *, resolve_dns: bool = False) -> tuple[bool, str]:
-    """Validate that a URL uses http(s) and does not target private/loopback/metadata hosts (SSRF guard)."""
+    """Validate that a URL uses http(s) and does not target private/loopback/CGNAT/metadata hosts (SSRF guard)."""
     raw = (url or "").strip()
     if not raw:
         return False, "URL is empty."
@@ -66,18 +73,31 @@ def validate_public_url(url: str, *, resolve_dns: bool = False) -> tuple[bool, s
     except ValueError:
         pass
 
-    # Optional DNS resolution check at fetch time (prevents DNS rebinding to 127.0.0.1 / 169.254.169.254)
+    # Block obfuscated decimal/hex/octal/shorthand IPv4 literals (e.g. 2130706433, 0x7f000001, 127.1)
+    if _SHORTHAND_IPV4_RE.match(host):
+        return False, f"Blocked numeric/shorthand IP literal '{host}' (SSRF guard)."
+
+    # Optional DNS resolution check at fetch time (prevents DNS rebinding to 127.0.0.1 / 169.254.169.254 / 100.100.100.200)
     if resolve_dns:
         try:
             infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
         except OSError:
-            return True, ""
+            return False, f"Blocked host '{host}': DNS resolution failed (fail-closed SSRF guard)."
+        if not infos:
+            return False, f"Blocked host '{host}': DNS returned no addresses (SSRF guard)."
         for info in infos:
             addr = info[4][0]
             if _is_unsafe_ip(addr):
                 return False, f"Blocked host '{host}' resolving to private/internal IP '{addr}' (SSRF guard)."
 
     return True, ""
+
+
+async def _validate_public_url_async(url: str, *, resolve_dns: bool = True) -> tuple[bool, str]:
+    """Non-blocking async SSRF validation (offloads DNS lookup to threadpool without blocking event loop)."""
+    if not resolve_dns:
+        return validate_public_url(url, resolve_dns=False)
+    return await asyncio.to_thread(validate_public_url, url, resolve_dns=True)
 
 
 class _ReadableHTMLParser(HTMLParser):
@@ -137,7 +157,7 @@ async def fetch_url_safely(
     Raises `ValueError` on SSRF violation / excessive redirects or `httpx.HTTPError` on network/HTTP failures.
     """
     current_url = (url or "").strip()
-    ok, reason = validate_public_url(current_url, resolve_dns=resolve_dns)
+    ok, reason = await _validate_public_url_async(current_url, resolve_dns=resolve_dns)
     if not ok:
         raise ValueError(reason)
 
@@ -160,7 +180,7 @@ async def fetch_url_safely(
                         raise ValueError(f"Too many redirects (exceeded limit of {max_redirects}).")
                     next_url = urljoin(current_url, loc)
                     # CRITICAL: Validate redirect destination BEFORE sending the next HTTP hop!
-                    ok_next, reason_next = validate_public_url(next_url, resolve_dns=resolve_dns)
+                    ok_next, reason_next = await _validate_public_url_async(next_url, resolve_dns=resolve_dns)
                     if not ok_next:
                         raise ValueError(f"Redirect blocked before request — {reason_next}")
                     current_url = next_url

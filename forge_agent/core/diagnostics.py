@@ -329,6 +329,42 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
     return diagnostics
 
 
+async def _run_diag_subprocess(
+    args: list[str],
+    cwd: Path,
+    timeout: float,
+) -> bytes | None:
+    """Run an external diagnostic CLI with guaranteed timeout/cancel kill and transport cleanup."""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return stdout_b
+    except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except Exception:
+                pass
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return None
+    finally:
+        if proc is not None:
+            tr = getattr(proc, "_transport", None)
+            if tr is not None:
+                try:
+                    tr.close()
+                except Exception:
+                    pass
+
+
 async def _run_ruff(
     ruff_bin: str,
     workspace_root: Path,
@@ -340,15 +376,8 @@ async def _run_ruff(
         args.append(target_rel)
     else:
         args.append(".")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(workspace_root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except (OSError, asyncio.TimeoutError):
+    stdout_b = await _run_diag_subprocess(args, workspace_root, timeout)
+    if stdout_b is None:
         return []
     raw = stdout_b.decode("utf-8", errors="replace").strip()
     if not raw:
@@ -392,15 +421,8 @@ async def _run_pyright(
     args = [pyright_bin, "--outputjson"]
     if target_rel:
         args.append(target_rel)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(workspace_root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except (OSError, asyncio.TimeoutError):
+    stdout_b = await _run_diag_subprocess(args, workspace_root, timeout)
+    if stdout_b is None:
         return []
     raw = stdout_b.decode("utf-8", errors="replace").strip()
     if not raw:
@@ -429,7 +451,7 @@ async def _run_pyright(
                 col=int(rng.get("character", 0)) + 1,
                 severity=sev,
                 code=str(entry.get("rule") or "pyright"),
-                message=str(entry.get("message") or "").splitlines()[0],
+                message=(str(entry.get("message") or "").splitlines() or [""])[0],
                 source="pyright",
             )
         )
@@ -443,18 +465,10 @@ async def _run_tsc(
 ) -> list[DiagnosticItem]:
     if not (workspace_root / "tsconfig.json").is_file():
         return []
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            tsc_bin,
-            "--noEmit",
-            "--pretty",
-            "false",
-            cwd=str(workspace_root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except (OSError, asyncio.TimeoutError):
+    stdout_b = await _run_diag_subprocess(
+        [tsc_bin, "--noEmit", "--pretty", "false"], workspace_root, timeout
+    )
+    if stdout_b is None:
         return []
     items: list[DiagnosticItem] = []
     for line in stdout_b.decode("utf-8", errors="replace").splitlines():
@@ -490,6 +504,7 @@ async def run_diagnostics(
     items: list[DiagnosticItem] = []
 
     target_file: Path | None = None
+    target_dir: Path | None = None
     ext = ""
     if rel_path and rel_path.strip() not in {"", "."}:
         try:
@@ -505,6 +520,16 @@ async def run_diagnostics(
             target_file = candidate
             ext = candidate.suffix.lower()
             target_label = candidate.relative_to(ws).as_posix()
+        elif candidate.is_dir():
+            target_dir = candidate
+            target_label = candidate.relative_to(ws).as_posix()
+        else:
+            return DiagnosticReport(
+                target=target_label,
+                providers_used=["ast"],
+                items=[DiagnosticItem(target_label, 1, 1, "error", "NOT_FOUND", f"Path '{target_label}' does not exist.", "ast")],
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+            )
 
     # 1. Built-in zero-dependency Python AST semantic diagnostics
     if target_file is not None and ext == ".py":
@@ -518,7 +543,7 @@ async def run_diagnostics(
         from forge_agent.core.ignore import iter_workspace_files
 
         py_checked = 0
-        for rel, fp in iter_workspace_files(ws, limit=80):
+        for rel, fp in iter_workspace_files(ws, base=target_dir):
             if fp.suffix.lower() != ".py":
                 continue
             py_checked += 1
@@ -527,6 +552,8 @@ async def run_diagnostics(
                 items.extend(analyze_python_ast(rel, src))
             except OSError:
                 continue
+            if py_checked >= 80:
+                break
         if py_checked > 0:
             providers_used.append("ast")
 
@@ -536,11 +563,12 @@ async def run_diagnostics(
         tasks: list[tuple[str, Any]] = []
         wants_py = (target_file is None) or (ext == ".py")
         wants_ts = (target_file is None) or (ext in {".ts", ".tsx", ".js", ".jsx"})
+        scoped_target = target_label if (target_file is not None or target_dir is not None) else None
 
         if wants_py and "ruff" in avail:
-            tasks.append(("ruff", _run_ruff(avail["ruff"], ws, target_label if target_file else None, timeout)))
+            tasks.append(("ruff", _run_ruff(avail["ruff"], ws, scoped_target, timeout)))
         if wants_py and "pyright" in avail:
-            tasks.append(("pyright", _run_pyright(avail["pyright"], ws, target_label if target_file else None, timeout)))
+            tasks.append(("pyright", _run_pyright(avail["pyright"], ws, scoped_target, timeout)))
         if wants_ts and "tsc" in avail and (ws / "tsconfig.json").is_file():
             tasks.append(("tsc", _run_tsc(avail["tsc"], ws, timeout)))
 

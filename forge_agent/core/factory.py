@@ -67,7 +67,9 @@ def assemble_harness(
         if adaptive_file_threshold is None
         else adaptive_file_threshold
     )
-    is_complex_repo = threshold <= 0 or count_workspace_files(workspace_root) > threshold
+    is_complex_repo = (
+        threshold <= 0 or count_workspace_files(workspace_root, limit=threshold + 1) > threshold
+    )
 
     # 1. Progressive Disclosure Skills (built-in + user-created under .forge/skills + extra + workspace)
     user_skills_dir = cfg.resolved_db_path().parent / "skills"

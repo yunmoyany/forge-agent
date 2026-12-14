@@ -14,6 +14,16 @@ import shutil
 from pathlib import Path
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_WORKSPACE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_workspace_lock(workspace_root: Path) -> asyncio.Lock:
+    key = str(workspace_root.resolve())
+    lock = _WORKSPACE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WORKSPACE_LOCKS[key] = lock
+    return lock
 
 _SHADOW_EXCLUDES = """.git/
 .forge/
@@ -86,12 +96,21 @@ async def _run_shadow_git(
     )
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         try:
             proc.kill()
-            await proc.communicate()
-        except ProcessLookupError:
+            await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except Exception:
             pass
+        # Clean stale index.lock left behind by a killed git add/read-tree
+        idx_lock = shadow_dir / "index.lock"
+        if idx_lock.exists():
+            try:
+                idx_lock.unlink()
+            except OSError:
+                pass
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return -1, "", "shadow git command timed out"
     finally:
         _close_proc_transport(proc)
@@ -135,45 +154,51 @@ async def _ensure_shadow_repo(workspace_root: Path) -> Path | None:
 
 async def capture_workspace_snapshot(workspace_root: Path) -> str | None:
     """Capture an immutable Git tree SHA of the entire non-ignored workspace state."""
-    shadow_dir = await _ensure_shadow_repo(workspace_root)
-    if shadow_dir is None:
-        return None
     ws = workspace_root.resolve()
-    rc_add, _, _ = await _run_shadow_git(shadow_dir, ws, "add", "-A")
-    if rc_add != 0:
-        return None
-    rc_tree, out_tree, _ = await _run_shadow_git(shadow_dir, ws, "write-tree")
-    if rc_tree != 0:
-        return None
-    sha = out_tree.strip()
-    return sha if len(sha) >= 7 else None
+    async with _get_workspace_lock(ws):
+        shadow_dir = await _ensure_shadow_repo(ws)
+        if shadow_dir is None:
+            return None
+        rc_add, _, _ = await _run_shadow_git(shadow_dir, ws, "add", "-A")
+        if rc_add != 0:
+            return None
+        rc_tree, out_tree, _ = await _run_shadow_git(shadow_dir, ws, "write-tree")
+        if rc_tree != 0:
+            return None
+        sha = out_tree.strip()
+        return sha if len(sha) >= 7 else None
 
 
 async def diff_workspace_snapshot(workspace_root: Path, before_tree_sha: str) -> str:
     """Return unified diff between a captured shadow tree SHA and current workspace state."""
-    shadow_dir = await _ensure_shadow_repo(workspace_root)
-    if shadow_dir is None or not before_tree_sha.strip():
+    sha = (before_tree_sha or "").strip()
+    if not sha or not _HEX_SHA_RE.match(sha):
         return ""
     ws = workspace_root.resolve()
-    await _run_shadow_git(shadow_dir, ws, "add", "-A")
-    rc, out, _ = await _run_shadow_git(shadow_dir, ws, "diff", "--cached", before_tree_sha.strip())
-    return out if rc == 0 else ""
+    async with _get_workspace_lock(ws):
+        shadow_dir = await _ensure_shadow_repo(ws)
+        if shadow_dir is None:
+            return ""
+        await _run_shadow_git(shadow_dir, ws, "add", "-A")
+        rc, out, _ = await _run_shadow_git(shadow_dir, ws, "diff", "--cached", sha)
+        return out if rc == 0 else ""
 
 
 async def restore_workspace_snapshot(workspace_root: Path, target_tree_sha: str) -> tuple[bool, str]:
     """Atomically restore the workspace to a captured shadow tree SHA (reverts modified, deleted, and newly created files)."""
-    shadow_dir = await _ensure_shadow_repo(workspace_root)
-    if shadow_dir is None:
-        return False, "Git is not available for shadow snapshot restore."
     sha = target_tree_sha.strip()
     if not sha or not _HEX_SHA_RE.match(sha):
         return False, "Invalid snapshot SHA."
     ws = workspace_root.resolve()
-    # Stage current files first so read-tree --reset -u cleanly detects & removes newly added files too
-    await _run_shadow_git(shadow_dir, ws, "add", "-A")
-    rc_reset, _, err_reset = await _run_shadow_git(shadow_dir, ws, "read-tree", "--reset", "-u", sha)
-    if rc_reset != 0:
-        return False, f"Shadow restore failed: {err_reset.strip()}"
-    # Clean any remaining untracked files outside excluded directories (.git, .forge, .venv, *.db)
-    await _run_shadow_git(shadow_dir, ws, "clean", "-fd")
-    return True, f"Workspace restored to shadow snapshot {sha[:10]}."
+    async with _get_workspace_lock(ws):
+        shadow_dir = await _ensure_shadow_repo(ws)
+        if shadow_dir is None:
+            return False, "Git is not available for shadow snapshot restore."
+        # Stage current files first so read-tree --reset -u cleanly detects & removes newly added files too
+        await _run_shadow_git(shadow_dir, ws, "add", "-A")
+        rc_reset, _, err_reset = await _run_shadow_git(shadow_dir, ws, "read-tree", "--reset", "-u", sha)
+        if rc_reset != 0:
+            return False, f"Shadow restore failed: {err_reset.strip()}"
+        # Clean any remaining untracked files outside excluded directories (.git, .forge, .venv, *.db)
+        await _run_shadow_git(shadow_dir, ws, "clean", "-fd")
+        return True, f"Workspace restored to shadow snapshot {sha[:10]}."

@@ -17,6 +17,7 @@ from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.diagnostics import run_diagnostics
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
+from forge_agent.core.redaction import redact_text
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.symbols import find_symbols
 from forge_agent.sandbox.base import resolve_safe_path
@@ -29,6 +30,30 @@ IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest
 _HUNK_HEADER_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
 
 
+def _read_text_preserve_eol(target: Path) -> str:
+    """Read UTF-8 text without OS newline translation (prevents Windows LF -> CRLF corruption)."""
+    with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        return fh.read()
+
+
+def _write_text_preserve_eol(target: Path, content: str) -> None:
+    """Write UTF-8 text preserving exact line endings."""
+    with target.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(content)
+
+
+def _check_resolved_secret_path(target: Path, rel_path: str) -> str | None:
+    """Defense-in-depth: block symlinks or canonical paths resolving to sensitive secret files."""
+    from forge_agent.core.hooks import SecurityPolicyHook
+
+    resolved_posix = target.resolve().as_posix()
+    for cand in (rel_path.strip(), resolved_posix):
+        if not cand:
+            continue
+        for pat in SecurityPolicyHook.DENY_PATH_PATTERNS:
+            if pat.search(cand):
+                return f"Error: access to sensitive secret path '{rel_path}' is blocked."
+    return None
 def _file_fingerprint(target: Path) -> tuple[int, str] | None:
     try:
         st = target.stat()
@@ -97,24 +122,51 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     end_line = int(end_line_raw) if end_line_raw is not None else start_line + 249
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path)
+    if sec_err:
+        return ToolExecutionResult(output=sec_err, is_error=True)
     if not target.exists():
         return ToolExecutionResult(output=f"Error: file '{rel_path}' does not exist.", is_error=True)
     if target.is_dir():
-        entries = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())
+        all_entries = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())
+        shown = all_entries[:200]
+        extra = f"\n... (+{len(all_entries) - 200} more entries; narrow with glob_files)" if len(all_entries) > 200 else ""
         return ToolExecutionResult(
-            output=f"Directory listing for '{rel_path}':\n" + "\n".join(entries)
+            output=f"Directory listing for '{rel_path}' ({len(all_entries)} entries):\n" + "\n".join(shown) + extra
         )
 
     bin_err = _check_binary_or_huge_file(target, rel_path)
     if bin_err:
         return ToolExecutionResult(output=bin_err, is_error=True)
 
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    _record_fingerprint(target, ctx)
+    raw_bytes = target.read_bytes()
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    try:
+        ctx.file_fingerprints[str(target.resolve())] = (
+            target.stat().st_mtime_ns,
+            hashlib.sha256(raw_bytes).hexdigest(),
+        )
+    except OSError:
+        pass
     total_lines = len(lines)
+    if total_lines == 0:
+        return ToolExecutionResult(
+            output=f"File: {rel_path} (empty file, 0 lines)",
+            metadata={"path": rel_path, "total_lines": 0},
+        )
+    if start_line > total_lines:
+        return ToolExecutionResult(
+            output=f"File: {rel_path} has only {total_lines} lines (requested start_line={start_line}).",
+            metadata={"path": rel_path, "total_lines": total_lines},
+        )
     end_clamped = min(total_lines, max(start_line, end_line))
     selected = lines[start_line - 1 : end_clamped]
-    numbered = [f"{idx:>4} | {line}" for idx, line in enumerate(selected, start=start_line)]
+    max_line_chars = 2000
+    numbered = []
+    for idx, line in enumerate(selected, start=start_line):
+        if len(line) > max_line_chars:
+            line = f"{line[:max_line_chars]} ... [+{len(line) - max_line_chars} chars truncated]"
+        numbered.append(f"{idx:>4} | {line}")
     header = f"File: {rel_path} (showing lines {start_line}-{end_clamped} of {total_lines})\n"
     footer = ""
     if end_clamped < total_lines:
@@ -132,11 +184,14 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
         return ToolExecutionResult(output="Error: 'path' is required.", is_error=True)
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path)
+    if sec_err:
+        return ToolExecutionResult(output=sec_err, is_error=True)
     stale_err = _check_stale_read(target, rel_path, ctx)
     if stale_err:
         return ToolExecutionResult(output=stale_err, is_error=True)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    _write_text_preserve_eol(target, content)
     _record_fingerprint(target, ctx)
     line_count = len(content.splitlines())
     return ToolExecutionResult(
@@ -199,16 +254,55 @@ def _check_python_syntax(rel_path: str, source: str) -> tuple[bool, str]:
         return False, f"[syntax warning: SyntaxError at line {exc.lineno}: {exc.msg}]"
 
 
+def _find_occurrence_lines(text: str, needle: str, limit: int = 8) -> list[int]:
+    """Return 1-based line numbers where `needle` starts in `text`."""
+    lines_found: list[int] = []
+    pos = 0
+    while len(lines_found) < limit:
+        idx = text.find(needle, pos)
+        if idx == -1:
+            break
+        lines_found.append(text.count("\n", 0, idx) + 1)
+        pos = idx + max(1, len(needle))
+    return lines_found
+
+
+def _suggest_closest_line(original: str, old_text: str) -> str:
+    """Return a concise closest-line hint when `edit_file` cannot locate `old_text`."""
+    probe = next((ln.strip() for ln in old_text.splitlines() if ln.strip()), "")
+    if not probe:
+        return ""
+    best_ratio = 0.0
+    best_ln = 0
+    best_text = ""
+    for lineno, line in enumerate(original.splitlines(), start=1):
+        cand = line.strip()
+        if not cand:
+            continue
+        ratio = difflib.SequenceMatcher(None, probe, cand).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_ln = lineno
+            best_text = cand
+    if best_ratio >= 0.55 and best_ln > 0:
+        return f" Closest line is L{best_ln}: {best_text[:140]!r}"
+    return ""
+
+
 async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     rel_path = str(args.get("path", "")).strip()
     old_text = str(args.get("old_text", ""))
     new_text = str(args.get("new_text", ""))
+    replace_all = bool(args.get("replace_all", False))
     if not rel_path or not old_text:
         return ToolExecutionResult(
             output="Error: 'path' and non-empty 'old_text' are required.", is_error=True
         )
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path)
+    if sec_err:
+        return ToolExecutionResult(output=sec_err, is_error=True)
     if not target.exists() or target.is_dir():
         return ToolExecutionResult(output=f"Error: file '{rel_path}' not found.", is_error=True)
     bin_err = _check_binary_or_huge_file(target, rel_path)
@@ -218,37 +312,66 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     if stale_err:
         return ToolExecutionResult(output=stale_err, is_error=True)
 
-    original = target.read_text(encoding="utf-8")
+    original = _read_text_preserve_eol(target)
     occurrences = original.count(old_text)
     match_mode = "exact"
+    replacements_made = 1
 
     if occurrences == 1:
         updated = original.replace(old_text, new_text, 1)
     elif occurrences > 1:
-        return ToolExecutionResult(
-            output=f"Error: 'old_text' matched {occurrences} places in '{rel_path}'. Provide more surrounding context.",
-            is_error=True,
-        )
-    else:
-        fuzzy = _locate_fuzzy_block(original, old_text)
-        if fuzzy is None:
+        if replace_all:
+            updated = original.replace(old_text, new_text)
+            match_mode = "replace_all"
+            replacements_made = occurrences
+        else:
+            hit_lines = _find_occurrence_lines(original, old_text)
+            loc_hint = ", ".join(f"L{n}" for n in hit_lines)
             return ToolExecutionResult(
-                output=f"Error: 'old_text' not found in '{rel_path}'. Read the file first to verify exact text.",
+                output=(
+                    f"Error: 'old_text' matched {occurrences} places in '{rel_path}' (lines: {loc_hint}). "
+                    "Provide more surrounding context or pass replace_all=true to replace every occurrence."
+                ),
                 is_error=True,
             )
-        start_idx, end_idx, match_mode = fuzzy
-        if match_mode == "line_ending_normalized":
-            eol = "\r\n" if "\r\n" in original else "\n"
+    else:
+        if replace_all:
             orig_lf = original.replace("\r\n", "\n")
             old_lf = old_text.replace("\r\n", "\n")
-            new_lf = new_text.replace("\r\n", "\n")
-            updated = orig_lf.replace(old_lf, new_lf, 1).replace("\n", eol)
+            lf_hits = orig_lf.count(old_lf)
+            if lf_hits >= 1:
+                eol = "\r\n" if "\r\n" in original else "\n"
+                new_lf = new_text.replace("\r\n", "\n")
+                updated = orig_lf.replace(old_lf, new_lf).replace("\n", eol)
+                match_mode = "replace_all"
+                replacements_made = lf_hits
+            else:
+                hint = _suggest_closest_line(original, old_text)
+                return ToolExecutionResult(
+                    output=f"Error: 'old_text' not found in '{rel_path}'.{hint} Read the file first to verify exact text.",
+                    is_error=True,
+                )
         else:
-            eol = "\r\n" if "\r\n" in original else "\n"
-            repl = new_text.replace("\r\n", "\n").replace("\n", eol)
-            updated = original[:start_idx] + repl + original[end_idx:]
+            fuzzy = _locate_fuzzy_block(original, old_text)
+            if fuzzy is None:
+                hint = _suggest_closest_line(original, old_text)
+                return ToolExecutionResult(
+                    output=f"Error: 'old_text' not found in '{rel_path}'.{hint} Read the file first to verify exact text.",
+                    is_error=True,
+                )
+            start_idx, end_idx, match_mode = fuzzy
+            if match_mode == "line_ending_normalized":
+                eol = "\r\n" if "\r\n" in original else "\n"
+                orig_lf = original.replace("\r\n", "\n")
+                old_lf = old_text.replace("\r\n", "\n")
+                new_lf = new_text.replace("\r\n", "\n")
+                updated = orig_lf.replace(old_lf, new_lf, 1).replace("\n", eol)
+            else:
+                eol = "\r\n" if "\r\n" in original else "\n"
+                repl = new_text.replace("\r\n", "\n").replace("\n", eol)
+                updated = original[:start_idx] + repl + original[end_idx:]
 
-    target.write_text(updated, encoding="utf-8")
+    _write_text_preserve_eol(target, updated)
     _record_fingerprint(target, ctx)
 
     diff_lines = list(
@@ -263,13 +386,18 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     diff_text = "".join(diff_lines)
     syntax_ok, syntax_note = _check_python_syntax(rel_path, updated)
     note_suffix = f" {syntax_note}" if syntax_note else ""
-    mode_note = f" (match={match_mode})" if match_mode != "exact" else ""
+    mode_note = (
+        f" (replace_all={replacements_made})"
+        if match_mode == "replace_all"
+        else (f" (match={match_mode})" if match_mode != "exact" else "")
+    )
     return ToolExecutionResult(
         output=f"Edited '{rel_path}' successfully{mode_note}.{note_suffix}\n```diff\n{diff_text}```",
         metadata={
             "path": rel_path,
             "diff": diff_text,
             "match_mode": match_mode,
+            "replacements": replacements_made,
             "syntax_ok": syntax_ok,
         },
     )
@@ -285,6 +413,9 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
         )
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path)
+    if sec_err:
+        return ToolExecutionResult(output=sec_err, is_error=True)
     if not target.exists() or target.is_dir():
         return ToolExecutionResult(output=f"Error: file '{rel_path}' not found.", is_error=True)
     bin_err = _check_binary_or_huge_file(target, rel_path)
@@ -294,7 +425,7 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     if stale_err:
         return ToolExecutionResult(output=stale_err, is_error=True)
 
-    original = target.read_text(encoding="utf-8")
+    original = _read_text_preserve_eol(target)
     working = original
     modes: list[str] = []
 
@@ -346,7 +477,7 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
                 working = working[:start_idx] + repl + working[end_idx:]
             modes.append(mode)
 
-    target.write_text(working, encoding="utf-8")
+    _write_text_preserve_eol(target, working)
     _record_fingerprint(target, ctx)
     diff_lines = list(
         difflib.unified_diff(
@@ -405,21 +536,29 @@ def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
                     new_count = int(m.group(4)) if m.group(4) is not None else 1
                     i += 1
                     hunk_lines: list[str] = []
-                    while i < n:
+                    rem_old = old_count
+                    rem_new = new_count
+                    while i < n and (rem_old > 0 or rem_new > 0):
                         hl = lines[i]
-                        if (
-                            hl.startswith("@@ ")
-                            or hl.startswith("diff --git ")
-                            or (hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "))
-                        ):
+                        if hl.startswith("@@ ") or hl.startswith("diff --git "):
                             break
                         if hl.startswith("\\ No newline at end of file"):
                             i += 1
                             continue
-                        if hl.startswith((" ", "+", "-")):
+                        if hl.startswith(" ") and rem_old > 0 and rem_new > 0:
                             hunk_lines.append(hl)
-                        elif hl == "":
+                            rem_old -= 1
+                            rem_new -= 1
+                        elif hl.startswith("-") and rem_old > 0:
+                            hunk_lines.append(hl)
+                            rem_old -= 1
+                        elif hl.startswith("+") and rem_new > 0:
+                            hunk_lines.append(hl)
+                            rem_new -= 1
+                        elif hl == "" and rem_old > 0 and rem_new > 0:
                             hunk_lines.append(" ")
+                            rem_old -= 1
+                            rem_new -= 1
                         else:
                             break
                         i += 1
@@ -516,16 +655,22 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             )
         rel_path = new_p or old_p
         target = resolve_safe_path(ctx.workspace_root, rel_path)
+        sec_err = _check_resolved_secret_path(target, rel_path)
+        if sec_err:
+            return ToolExecutionResult(output=sec_err, is_error=True)
         if not is_create:
             if not target.exists() or target.is_dir():
                 return ToolExecutionResult(
                     output=f"Error: file '{rel_path}' not found. Aborted atomically.",
                     is_error=True,
                 )
+            bin_err = _check_binary_or_huge_file(target, rel_path)
+            if bin_err:
+                return ToolExecutionResult(output=bin_err, is_error=True)
             stale_err = _check_stale_read(target, rel_path, ctx)
             if stale_err:
                 return ToolExecutionResult(output=stale_err, is_error=True)
-            original = target.read_text(encoding="utf-8")
+            original = _read_text_preserve_eol(target)
         else:
             original = ""
 
@@ -543,7 +688,7 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     touched: list[str] = []
     for rel_path, target, original, updated in staged:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(updated, encoding="utf-8")
+        _write_text_preserve_eol(target, updated)
         _record_fingerprint(target, ctx)
         touched.append(rel_path)
         d = "".join(
@@ -570,12 +715,17 @@ async def _rg_grep(
     base: Path,
     workspace_root: Path,
     max_results: int,
+    *,
+    glob_filter: str = "",
+    case_insensitive: bool = False,
+    fixed_strings: bool = False,
+    context_lines: int = 0,
+    files_only: bool = False,
 ) -> list[str] | None:
     """Fast native ripgrep search honoring .gitignore & .forgeignore; returns None on failure to trigger Python fallback."""
     ws = workspace_root.resolve()
-    args = [
+    args: list[str] = [
         rg_bin,
-        "--line-number",
         "--no-heading",
         "--color=never",
         "--no-require-git",
@@ -589,7 +739,29 @@ async def _rg_grep(
         "!.venv/**",
         "--glob",
         "!node_modules/**",
+        "--glob",
+        "!.env*",
+        "--glob",
+        "!*.pem",
+        "--glob",
+        "!*.key",
+        "--glob",
+        "!*id_rsa*",
+        "--glob",
+        "!*id_ed25519*",
     ]
+    if files_only:
+        args.append("--files-with-matches")
+    else:
+        args.append("--line-number")
+        if context_lines > 0:
+            args.extend(["-C", str(context_lines)])
+    if case_insensitive:
+        args.append("--ignore-case")
+    if fixed_strings:
+        args.append("--fixed-strings")
+    if glob_filter:
+        args.extend(["--glob", glob_filter])
     gitignore = ws / ".gitignore"
     if gitignore.is_file():
         args.extend(["--ignore-file", str(gitignore)])
@@ -597,6 +769,7 @@ async def _rg_grep(
     if forgeignore.is_file():
         args.extend(["--ignore-file", str(forgeignore)])
     args.extend(["--", pattern, str(base)])
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -605,8 +778,24 @@ async def _rg_grep(
             stderr=asyncio.subprocess.PIPE,
         )
         stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
-    except (OSError, asyncio.TimeoutError):
+    except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except Exception:
+                pass
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return None
+    finally:
+        if proc is not None:
+            tr = getattr(proc, "_transport", None)
+            if tr is not None:
+                try:
+                    tr.close()
+                except Exception:
+                    pass
     # rg exit codes: 0 = matches found, 1 = no matches, 2 = error (e.g. invalid regex)
     if proc.returncode not in (0, 1):
         return None
@@ -617,15 +806,26 @@ async def _rg_grep(
     for raw_line in stdout_b.decode("utf-8", errors="replace").splitlines():
         if not raw_line:
             continue
-        if base.is_file():
-            # Single-file rg output omits filename: `lineno:text`
+        if files_only:
+            fp = Path(raw_line.strip())
+            try:
+                rel = (fp if fp.is_absolute() else (ws / fp)).resolve().relative_to(ws).as_posix()
+            except Exception:
+                rel = raw_line.strip().replace("\\", "/")
+            matches.append(rel)
+        elif raw_line == "--":
+            matches.append("--")
+            continue
+        elif base.is_file():
+            # Single-file rg output omits filename: `lineno:text` or `lineno-text` (context)
             rel = base.resolve().relative_to(ws).as_posix()
-            parts = raw_line.split(":", 1)
-            if len(parts) == 2:
-                matches.append(f"{rel}:{parts[0]}: {parts[1].strip()}")
+            m_single = re.match(r"^(?P<ln>\d+)(?P<sep>[:\-])(?P<txt>.*)$", raw_line)
+            if m_single:
+                sep = ":" if m_single.group("sep") == ":" else "-"
+                matches.append(f"{rel}:{m_single.group('ln')}{sep} {m_single.group('txt').strip()[:300]}")
         else:
-            # Multi-file rg output: `path:lineno:text` (handle Windows drive prefix `C:\...`)
-            m = re.match(r"^(?P<fp>(?:[A-Za-z]:)?[^:]+):(?P<ln>\d+):(?P<txt>.*)$", raw_line)
+            # Multi-file rg output: `path:lineno:text` or `path-lineno-text` (context)
+            m = re.match(r"^(?P<fp>(?:[A-Za-z]:)?[^:]+?)(?P<sep>[:\-])(?P<ln>\d+)(?P=sep)(?P<txt>.*)$", raw_line)
             if not m:
                 continue
             fp = Path(m.group("fp"))
@@ -633,16 +833,34 @@ async def _rg_grep(
                 rel = (fp if fp.is_absolute() else (ws / fp)).resolve().relative_to(ws).as_posix()
             except Exception:
                 rel = m.group("fp").replace("\\", "/")
-            matches.append(f"{rel}:{m.group('ln')}: {m.group('txt').strip()}")
+            sep = ":" if m.group("sep") == ":" else "-"
+            matches.append(f"{rel}:{m.group('ln')}{sep} {m.group('txt').strip()[:300]}")
         if len(matches) >= max_results:
             break
     return matches
+
+
+def _match_glob_filter(rel_posix: str, glob_filter: str) -> bool:
+    pat = glob_filter.strip().replace("\\", "/")
+    if not pat:
+        return True
+    name = rel_posix.rsplit("/", 1)[-1]
+    if "/" not in pat:
+        return fnmatch.fnmatchcase(name, pat) or fnmatch.fnmatchcase(rel_posix, pat)
+    return fnmatch.fnmatchcase(rel_posix, pat) or (
+        pat.startswith("**/") and fnmatch.fnmatchcase(rel_posix, pat[3:])
+    )
 
 
 async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pattern = str(args.get("pattern", "")).strip()
     subpath = str(args.get("path", ".")).strip() or "."
     max_results = min(100, max(1, int(args.get("max_results", 40))))
+    glob_filter = str(args.get("glob", "") or "").strip()
+    case_insensitive = bool(args.get("case_insensitive", False))
+    fixed_strings = bool(args.get("fixed_strings", False))
+    context_lines = min(5, max(0, int(args.get("context_lines", 0) or 0)))
+    files_only = bool(args.get("files_only", False))
     if not pattern:
         return ToolExecutionResult(output="Error: 'pattern' is required.", is_error=True)
 
@@ -651,7 +869,18 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     # Prefer native ripgrep (`rg`) when installed for multi-threaded C/Rust speed, with seamless Python fallback
     rg_bin = shutil.which("rg")
     if rg_bin:
-        rg_hits = await _rg_grep(rg_bin, pattern, base, ctx.workspace_root, max_results)
+        rg_hits = await _rg_grep(
+            rg_bin,
+            pattern,
+            base,
+            ctx.workspace_root,
+            max_results,
+            glob_filter=glob_filter,
+            case_insensitive=case_insensitive,
+            fixed_strings=fixed_strings,
+            context_lines=context_lines,
+            files_only=files_only,
+        )
         if rg_hits is not None:
             if not rg_hits:
                 return ToolExecutionResult(
@@ -663,10 +892,14 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
                 metadata={"match_count": len(rg_hits), "engine": "ripgrep"},
             )
 
-    try:
-        regex = re.compile(pattern)
-    except re.error:
-        regex = re.compile(re.escape(pattern))
+    rx_flags = re.IGNORECASE if case_insensitive else 0
+    if fixed_strings:
+        regex = re.compile(re.escape(pattern), rx_flags)
+    else:
+        try:
+            regex = re.compile(pattern, rx_flags)
+        except re.error:
+            regex = re.compile(re.escape(pattern), rx_flags)
 
     matches: list[str] = []
     files: list[Path]
@@ -676,14 +909,49 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         files = [p for _, p in iter_workspace_files(ctx.workspace_root, base=base)]
 
     for file_path in files:
+        rel = file_path.relative_to(ctx.workspace_root.resolve()).as_posix()
+        if glob_filter and not _match_glob_filter(rel, glob_filter):
+            continue
+        if _check_resolved_secret_path(file_path, rel):
+            continue
         try:
+            if file_path.stat().st_size > 1_000_000:
+                continue
+            with file_path.open("rb") as fh:
+                sample = fh.read(4096)
+            if b"\x00" in sample:
+                continue
             text = file_path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        rel = file_path.relative_to(ctx.workspace_root.resolve()).as_posix()
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if regex.search(line):
-                matches.append(f"{rel}:{lineno}: {line.strip()}")
+        file_lines = text.splitlines()
+        hit_indices = [idx for idx, ln in enumerate(file_lines) if regex.search(ln)]
+        if not hit_indices:
+            continue
+        if files_only:
+            matches.append(rel)
+            if len(matches) >= max_results:
+                break
+            continue
+        if context_lines > 0:
+            emitted_idx: set[int] = set()
+            hit_set = set(hit_indices)
+            for idx in hit_indices:
+                lo = max(0, idx - context_lines)
+                hi = min(len(file_lines) - 1, idx + context_lines)
+                for j in range(lo, hi + 1):
+                    if j in emitted_idx:
+                        continue
+                    emitted_idx.add(j)
+                    sep = ":" if j in hit_set else "-"
+                    matches.append(f"{rel}:{j + 1}{sep} {file_lines[j].strip()[:300]}")
+                    if len(matches) >= max_results:
+                        break
+                if len(matches) >= max_results:
+                    break
+        else:
+            for idx in hit_indices:
+                matches.append(f"{rel}:{idx + 1}: {file_lines[idx].strip()[:300]}")
                 if len(matches) >= max_results:
                     break
         if len(matches) >= max_results:
@@ -781,7 +1049,7 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
                         payload={
                             "tool_call_id": ctx.tool_call_id,
                             "name": "run_bash",
-                            "delta": chunk,
+                            "delta": redact_text(chunk),
                         },
                     )
                 )
@@ -813,23 +1081,42 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
 async def _process_output(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pid = str(args.get("process_id", "")).strip()
     tail_lines = min(200, max(1, int(args.get("tail_lines", 60))))
+    since_line_raw = args.get("since_line")
+    since_line = int(since_line_raw) if since_line_raw is not None else None
     if not pid:
         return ToolExecutionResult(output="Error: 'process_id' is required.", is_error=True)
-    mp, text = get_process_manager().read_output(pid, tail_lines=tail_lines)
-    if mp is None:
+    mp, text = get_process_manager().read_output(pid, tail_lines=tail_lines, since_line=since_line)
+    if mp is None or (ctx.run_id and mp.run_id and mp.run_id != ctx.run_id):
         return ToolExecutionResult(output=f"Error: background process '{pid}' not found.", is_error=True)
+    summary = mp.status_summary()
     header = (
         f"[process={mp.id}] running={mp.running} exit_code={mp.proc.returncode} "
-        f"uptime={mp.status_summary()['uptime_sec']}s"
+        f"uptime={summary['uptime_sec']}s next_line={summary['total_lines']}"
     )
-    body = text.strip() or "(no output yet)"
-    return ToolExecutionResult(output=f"{header}\n{body}", metadata=mp.status_summary())
+    body = text.strip() or "(no new output)"
+    return ToolExecutionResult(output=f"{header}\n{body}", metadata={**summary, "next_line": summary["total_lines"]})
+
+
+async def _process_list(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    procs = get_process_manager().list_processes(run_id=ctx.run_id)
+    if not procs:
+        return ToolExecutionResult(output="(no background processes in this run)", metadata={"processes": []})
+    lines = [f"Background processes ({len(procs)}):"]
+    for p in procs:
+        lines.append(
+            f"- {p['process_id']} (pid={p['pid']}) running={p['running']} "
+            f"exit={p['exit_code']} uptime={p['uptime_sec']}s lines={p['total_lines']} cmd={p['command'][:80]}"
+        )
+    return ToolExecutionResult(output="\n".join(lines), metadata={"processes": procs})
 
 
 async def _process_kill(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pid = str(args.get("process_id", "")).strip()
     if not pid:
         return ToolExecutionResult(output="Error: 'process_id' is required.", is_error=True)
+    mp = get_process_manager().get(pid)
+    if mp is None or (ctx.run_id and mp.run_id and mp.run_id != ctx.run_id):
+        return ToolExecutionResult(output=f"Error: background process '{pid}' not found.", is_error=True)
     ok = await get_process_manager().kill(pid)
     if not ok:
         return ToolExecutionResult(output=f"Error: background process '{pid}' not found.", is_error=True)
@@ -989,9 +1276,9 @@ _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/~^@:{}-]{1,120}$")
 async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     """Shell-free, read-only Git inspection tool safe for Plan/Ask/Debug/Code modes."""
     action = str(args.get("action", "status")).strip().lower()
-    if action not in {"status", "diff", "log", "show", "branch"}:
+    if action not in {"status", "diff", "log", "show", "branch", "blame"}:
         return ToolExecutionResult(
-            output=f"Error: unsupported action '{action}'. Use one of: status, diff, log, show, branch.",
+            output=f"Error: unsupported action '{action}'. Use one of: status, diff, log, show, branch, blame.",
             is_error=True,
         )
 
@@ -1002,6 +1289,15 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
                 output=f"Error: invalid or unsafe git ref '{ref}' (must not start with '-').",
                 is_error=True,
             )
+        if ":" in ref:
+            ref_path = ref.split(":", 1)[1].strip()
+            from forge_agent.core.hooks import SecurityPolicyHook
+
+            if any(pat.search(ref_path.rstrip(". ")) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+                return ToolExecutionResult(
+                    output=f"Error: git_inspect ref '{ref}' targeting sensitive secret path is blocked.",
+                    is_error=True,
+                )
 
     rel_path = str(args.get("path", "")).strip()
     safe_rel = ""
@@ -1035,11 +1331,25 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         if safe_rel:
             cmd.extend(["--", safe_rel])
     elif action == "show":
-        cmd.extend(["show", "--stat", ref or "HEAD"])
+        show_patch = bool(args.get("patch", False))
+        cmd.extend(["show", "--patch" if show_patch else "--stat", ref or "HEAD"])
         if safe_rel:
             cmd.extend(["--", safe_rel])
     elif action == "branch":
         cmd.extend(["branch", "--list", "--verbose"])
+    elif action == "blame":
+        if not safe_rel:
+            return ToolExecutionResult(output="Error: action='blame' requires a relative file 'path'.", is_error=True)
+        cmd.extend(["blame", "--date=short"])
+        start_ln = args.get("start_line")
+        end_ln = args.get("end_line")
+        if start_ln is not None:
+            s_i = max(1, int(start_ln))
+            e_i = max(s_i, int(end_ln)) if end_ln is not None else s_i + 80
+            cmd.extend(["-L", f"{s_i},{e_i}"])
+        if ref:
+            cmd.append(ref)
+        cmd.extend(["--", safe_rel])
 
     proc = None
     try:
@@ -1122,13 +1432,17 @@ def build_default_registry() -> ToolRegistry:
     registry.register(
         Tool(
             name="edit_file",
-            description="Apply an exact search-and-replace edit to an existing file and return a unified diff.",
+            description="Apply a search-and-replace edit to an existing file (set replace_all=true to replace all occurrences) and return a unified diff.",
             parameters={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Relative file path."},
-                    "old_text": {"type": "string", "description": "Exact unique snippet to replace."},
+                    "old_text": {"type": "string", "description": "Exact snippet to replace."},
                     "new_text": {"type": "string", "description": "Replacement text."},
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence of old_text in the file (default false).",
+                    },
                 },
                 "required": ["path", "old_text", "new_text"],
             },
@@ -1166,13 +1480,18 @@ def build_default_registry() -> ToolRegistry:
     registry.register(
         Tool(
             name="grep_search",
-            description="Search files in the workspace using regex or plain text.",
+            description="Search files in the workspace using regex or fixed strings with optional file glob, case-insensitivity, context lines, or files-only mode.",
             parameters={
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "Regex or text pattern."},
                     "path": {"type": "string", "description": "Optional directory or file path (default '.')."},
-                    "max_results": {"type": "integer", "description": "Max matching lines (default 40)."},
+                    "glob": {"type": "string", "description": "Optional file glob filter (e.g. '*.py', 'src/**/*.ts')."},
+                    "case_insensitive": {"type": "boolean", "description": "Ignore case when matching (default false)."},
+                    "fixed_strings": {"type": "boolean", "description": "Treat pattern as literal substring (default false)."},
+                    "context_lines": {"type": "integer", "description": "Surrounding context lines to include (0..5, default 0)."},
+                    "files_only": {"type": "boolean", "description": "Return only matching file paths (default false)."},
+                    "max_results": {"type": "integer", "description": "Max matching lines/files (default 40)."},
                 },
                 "required": ["pattern"],
             },
@@ -1241,16 +1560,26 @@ def build_default_registry() -> ToolRegistry:
     registry.register(
         Tool(
             name="process_output",
-            description="Read recent stdout/stderr lines and status of a background process started by run_bash(background=true).",
+            description="Read recent or incremental (`since_line`) stdout/stderr lines and status of a background process.",
             parameters={
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string", "description": "Background process ID (e.g. bg_1234abcd)."},
                     "tail_lines": {"type": "integer", "description": "Number of recent lines to return (default 60)."},
+                    "since_line": {"type": "integer", "description": "Optional 0-based line cursor from previous next_line to read only new output."},
                 },
                 "required": ["process_id"],
             },
             handler=_process_output,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="process_list",
+            description="List all background processes launched in the current run along with status and line counts.",
+            parameters={"type": "object", "properties": {}},
+            handler=_process_list,
             read_only=True,
         )
     )
@@ -1374,7 +1703,7 @@ def build_default_registry() -> ToolRegistry:
         Tool(
             name="git_inspect",
             description=(
-                "Shell-free, read-only Git repository inspection (`status`, `diff`, `log`, `show`, `branch`). "
+                "Shell-free, read-only Git repository inspection (`status`, `diff`, `log`, `show`, `branch`, `blame`). "
                 "Safe in Plan/Ask/Debug/Code modes without invoking `run_bash`."
             ),
             parameters={
@@ -1382,12 +1711,12 @@ def build_default_registry() -> ToolRegistry:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "diff", "log", "show", "branch"],
+                        "enum": ["status", "diff", "log", "show", "branch", "blame"],
                         "description": "Read-only git operation to perform (default 'status').",
                     },
                     "path": {
                         "type": "string",
-                        "description": "Optional relative file or directory path filter.",
+                        "description": "Optional relative file or directory path filter (required for 'blame').",
                     },
                     "ref": {
                         "type": "string",
@@ -1396,6 +1725,18 @@ def build_default_registry() -> ToolRegistry:
                     "staged": {
                         "type": "boolean",
                         "description": "For action='diff', inspect staged index changes (`--cached`).",
+                    },
+                    "patch": {
+                        "type": "boolean",
+                        "description": "For action='show', return full commit patch instead of --stat (default false).",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "For action='blame', optional 1-based start line.",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "For action='blame', optional 1-based inclusive end line.",
                     },
                     "max_count": {
                         "type": "integer",

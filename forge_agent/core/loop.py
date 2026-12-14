@@ -18,7 +18,7 @@ from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
 from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd, is_context_overflow_error
 from forge_agent.core.mentions import resolve_at_mentions
-from forge_agent.core.redaction import redact_secrets, redact_value
+from forge_agent.core.redaction import redact_secrets, redact_text, redact_value
 from forge_agent.core.post_hooks import (
     PostToolHookRunner,
     format_post_hook_feedback,
@@ -304,6 +304,7 @@ class AgentHarness:
                     llm_resp.prompt_tokens,
                     llm_resp.completion_tokens,
                     llm_resp.cached_tokens,
+                    base_url=str(getattr(self.llm, "base_url", "") or ""),
                 )
                 total_cost_usd = round(total_cost_usd + step_cost, 6)
                 step_cache_rate = _cache_hit_rate(llm_resp.cached_tokens, llm_resp.prompt_tokens)
@@ -347,12 +348,13 @@ class AgentHarness:
                     },
                 )
 
-                # Persist assistant turn
+                # Persist assistant turn (including reasoning chain for UI reload & DeepSeek-R1 multi-turn tool use)
                 self.store.append_message(
                     session_id=session_id,
                     role="assistant",
                     content=llm_resp.content,
                     tool_calls=[tc.to_openai_dict() for tc in llm_resp.tool_calls] or None,
+                    reasoning_content=llm_resp.reasoning_content or "",
                 )
 
                 # 4. Termination check: no tool calls -> evaluate deterministic `Stop` completion gates first!
@@ -646,6 +648,7 @@ class AgentHarness:
                             step=step,
                             tool_call_id=tc_item.id,
                             emit_event=on_event,
+                            file_fingerprints=run_file_fingerprints,
                         )
                         res_item = await self.tools.execute(tc_item.name, tc_item.arguments, per_call_ctx)
                         return tc_item, res_item, int((time.perf_counter() - t0) * 1000)
@@ -894,13 +897,12 @@ class AgentHarness:
                         if snap is not None and edit_rel_path:
                             pre_snapshots.append((edit_rel_path, snap))
                     elif tc.name == "apply_patch":
+                        from forge_agent.tools.builtin import _parse_unified_diff
+
                         patch_targets: list[str] = []
-                        for pline in str(tc.arguments.get("patch", "")).splitlines():
-                            if pline.startswith(("--- ", "+++ ")):
-                                cand = pline[4:].strip().split("\t", 1)[0].strip()
-                                if cand.startswith(("a/", "b/")):
-                                    cand = cand[2:]
-                                if cand and cand != "/dev/null" and cand not in patch_targets:
+                        for fpatch in _parse_unified_diff(str(tc.arguments.get("patch", ""))):
+                            for cand in (fpatch.get("new_path", ""), fpatch.get("old_path", "")):
+                                if cand and cand not in {"/dev/null", "dev/null"} and cand not in patch_targets:
                                     patch_targets.append(cand)
                         for rel_p in patch_targets:
                             snap = capture_pre_edit_snapshot(workspace_root, rel_p)
@@ -917,6 +919,7 @@ class AgentHarness:
                         step=step,
                         tool_call_id=tc.id,
                         emit_event=on_event,
+                        file_fingerprints=run_file_fingerprints,
                     )
                     t_start = time.perf_counter()
                     exec_res = await self.tools.execute(tc.name, tc.arguments, seq_ctx)
@@ -925,14 +928,15 @@ class AgentHarness:
                     if pre_shadow_sha is not None:
                         bash_diff = await diff_workspace_snapshot(workspace_root, pre_shadow_sha)
                         if bash_diff.strip():
+                            safe_diff = redact_text(bash_diff)[:32_000]
                             snap = self.store.record_workspace_snapshot(
                                 session_id=session_id,
                                 run_id=run_id,
                                 step=step,
                                 trigger_tool=tc.name,
-                                label=str(tc.arguments.get("command", ""))[:120],
+                                label=redact_text(str(tc.arguments.get("command", "")))[:120],
                                 tree_sha=pre_shadow_sha,
-                                diff_preview=bash_diff,
+                                diff_preview=safe_diff,
                             )
                             exec_res.metadata["workspace_snapshot_id"] = snap["id"]
                             await emit(

@@ -63,14 +63,22 @@ def parse_shell_command(cmd: str) -> ParsedShellCommand:
             if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
                 has_subst = True
         if not in_single and not in_double:
-            if ch in (";", "\n"):
+            if ch in (";", "\n", "\r"):
                 _flush()
                 i += 1
                 continue
-            if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
-                _flush()
-                i += 2
-                continue
+            if ch == "&":
+                if i + 1 < n and cmd[i + 1] == "&":
+                    _flush()
+                    i += 2
+                    continue
+                # Split unquoted single `&` (Windows cmd.exe command separator / POSIX backgrounding)
+                # unless it is part of fd redirection like `2>&1` or `<&0`.
+                prev_ch = cmd[i - 1] if i > 0 else ""
+                if prev_ch not in (">", "<"):
+                    _flush()
+                    i += 1
+                    continue
             if ch == "|":
                 _flush()
                 i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
@@ -119,7 +127,9 @@ class SecurityPolicyHook:
     # Sensitive secret file patterns blocked from reading/writing
     DENY_PATH_PATTERNS = [
         re.compile(r"(^|[\\/])\.env(\.|$)", re.IGNORECASE),
-        re.compile(r"(^|[\\/])id_rsa(\.|$)|\.pem$|\.key$", re.IGNORECASE),
+        re.compile(r"(^|[\\/])id_(?:rsa|ed25519|ecdsa|dsa)(\.|$)|\.pem$|\.key$", re.IGNORECASE),
+        re.compile(r"(^|[\\/])\.forge[\\/](?:\.secret\.key|llm_config\.json|mcp_servers\.json|forge\.db(?:-(?:wal|shm))?)$", re.IGNORECASE),
+        re.compile(r"(^|[\\/])\.(?:npmrc|netrc|pypirc)$", re.IGNORECASE),
     ]
 
     # Safe read-only / verification commands that do not require human interruption
@@ -229,19 +239,34 @@ class SecurityPolicyHook:
                 risk_level="medium",
             )
 
-        # 1. Check secret file access across file & inspection tools (including multi-file apply_patch)
+        # 1. Check secret file access across file & inspection tools (including multi-file apply_patch & git_inspect refs)
         if tool_name in {
             "read_file", "write_file", "edit_file", "multi_edit",
             "grep_search", "lsp_diagnostics", "code_symbols", "git_inspect",
         }:
-            path = str(arguments.get("path", ""))
-            for pat in self.DENY_PATH_PATTERNS:
-                if pat.search(path):
-                    return HookDecision(
-                        action=HookAction.DENY,
-                        reason=f"Blocked access to sensitive secret path '{path}'.",
-                        risk_level="high",
-                    )
+            raw_path = str(arguments.get("path", "")).strip()
+            norm_path = raw_path.rstrip(". ")
+            for cand in (raw_path, norm_path):
+                if not cand:
+                    continue
+                for pat in self.DENY_PATH_PATTERNS:
+                    if pat.search(cand):
+                        return HookDecision(
+                            action=HookAction.DENY,
+                            reason=f"Blocked access to sensitive secret path '{raw_path}'.",
+                            risk_level="high",
+                        )
+            if tool_name == "git_inspect":
+                raw_ref = str(arguments.get("ref", "")).strip()
+                if ":" in raw_ref:
+                    ref_target = raw_ref.split(":", 1)[1].strip().rstrip(". ")
+                    for pat in self.DENY_PATH_PATTERNS:
+                        if pat.search(ref_target):
+                            return HookDecision(
+                                action=HookAction.DENY,
+                                reason=f"Blocked git_inspect ref targeting sensitive secret path '{raw_ref}'.",
+                                risk_level="high",
+                            )
         if tool_name == "apply_patch":
             patch_txt = str(arguments.get("patch", ""))
             for line in patch_txt.splitlines():
@@ -249,8 +274,9 @@ class SecurityPolicyHook:
                     cand = line[4:].strip().split("\t", 1)[0].strip()
                     if cand.startswith(("a/", "b/")):
                         cand = cand[2:]
+                    norm_cand = cand.rstrip(". ")
                     for pat in self.DENY_PATH_PATTERNS:
-                        if pat.search(cand):
+                        if pat.search(cand) or pat.search(norm_cand):
                             return HookDecision(
                                 action=HookAction.DENY,
                                 reason=f"Blocked apply_patch targeting sensitive secret path '{cand}'.",
@@ -264,7 +290,7 @@ class SecurityPolicyHook:
                 "read_file", "grep_search", "glob_files", "repo_map",
                 "lsp_diagnostics", "code_symbols", "git_inspect", "mcp_read_resource",
                 "todo_write", "load_skill", "delegate_explore",
-                "process_output", "process_kill",
+                "process_output", "process_list",
             }
             or (not tool_name.startswith("mcp__") and tool_name in self.read_only_tools)
         ):

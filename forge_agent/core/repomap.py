@@ -44,8 +44,8 @@ CODE_EXTENSIONS = {
     ".vue",
 }
 
-# In-memory cache keyed by (resolved_path_str, mtime_ns) -> (symbols, imports_and_refs)
-_PARSE_CACHE: dict[tuple[str, int], tuple[list[dict[str, Any]], set[str]]] = {}
+# In-memory cache keyed by (resolved_path_str, mtime_ns, st_size) -> (symbols, imports_and_refs)
+_PARSE_CACHE: dict[tuple[str, int, int], tuple[list[dict[str, Any]], set[str]]] = {}
 
 
 @dataclass(slots=True)
@@ -151,11 +151,12 @@ _GO_PATTERNS = [
     (re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(([^)]{0,60})\)"), "function"),
 ]
 _RUST_PATTERNS = [
-    (re.compile(r"^\s*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)"), "type"),
-    (re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*\(([^)]{0,60})\)"), "function"),
+    (re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)"), "type"),
+    (re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*(?:<[^>]{0,40}>)?\s*\(([^)]{0,60})\)"), "function"),
 ]
 _JAVA_PATTERNS = [
     (re.compile(r"^\s*(?:public|private|protected)?\s*(?:static\s+)?(?:final\s+)?(?:class|interface|enum|record)\s+([A-Za-z_]\w*)"), "class"),
+    (re.compile(r"^\s*(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:synchronized\s+)?(?:[\w<>?,\[\]]+\s+)+([a-zA-Z_]\w*)\s*\(([^)]{0,60})\)\s*(?:throws\s+[\w,\s]+)?\{"), "function"),
 ]
 _IMPORT_REF_RE = re.compile(r"""(?:import|from)\s+['"\w./-]*?([A-Za-z_]\w+)['";\s]""")
 
@@ -196,7 +197,7 @@ def _parse_file_cached(path: Path) -> tuple[list[dict[str, Any]], set[str]]:
     # Skip oversized generated/minified files
     if st.st_size > 512_000:
         return [], set()
-    key = (str(path.resolve()), st.st_mtime_ns)
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
     cached = _PARSE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -232,17 +233,28 @@ def build_repo_map(
         return RepoMapResult(text="", files_indexed=0, files_shown=0, symbols_count=0, truncated=False)
 
     root = workspace_root.resolve()
-    code_files: list[tuple[str, Path]] = []
+    q_tokens = [tok for tok in re.split(r"[\s/._-]+", query.lower().strip()) if tok]
+    focus_set = {f.replace("\\", "/").strip("/") for f in (focus_files or []) if f}
+
+    # Prioritize focus/query-matching paths BEFORE capping so large >300-file repos never hide matching files!
+    priority_files: list[tuple[str, Path]] = []
+    regular_files: list[tuple[str, Path]] = []
     for rel_str, p in iter_workspace_files(root):
-        if p.suffix.lower() in CODE_EXTENSIONS:
-            code_files.append((rel_str, p))
-            if len(code_files) >= 300:
-                break
+        if p.suffix.lower() not in CODE_EXTENSIONS:
+            continue
+        low_rel = rel_str.lower()
+        if rel_str in focus_set or (q_tokens and any(tok in low_rel for tok in q_tokens)):
+            priority_files.append((rel_str, p))
+        elif len(regular_files) < 350:
+            regular_files.append((rel_str, p))
+        if len(priority_files) >= 150 and len(regular_files) >= 350:
+            break
+    code_files = (priority_files + regular_files)[:350]
 
     if not code_files:
         return RepoMapResult(text="", files_indexed=0, files_shown=0, symbols_count=0, truncated=False)
 
-    # Phase 1: Parse symbols & cross-file references with mtime caching
+    # Phase 1: Parse symbols & cross-file references with mtime+size caching
     parsed_files: list[dict[str, Any]] = []
     ref_counts: dict[str, int] = {}
     for rel, path in code_files:
@@ -252,8 +264,6 @@ def build_repo_map(
         parsed_files.append({"path": rel, "symbols": symbols, "refs": refs})
 
     # Phase 2: Lightweight Personalized Reference Ranking (Aider PageRank intuition)
-    q_tokens = [tok for tok in re.split(r"[\s/._-]+", query.lower().strip()) if tok]
-    focus_set = {f.replace("\\", "/").strip("/") for f in (focus_files or []) if f}
 
     for item in parsed_files:
         rel: str = item["path"]

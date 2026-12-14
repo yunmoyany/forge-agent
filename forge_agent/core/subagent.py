@@ -17,7 +17,6 @@ from forge_agent.core.redaction import redact_text
 from forge_agent.sandbox import create_sandbox
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.sandbox.worktree import create_worktree
-from forge_agent.tools.builtin import build_default_registry
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
 
 WORKER_SYSTEM_PROMPT = """You are a General-Purpose Worker Subagent of ForgeAgent running in an isolated context window.
@@ -55,6 +54,8 @@ class SubagentResult:
 
 def build_readonly_explorer_registry() -> ToolRegistry:
     """Create a physically restricted ToolRegistry containing ONLY read-only inspection tools."""
+    from forge_agent.tools.builtin import build_default_registry
+
     full = build_default_registry()
     readonly = ToolRegistry()
     for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map", "code_symbols"):
@@ -174,6 +175,8 @@ class ExplorerSubagent:
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
             if resp.tool_calls:
                 assistant_msg["tool_calls"] = [tc.to_openai_dict() for tc in resp.tool_calls]
+                if getattr(resp, "reasoning_content", ""):
+                    assistant_msg["reasoning_content"] = resp.reasoning_content
             messages.append(assistant_msg)
 
             if not resp.tool_calls:
@@ -362,6 +365,8 @@ class WorkerSubagentResult:
 
 def build_worker_registry() -> ToolRegistry:
     """Create a coding-capable ToolRegistry without recursive subagent spawning."""
+    from forge_agent.tools.builtin import build_default_registry
+
     full = build_default_registry()
     worker = ToolRegistry()
     for name in (
@@ -516,13 +521,14 @@ class WorkerSubagent:
                 final_report = resp.content or "Worker subagent completed without text summary."
                 break
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": resp.content or "",
-                    "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
-                }
-            )
+            worker_asst: dict[str, Any] = {
+                "role": "assistant",
+                "content": resp.content or "",
+                "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
+            }
+            if getattr(resp, "reasoning_content", ""):
+                worker_asst["reasoning_content"] = resp.reasoning_content
+            messages.append(worker_asst)
 
             for tc in resp.tool_calls:
                 if isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments:

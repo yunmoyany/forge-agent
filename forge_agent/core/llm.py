@@ -50,12 +50,23 @@ def estimate_llm_cost_usd(
     prompt_tokens: int,
     completion_tokens: int,
     cached_tokens: int = 0,
+    *,
+    base_url: str = "",
 ) -> float:
     """Estimate USD cost using published per-1M token pricing (with prompt cache discounts)."""
+    from forge_agent.core.providers import is_local_base_url
+
+    if base_url and is_local_base_url(base_url):
+        return 0.0
     m = (model or "").lower()
+    # Local Ollama model tags (e.g. qwen2.5-coder:7b, llama3.1:8b) have zero cloud API cost
+    if ":" in m and not m.startswith(("arn:", "http")):
+        return 0.0
     uncached_prompt = max(0, prompt_tokens - cached_tokens)
     # (input_per_1M, cache_hit_per_1M, output_per_1M)
-    if "deepseek" in m:
+    if "deepseek" in m and ("reasoner" in m or "r1" in m):
+        in_rate, cache_rate, out_rate = 0.55, 0.14, 2.19
+    elif "deepseek" in m:
         in_rate, cache_rate, out_rate = 0.27, 0.07, 1.10
     elif "claude" in m and "haiku" in m:
         in_rate, cache_rate, out_rate = 0.80, 0.08, 4.00
@@ -63,12 +74,26 @@ def estimate_llm_cost_usd(
         in_rate, cache_rate, out_rate = 15.00, 1.50, 75.00
     elif "claude" in m:
         in_rate, cache_rate, out_rate = 3.00, 0.30, 15.00
-    elif "gpt-4o-mini" in m:
+    elif "gemini" in m and "pro" in m:
+        in_rate, cache_rate, out_rate = 1.25, 0.31, 10.00
+    elif "gemini" in m:
+        in_rate, cache_rate, out_rate = 0.15, 0.0375, 0.60
+    elif "gpt-4.1-mini" in m or "gpt-4o-mini" in m:
         in_rate, cache_rate, out_rate = 0.15, 0.075, 0.60
+    elif "gpt-4.1" in m:
+        in_rate, cache_rate, out_rate = 2.00, 0.50, 8.00
     elif "gpt-4o" in m:
         in_rate, cache_rate, out_rate = 2.50, 1.25, 10.00
+    elif "o3-mini" in m or "o4-mini" in m or "o1-mini" in m:
+        in_rate, cache_rate, out_rate = 1.10, 0.55, 4.40
     elif "qwen" in m:
         in_rate, cache_rate, out_rate = 0.30, 0.08, 0.90
+    elif "kimi" in m or "moonshot" in m:
+        in_rate, cache_rate, out_rate = 0.60, 0.15, 2.50
+    elif "glm-" in m:
+        in_rate, cache_rate, out_rate = 0.40, 0.10, 1.20
+    elif "doubao" in m:
+        in_rate, cache_rate, out_rate = 0.12, 0.03, 0.30
     else:
         in_rate, cache_rate, out_rate = 0.27, 0.07, 1.10
     cost = (
@@ -193,6 +218,31 @@ def is_anthropic_model(model: str, base_url: str = "") -> bool:
     return "claude" in m or "anthropic" in m or "anthropic.com" in u
 
 
+def supports_wire_reasoning_content(model: str, base_url: str = "") -> bool:
+    """True for DeepSeek/reasoning gateways that expect `reasoning_content` preserved on assistant tool-call turns."""
+    m = (model or "").lower()
+    u = (base_url or "").lower()
+    return "deepseek" in m or "deepseek" in u or "qwq" in m or "r1" in m or "thinking" in m
+
+
+def _prepare_wire_messages(
+    messages: list[dict[str, Any]],
+    *,
+    keep_reasoning_content: bool,
+) -> list[dict[str, Any]]:
+    """Strip non-standard `reasoning_content` keys when talking to providers that reject unknown message fields."""
+    if keep_reasoning_content:
+        return [dict(m) for m in messages]
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if "reasoning_content" in m:
+            cleaned = {k: v for k, v in m.items() if k != "reasoning_content"}
+            out.append(cleaned)
+        else:
+            out.append(dict(m))
+    return out
+
+
 def _attach_ephemeral_cache(msg: dict[str, Any]) -> dict[str, Any]:
     """Return a shallow copy of msg with `cache_control: {'type': 'ephemeral'}` on its last text block."""
     content = msg.get("content")
@@ -272,6 +322,7 @@ class OpenAICompatibleClient:
         self.completions_path = completions_path or DEFAULT_COMPLETIONS_PATH
         self.temperature = temperature
 
+        stream_timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
         http_client: httpx.AsyncClient | None = None
         if custom_full_url:
             target_url = httpx.URL(custom_full_url)
@@ -281,15 +332,29 @@ class OpenAICompatibleClient:
                     request.url = target_url
 
             http_client = httpx.AsyncClient(
-                timeout=60.0,
+                timeout=stream_timeout,
                 event_hooks={"request": [_rewrite_completions_url]},
             )
+        self._custom_http_client = http_client
         self._client = AsyncOpenAI(
             api_key=clean_key,
             base_url=sdk_base_url,
-            timeout=60.0,
+            timeout=stream_timeout,
             http_client=http_client,
         )
+
+    async def aclose(self) -> None:
+        """Close the underlying AsyncOpenAI / httpx connection pool cleanly."""
+        try:
+            await self._client.close()
+        except Exception:
+            pass
+        if self._custom_http_client is not None:
+            try:
+                await self._custom_http_client.aclose()
+            except Exception:
+                pass
+            self._custom_http_client = None
 
     async def complete(
         self,
@@ -298,16 +363,23 @@ class OpenAICompatibleClient:
         on_delta: DeltaCallback | None = None,
         on_reasoning_delta: DeltaCallback | None = None,
     ) -> LLMResponse:
+        from forge_agent.core.providers import is_reasoning_only_temp_model
+
         start = time.perf_counter()
         use_anthropic_cache = is_anthropic_model(self.model, self.base_url)
-        wire_messages = inject_anthropic_cache_control(messages) if use_anthropic_cache else messages
+        keep_reasoning = supports_wire_reasoning_content(self.model, self.base_url)
+        sanitized_msgs = _prepare_wire_messages(messages, keep_reasoning_content=keep_reasoning)
+        wire_messages = (
+            inject_anthropic_cache_control(sanitized_msgs) if use_anthropic_cache else sanitized_msgs
+        )
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": wire_messages,
-            "temperature": self.temperature,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if not is_reasoning_only_temp_model(self.model):
+            kwargs["temperature"] = self.temperature
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
@@ -319,10 +391,14 @@ class OpenAICompatibleClient:
             # surface immediately so AgentHarness can run emergency compaction & recover.
             if is_context_overflow_error(exc):
                 raise
-            # Some OpenAI-compatible gateways reject stream_options or structured cache_control blocks; retry cleanly.
+            # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1),
+            # reasoning_content, or structured cache_control blocks; retry cleanly.
             kwargs.pop("stream_options", None)
-            if use_anthropic_cache:
-                kwargs["messages"] = messages
+            err_low = str(exc).lower()
+            if "temperature" in err_low:
+                kwargs.pop("temperature", None)
+            if use_anthropic_cache or "reasoning_content" in err_low:
+                kwargs["messages"] = _prepare_wire_messages(messages, keep_reasoning_content=False)
             stream = await self._client.chat.completions.create(**kwargs)
 
         content_parts: list[str] = []

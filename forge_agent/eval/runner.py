@@ -247,26 +247,30 @@ class EvalRunner:
                 model=model,
                 provider_id=provider_id,
             )
+            try:
+                harness = self._build_strategy_harness(
+                    strategy=strategy,
+                    llm=llm,
+                    workspace_root=ws,
+                    sandbox_mode=sandbox_mode,
+                    store=store,
+                )
 
-            harness = self._build_strategy_harness(
-                strategy=strategy,
-                llm=llm,
-                workspace_root=ws,
-                sandbox_mode=sandbox_mode,
-                store=store,
-            )
+                async def _eval_auto_approve(_req: dict[str, Any]) -> ApprovalResult:
+                    return ApprovalResult(approved=True, comment="Auto-approved inside isolated eval sandbox")
 
-            async def _eval_auto_approve(_req: dict[str, Any]) -> ApprovalResult:
-                return ApprovalResult(approved=True, comment="Auto-approved inside isolated eval sandbox")
-
-            run_res = await harness.run(
-                session_id=session["id"],
-                user_input=(
-                    task.prompt + "\nFinal grading uses the original tests and only accepts changes to: "
-                    + ", ".join(task.editable_files)
-                ),
-                inline_approval_resolver=_eval_auto_approve,
-            )
+                run_res = await harness.run(
+                    session_id=session["id"],
+                    user_input=(
+                        task.prompt + "\nFinal grading uses the original tests and only accepts changes to: "
+                        + ", ".join(task.editable_files)
+                    ),
+                    inline_approval_resolver=_eval_auto_approve,
+                )
+            finally:
+                closer = getattr(llm, "aclose", None)
+                if callable(closer):
+                    await closer()
 
             grade = await grade_submission(
                 task, ws, sandbox_mode, self.settings.forge_docker_image
@@ -443,14 +447,36 @@ class EvalRunner:
                             "total": total_units,
                         },
                     )
-                    outcome = await self._run_single(
-                        task=task_item,
-                        strategy=strat,
-                        provider=chosen_provider,
-                        model=chosen_model,
-                        sandbox_mode=sandbox_mode,
-                        provider_id=chosen_provider_id or None,
-                    )
+                    try:
+                        outcome = await self._run_single(
+                            task=task_item,
+                            strategy=strat,
+                            provider=chosen_provider,
+                            model=chosen_model,
+                            sandbox_mode=sandbox_mode,
+                            provider_id=chosen_provider_id or None,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        outcome = TaskRunOutcome(
+                            task_id=task_item.id,
+                            title=task_item.title,
+                            category=task_item.category,
+                            difficulty=task_item.difficulty,
+                            strategy_id=strat.id,
+                            passed=False,
+                            status="failed",
+                            steps=0,
+                            total_tokens=0,
+                            latency_ms=0,
+                            tool_calls=0,
+                            subagent_calls=0,
+                            skills_loaded=0,
+                            grader_exit_code=-1,
+                            grader_output=f"{type(exc).__name__}: {exc}"[:600],
+                            failure_reason="failed",
+                        )
                     async with progress_lock:
                         completed_units += 1
                         done_after = completed_units
@@ -489,7 +515,8 @@ class EvalRunner:
         return summary
 
     def save_summary(self, summary: EvalRunSummary) -> Path:
-        path = self.eval_dir / f"{summary.eval_id}.json"
+        safe_id = "".join(c for c in summary.eval_id if c.isalnum() or c in "_-") or f"eval_{uuid.uuid4().hex[:10]}"
+        path = self.eval_dir / f"{safe_id}.json"
         path.write_text(
             json.dumps(summary.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",

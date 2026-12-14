@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -16,6 +17,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from forge_agent.sandbox.local import LocalSandbox, kill_process_tree
 
 
 @dataclass
@@ -27,7 +30,12 @@ class ManagedProcess:
     proc: asyncio.subprocess.Process
     started_at: float = field(default_factory=time.monotonic)
     lines: deque[str] = field(default_factory=lambda: deque(maxlen=400))
+    total_lines: int = 0
     _reader_tasks: list[asyncio.Task[None]] = field(default_factory=list)
+
+    def append_line(self, line: str) -> None:
+        self.lines.append(line)
+        self.total_lines += 1
 
     @property
     def running(self) -> bool:
@@ -42,6 +50,7 @@ class ManagedProcess:
             "exit_code": self.proc.returncode,
             "uptime_sec": round(time.monotonic() - self.started_at, 1),
             "buffered_lines": len(self.lines),
+            "total_lines": self.total_lines,
         }
 
 
@@ -54,17 +63,7 @@ class BackgroundProcessManager:
 
     @staticmethod
     def _build_env() -> dict[str, str]:
-        env = os.environ.copy()
-        venv_bin = str(Path(sys.executable).parent)
-        path_key = next((k for k in env if k.lower() == "path"), "PATH")
-        current_path = env.get(path_key, "")
-        path_parts = [p for p in current_path.split(os.pathsep) if p]
-        if not path_parts or os.path.normcase(path_parts[0]) != os.path.normcase(venv_bin):
-            env[path_key] = f"{venv_bin}{os.pathsep}{current_path}" if current_path else venv_bin
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONUNBUFFERED"] = "1"
-        return env
+        return LocalSandbox._build_safe_env()
 
     async def start(
         self,
@@ -79,12 +78,18 @@ class BackgroundProcessManager:
             raise RuntimeError(
                 f"Background process limit reached ({self.max_concurrent}). Kill an existing process first."
             )
+        popen_kwargs: dict[str, object] = {}
+        if sys.platform != "win32":
+            popen_kwargs["start_new_session"] = True
+        else:
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(cwd.resolve()),
             env=self._build_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **popen_kwargs,  # type: ignore[arg-type]
         )
         proc_id = f"bg_{uuid.uuid4().hex[:8]}"
         mp = ManagedProcess(id=proc_id, run_id=run_id, command=command, cwd=cwd.resolve(), proc=proc)
@@ -92,13 +97,25 @@ class BackgroundProcessManager:
         async def _pump(stream: asyncio.StreamReader | None, prefix: str = "") -> None:
             if stream is None:
                 return
+            pending = ""
             try:
                 while True:
-                    raw = await stream.readline()
+                    raw = await stream.read(8192)
                     if not raw:
                         break
-                    text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                    mp.lines.append(f"{prefix}{text}")
+                    text = pending + raw.decode("utf-8", errors="replace")
+                    lines = text.splitlines()
+                    if text.endswith(("\n", "\r")):
+                        pending = ""
+                    elif lines:
+                        pending = lines.pop()
+                    for ln in lines:
+                        mp.append_line(f"{prefix}{ln}")
+                    if len(pending) >= 4096:
+                        mp.append_line(f"{prefix}{pending}")
+                        pending = ""
+                if pending:
+                    mp.append_line(f"{prefix}{pending}")
             except asyncio.CancelledError:
                 pass
 
@@ -114,28 +131,40 @@ class BackgroundProcessManager:
     def get(self, process_id: str) -> ManagedProcess | None:
         return self._procs.get(process_id)
 
-    def read_output(self, process_id: str, tail_lines: int = 60) -> tuple[ManagedProcess | None, str]:
+    def read_output(
+        self,
+        process_id: str,
+        tail_lines: int = 60,
+        *,
+        since_line: int | None = None,
+    ) -> tuple[ManagedProcess | None, str]:
         mp = self._procs.get(process_id)
         if mp is None:
             return None, ""
+        buf = list(mp.lines)
+        if since_line is not None and since_line >= 0:
+            buf_start_idx = max(0, mp.total_lines - len(buf))
+            offset = max(0, since_line - buf_start_idx)
+            sliced = buf[offset : offset + 200]
+            return mp, "\n".join(sliced)
         n = max(1, min(200, int(tail_lines)))
-        tail = list(mp.lines)[-n:]
+        tail = buf[-n:]
         return mp, "\n".join(tail)
+
+    def list_processes(self, *, run_id: str = "") -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for mp in self._procs.values():
+            if run_id and mp.run_id and mp.run_id != run_id:
+                continue
+            out.append(mp.status_summary())
+        return out
 
     async def kill(self, process_id: str) -> bool:
         mp = self._procs.get(process_id)
         if mp is None:
             return False
         if mp.running:
-            try:
-                mp.proc.terminate()
-                try:
-                    await asyncio.wait_for(mp.proc.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    mp.proc.kill()
-                    await mp.proc.wait()
-            except ProcessLookupError:
-                pass
+            await kill_process_tree(mp.proc)
         for t in mp._reader_tasks:
             if not t.done():
                 t.cancel()

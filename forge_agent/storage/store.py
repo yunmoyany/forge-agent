@@ -24,16 +24,24 @@ class SessionStore:
         self._init_db()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            check_same_thread=False,
+            isolation_level=None if immediate else "",
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=10000;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
         finally:
             conn.close()
@@ -67,6 +75,7 @@ class SessionStore:
                     seq INTEGER NOT NULL,
                     role TEXT NOT NULL,
                     content TEXT NOT NULL DEFAULT '',
+                    reasoning_content TEXT NOT NULL DEFAULT '',
                     tool_calls_json TEXT,
                     tool_call_id TEXT,
                     name TEXT,
@@ -139,12 +148,9 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_checkpoints_run
                     ON file_checkpoints(session_id, run_id, id);
-
-                CREATE INDEX IF NOT EXISTS idx_sessions_listing
-                    ON sessions(is_archived, is_pinned, updated_at);
                 """
             )
-            # Safe schema migration for existing SQLite databases
+            # Safe schema migration for existing SQLite databases MUST run BEFORE creating indexes on migrated columns
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "is_pinned" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
@@ -154,6 +160,15 @@ class SessionStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'")
             if "provider_id" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''")
+            msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "reasoning_content" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sessions_listing
+                    ON sessions(is_archived, is_pinned, updated_at)
+                """
+            )
 
     def create_session(
         self,
@@ -363,10 +378,12 @@ class SessionStore:
         tool_calls: list[dict[str, Any]] | None = None,
         tool_call_id: str | None = None,
         name: str | None = None,
+        reasoning_content: str = "",
     ) -> dict[str, Any]:
         now = _utc_now()
         tool_calls_json = json.dumps(tool_calls, ensure_ascii=False) if tool_calls else None
-        with self._connect() as conn:
+        reasoning = reasoning_content or ""
+        with self._connect(immediate=True) as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE session_id = ?",
                 (session_id,),
@@ -375,15 +392,16 @@ class SessionStore:
             cur = conn.execute(
                 """
                 INSERT INTO messages (
-                    session_id, seq, role, content, tool_calls_json,
+                    session_id, seq, role, content, reasoning_content, tool_calls_json,
                     tool_call_id, name, is_compacted, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     session_id,
                     next_seq,
                     role,
                     content,
+                    reasoning,
                     tool_calls_json,
                     tool_call_id,
                     name,
@@ -401,6 +419,7 @@ class SessionStore:
             "seq": next_seq,
             "role": role,
             "content": content,
+            "reasoning_content": reasoning,
             "tool_calls": tool_calls,
             "tool_call_id": tool_call_id,
             "name": name,
@@ -421,7 +440,14 @@ class SessionStore:
         for r in rows:
             item = dict(r)
             raw_tc = item.pop("tool_calls_json", None)
-            item["tool_calls"] = json.loads(raw_tc) if raw_tc else None
+            if raw_tc:
+                try:
+                    item["tool_calls"] = json.loads(raw_tc)
+                except (TypeError, json.JSONDecodeError):
+                    item["tool_calls"] = None
+            else:
+                item["tool_calls"] = None
+            item["reasoning_content"] = str(item.get("reasoning_content") or "")
             item["is_compacted"] = bool(item["is_compacted"])
             result.append(item)
         return result
@@ -429,12 +455,15 @@ class SessionStore:
     def mark_messages_compacted(self, session_id: str, seqs: list[int]) -> None:
         if not seqs:
             return
-        placeholders = ",".join("?" for _ in seqs)
-        with self._connect() as conn:
-            conn.execute(
-                f"UPDATE messages SET is_compacted = 1 WHERE session_id = ? AND seq IN ({placeholders})",
-                [session_id, *seqs],
-            )
+        chunk_size = 400
+        with self._connect(immediate=True) as conn:
+            for start in range(0, len(seqs), chunk_size):
+                chunk = seqs[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"UPDATE messages SET is_compacted = 1 WHERE session_id = ? AND seq IN ({placeholders})",
+                    [session_id, *chunk],
+                )
 
     def rewind_session(self, session_id: str, up_to_seq: int) -> dict[str, Any]:
         """Truncate session history back to `up_to_seq` (0 clears all messages) for edit-resend / regenerate."""
@@ -481,54 +510,55 @@ class SessionStore:
         up_to_seq: int,
         title: str | None = None,
     ) -> dict[str, Any]:
-        """Branch a session from a specific message sequence number (time-travel debugging)."""
-        source = self.get_session(source_session_id)
-        if not source:
-            raise KeyError(f"Session '{source_session_id}' not found.")
-
-        new_title = title or f"{source['title']} (fork@{up_to_seq})"
-        new_session = self.create_session(
-            workspace=source["workspace"],
-            title=new_title,
-            sandbox_mode=source["sandbox_mode"],
-            provider=source["provider"],
-            provider_id=source.get("provider_id", ""),
-            model=source["model"],
-            parent_session_id=source_session_id,
-            forked_from_seq=up_to_seq,
-        )
-        new_id = new_session["id"]
-        with self._connect() as conn:
-            rows = conn.execute(
+        """Branch a session atomically from a specific message sequence number (time-travel debugging)."""
+        new_id = uuid.uuid4().hex[:12]
+        now = _utc_now()
+        with self._connect(immediate=True) as conn:
+            src_row = conn.execute(
+                "SELECT * FROM sessions WHERE id = ?", (source_session_id,)
+            ).fetchone()
+            if not src_row:
+                raise KeyError(f"Session '{source_session_id}' not found.")
+            source = dict(src_row)
+            new_title = title or f"{source['title']} (fork@{up_to_seq})"
+            conn.execute(
                 """
-                SELECT seq, role, content, tool_calls_json, tool_call_id, name, is_compacted, created_at
+                INSERT INTO sessions (
+                    id, title, workspace, sandbox_mode, provider, provider_id, model,
+                    parent_session_id, forked_from_seq, todos_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id,
+                    new_title,
+                    source["workspace"],
+                    source["sandbox_mode"],
+                    source["provider"],
+                    source.get("provider_id") or "",
+                    source["model"],
+                    source_session_id,
+                    up_to_seq,
+                    source.get("todos_json") or "[]",
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    session_id, seq, role, content, reasoning_content, tool_calls_json,
+                    tool_call_id, name, is_compacted, created_at
+                )
+                SELECT
+                    ?, seq, role, content, reasoning_content, tool_calls_json,
+                    tool_call_id, name, is_compacted, created_at
                 FROM messages
                 WHERE session_id = ? AND seq <= ?
                 ORDER BY seq ASC
                 """,
-                (source_session_id, up_to_seq),
-            ).fetchall()
-            for row in rows:
-                conn.execute(
-                    """
-                    INSERT INTO messages (
-                        session_id, seq, role, content, tool_calls_json,
-                        tool_call_id, name, is_compacted, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        new_id,
-                        row["seq"],
-                        row["role"],
-                        row["content"],
-                        row["tool_calls_json"],
-                        row["tool_call_id"],
-                        row["name"],
-                        row["is_compacted"],
-                        row["created_at"],
-                    ),
-                )
-        return new_session
+                (new_id, source_session_id, up_to_seq),
+            )
+        return self.get_session(new_id)  # type: ignore[return-value]
 
     def add_trace(
         self,
@@ -592,7 +622,12 @@ class SessionStore:
         traces: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
-            item["metadata"] = json.loads(item.pop("metadata_json", "{}") or "{}")
+            raw_meta = item.pop("metadata_json", "{}") or "{}"
+            try:
+                parsed_meta = json.loads(raw_meta)
+                item["metadata"] = parsed_meta if isinstance(parsed_meta, dict) else {}
+            except (TypeError, json.JSONDecodeError):
+                item["metadata"] = {}
             traces.append(item)
         return traces
 

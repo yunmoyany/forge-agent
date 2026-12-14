@@ -33,6 +33,13 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
         ".vscode",
         "coverage",
         "htmlcov",
+        "AppData",
+        ".cache",
+        ".cargo",
+        ".rustup",
+        ".npm",
+        ".gradle",
+        "Library",
     }
 )
 
@@ -185,6 +192,11 @@ def iter_workspace_files(
             if d in DEFAULT_IGNORED_DIRS:
                 continue
             d_path = cur / d
+            if d_path.is_symlink():
+                try:
+                    d_path.resolve().relative_to(root)
+                except (ValueError, OSError):
+                    continue
             try:
                 rel_d = d_path.relative_to(root).as_posix()
             except ValueError:
@@ -195,6 +207,11 @@ def iter_workspace_files(
 
         for fn in sorted(filenames):
             f_path = cur / fn
+            if f_path.is_symlink():
+                try:
+                    f_path.resolve().relative_to(root)
+                except (ValueError, OSError):
+                    continue
             try:
                 rel_f = f_path.relative_to(root).as_posix()
             except ValueError:

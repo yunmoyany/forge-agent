@@ -4,8 +4,18 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ForgeAgent Eval Studio — Mini-SWE-Bench 评测控制台</title>
+  <script>
+    (function () {
+      try {
+        const pref = localStorage.getItem('forge_theme') || 'auto';
+        const isDark = pref === 'dark' || (pref === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
+      color-scheme: light;
       --bg-canvas: #faf9f5;
       --bg-surface: #ffffff;
       --bg-muted: #f4f2eb;
@@ -15,6 +25,7 @@
       --ink: #18181b;
       --ink-2: #52525b;
       --ink-3: #71717a;
+      --primary-ink: #ffffff;
       --warm: #d97757;
       --warm-soft: rgba(217, 119, 87, 0.12);
       --ok: #059669;
@@ -25,6 +36,27 @@
       --err-soft: #fff1f2;
       --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
       --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg-canvas: #111216;
+      --bg-surface: #1b1d24;
+      --bg-muted: #21242d;
+      --bg-subtle: #282c37;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --ink: #f4f4f5;
+      --ink-2: #a1a1aa;
+      --ink-3: #8b8f9c;
+      --primary-ink: #111216;
+      --warm: #e07a57;
+      --warm-soft: rgba(224, 122, 87, 0.16);
+      --ok: #34d399;
+      --ok-soft: rgba(16, 185, 129, 0.15);
+      --warn: #fbbf24;
+      --warn-soft: rgba(245, 158, 11, 0.15);
+      --err: #f87171;
+      --err-soft: rgba(239, 68, 68, 0.15);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -104,7 +136,7 @@
       font-weight: 500;
       border: 1px solid var(--border-strong);
       border-radius: 999px;
-      background: #fff;
+      background: var(--bg-surface);
       color: var(--ink);
       padding: 6px 13px;
       cursor: pointer;
@@ -119,10 +151,10 @@
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     button.primary {
       background: var(--ink);
-      color: #fff;
+      color: var(--primary-ink);
       border-color: var(--ink);
     }
-    button.primary:hover { background: #2d2d33; }
+    button.primary:hover { opacity: 0.9; }
     .surface {
       background: var(--bg-surface);
       border: 1px solid var(--border);
@@ -152,7 +184,7 @@
       font-weight: 500;
       color: var(--ink-2);
       border: 1px solid var(--border);
-      background: #fff;
+      background: var(--bg-surface);
       cursor: pointer;
       user-select: none;
       transition: all .15s;
@@ -199,7 +231,7 @@
     }
     .card.winner {
       border-color: rgba(217, 119, 87, 0.45);
-      background: #ffffff;
+      background: var(--bg-surface);
       box-shadow: 0 2px 12px rgba(24, 24, 27, 0.06);
     }
     .big-num {
@@ -274,7 +306,7 @@
       right: 20px;
       bottom: 20px;
       background: var(--ink);
-      color: #fff;
+      color: var(--primary-ink);
       font-size: 12.5px;
       padding: 9px 14px;
       border-radius: 10px;
@@ -296,7 +328,8 @@
       <span class="badge-lab">Eval Studio</span>
     </div>
     <div class="row">
-      <span class="pill" id="versionBadge">v0.19.0</span>
+      <span class="pill" id="versionBadge">v0.36.0</span>
+      <button type="button" id="themeToggleBtn" title="切换深色 / 浅色主题">深色</button>
       <a class="btn" href="/">← 返回用户工作台</a>
     </div>
   </header>
@@ -328,8 +361,8 @@
           <select id="evalScopeSelect">
             <option value="quick">快速对比 (4 题：含 18 文件大仓库)</option>
             <option value="deep">深度压力集 (6 题：跨文件 + 微服务 + 大日志)</option>
-            <option value="hard">仅 Hard 难题 (4 题)</option>
-            <option value="js">跨语言 JS 专项 (2 题：Node.js ESM)</option>
+            <option value="hard">仅 Hard 难题 (6 题：含异步竞态与状态机)</option>
+            <option value="js">跨语言 JS 专项 (3 题：Node.js ESM)</option>
             <option value="all">全量题库 (16 题：13 Py + 3 JS)</option>
           </select>
           <select id="evalProviderSelect">
@@ -341,6 +374,7 @@
             <option value="5">5 路并发</option>
           </select>
           <button class="primary" id="startEvalBtn">开始 A/B 评测</button>
+          <button id="cancelEvalBtn" style="display:none;color:var(--err);border-color:rgba(190,18,60,0.35);">停止评测</button>
         </div>
       </div>
 
@@ -369,6 +403,8 @@
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
     let currentEvalMarkdown = '';
     let evalEventSource = null;
+    let activeEvalId = null;
+    let evalTaskCatalog = [];
 
     function showToast(msg) {
       const t = $('toast');
@@ -403,6 +439,13 @@
             });
           }
         }
+        if (!options.length && data.hasAvailableProvider && data.defaultModel) {
+          options.push({
+            value: `::${data.defaultModel}`,
+            label: `环境变量配置 — ${data.defaultModel} ★`,
+            selected: true,
+          });
+        }
         if (!options.length) {
           sel.innerHTML = '<option value="">尚未配置可用模型供应商（请先在工作台添加）</option>';
           $('startEvalBtn').disabled = true;
@@ -416,7 +459,13 @@
     }
 
     async function loadHistory(selectFirst = true) {
-      const [health, runsRes] = await Promise.all([api('/api/health'), api('/api/eval/runs'), loadEvalProviders()]);
+      const [health, runsRes, tasksRes] = await Promise.all([
+        api('/api/health'),
+        api('/api/eval/runs'),
+        api('/api/eval/tasks').catch(() => ({ tasks: [] })),
+        loadEvalProviders(),
+      ]);
+      evalTaskCatalog = tasksRes.tasks || [];
       $('versionBadge').textContent = 'v' + health.version;
       const runs = runsRes.runs || [];
       const sel = $('evalHistorySelect');
@@ -455,9 +504,9 @@
           deltaPill = `<span class="pill ${cls}">Token ${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
         }
         const isWinner = Number(a.pass_at_1) === bestPass && a.strategy_id !== 'baseline_react';
-        const hasKv = a.avg_cache_hit_rate !== undefined && a.avg_cache_hit_rate !== null && (Number(a.avg_cache_hit_rate) > 0 || Number(a.total_cost_usd || 0) > 0);
+        const hasKv = a.avg_cache_hit_rate !== undefined && a.avg_cache_hit_rate !== null;
         const kvDisplay = hasKv ? `${Number(a.avg_cache_hit_rate).toFixed(1)}%` : 'N/A';
-        const costDisplay = hasKv ? `$${Number(a.total_cost_usd || 0).toFixed(4)}` : 'N/A';
+        const costDisplay = (a.total_cost_usd !== undefined && a.total_cost_usd !== null) ? `$${Number(a.total_cost_usd || 0).toFixed(4)}` : 'N/A';
         return `
           <div class="card ${isWinner ? 'winner' : ''}">
             <div class="row" style="justify-content:space-between;">
@@ -516,9 +565,15 @@
       } else if (scope === 'deep') {
         task_ids = ['bug-01-calculator', 'bug-04-lru-cache', 'bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
       } else if (scope === 'hard') {
-        task_ids = ['bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
+        const dynamicHard = evalTaskCatalog.filter(t => t.difficulty === 'hard').map(t => t.id);
+        task_ids = dynamicHard.length
+          ? dynamicHard
+          : ['bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill', 'bug-15-async-race-cache', 'bug-16-js-workflow-state'];
       } else if (scope === 'js') {
-        task_ids = ['bug-13-js-rate-window', 'bug-14-js-query-parser'];
+        const dynamicJs = evalTaskCatalog.filter(t => t.category === 'javascript' || (t.id || '').includes('-js-')).map(t => t.id);
+        task_ids = dynamicJs.length
+          ? dynamicJs
+          : ['bug-13-js-rate-window', 'bug-14-js-query-parser', 'bug-16-js-workflow-state'];
       }
 
       const rawChoice = $('evalProviderSelect').value || '';
@@ -530,21 +585,30 @@
       let model = null;
       if (rawChoice.includes('::')) {
         const sep = rawChoice.indexOf('::');
-        provider_id = rawChoice.slice(0, sep);
-        model = rawChoice.slice(sep + 2);
+        provider_id = rawChoice.slice(0, sep) || null;
+        model = rawChoice.slice(sep + 2) || null;
       }
       const max_concurrency = Number($('evalConcurrencySelect').value || 3);
       $('startEvalBtn').disabled = true;
+      $('cancelEvalBtn').style.display = 'inline-flex';
       $('evalProgressWrap').classList.add('show');
       $('evalProgressFill').style.width = '4%';
       $('evalProgressPct').textContent = '0%';
       $('evalProgressText').textContent = '正在初始化隔离评测沙箱…';
+
+      const endEvalUi = () => {
+        if (evalEventSource) { evalEventSource.close(); evalEventSource = null; }
+        activeEvalId = null;
+        $('startEvalBtn').disabled = false;
+        $('cancelEvalBtn').style.display = 'none';
+      };
 
       try {
         const res = await api('/api/eval/runs', {
           method: 'POST',
           body: JSON.stringify({ strategies: checked, task_ids, provider: 'openai', provider_id, model, max_concurrency }),
         });
+        activeEvalId = res.eval_id;
         if (evalEventSource) evalEventSource.close();
         const es = new EventSource(`/api/eval/runs/${res.eval_id}/events`);
         evalEventSource = es;
@@ -563,9 +627,7 @@
         });
         es.addEventListener('eval_completed', async (ev) => {
           const d = JSON.parse(ev.data);
-          es.close();
-          evalEventSource = null;
-          $('startEvalBtn').disabled = false;
+          endEvalUi();
           $('evalProgressFill').style.width = '100%';
           $('evalProgressPct').textContent = '100%';
           $('evalProgressText').textContent = `评测完成 (${d.eval_id})`;
@@ -574,16 +636,26 @@
           await loadEvalRunDetail(d.eval_id);
           showToast('评测完成，已更新报表');
         });
+        es.addEventListener('eval_cancelled', () => {
+          endEvalUi();
+          $('evalProgressText').textContent = '评测已由用户停止';
+          showToast('评测已停止');
+        });
         es.addEventListener('eval_failed', (ev) => {
           const d = JSON.parse(ev.data);
-          es.close();
-          evalEventSource = null;
-          $('startEvalBtn').disabled = false;
+          endEvalUi();
           $('evalProgressText').textContent = `评测失败: ${d.error}`;
           showToast('评测失败: ' + d.error);
         });
+        es.onerror = () => {
+          if (es.readyState === EventSource.CLOSED) {
+            endEvalUi();
+            $('evalProgressText').textContent = '评测连接已中断，请检查服务后重试';
+            showToast('评测连接已中断');
+          }
+        };
       } catch (e) {
-        $('startEvalBtn').disabled = false;
+        endEvalUi();
         $('evalProgressText').textContent = `启动失败: ${e.message}`;
         showToast('启动失败: ' + e.message);
       }
@@ -593,12 +665,45 @@
       chk.onchange = () => chk.parentElement.classList.toggle('on', chk.checked);
     });
     $('startEvalBtn').onclick = startEvalBenchmark;
+    $('cancelEvalBtn').onclick = async () => {
+      if (!activeEvalId) return;
+      try {
+        await api(`/api/eval/runs/${encodeURIComponent(activeEvalId)}/cancel`, { method: 'POST' });
+        showToast('正在停止评测…');
+      } catch (e) {
+        showToast('停止失败: ' + e.message);
+      }
+    };
     $('evalHistorySelect').onchange = () => loadEvalRunDetail($('evalHistorySelect').value);
     $('copyEvalMdBtn').onclick = async () => {
       if (!currentEvalMarkdown) return;
-      await navigator.clipboard.writeText(currentEvalMarkdown);
-      showToast('已复制 Markdown 评测报告');
+      try {
+        await navigator.clipboard.writeText(currentEvalMarkdown);
+        showToast('已复制 Markdown 评测报告');
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = currentEvalMarkdown;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        showToast('已复制 Markdown 评测报告');
+      }
     };
+
+    function syncEvalThemeUi() {
+      const btn = $('themeToggleBtn');
+      if (!btn) return;
+      const isDark = document.documentElement.dataset.theme === 'dark';
+      btn.textContent = isDark ? '☀ 浅色' : '☾ 深色';
+    }
+    $('themeToggleBtn')?.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem('forge_theme', next); } catch (_) {}
+      document.documentElement.dataset.theme = next;
+      syncEvalThemeUi();
+    });
+    syncEvalThemeUi();
 
     loadHistory(true).catch(e => showToast('加载失败: ' + e.message));
   </script>

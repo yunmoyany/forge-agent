@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import sqlite3
@@ -11,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -273,6 +274,115 @@ PROVIDER_PRESETS: list[dict[str, Any]] = [
 
 _PRESETS_BY_TYPE: dict[str, dict[str, Any]] = {p["providerType"]: p for p in PROVIDER_PRESETS}
 
+_MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB response body cap
+_MAX_PROVIDER_REDIRECTS = 3
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_BLOCKED_METADATA_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+    "169.254.169.254",
+    "169.254.170.2",
+    "fd00:ec2::254",
+}
+
+
+def url_origin(url: str) -> tuple[str, str, int] | None:
+    """Return canonical `(scheme, hostname_lower, port)` for an HTTP(S) URL, or None if invalid."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if scheme not in {"http", "https"} or not host:
+        return None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (scheme, host, port)
+
+
+def same_origin(url_a: str, url_b: str) -> bool:
+    """True when both URLs are valid HTTP(S) URLs sharing the exact same scheme, hostname, and port."""
+    oa = url_origin(url_a)
+    ob = url_origin(url_b)
+    return oa is not None and oa == ob
+
+
+def validate_provider_url(url: str) -> tuple[bool, str]:
+    """Validate provider gateway URL against SSRF to cloud metadata / link-local endpoints.
+
+    Intentionally permits localhost/127.0.0.1 and private LAN addresses so local Ollama, vLLM,
+    LM Studio, and internal OneAPI/NewAPI gateways continue to work seamlessly.
+    """
+    origin = url_origin(url)
+    if origin is None:
+        return False, "API Base URL 无效，请填写以 http:// 或 https:// 开头的网关地址。"
+    _scheme, host, _port = origin
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+        return False, f"已拦截云元数据或内部受限地址 '{host}'（SSRF 防护）。"
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return False, f"已拦截链路本地或保留 IP 地址 '{host}'（SSRF 防护）。"
+    except ValueError:
+        pass
+    return True, ""
+
+
+def is_reasoning_only_temp_model(model: str) -> bool:
+    """Return True for OpenAI o-series / reasoning models that reject custom `temperature` values."""
+    m = (model or "").strip().lower()
+    base = m.split("/")[-1]
+    return bool(re.match(r"^(?:o1|o3|o4)(?:$|[-_])", base))
+
+
+async def _safe_provider_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any] | None = None,
+) -> tuple[int, bytes, str]:
+    """Execute a bounded HTTP request with pre-hop redirect validation and cross-origin Authorization stripping."""
+    current_url = url
+    req_headers = dict(headers)
+    for hop in range(_MAX_PROVIDER_REDIRECTS + 1):
+        ok, err_msg = validate_provider_url(current_url)
+        if not ok:
+            raise ValueError(err_msg)
+        kwargs: dict[str, Any] = {"headers": req_headers}
+        if json_body is not None:
+            kwargs["json"] = json_body
+        async with client.stream(method, current_url, **kwargs) as resp:
+            if resp.status_code in _REDIRECT_STATUSES:
+                loc = (resp.headers.get("location") or "").strip()
+                if not loc:
+                    raise ValueError(f"HTTP {resp.status_code} 重定向缺少 Location 头。")
+                if hop >= _MAX_PROVIDER_REDIRECTS:
+                    raise ValueError(f"重定向次数过多（超过 {_MAX_PROVIDER_REDIRECTS} 次限制）。")
+                next_url = urljoin(current_url, loc)
+                if not same_origin(current_url, next_url):
+                    req_headers.pop("Authorization", None)
+                current_url = next_url
+                continue
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > _MAX_PROVIDER_RESPONSE_BYTES:
+                    raise ValueError("供应商响应体超过 2 MB 安全上限，已中止读取。")
+            return resp.status_code, bytes(buf), current_url
+    raise ValueError("重定向次数过多。")
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -434,12 +544,13 @@ async def fetch_remote_models(
 ) -> dict[str, Any]:
     """Probe `/v1/models` and `/models` on an OpenAI-compatible gateway and return sorted model IDs."""
     clean_base = (base_url or "").strip()
-    if not clean_base or not clean_base.startswith(("http://", "https://")):
+    ok_url, url_err = validate_provider_url(clean_base)
+    if not ok_url:
         return {
             "ok": False,
             "models": [],
             "triedUrls": [],
-            "message": "请先填写有效的 API Base URL（以 http:// 或 https:// 开头）。",
+            "message": url_err,
         }
 
     candidates = build_models_candidate_urls(clean_base)
@@ -449,18 +560,21 @@ async def fetch_remote_models(
         headers["Authorization"] = f"Bearer {clean_key}"
 
     last_error = "未返回模型列表"
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for url in candidates:
             try:
-                resp = await client.get(url, headers=headers)
-            except httpx.HTTPError as exc:
+                status_code, body_bytes, final_url = await _safe_provider_request(
+                    client, "GET", url, headers=headers
+                )
+            except (httpx.HTTPError, ValueError) as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 continue
 
-            if resp.status_code >= 400:
+            body_text = body_bytes.decode("utf-8", errors="replace")
+            if status_code >= 400:
                 detail = ""
                 try:
-                    body = resp.json()
+                    body = json.loads(body_text)
                     if isinstance(body, dict):
                         err = body.get("error")
                         if isinstance(err, dict):
@@ -468,12 +582,12 @@ async def fetch_remote_models(
                         elif isinstance(err, str):
                             detail = err
                 except Exception:
-                    detail = resp.text[:140]
-                last_error = f"HTTP {resp.status_code}" + (f": {detail.strip()[:120]}" if detail.strip() else "")
+                    detail = body_text[:140]
+                last_error = f"HTTP {status_code}" + (f": {detail.strip()[:120]}" if detail.strip() else "")
                 continue
 
             try:
-                data = resp.json()
+                data = json.loads(body_text)
             except Exception:
                 last_error = "返回内容不是有效的 JSON"
                 continue
@@ -484,7 +598,7 @@ async def fetch_remote_models(
                     "ok": True,
                     "models": model_ids,
                     "count": len(model_ids),
-                    "sourceUrl": url,
+                    "sourceUrl": final_url,
                     "triedUrls": candidates,
                     "message": f"成功拉取 {len(model_ids)} 个模型。",
                 }
@@ -513,14 +627,15 @@ async def probe_provider_connection(
     chosen_model = (model or "").strip()
     start = time.perf_counter()
 
-    if not endpoint or not endpoint.startswith(("http://", "https://")):
+    ok_url, url_err = validate_provider_url(endpoint)
+    if not ok_url:
         return {
             "ok": False,
             "model": chosen_model,
             "latencyMs": 0,
             "latency_ms": 0,
             "endpoint": endpoint,
-            "error": "API Base URL 无效，请填写以 http:// 或 https:// 开头的网关地址。",
+            "error": url_err,
         }
     if not chosen_model:
         return {
@@ -554,37 +669,50 @@ async def probe_provider_connection(
     payload: dict[str, Any] = {
         "model": chosen_model,
         "messages": [{"role": "user", "content": "Reply with OK"}],
-        "max_tokens": 16,
-        "temperature": 0,
         "stream": False,
     }
+    if is_reasoning_only_temp_model(chosen_model):
+        payload["max_completion_tokens"] = 16
+    else:
+        payload["max_tokens"] = 16
+        payload["temperature"] = 0
 
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            resp = await client.post(endpoint, headers=headers, json=payload)
-            # Retry with max_completion_tokens for OpenAI reasoning models (o1/o3) that reject max_tokens
-            if resp.status_code == 400 and "max_completion_tokens" in (resp.text or ""):
-                retry_payload = {k: v for k, v in payload.items() if k != "max_tokens"}
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            status_code, body_bytes, _final_url = await _safe_provider_request(
+                client, "POST", endpoint, headers=headers, json_body=payload
+            )
+            body_text = body_bytes.decode("utf-8", errors="replace")
+            # Retry for reasoning models (o1/o3/o4/deepseek-reasoner) that reject max_tokens or temperature=0
+            if status_code == 400 and (
+                "max_completion_tokens" in body_text or "temperature" in body_text.lower()
+            ):
+                retry_payload = {
+                    k: v for k, v in payload.items() if k not in {"max_tokens", "temperature"}
+                }
                 retry_payload["max_completion_tokens"] = 16
-                resp = await client.post(endpoint, headers=headers, json=retry_payload)
+                status_code, body_bytes, _final_url = await _safe_provider_request(
+                    client, "POST", endpoint, headers=headers, json_body=retry_payload
+                )
+                body_text = body_bytes.decode("utf-8", errors="replace")
 
         latency_ms = int((time.perf_counter() - start) * 1000)
-        if resp.status_code >= 400:
-            err_msg = f"HTTP {resp.status_code}"
+        if status_code >= 400:
+            err_msg = f"HTTP {status_code}"
             try:
-                body = resp.json()
+                body = json.loads(body_text)
                 if isinstance(body, dict):
                     err = body.get("error")
                     if isinstance(err, dict) and err.get("message"):
-                        err_msg = f"HTTP {resp.status_code}: {err['message']}"
+                        err_msg = f"HTTP {status_code}: {err['message']}"
                     elif isinstance(err, str) and err:
-                        err_msg = f"HTTP {resp.status_code}: {err}"
+                        err_msg = f"HTTP {status_code}: {err}"
                     elif body.get("message"):
-                        err_msg = f"HTTP {resp.status_code}: {body['message']}"
+                        err_msg = f"HTTP {status_code}: {body['message']}"
             except Exception:
-                snippet = (resp.text or "").strip()[:180]
+                snippet = body_text.strip()[:180]
                 if snippet:
-                    err_msg = f"HTTP {resp.status_code}: {snippet}"
+                    err_msg = f"HTTP {status_code}: {snippet}"
             return {
                 "ok": False,
                 "model": chosen_model,
@@ -594,7 +722,7 @@ async def probe_provider_connection(
                 "error": err_msg,
             }
 
-        data = resp.json()
+        data = json.loads(body_text)
         actual_model = str(data.get("model") or chosen_model) if isinstance(data, dict) else chosen_model
         reply = ""
         if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"]:
@@ -634,15 +762,23 @@ class ProviderStore:
         self._init_db()
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            check_same_thread=False,
+            isolation_level=None if immediate else "",
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=10000;")
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.rollback()
             raise
         finally:
             conn.close()
@@ -672,20 +808,20 @@ class ProviderStore:
                 """
             )
 
-    def _decrypt_stored_key(self, encrypted_value: str) -> str:
+    def _decrypt_stored_key(self, encrypted_value: str) -> tuple[str, bool]:
         raw = (encrypted_value or "").strip()
         if not raw:
-            return ""
+            return "", False
         if is_encrypted_secret(raw):
             try:
-                return self.cipher.decrypt(raw)
+                return self.cipher.decrypt(raw), False
             except ValueError:
-                return ""
-        return ""
+                return "", True
+        return "", True
 
     def _row_to_dict(self, row: sqlite3.Row, *, include_secret: bool = False) -> dict[str, Any]:
         raw_enc = str(row["api_key_encrypted"] or "")
-        decrypted_key = self._decrypt_stored_key(raw_enc)
+        decrypted_key, decrypt_failed = self._decrypt_stored_key(raw_enc)
         base_url = str(row["base_url"] or "")
         provider_type = str(row["provider_type"] or "custom")
         local = is_local_base_url(base_url, provider_type)
@@ -704,6 +840,7 @@ class ProviderStore:
             "completionsPath": normalize_completions_path(str(row["completions_path"] or "")),
             "apiKeyMasked": mask_api_key(decrypted_key),
             "hasApiKey": bool(decrypted_key),
+            "decryptionError": decrypt_failed,
             "requiresApiKey": not local,
             "isReady": bool(decrypted_key) or local,
             "models": models,
@@ -799,18 +936,24 @@ class ProviderStore:
         clean_path = normalize_completions_path(completions_path)
         if not clean_name:
             raise ValueError("供应商名称不能为空。")
-        if not clean_url or not clean_url.startswith(("http://", "https://")):
-            raise ValueError("API Base URL 必须以 http:// 或 https:// 开头。")
+        ok_url, url_err = validate_provider_url(clean_url)
+        if not ok_url:
+            raise ValueError(url_err)
 
         clean_models, clean_default_model = normalize_models_list(models, default_model)
         encrypted_key = self.cipher.encrypt(api_key) if (api_key or "").strip() else ""
         pid = f"prov_{uuid.uuid4().hex[:10]}"
         now = _utc_now()
 
-        with self._connect() as conn:
-            count_row = conn.execute("SELECT COUNT(*) AS cnt FROM llm_providers").fetchone()
-            existing_count = int(count_row["cnt"]) if count_row else 0
-            make_default = bool(is_default) if is_default is not None else (existing_count == 0 and enabled)
+        with self._connect(immediate=True) as conn:
+            has_active_def = conn.execute(
+                "SELECT 1 FROM llm_providers WHERE is_default = 1 AND enabled = 1 LIMIT 1"
+            ).fetchone()
+            make_default = (
+                bool(is_default) and enabled
+                if is_default is not None
+                else (has_active_def is None and enabled)
+            )
             if make_default:
                 conn.execute("UPDATE llm_providers SET is_default = 0")
             conn.execute(
@@ -853,7 +996,7 @@ class ProviderStore:
         enabled: bool | None = None,
         is_default: bool | None = None,
     ) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
             if not row:
                 return None
@@ -864,8 +1007,9 @@ class ProviderStore:
 
             new_type = row["provider_type"] if provider_type is None else (provider_type.strip().lower() or "custom")
             new_url = row["base_url"] if base_url is None else base_url.strip()
-            if not new_url or not new_url.startswith(("http://", "https://")):
-                raise ValueError("API Base URL 必须以 http:// 或 https:// 开头。")
+            ok_url, url_err = validate_provider_url(new_url)
+            if not ok_url:
+                raise ValueError(url_err)
 
             new_path = (
                 row["completions_path"]
@@ -932,7 +1076,7 @@ class ProviderStore:
         return self.get_provider(provider_id)
 
     def delete_provider(self, provider_id: str) -> bool:
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             row = conn.execute("SELECT is_default FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
             if not row:
                 return False

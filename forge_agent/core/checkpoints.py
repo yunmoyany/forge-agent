@@ -26,7 +26,8 @@ def capture_pre_edit_snapshot(workspace_root: Path, rel_path: str) -> tuple[bool
         # Guard against binary / huge snapshots (>1 MB)
         if target.stat().st_size > 1_000_000:
             return None
-        return (True, target.read_text(encoding="utf-8", errors="replace"))
+        with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            return (True, fh.read())
     except OSError:
         return None
 
@@ -47,10 +48,11 @@ def rollback_checkpoint(
     target = resolve_safe_path(workspace_root, rel_path)
     if cp["existed"]:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(cp.get("before_content") or "", encoding="utf-8")
+        with target.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(cp.get("before_content") or "")
         action = "restored"
     else:
-        if target.exists() and target.is_file():
+        if target.exists() and target.is_file() and not target.is_symlink():
             target.unlink()
             action = "deleted_created_file"
         else:

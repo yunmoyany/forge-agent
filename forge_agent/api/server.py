@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hmac
 import json
 import platform
 import re
@@ -13,9 +14,10 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from forge_agent import __version__
@@ -40,9 +42,11 @@ from forge_agent.core.providers import (
     QUICK_PROVIDER_IDS,
     fetch_remote_models,
     probe_provider_connection,
+    same_origin,
 )
 from forge_agent.core.ratelimit import TenantRateLimiter
-from forge_agent.core.recipes import RecipeRegistry
+from forge_agent.core.recipes import RecipeRegistry, run_recipe
+from forge_agent.core.redaction import redact_text
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.rules import ScopedRuleRegistry
@@ -126,6 +130,16 @@ class SaveRuleRequest(BaseModel):
     globs: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     always_apply: bool = False
+
+
+class RunRecipeRequest(BaseModel):
+    recipe: str = Field(min_length=1, max_length=200)
+    workspace: str = Field(default="examples/buggy_calculator")
+    params: dict[str, str] = Field(default_factory=dict)
+    provider_id: str | None = None
+    model: str | None = None
+    sandbox_mode: Literal["local", "docker"] | None = None
+    auto_approve: bool = True
 
 
 class ReadMCPResourceRequest(BaseModel):
@@ -318,18 +332,21 @@ class StartEvalRequest(BaseModel):
 
 
 class _EvalChannel:
-    """Replay-buffered SSE channel for live Mini-SWE-Bench progress streaming."""
+    """Replay-buffered SSE channel for live Mini-SWE-Bench progress streaming with Last-Event-ID & keepalives."""
 
     def __init__(self, eval_id: str) -> None:
         self.eval_id = eval_id
-        self.events: list[tuple[str, dict[str, Any]]] = []
+        self.events: list[tuple[int, str, dict[str, Any]]] = []
         self.done: bool = False
-        self._subscribers: list[asyncio.Queue[tuple[str, dict[str, Any]] | None]] = []
+        self._next_id: int = 1
+        self._subscribers: list[asyncio.Queue[tuple[int, str, dict[str, Any]] | None]] = []
 
     async def publish(self, event_name: str, payload: dict[str, Any]) -> None:
-        item = (event_name, payload)
+        ev_id = self._next_id
+        self._next_id += 1
+        item = (ev_id, event_name, payload)
         self.events.append(item)
-        is_terminal = event_name in {"eval_completed", "eval_failed"}
+        is_terminal = event_name in {"eval_completed", "eval_failed", "eval_cancelled"}
         if is_terminal:
             self.done = True
         for q in list(self._subscribers):
@@ -337,22 +354,98 @@ class _EvalChannel:
             if is_terminal:
                 await q.put(None)
 
-    async def subscribe(self) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        q: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
-        for past in list(self.events):
-            yield past
-        if self.done:
-            return
+    async def subscribe(
+        self,
+        *,
+        after_id: int = 0,
+        heartbeat_sec: float = 15.0,
+    ) -> AsyncIterator[tuple[int, str, dict[str, Any]] | None]:
+        q: asyncio.Queue[tuple[int, str, dict[str, Any]] | None] = asyncio.Queue()
+        # Register BEFORE replaying history so no concurrent publish/terminal event is ever missed.
         self._subscribers.append(q)
+        last_sent = max(0, int(after_id))
         try:
+            for ev_id, ev_name, payload in list(self.events):
+                if ev_id > last_sent:
+                    last_sent = ev_id
+                    yield (ev_id, ev_name, payload)
+            if self.done:
+                return
             while True:
-                item = await q.get()
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=max(0.05, heartbeat_sec))
+                except asyncio.TimeoutError:
+                    if self.done:
+                        for ev_id, ev_name, payload in list(self.events):
+                            if ev_id > last_sent:
+                                last_sent = ev_id
+                                yield (ev_id, ev_name, payload)
+                        break
+                    yield None
+                    continue
                 if item is None:
                     break
-                yield item
+                ev_id, ev_name, payload = item
+                if ev_id > last_sent:
+                    last_sent = ev_id
+                    yield (ev_id, ev_name, payload)
         finally:
             if q in self._subscribers:
                 self._subscribers.remove(q)
+
+
+async def _run_git_cmd(cwd: Path, *args: str, timeout: float = 8.0) -> tuple[int, str, str]:
+    """Run git safely with non-ASCII path preservation, timeout kill, and Windows transport cleanup."""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "-c",
+            "core.quotepath=false",
+            *args,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return (
+            proc.returncode if proc.returncode is not None else -1,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+        )
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except Exception:
+                pass
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return -1, "", "git command timed out"
+    finally:
+        if proc is not None:
+            tr = getattr(proc, "_transport", None)
+            if tr is not None:
+                try:
+                    tr.close()
+                except Exception:
+                    pass
+
+
+def _is_denied_secret_path(raw_path: str, resolved_target: Path | None = None) -> bool:
+    """Check raw + canonical resolved paths against SecurityPolicyHook.DENY_PATH_PATTERNS."""
+    cands = [raw_path.strip(), raw_path.strip().rstrip(". ")]
+    if resolved_target is not None:
+        try:
+            cands.append(resolved_target.resolve().as_posix())
+        except OSError:
+            pass
+    return any(
+        cand and pat.search(cand)
+        for cand in cands
+        for pat in SecurityPolicyHook.DENY_PATH_PATTERNS
+    )
 
 
 _SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
@@ -458,7 +551,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     channels: dict[str, _RunChannel] = {}
     active_run_tasks: dict[str, asyncio.Task[None]] = {}
+    active_session_runs: dict[str, str] = {}
     eval_channels: dict[str, _EvalChannel] = {}
+    active_eval_tasks: dict[str, asyncio.Task[None]] = {}
     _favicon_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
         '<rect width="32" height="32" rx="8" fill="#c96442"/>'
@@ -538,15 +633,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await mcp_manager.connect_from_file(mcp_path)
         if user_mcp_path.exists():
             await mcp_manager.connect_from_file(user_mcp_path)
+
+        async def _idle_docker_reaper() -> None:
+            while True:
+                await asyncio.sleep(120)
+                try:
+                    await docker_pool.cleanup_idle()
+                except Exception:
+                    pass
+
+        reaper_task = asyncio.create_task(_idle_docker_reaper())
         try:
             yield
         finally:
-            pending_tasks = [t for t in list(active_run_tasks.values()) if not t.done()]
+            reaper_task.cancel()
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                pass
+            pending_tasks = [
+                t
+                for t in (*list(active_run_tasks.values()), *list(active_eval_tasks.values()))
+                if not t.done()
+            ]
             for t in pending_tasks:
                 t.cancel()
             if pending_tasks:
                 await asyncio.gather(*pending_tasks, return_exceptions=True)
             active_run_tasks.clear()
+            active_session_runs.clear()
+            active_eval_tasks.clear()
             await get_process_manager().kill_all()
             await docker_pool.close_all()
             await mcp_manager.close_all()
@@ -558,6 +674,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.mcp_manager = mcp_manager
     app.state.docker_pool = docker_pool
     app.state.llm_config = llm_config
+
+    _default_safe_hosts = {"127.0.0.1", "localhost", "::1", "test", "testserver"}
+    _extra_allowed_hosts = {
+        h.strip().lower() for h in (cfg.forge_allowed_hosts or "").split(",") if h.strip()
+    }
+    _allowed_hosts = _default_safe_hosts | _extra_allowed_hosts
+
+    def _extract_hostname(host_header: str) -> str:
+        raw = (host_header or "").strip().lower()
+        if not raw:
+            return ""
+        if raw.startswith("["):
+            end = raw.find("]")
+            return raw[1:end] if end != -1 else raw
+        return raw.split(":", 1)[0]
+
+    @app.middleware("http")
+    async def security_guard_middleware(request: Request, call_next: Any) -> Response:
+        api_token = (cfg.forge_api_token or "").strip()
+
+        # 1. Optional bearer/header/query token authentication on /api/* (except /api/health)
+        token_authed = False
+        if api_token and request.url.path.startswith("/api/") and request.url.path != "/api/health":
+            auth_hdr = request.headers.get("authorization", "")
+            supplied = (
+                auth_hdr[7:].strip()
+                if auth_hdr.lower().startswith("bearer ")
+                else (request.headers.get("x-forge-token", "").strip() or request.query_params.get("token", "").strip())
+            )
+            if not supplied or not hmac.compare_digest(supplied, api_token):
+                return JSONResponse(
+                    {"detail": "Unauthorized: missing or invalid ForgeAgent API token."},
+                    status_code=401,
+                )
+            token_authed = True
+
+        # 2. DNS-Rebinding Host header validation (unless wildcard allowed or token-authenticated)
+        req_host = _extract_hostname(request.headers.get("host", ""))
+        if "*" not in _allowed_hosts and not token_authed:
+            if req_host and req_host not in _allowed_hosts:
+                return JSONResponse(
+                    {"detail": f"Blocked untrusted Host header '{req_host}' (DNS rebinding guard)."},
+                    status_code=403,
+                )
+
+        # 3. Cross-Origin CSRF protection on mutating requests when browser sends Origin header
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = (request.headers.get("origin") or "").strip()
+            if origin:
+                parsed_origin = urlparse(origin)
+                origin_host = (parsed_origin.hostname or "").lower()
+                same_host_authed = bool(token_authed and req_host and origin_host == req_host)
+                if (
+                    origin_host not in _allowed_hosts
+                    and origin_host != "tauri.localhost"
+                    and not same_host_authed
+                    and "*" not in _allowed_hosts
+                ):
+                    return JSONResponse(
+                        {"detail": f"Blocked cross-origin mutating request from '{origin}' (CSRF guard)."},
+                        status_code=403,
+                    )
+
+        response: Response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -688,7 +871,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         effective_key = (req.apiKey or "").strip()
         if not effective_key and req.providerId:
             existing = llm_config.providers.get_provider(req.providerId, include_secret=True)
-            if existing:
+            # Only reuse a saved provider's decrypted API key when targeting the exact same origin
+            # (prevents stored-key exfiltration via caller-supplied baseUrl override).
+            if existing and same_origin(req.baseUrl, str(existing.get("baseUrl") or "")):
                 effective_key = str(existing.get("apiKey") or "").strip()
         return await fetch_remote_models(base_url=req.baseUrl, api_key=effective_key)
 
@@ -1073,6 +1258,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stats["context_tokens_est"] = 0
             stats["compact_threshold_tokens"] = cfg.forge_compact_threshold_tokens
             stats["context_pressure_pct"] = 0
+        running_id = active_session_runs.get(session_id)
+        if running_id:
+            rtask = active_run_tasks.get(running_id)
+            if rtask is None or rtask.done():
+                active_session_runs.pop(session_id, None)
+                running_id = None
         return {
             "session": session,
             "messages": all_msgs,
@@ -1082,6 +1273,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "checkpoints": store.list_checkpoints(session_id, include_content=False),
             "snapshots": store.list_workspace_snapshots(session_id),
             "pending_approvals": approvals.list_pending(session_id=session_id),
+            "active_run_id": running_id,
         }
 
     @app.patch("/api/sessions/{session_id}")
@@ -1100,8 +1292,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"session": updated}
 
+    async def _cancel_session_active_run(session_id: str) -> None:
+        rid = active_session_runs.pop(session_id, None)
+        if not rid:
+            return
+        task = active_run_tasks.get(rid)
+        if task is not None and not task.done():
+            task.cancel()
+            approvals.cancel_for_run(rid)
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except Exception:
+                pass
+
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, Any]:
+        await _cancel_session_active_run(session_id)
         ok = store.delete_session(session_id)
         if not ok:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -1255,6 +1461,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "recipes": [r.to_dict() for r in reg.list_recipes()],
         }
 
+    @app.post("/api/recipes/run")
+    async def run_workspace_recipe(req: RunRecipeRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        spec = RecipeRegistry(ws).get(req.recipe)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Recipe '{req.recipe}' not found.")
+        try:
+            llm = llm_config.build_client(
+                provider="openai",
+                provider_id=req.provider_id,
+                model=req.model,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
+        sb = create_sandbox(
+            mode=sandbox_mode,
+            workspace_root=str(ws),
+            docker_image=cfg.forge_docker_image,
+        )
+        try:
+            result = await run_recipe(
+                spec,
+                params=req.params,
+                cfg=cfg,
+                llm=llm,
+                sandbox=sb,
+                store=store,
+                auto_approve=req.auto_approve,
+            )
+            return {"result": result.to_dict()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            closer = getattr(llm, "aclose", None)
+            if callable(closer):
+                await closer()
+
     @app.post("/api/commands")
     async def save_slash_command(req: SaveSlashCommandRequest) -> dict[str, Any]:
         ws = _resolve_workspace_dir(req.workspace)
@@ -1283,7 +1527,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/workspace/files")
     async def list_workspace_files_direct(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
-        return {"workspace": str(ws), "files": _list_safe_workspace_files(ws)}
+        files = await asyncio.to_thread(_list_safe_workspace_files, ws)
+        return {"workspace": str(ws), "files": files}
 
     @app.get("/api/workspace/file")
     async def read_workspace_file_direct(
@@ -1291,13 +1536,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         if not path.strip():
             raise HTTPException(status_code=400, detail="File path is required.")
-        if any(pat.search(path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
-            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         ws = _resolve_workspace_dir(workspace)
         try:
             target = resolve_safe_path(ws, path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if _is_denied_secret_path(path, target):
+            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
         raw = target.read_text(encoding="utf-8", errors="replace")
@@ -1346,29 +1591,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         q: str = "",
         limit: int = 40,
     ) -> dict[str, Any]:
-        query = q.strip()
+        query = q.strip()[:200]
         if not query:
             return {"workspace": str(_resolve_workspace_dir(workspace)), "query": "", "matches": []}
         ws = _resolve_workspace_dir(workspace)
         max_hits = max(1, min(100, int(limit)))
-        try:
-            rx = re.compile(query, re.IGNORECASE)
-        except re.error:
+        # Guard against ReDoS nested quantifiers on untrusted search strings
+        has_nested_quant = bool(re.search(r"\([^)]*[+*][^)]*\)[+*?{]", query))
+        if len(query) > 80 or has_nested_quant:
             rx = re.compile(re.escape(query), re.IGNORECASE)
-        matches: list[dict[str, Any]] = []
-        for item in _list_safe_workspace_files(ws, limit=300):
-            fpath = ws / item["path"]
-            if item["size"] > 500_000:
-                continue
+        else:
             try:
-                text = fpath.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                if rx.search(line):
-                    matches.append({"path": item["path"], "line": lineno, "text": line.strip()[:180]})
-                    if len(matches) >= max_hits:
-                        return {"workspace": str(ws), "query": query, "matches": matches}
+                rx = re.compile(query, re.IGNORECASE)
+            except re.error:
+                rx = re.compile(re.escape(query), re.IGNORECASE)
+
+        def _scan() -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            for item in _list_safe_workspace_files(ws, limit=300):
+                fpath = ws / item["path"]
+                if item["size"] > 500_000 or _is_denied_secret_path(item["path"], fpath):
+                    continue
+                try:
+                    with fpath.open("rb") as fh:
+                        if b"\x00" in fh.read(4096):
+                            continue
+                    text = fpath.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for lineno, line in enumerate(text.splitlines(), start=1):
+                    if rx.search(line):
+                        found.append({"path": item["path"], "line": lineno, "text": line.strip()[:180]})
+                        if len(found) >= max_hits:
+                            return found
+            return found
+
+        matches = await asyncio.to_thread(_scan)
         return {"workspace": str(ws), "query": query, "matches": matches}
 
     @app.get("/api/workspace/diff")
@@ -1380,31 +1638,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # 1. Try real Git diff when workspace is inside a Git repository
         if (ws / ".git").exists():
             try:
-                st_proc = await asyncio.create_subprocess_exec(
-                    "git", "status", "--porcelain",
-                    cwd=str(ws),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                st_out, _ = await asyncio.wait_for(st_proc.communicate(), timeout=5.0)
-                if st_proc.returncode == 0:
-                    df_proc = await asyncio.create_subprocess_exec(
-                        "git", "diff", "HEAD",
-                        cwd=str(ws),
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    df_out, _ = await asyncio.wait_for(df_proc.communicate(), timeout=5.0)
-                    if df_proc.returncode != 0:
-                        df_proc = await asyncio.create_subprocess_exec(
-                            "git", "diff",
-                            cwd=str(ws),
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                        )
-                        df_out, _ = await asyncio.wait_for(df_proc.communicate(), timeout=5.0)
+                st_rc, st_out, _ = await _run_git_cmd(ws, "status", "--porcelain", timeout=5.0)
+                if st_rc == 0:
+                    df_rc, raw_diff, _ = await _run_git_cmd(ws, "diff", "HEAD", timeout=5.0)
+                    if df_rc != 0:
+                        _, raw_diff, _ = await _run_git_cmd(ws, "diff", timeout=5.0)
 
-                    raw_diff = df_out.decode("utf-8", errors="replace")
                     # Split combined git diff into per-file sections
                     diff_by_file: dict[str, str] = {}
                     cur_file = ""
@@ -1432,12 +1671,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         return added, removed
 
                     changed: list[dict[str, Any]] = []
-                    for row in st_out.decode("utf-8", errors="replace").splitlines():
+                    for row in st_out.splitlines():
                         if len(row) < 4:
                             continue
                         status_code = row[:2].strip() or "M"
                         rel_p = row[3:].strip().strip('"')
-                        if any(pat.search(rel_p) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+                        if " -> " in rel_p:
+                            rel_p = rel_p.split(" -> ", 1)[1].strip().strip('"')
+                        if _is_denied_secret_path(rel_p):
                             continue
                         d_str = diff_by_file.get(rel_p, "")
                         add_n, del_n = _diff_counts(d_str)
@@ -1510,23 +1751,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/workspace/diff/revert-hunk")
     async def revert_workspace_diff_hunk(req: RevertHunkRequest) -> dict[str, Any]:
         ws = _resolve_workspace_dir(req.workspace)
-        if any(pat.search(req.path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
-            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         try:
             target = resolve_safe_path(ws, req.path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if _is_denied_secret_path(req.path, target):
+            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{req.path}' not found.")
         hunks = parse_diff_hunks(req.diff)
         if req.hunk_index < 0 or req.hunk_index >= len(hunks):
             raise HTTPException(status_code=400, detail=f"Invalid hunk_index {req.hunk_index} (found {len(hunks)} hunks).")
-        current = target.read_text(encoding="utf-8", errors="replace")
+        with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            current = fh.read()
         try:
             reverted = revert_single_hunk(current, hunks[req.hunk_index])
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        target.write_text(reverted, encoding="utf-8")
+        with target.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(reverted)
         return {"path": req.path, "hunk_index": req.hunk_index, "status": "reverted"}
 
     @app.post("/api/workspace/git/commit")
@@ -1534,37 +1777,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws = _resolve_workspace_dir(req.workspace)
         if not ws.exists():
             raise HTTPException(status_code=404, detail="Workspace not found.")
-        chk = await asyncio.create_subprocess_exec(
-            "git", "rev-parse", "--is-inside-work-tree",
-            cwd=str(ws),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        chk_out, _ = await asyncio.wait_for(chk.communicate(), timeout=5.0)
-        if chk.returncode != 0 or chk_out.decode("utf-8", errors="replace").strip() != "true":
+        chk_rc, chk_out, _ = await _run_git_cmd(ws, "rev-parse", "--is-inside-work-tree", timeout=5.0)
+        if chk_rc != 0 or chk_out.strip() != "true":
             raise HTTPException(status_code=400, detail="当前工作区不是 Git 仓库，无法执行提交。")
 
-        add_p = await asyncio.create_subprocess_exec(
-            "git", "add", "-A",
-            cwd=str(ws),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, add_err = await asyncio.wait_for(add_p.communicate(), timeout=8.0)
-        if add_p.returncode != 0:
-            raise HTTPException(status_code=400, detail=add_err.decode("utf-8", errors="replace").strip() or "git add failed")
+        # Scope staging to `.` inside workspace so subfolder workspaces never stage parent repo files
+        add_rc, _, add_err = await _run_git_cmd(ws, "add", "-A", "--", ".", timeout=8.0)
+        if add_rc != 0:
+            raise HTTPException(status_code=400, detail=add_err.strip() or "git add failed")
 
-        cm_p = await asyncio.create_subprocess_exec(
-            "git", "commit", "-m", req.message.strip(),
-            cwd=str(ws),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        cm_out, cm_err = await asyncio.wait_for(cm_p.communicate(), timeout=10.0)
-        if cm_p.returncode != 0:
-            detail = (cm_err.decode("utf-8", errors="replace") or cm_out.decode("utf-8", errors="replace")).strip()
+        cm_rc, cm_out, cm_err = await _run_git_cmd(ws, "commit", "-m", req.message.strip(), timeout=10.0)
+        if cm_rc != 0:
+            detail = (cm_err or cm_out).strip()
             raise HTTPException(status_code=400, detail=detail or "git commit failed")
-        return {"status": "committed", "output": cm_out.decode("utf-8", errors="replace").strip()}
+        return {"status": "committed", "output": cm_out.strip()}
 
     @app.post("/api/workspace/git/discard")
     async def discard_workspace_git_file(req: WorkspaceGitDiscardRequest) -> dict[str, Any]:
@@ -1574,15 +1800,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         rel = target.relative_to(ws.resolve()).as_posix()
-        proc = await asyncio.create_subprocess_exec(
-            "git", "checkout", "--", rel,
-            cwd=str(ws),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, err = await asyncio.wait_for(proc.communicate(), timeout=8.0)
-        if proc.returncode != 0:
-            raise HTTPException(status_code=400, detail=err.decode("utf-8", errors="replace").strip() or "git checkout failed")
+        rc, _, err = await _run_git_cmd(ws, "checkout", "--", rel, timeout=8.0)
+        if rc != 0:
+            raise HTTPException(status_code=400, detail=err.strip() or "git checkout failed")
         return {"status": "discarded", "path": rel}
 
     @app.get("/api/workspace/worktrees")
@@ -1714,12 +1934,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ]
         for m in msgs:
             role = m["role"]
-            content = (m.get("content") or "").strip()
+            content = redact_text((m.get("content") or "").strip())
             if role == "user":
                 lines.extend([f"## User (#{m['seq']})", "", content, ""])
             elif role == "assistant":
                 lines.append(f"## ForgeAgent (#{m['seq']})")
                 lines.append("")
+                reasoning = redact_text((m.get("reasoning_content") or "").strip())
+                if reasoning:
+                    lines.extend(["<details><summary>Reasoning</summary>", "", reasoning[:6000], "", "</details>", ""])
                 if content:
                     lines.extend([content, ""])
                 tcs = m.get("tool_calls") or []
@@ -1739,20 +1962,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         ws = Path(session["workspace"]).resolve()
-        return {"workspace": str(ws), "files": _list_safe_workspace_files(ws, limit=200)}
+        files = await asyncio.to_thread(_list_safe_workspace_files, ws, 200)
+        return {"workspace": str(ws), "files": files}
 
     @app.get("/api/sessions/{session_id}/file")
     async def read_session_workspace_file(session_id: str, path: str) -> dict[str, Any]:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        if any(pat.search(path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
-            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         ws = Path(session["workspace"]).resolve()
         try:
             target = resolve_safe_path(ws, path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if _is_denied_secret_path(path, target):
+            raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
         raw = target.read_text(encoding="utf-8", errors="replace")
@@ -1835,6 +2059,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
+        await _cancel_session_active_run(session_id)
         info = store.rewind_session(session_id, up_to_seq=req.up_to_seq)
         rolled_files: list[dict[str, Any]] = []
         if req.rollback_files:
@@ -1878,6 +2103,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
+
+        existing_rid = active_session_runs.get(session_id)
+        if existing_rid:
+            existing_task = active_run_tasks.get(existing_rid)
+            if existing_task is not None and not existing_task.done():
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Session already has an active run ({existing_rid}). Cancel or wait for it to finish.",
+                )
+            active_session_runs.pop(session_id, None)
 
         allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
         if not allowed:
@@ -1980,7 +2215,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
             finally:
                 active_run_tasks.pop(run_id, None)
+                if active_session_runs.get(session_id) == run_id:
+                    active_session_runs.pop(session_id, None)
+                closer = getattr(llm, "aclose", None)
+                if callable(closer):
+                    await closer()
 
+        active_session_runs[session_id] = run_id
         active_run_tasks[run_id] = asyncio.create_task(_worker())
         return {"run_id": run_id, "session_id": session_id, "tenant_id": x_tenant_id}
 
@@ -2124,7 +2365,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_chars: int = 3600,
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
-        res = build_repo_map(
+        res = await asyncio.to_thread(
+            build_repo_map,
             ws,
             query=query,
             max_files=min(50, max(1, max_files)),
@@ -2189,21 +2431,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     on_progress=ch.publish,
                     eval_id=eval_id,
                 )
+            except asyncio.CancelledError:
+                await ch.publish("eval_cancelled", {"eval_id": eval_id, "reason": "Evaluation cancelled by user."})
             except Exception as exc:
                 await ch.publish("eval_failed", {"eval_id": eval_id, "error": f"{type(exc).__name__}: {exc}"})
+            finally:
+                active_eval_tasks.pop(eval_id, None)
 
-        asyncio.create_task(_eval_worker())
+        active_eval_tasks[eval_id] = asyncio.create_task(_eval_worker())
         return {"eval_id": eval_id, "status": "started"}
 
+    @app.post("/api/eval/runs/{eval_id}/cancel")
+    async def cancel_eval_run(eval_id: str) -> dict[str, Any]:
+        task = active_eval_tasks.get(eval_id)
+        if task is None or task.done():
+            return {"eval_id": eval_id, "status": "not_running"}
+        task.cancel()
+        return {"eval_id": eval_id, "status": "cancelling"}
+
     @app.get("/api/eval/runs/{eval_id}/events")
-    async def stream_eval_events(eval_id: str) -> StreamingResponse:
+    async def stream_eval_events(
+        eval_id: str,
+        after_id: int = 0,
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
         ch = eval_channels.get(eval_id)
         if ch is None:
             raise HTTPException(status_code=404, detail="Evaluation stream not found")
 
+        resume_from = after_id
+        if last_event_id:
+            try:
+                resume_from = max(resume_from, int(last_event_id.strip()))
+            except ValueError:
+                pass
+
         async def _gen() -> AsyncIterator[str]:
-            async for ev_name, payload in ch.subscribe():
-                yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            async for item in ch.subscribe(after_id=resume_from):
+                if item is None:
+                    yield ": keepalive\n\n"
+                else:
+                    ev_id, ev_name, payload = item
+                    yield f"id: {ev_id}\nevent: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(
             _gen(),

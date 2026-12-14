@@ -76,6 +76,7 @@ def build_sidecar(target_triple: str, clean: bool = True) -> Path:
     entry_script = REPO_ROOT / "forge_agent" / "desktop_entry.py"
     web_dir = REPO_ROOT / "forge_agent" / "web"
     skills_dir = REPO_ROOT / "skills"
+    demo_mcp = REPO_ROOT / "examples" / "mcp_demo_server.py"
 
     cmd = [
         sys.executable,
@@ -96,6 +97,8 @@ def build_sidecar(target_triple: str, clean: bool = True) -> Path:
     ]
     if skills_dir.is_dir():
         cmd.extend(["--add-data", f"{skills_dir}{sep}skills"])
+    if demo_mcp.is_file():
+        cmd.extend(["--add-data", f"{demo_mcp}{sep}examples"])
 
     hidden_imports = [
         "uvicorn.logging",
@@ -114,6 +117,8 @@ def build_sidecar(target_triple: str, clean: bool = True) -> Path:
         "uvicorn.lifespan.off",
         "anyio._backends._asyncio",
         "pydantic_settings",
+        "cryptography",
+        "cryptography.hazmat.primitives.ciphers.aead",
         "email_validator",
         "multipart",
     ]
@@ -121,6 +126,7 @@ def build_sidecar(target_triple: str, clean: bool = True) -> Path:
         cmd.extend(["--hidden-import", mod])
 
     cmd.extend(["--collect-submodules", "forge_agent"])
+    cmd.extend(["--collect-submodules", "cryptography"])
     cmd.append(str(entry_script))
 
     print(f"[build_sidecar] Target triple : {target_triple}")
