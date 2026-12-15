@@ -11,11 +11,13 @@ import re
 import shutil
 import sys
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
 
+import yaml
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -331,15 +333,38 @@ class StartEvalRequest(BaseModel):
     max_concurrency: int = Field(default=3, ge=1, le=8)
 
 
+_SSE_MAX_HISTORY = 4096
+_SSE_SUBSCRIBER_MAXSIZE = 2048
+_PREVIEW_MAX_BYTES = 256 * 1024
+
+
+def _enqueue_sse_nonblocking(q: asyncio.Queue[Any], item: Any) -> None:
+    """Push to bounded subscriber queue without stalling the producer if a client is slow."""
+    if q.full():
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
 class _EvalChannel:
     """Replay-buffered SSE channel for live Mini-SWE-Bench progress streaming with Last-Event-ID & keepalives."""
 
     def __init__(self, eval_id: str) -> None:
         self.eval_id = eval_id
-        self.events: list[tuple[int, str, dict[str, Any]]] = []
+        self.events: deque[tuple[int, str, dict[str, Any]]] = deque(maxlen=_SSE_MAX_HISTORY)
         self.done: bool = False
         self._next_id: int = 1
         self._subscribers: list[asyncio.Queue[tuple[int, str, dict[str, Any]] | None]] = []
+
+    def close(self) -> None:
+        self.done = True
+        for q in list(self._subscribers):
+            _enqueue_sse_nonblocking(q, None)
 
     async def publish(self, event_name: str, payload: dict[str, Any]) -> None:
         ev_id = self._next_id
@@ -350,9 +375,9 @@ class _EvalChannel:
         if is_terminal:
             self.done = True
         for q in list(self._subscribers):
-            await q.put(item)
+            _enqueue_sse_nonblocking(q, item)
             if is_terminal:
-                await q.put(None)
+                _enqueue_sse_nonblocking(q, None)
 
     async def subscribe(
         self,
@@ -360,7 +385,7 @@ class _EvalChannel:
         after_id: int = 0,
         heartbeat_sec: float = 15.0,
     ) -> AsyncIterator[tuple[int, str, dict[str, Any]] | None]:
-        q: asyncio.Queue[tuple[int, str, dict[str, Any]] | None] = asyncio.Queue()
+        q: asyncio.Queue[tuple[int, str, dict[str, Any]] | None] = asyncio.Queue(maxsize=_SSE_SUBSCRIBER_MAXSIZE)
         # Register BEFORE replaying history so no concurrent publish/terminal event is ever missed.
         self._subscribers.append(q)
         last_sent = max(0, int(after_id))
@@ -456,10 +481,15 @@ class _RunChannel:
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
-        self.events: list[tuple[int, AgentEvent]] = []
+        self.events: deque[tuple[int, AgentEvent]] = deque(maxlen=_SSE_MAX_HISTORY)
         self.done: bool = False
         self._next_id: int = 1
         self._subscribers: list[asyncio.Queue[tuple[int, AgentEvent] | None]] = []
+
+    def close(self) -> None:
+        self.done = True
+        for q in list(self._subscribers):
+            _enqueue_sse_nonblocking(q, None)
 
     async def publish(self, event: AgentEvent) -> None:
         ev_id = self._next_id
@@ -474,9 +504,9 @@ class _RunChannel:
         if is_terminal:
             self.done = True
         for q in list(self._subscribers):
-            await q.put(item)
+            _enqueue_sse_nonblocking(q, item)
             if is_terminal:
-                await q.put(None)
+                _enqueue_sse_nonblocking(q, None)
 
     async def subscribe(
         self,
@@ -485,7 +515,7 @@ class _RunChannel:
         heartbeat_sec: float = 15.0,
     ) -> AsyncIterator[tuple[int, AgentEvent] | None]:
         """Yield `(event_id, event)` pairs with `event_id > after_id`, or `None` for periodic SSE keepalive pings."""
-        q: asyncio.Queue[tuple[int, AgentEvent] | None] = asyncio.Queue()
+        q: asyncio.Queue[tuple[int, AgentEvent] | None] = asyncio.Queue(maxsize=_SSE_SUBSCRIBER_MAXSIZE)
         last_sent = max(0, int(after_id))
         # Register subscriber BEFORE snapshotting history so zero events are lost in between
         if not self.done:
@@ -663,6 +693,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             active_run_tasks.clear()
             active_session_runs.clear()
             active_eval_tasks.clear()
+            for ch in list(channels.values()):
+                ch.close()
+            for ech in list(eval_channels.values()):
+                ech.close()
+            await telemetry.aclose()
             await get_process_manager().kill_all()
             await docker_pool.close_all()
             await mcp_manager.close_all()
@@ -676,19 +711,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.llm_config = llm_config
 
     _default_safe_hosts = {"127.0.0.1", "localhost", "::1", "test", "testserver"}
+    _loopback_hosts = {"127.0.0.1", "localhost", "::1"}
     _extra_allowed_hosts = {
         h.strip().lower() for h in (cfg.forge_allowed_hosts or "").split(",") if h.strip()
     }
     _allowed_hosts = _default_safe_hosts | _extra_allowed_hosts
 
-    def _extract_hostname(host_header: str) -> str:
+    def _parse_host_port(host_header: str, default_port: int | None = None) -> tuple[str, int | None]:
         raw = (host_header or "").strip().lower()
         if not raw:
-            return ""
+            return "", default_port
         if raw.startswith("["):
             end = raw.find("]")
-            return raw[1:end] if end != -1 else raw
-        return raw.split(":", 1)[0]
+            if end == -1:
+                return raw, default_port
+            host = raw[1:end]
+            rest = raw[end + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return host, int(rest[1:])
+            return host, default_port
+        if ":" in raw:
+            host, port_s = raw.rsplit(":", 1)
+            if port_s.isdigit():
+                return host, int(port_s)
+        return raw, default_port
 
     @app.middleware("http")
     async def security_guard_middleware(request: Request, call_next: Any) -> Response:
@@ -711,7 +757,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             token_authed = True
 
         # 2. DNS-Rebinding Host header validation (unless wildcard allowed or token-authenticated)
-        req_host = _extract_hostname(request.headers.get("host", ""))
+        req_default_port = 443 if request.url.scheme == "https" else 80
+        req_host, req_port = _parse_host_port(request.headers.get("host", ""), req_default_port)
         if "*" not in _allowed_hosts and not token_authed:
             if req_host and req_host not in _allowed_hosts:
                 return JSONResponse(
@@ -719,19 +766,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     status_code=403,
                 )
 
-        # 3. Cross-Origin CSRF protection on mutating requests when browser sends Origin header
+        # 3. Port-aware Cross-Origin CSRF protection on mutating requests when browser sends Origin header
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             origin = (request.headers.get("origin") or "").strip()
-            if origin:
+            if origin and "*" not in _allowed_hosts:
                 parsed_origin = urlparse(origin)
                 origin_host = (parsed_origin.hostname or "").lower()
-                same_host_authed = bool(token_authed and req_host and origin_host == req_host)
-                if (
-                    origin_host not in _allowed_hosts
-                    and origin_host != "tauri.localhost"
-                    and not same_host_authed
-                    and "*" not in _allowed_hosts
-                ):
+                origin_scheme = (parsed_origin.scheme or "").lower()
+                try:
+                    origin_port = parsed_origin.port
+                except ValueError:
+                    origin_port = None
+                if origin_port is None and origin_scheme in {"http", "https"}:
+                    origin_port = 443 if origin_scheme == "https" else 80
+
+                is_tauri_origin = origin_host == "tauri.localhost" or (
+                    origin_scheme == "tauri" and origin_host == "localhost"
+                )
+                same_port = (req_port == origin_port) if (req_port is not None and origin_port is not None) else True
+                same_origin_exact = bool(req_host and origin_host == req_host and same_port)
+                same_loopback_port = bool(
+                    req_host in _loopback_hosts and origin_host in _loopback_hosts and same_port
+                )
+                explicitly_allowed_host = origin_host in _extra_allowed_hosts
+                if not (is_tauri_origin or same_origin_exact or same_loopback_port or explicitly_allowed_host):
                     return JSONResponse(
                         {"detail": f"Blocked cross-origin mutating request from '{origin}' (CSRF guard)."},
                         status_code=403,
@@ -1020,9 +1078,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/skills/{name}")
     async def get_skill_detail(name: str, workspace: str | None = None) -> dict[str, Any]:
-        skills = _build_skill_registry(workspace)
+        skills = await asyncio.to_thread(_build_skill_registry, workspace)
         try:
-            meta, body, extras = skills.load_skill_body(name)
+            meta, body, extras = skills.load_skill_body(name, allow_disabled=True)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {
@@ -1043,27 +1101,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=400,
                 detail="Skill name must be lowercase alphanumeric with '-' or '_' (e.g. 'sql-tuning').",
             )
-        tags_clean = [t.strip() for t in req.tags if t.strip()]
-        tags_yaml = ", ".join(tags_clean)
-        desc_clean = req.description.replace("\n", " ").strip()
-        md_content = (
-            "---\n"
-            f"name: {slug}\n"
-            f"description: {desc_clean}\n"
-            f"tags: [{tags_yaml}]\n"
-            "---\n\n"
-            f"{req.body.strip()}\n"
-        )
-        target_dir = user_skills_dir / slug
+        tags_clean = [re.sub(r"[\r\n]+", " ", t).strip() for t in req.tags if t and t.strip()]
+        desc_clean = re.sub(r"[\r\n]+", " ", req.description).strip()
+        fm_yaml = yaml.safe_dump(
+            {"name": slug, "description": desc_clean, "tags": tags_clean},
+            sort_keys=False,
+            allow_unicode=True,
+        ).strip()
+        md_content = f"---\n{fm_yaml}\n---\n\n{req.body.strip()}\n"
+        target_dir = resolve_safe_path(user_skills_dir.resolve(), slug)
         target_dir.mkdir(parents=True, exist_ok=True)
         (target_dir / "SKILL.md").write_text(md_content, encoding="utf-8")
 
-        skills = _build_skill_registry()
-        meta, body, extras = skills.load_skill_body(slug)
+        skills = await asyncio.to_thread(_build_skill_registry)
+        meta, body, extras = skills.load_skill_body(slug, allow_disabled=True)
         return {
             "skill": {
                 **meta.to_dict(),
                 "editable": True,
+                "enabled": skills.is_enabled(meta.name),
                 "body": body,
                 "resources": extras,
             }
@@ -1230,30 +1286,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"session": session}
 
     @app.get("/api/sessions/{session_id}")
-    async def get_session_detail(session_id: str) -> dict[str, Any]:
+    async def get_session_detail(session_id: str, light: bool = False) -> dict[str, Any]:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         all_msgs = store.get_messages(session_id, include_compacted=True)
         active_msgs = [m for m in all_msgs if not m.get("is_compacted")]
         stats = store.get_session_stats(session_id)
-        if active_msgs:
-            ws_dir = Path(session["workspace"]).resolve()
-            skills = _build_skill_registry(str(ws_dir))
-            cm = ContextManager(
-                tool_output_max_chars=cfg.forge_tool_output_max_chars,
-                compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
-                skills_catalog=skills.format_catalog(),
-            )
-            bd = cm.inspect_context_breakdown(
-                stored_messages=all_msgs,
-                workspace_root=ws_dir,
-                sandbox_mode=session["sandbox_mode"],
-                active_todos=session.get("todos") or None,
-            )
+        if active_msgs and not light:
+            def _compute_ctx_pressure() -> dict[str, Any]:
+                ws_dir = Path(session["workspace"]).resolve()
+                skills = _build_skill_registry(str(ws_dir))
+                cm = ContextManager(
+                    tool_output_max_chars=cfg.forge_tool_output_max_chars,
+                    compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+                    skills_catalog=skills.format_catalog(),
+                )
+                return cm.inspect_context_breakdown(
+                    stored_messages=all_msgs,
+                    workspace_root=ws_dir,
+                    sandbox_mode=session["sandbox_mode"],
+                    active_todos=session.get("todos") or None,
+                )
+
+            bd = await asyncio.to_thread(_compute_ctx_pressure)
             stats["context_tokens_est"] = bd["total_tokens_est"]
             stats["compact_threshold_tokens"] = bd["compact_threshold_tokens"]
             stats["context_pressure_pct"] = bd["pressure_pct"]
+        elif active_msgs:
+            # Fast O(N) character estimate for live polling without synchronous RepoMap / SKILL.md disk scans
+            est = sum(len(str(m.get("content") or "")) // 4 + 12 for m in active_msgs)
+            thresh = max(1, cfg.forge_compact_threshold_tokens)
+            stats["context_tokens_est"] = est
+            stats["compact_threshold_tokens"] = thresh
+            stats["context_pressure_pct"] = min(100, int(est * 100 / thresh))
         else:
             stats["context_tokens_est"] = 0
             stats["compact_threshold_tokens"] = cfg.forge_compact_threshold_tokens
@@ -1462,9 +1528,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/api/recipes/run")
-    async def run_workspace_recipe(req: RunRecipeRequest) -> dict[str, Any]:
+    async def run_workspace_recipe(
+        req: RunRecipeRequest,
+        x_tenant_id: str = Header(default="default", alias="X-Tenant-Id"),
+    ) -> dict[str, Any]:
+        allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=reason,
+                headers={"Retry-After": str(max(1, int(retry_after)))},
+            )
         ws = _resolve_workspace_dir(req.workspace)
-        spec = RecipeRegistry(ws).get(req.recipe)
+        try:
+            spec = RecipeRegistry(ws).get(req.recipe, allow_arbitrary_path=False)
+        except (OSError, PermissionError, ValueError, TypeError, yaml.YAMLError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid recipe: {exc}") from exc
         if spec is None:
             raise HTTPException(status_code=404, detail=f"Recipe '{req.recipe}' not found.")
         try:
@@ -1481,8 +1560,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             workspace_root=str(ws),
             docker_image=cfg.forge_docker_image,
         )
-        try:
-            result = await run_recipe(
+        recipe_task_id = f"recipe_{uuid.uuid4().hex[:10]}"
+        task = asyncio.create_task(
+            run_recipe(
                 spec,
                 params=req.params,
                 cfg=cfg,
@@ -1491,10 +1571,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 store=store,
                 auto_approve=req.auto_approve,
             )
+        )
+        active_run_tasks[recipe_task_id] = task
+        try:
+            result = await task
+            rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
             return {"result": result.to_dict()}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
+            active_run_tasks.pop(recipe_task_id, None)
             closer = getattr(llm, "aclose", None)
             if callable(closer):
                 await closer()
@@ -1545,12 +1631,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
-        raw = target.read_text(encoding="utf-8", errors="replace")
+
+        def _read_preview() -> tuple[str, int, bool]:
+            size = target.stat().st_size
+            with target.open("rb") as fh:
+                chunk = fh.read(_PREVIEW_MAX_BYTES + 1)
+            raw_text = chunk[:_PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
+            is_trunc = size > _PREVIEW_MAX_BYTES or len(raw_text) > 80_000
+            return raw_text[:80_000], len(raw_text.splitlines()), is_trunc
+
+        content, line_count, is_truncated = await asyncio.to_thread(_read_preview)
         return {
             "path": target.relative_to(ws).as_posix(),
-            "content": raw[:80_000],
-            "lines": len(raw.splitlines()),
-            "truncated": len(raw) > 80_000,
+            "content": content,
+            "lines": line_count,
+            "truncated": is_truncated,
         }
 
     @app.get("/api/workspace/memory")
@@ -1842,20 +1937,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        ws = Path(session["workspace"]).resolve()
-        skills = _build_skill_registry(str(ws))
-        cm = ContextManager(
-            tool_output_max_chars=cfg.forge_tool_output_max_chars,
-            compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
-            skills_catalog=skills.format_catalog(),
-        )
         all_msgs = store.get_messages(session_id, include_compacted=True)
-        return cm.inspect_context_breakdown(
-            stored_messages=all_msgs,
-            workspace_root=ws,
-            sandbox_mode=session["sandbox_mode"],
-            active_todos=session.get("todos") or None,
-        )
+
+        def _inspect() -> dict[str, Any]:
+            ws = Path(session["workspace"]).resolve()
+            skills = _build_skill_registry(str(ws))
+            cm = ContextManager(
+                tool_output_max_chars=cfg.forge_tool_output_max_chars,
+                compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+                skills_catalog=skills.format_catalog(),
+            )
+            return cm.inspect_context_breakdown(
+                stored_messages=all_msgs,
+                workspace_root=ws,
+                sandbox_mode=session["sandbox_mode"],
+                active_todos=session.get("todos") or None,
+            )
+
+        return await asyncio.to_thread(_inspect)
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session_now(
@@ -1880,15 +1979,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             except Exception:
                 condense_llm = None
-        info = await cm.maybe_compact_async(
-            store=store,
-            session_id=session_id,
-            workspace_root=Path(session["workspace"]),
-            sandbox_mode=session["sandbox_mode"],
-            force=True,
-            llm=condense_llm,
-            focus=focus,
-        )
+        try:
+            info = await cm.maybe_compact_async(
+                store=store,
+                session_id=session_id,
+                workspace_root=Path(session["workspace"]),
+                sandbox_mode=session["sandbox_mode"],
+                force=True,
+                llm=condense_llm,
+                focus=focus,
+            )
+        finally:
+            closer = getattr(condense_llm, "aclose", None)
+            if callable(closer):
+                await closer()
         if info is None:
             return {"compacted": False, "reason": "消息数过少，当前无需压缩。"}
         store.add_trace(
@@ -1979,12 +2083,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
-        raw = target.read_text(encoding="utf-8", errors="replace")
-        truncated = len(raw) > 80_000
+
+        def _read_sess_preview() -> tuple[str, int, bool]:
+            size = target.stat().st_size
+            with target.open("rb") as fh:
+                chunk = fh.read(_PREVIEW_MAX_BYTES + 1)
+            raw_text = chunk[:_PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
+            is_trunc = size > _PREVIEW_MAX_BYTES or len(raw_text) > 80_000
+            return raw_text[:80_000], len(raw_text.splitlines()), is_trunc
+
+        content, line_count, truncated = await asyncio.to_thread(_read_sess_preview)
         return {
             "path": target.relative_to(ws).as_posix(),
-            "content": raw[:80_000],
-            "lines": len(raw.splitlines()),
+            "content": content,
+            "lines": line_count,
             "truncated": truncated,
         }
 
@@ -2131,99 +2243,131 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        sandbox = create_sandbox(
-            mode=session["sandbox_mode"],
-            workspace_root=session["workspace"],
-            docker_image=cfg.forge_docker_image,
-            session_id=session_id,
-            docker_pool=docker_pool,
-        )
-        harness, _ = assemble_harness(
-            cfg=cfg,
-            llm=llm,
-            sandbox=sandbox,
-            store=store,
-            approvals=approvals,
-            require_approval_for_edits=req.require_approval_for_edits,
-            plan_only=req.plan_only,
-            agent_mode=req.agent_mode,
-            permission_mode=req.permission_mode,
-            mcp_manager=mcp_manager,
-            enable_explorer=req.enable_explorer,
-            telemetry_exporter=telemetry,
-            permission_store=permission_store,
-            post_hook_store=post_hook_store,
-        )
+        worker_started = False
+        try:
+            sandbox = create_sandbox(
+                mode=session["sandbox_mode"],
+                workspace_root=session["workspace"],
+                docker_image=cfg.forge_docker_image,
+                session_id=session_id,
+                docker_pool=docker_pool,
+            )
+            harness, _ = assemble_harness(
+                cfg=cfg,
+                llm=llm,
+                sandbox=sandbox,
+                store=store,
+                approvals=approvals,
+                require_approval_for_edits=req.require_approval_for_edits,
+                plan_only=req.plan_only,
+                agent_mode=req.agent_mode,
+                permission_mode=req.permission_mode,
+                mcp_manager=mcp_manager,
+                enable_explorer=req.enable_explorer,
+                telemetry_exporter=telemetry,
+                permission_store=permission_store,
+                post_hook_store=post_hook_store,
+            )
 
-        run_id = f"run_{uuid.uuid4().hex[:10]}"
-        channel = _RunChannel(run_id)
-        channels[run_id] = channel
-        _prune_completed_channels(channels)
+            run_id = f"run_{uuid.uuid4().hex[:10]}"
+            channel = _RunChannel(run_id)
+            channels[run_id] = channel
+            _prune_completed_channels(channels)
 
-        # Auto-title fresh sessions from their first prompt (just like ChatGPT / Claude)
-        if len(store.get_messages(session_id, include_compacted=True)) == 0:
-            ws_name = Path(session["workspace"]).name
-            if session["title"].startswith(f"{ws_name} (") or session["title"].startswith("Session "):
-                clean_title = " ".join(req.prompt.strip().split())
-                if len(clean_title) > 32:
-                    clean_title = clean_title[:32] + "…"
-                if clean_title:
-                    store.update_session(session_id, title=clean_title)
+            # Auto-title fresh sessions from their first prompt (just like ChatGPT / Claude)
+            if len(store.get_messages(session_id, include_compacted=True)) == 0:
+                ws_name = Path(session["workspace"]).name
+                if session["title"].startswith(f"{ws_name} (") or session["title"].startswith("Session "):
+                    clean_title = " ".join(req.prompt.strip().split())
+                    if len(clean_title) > 32:
+                        clean_title = clean_title[:32] + "…"
+                    if clean_title:
+                        store.update_session(session_id, title=clean_title)
 
-        # Expand custom workspace/built-in `/cmd [args]` or MCP `/mcp__<server>__<prompt>` templates
-        effective_prompt = req.prompt
-        stripped_prompt = req.prompt.strip()
-        if stripped_prompt.startswith("/"):
-            parts = stripped_prompt.split(None, 1)
-            cmd_slug = parts[0][1:].lower()
-            cmd_args = parts[1] if len(parts) > 1 else ""
-            matched_cmd = SlashCommandRegistry(Path(session["workspace"])).get(cmd_slug)
-            if matched_cmd is not None:
-                effective_prompt = matched_cmd.expand(cmd_args)
-            else:
-                matched_mcp = mcp_manager.find_prompt_by_slash_name(cmd_slug)
-                if matched_mcp is not None:
-                    arg_map: dict[str, str] = {}
-                    if cmd_args.strip() and matched_mcp.arguments:
-                        first_arg = str(matched_mcp.arguments[0].get("name") or "").strip()
-                        if first_arg:
-                            arg_map[first_arg] = cmd_args.strip()
-                    try:
-                        effective_prompt = await mcp_manager.get_prompt(
-                            matched_mcp.server_name, matched_mcp.name, arg_map or None
+            # Expand custom workspace/built-in `/cmd [args]` or MCP `/mcp__<server>__<prompt>` templates
+            effective_prompt = req.prompt
+            stripped_prompt = req.prompt.strip()
+            if stripped_prompt.startswith("/"):
+                parts = stripped_prompt.split(None, 1)
+                cmd_slug = parts[0][1:].lower()
+                cmd_args = parts[1] if len(parts) > 1 else ""
+                matched_cmd = SlashCommandRegistry(Path(session["workspace"])).get(cmd_slug)
+                if matched_cmd is not None:
+                    effective_prompt = matched_cmd.expand(cmd_args)
+                else:
+                    matched_mcp = mcp_manager.find_prompt_by_slash_name(cmd_slug)
+                    if matched_mcp is not None:
+                        arg_map: dict[str, str] = {}
+                        if cmd_args.strip() and matched_mcp.arguments:
+                            first_arg = str(matched_mcp.arguments[0].get("name") or "").strip()
+                            if first_arg:
+                                arg_map[first_arg] = cmd_args.strip()
+                        try:
+                            effective_prompt = await mcp_manager.get_prompt(
+                                matched_mcp.server_name, matched_mcp.name, arg_map or None
+                            )
+                        except Exception:
+                            pass
+
+            # Validate optional multimodal image attachments (max 4, data:image/* only)
+            safe_images: list[dict[str, str]] = []
+            for img in (req.images or [])[:4]:
+                if isinstance(img, dict):
+                    url = str(img.get("data_url") or "").strip()
+                    if url.startswith("data:image/") and len(url) <= 6_000_000:
+                        safe_images.append({"name": str(img.get("name") or "image")[:80], "data_url": url})
+
+            async def _worker() -> None:
+                try:
+                    result = await harness.run(
+                        session_id=session_id,
+                        user_input=effective_prompt,
+                        on_event=channel.publish,
+                        run_id=run_id,
+                        images=safe_images or None,
+                    )
+                    rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
+                except asyncio.CancelledError:
+                    if not channel.done:
+                        await channel.publish(
+                            AgentEvent(
+                                type=EventType.RUN_CANCELLED,
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=0,
+                                data={"reason": "Run cancelled."},
+                            )
                         )
-                    except Exception:
-                        pass
+                except Exception as exc:
+                    if not channel.done:
+                        await channel.publish(
+                            AgentEvent(
+                                type=EventType.RUN_FAILED,
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=0,
+                                data={"error": redact_text(f"{type(exc).__name__}: {exc}")},
+                            )
+                        )
+                finally:
+                    if not channel.done:
+                        channel.close()
+                    active_run_tasks.pop(run_id, None)
+                    if active_session_runs.get(session_id) == run_id:
+                        active_session_runs.pop(session_id, None)
+                    closer = getattr(llm, "aclose", None)
+                    if callable(closer):
+                        await closer()
 
-        # Validate optional multimodal image attachments (max 4, data:image/* only)
-        safe_images: list[dict[str, str]] = []
-        for img in (req.images or [])[:4]:
-            if isinstance(img, dict):
-                url = str(img.get("data_url") or "").strip()
-                if url.startswith("data:image/") and len(url) <= 6_000_000:
-                    safe_images.append({"name": str(img.get("name") or "image")[:80], "data_url": url})
-
-        async def _worker() -> None:
-            try:
-                result = await harness.run(
-                    session_id=session_id,
-                    user_input=effective_prompt,
-                    on_event=channel.publish,
-                    run_id=run_id,
-                    images=safe_images or None,
-                )
-                rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
-            finally:
-                active_run_tasks.pop(run_id, None)
-                if active_session_runs.get(session_id) == run_id:
-                    active_session_runs.pop(session_id, None)
+            active_session_runs[session_id] = run_id
+            active_run_tasks[run_id] = asyncio.create_task(_worker())
+            worker_started = True
+            return {"run_id": run_id, "session_id": session_id, "tenant_id": x_tenant_id}
+        finally:
+            if not worker_started:
                 closer = getattr(llm, "aclose", None)
                 if callable(closer):
                     await closer()
-
-        active_session_runs[session_id] = run_id
-        active_run_tasks[run_id] = asyncio.create_task(_worker())
-        return {"run_id": run_id, "session_id": session_id, "tenant_id": x_tenant_id}
 
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel_run(run_id: str) -> dict[str, Any]:
@@ -2491,8 +2635,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/telemetry/spans")
     async def get_telemetry_spans(limit: int = 50) -> dict[str, Any]:
+        spans = await asyncio.to_thread(telemetry.read_recent_spans, limit)
         return {
-            "spans": telemetry.read_recent_spans(limit=limit),
+            "spans": spans,
             "otlp_endpoint": cfg.forge_otlp_endpoint or None,
         }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -16,6 +17,12 @@ from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
+_IGNORED_SKILL_SCAN_DIRS = frozenset(
+    {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", "dist", "build", "target"}
+)
+_ALLOWED_RESOURCE_SUBDIRS = frozenset({"references", "scripts", "templates"})
+_MAX_INSTALL_FILES = 100
+_MAX_INSTALL_BYTES = 10 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -117,7 +124,7 @@ class SkillRegistry:
         disabled_skills: set[str] | None = None,
     ) -> None:
         self._skills: dict[str, SkillMetadata] = {}
-        self._disabled: set[str] = set(disabled_skills or set())
+        self._disabled: set[str] = {s.strip().lower() for s in (disabled_skills or set()) if s.strip()}
         self.search_dirs: list[Path] = []
         if search_dirs:
             for d in search_dirs:
@@ -131,7 +138,23 @@ class SkillRegistry:
             return 0
 
         loaded = 0
-        for skill_file in sorted(root.glob("**/SKILL.md")):
+        skill_files: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in _IGNORED_SKILL_SCAN_DIRS and not (Path(dirpath) / d).is_symlink()
+            )
+            if "SKILL.md" in filenames:
+                candidate = Path(dirpath) / "SKILL.md"
+                try:
+                    resolved = candidate.resolve()
+                    resolved.relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                skill_files.append(resolved)
+
+        for skill_file in sorted(skill_files):
             try:
                 meta, _ = _parse_skill_file(skill_file)
                 # Later roots (e.g., workspace-local `.forge/skills`) override built-in skills of the same name
@@ -142,17 +165,23 @@ class SkillRegistry:
         return loaded
 
     def is_enabled(self, name: str) -> bool:
-        return name not in self._disabled
+        return name.strip().lower() not in self._disabled
 
     def list_skills(self, include_disabled: bool = False) -> list[SkillMetadata]:
         return [
             self._skills[k]
             for k in sorted(self._skills.keys())
-            if include_disabled or k not in self._disabled
+            if include_disabled or self.is_enabled(k)
         ]
 
     def get(self, name: str) -> SkillMetadata | None:
-        return self._skills.get(name)
+        if name in self._skills:
+            return self._skills[name]
+        low = name.strip().lower()
+        for k, meta in self._skills.items():
+            if k.lower() == low:
+                return meta
+        return None
 
     def format_catalog(self) -> str:
         """Render a compact, deterministic catalog suitable for the static system prompt prefix."""
@@ -168,39 +197,59 @@ class SkillRegistry:
             lines.append(f"- {s.name}{tag_str}: {s.description}")
         return "\n".join(lines)
 
-    def load_skill_body(self, name: str) -> tuple[SkillMetadata, str, list[str]]:
-        meta = self._skills.get(name)
+    def load_skill_body(self, name: str, *, allow_disabled: bool = False) -> tuple[SkillMetadata, str, list[str]]:
+        meta = self.get(name)
         if meta is None:
-            available = ", ".join(sorted(self._skills.keys())) or "(none)"
+            available = ", ".join(s.name for s in self.list_skills()) or "(none)"
             raise KeyError(f"Skill '{name}' not found. Available skills: {available}")
+        if not allow_disabled and not self.is_enabled(meta.name):
+            raise PermissionError(f"Skill '{meta.name}' is disabled.")
 
         _, body = _parse_skill_file(meta.skill_file)
-        skill_dir = meta.skill_file.parent
+        skill_dir = meta.skill_file.parent.resolve()
         extras: list[str] = []
         for sub_name in ("references", "scripts", "templates"):
             sub_dir = skill_dir / sub_name
-            if sub_dir.exists() and sub_dir.is_dir():
+            if sub_dir.exists() and sub_dir.is_dir() and not sub_dir.is_symlink():
                 for child in sorted(sub_dir.rglob("*")):
-                    if child.is_file():
+                    if child.is_file() and not child.is_symlink():
+                        try:
+                            child.resolve().relative_to(sub_dir.resolve())
+                        except (OSError, ValueError):
+                            continue
                         extras.append(child.relative_to(skill_dir).as_posix())
         return meta, body, extras
 
     def read_skill_resource(self, name: str, rel_resource: str, max_chars: int = 12000) -> str:
         """Safely read a bundled resource inside a skill package (`references/`, `scripts/`, `templates/`)."""
-        meta = self._skills.get(name)
+        meta = self.get(name)
         if meta is None:
             raise KeyError(f"Skill '{name}' not found.")
+        if not self.is_enabled(meta.name):
+            raise PermissionError(f"Skill '{meta.name}' is disabled.")
         skill_dir = meta.skill_file.parent.resolve()
-        norm = rel_resource.replace("\\", "/").strip().lstrip("./")
-        if not norm or not norm.startswith(("references/", "scripts/", "templates/")):
+        raw_norm = rel_resource.replace("\\", "/").strip()
+        if not raw_norm or raw_norm.startswith("/"):
             raise PermissionError(
                 f"Skill resource '{rel_resource}' must reside under references/, scripts/, or templates/."
             )
-        target = resolve_safe_path(skill_dir, norm)
+        parts = [p for p in raw_norm.split("/") if p and p != "."]
+        if len(parts) < 2 or parts[0] not in _ALLOWED_RESOURCE_SUBDIRS or ".." in parts:
+            raise PermissionError(
+                f"Skill resource '{rel_resource}' must reside under references/, scripts/, or templates/."
+            )
+        sub_root = resolve_safe_path(skill_dir, parts[0])
+        if not sub_root.is_dir():
+            raise FileNotFoundError(f"Resource '{'/'.join(parts)}' not found inside skill '{meta.name}'.")
+        target = resolve_safe_path(sub_root, "/".join(parts[1:]))
         if not target.is_file():
-            raise FileNotFoundError(f"Resource '{norm}' not found inside skill '{name}'.")
-        text = target.read_text(encoding="utf-8", errors="replace")
-        if len(text) > max_chars:
+            raise FileNotFoundError(f"Resource '{'/'.join(parts)}' not found inside skill '{meta.name}'.")
+        max_bytes = max(1024, max_chars * 4)
+        with target.open("rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+        truncated_bytes = len(raw_bytes) > max_bytes
+        text = raw_bytes[:max_bytes].decode("utf-8", errors="replace")
+        if len(text) > max_chars or truncated_bytes:
             return text[:max_chars] + f"\n... [truncated at {max_chars} chars]"
         return text
 
@@ -211,18 +260,53 @@ def install_skill_from_directory(src_dir: Path, dest_root: Path) -> SkillMetadat
     skill_md = src / "SKILL.md"
     if not skill_md.is_file():
         raise FileNotFoundError(f"No SKILL.md found in '{src}'.")
+    if skill_md.is_symlink():
+        raise PermissionError(f"Refusing to install symlinked SKILL.md from '{src}'.")
     meta, _ = _parse_skill_file(skill_md)
     safe_slug = re.sub(r"[^a-z0-9_-]+", "-", meta.name.lower()).strip("-") or "custom-skill"
-    target_dir = dest_root.resolve() / safe_slug
+    target_dir = resolve_safe_path(dest_root.resolve(), safe_slug)
+    if src == target_dir:
+        return meta
+
+    # Validate bundled resource tree before mutating destination (no symlinks, bounded size/count)
+    files_to_copy: list[tuple[Path, Path]] = []
+    total_bytes = skill_md.stat().st_size
+    if total_bytes > _MAX_INSTALL_BYTES:
+        raise ValueError("Skill package exceeds maximum allowed size.")
+    for sub in ("references", "scripts", "templates"):
+        s_sub = src / sub
+        if not s_sub.exists():
+            continue
+        if s_sub.is_symlink():
+            raise PermissionError(f"Refusing to install symlinked resource directory '{sub}'.")
+        if not s_sub.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(s_sub, followlinks=False):
+            dp = Path(dirpath)
+            for dname in list(dirnames):
+                if (dp / dname).is_symlink():
+                    raise PermissionError(f"Refusing to install symlinked directory '{dname}'.")
+            for fname in filenames:
+                fpath = dp / fname
+                if fpath.is_symlink():
+                    raise PermissionError(f"Refusing to install symlinked file '{fname}'.")
+                rel = fpath.relative_to(src)
+                files_to_copy.append((fpath, target_dir / rel))
+                if len(files_to_copy) > _MAX_INSTALL_FILES:
+                    raise ValueError(f"Skill package exceeds maximum file count ({_MAX_INSTALL_FILES}).")
+                total_bytes += fpath.stat().st_size
+                if total_bytes > _MAX_INSTALL_BYTES:
+                    raise ValueError("Skill package exceeds maximum allowed size.")
+
     target_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(skill_md, target_dir / "SKILL.md")
     for sub in ("references", "scripts", "templates"):
-        s_sub = src / sub
-        if s_sub.is_dir():
-            d_sub = target_dir / sub
-            if d_sub.exists():
-                shutil.rmtree(d_sub)
-            shutil.copytree(s_sub, d_sub)
+        d_sub = target_dir / sub
+        if d_sub.exists():
+            shutil.rmtree(d_sub)
+    for src_file, dst_file in files_to_copy:
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, dst_file)
     installed_meta, _ = _parse_skill_file(target_dir / "SKILL.md")
     return installed_meta
 
@@ -267,7 +351,7 @@ def build_load_skill_tool(registry: SkillRegistry) -> Tool:
             )
         try:
             meta, body, extras = registry.load_skill_body(name)
-        except KeyError as exc:
+        except (KeyError, PermissionError) as exc:
             return ToolExecutionResult(output=str(exc), is_error=True)
 
         sections = [

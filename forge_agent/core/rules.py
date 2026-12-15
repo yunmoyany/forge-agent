@@ -21,6 +21,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from forge_agent.sandbox.base import resolve_safe_path
+
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _RULE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 
@@ -87,8 +91,16 @@ def _parse_yaml_list(val: str) -> list[str]:
     return [p.strip().strip('"').strip("'") for p in text.split(",") if p.strip().strip('"').strip("'")]
 
 
+def _coerce_str_list(val: Any) -> list[str]:
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if isinstance(val, str):
+        return _parse_yaml_list(val)
+    return []
+
+
 def parse_rule_markdown(name: str, raw: str, path: Path) -> ScopedRule:
-    text = raw.replace("\r\n", "\n").strip()
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
     desc = ""
     globs: list[str] = []
     keywords: list[str] = []
@@ -99,36 +111,57 @@ def parse_rule_markdown(name: str, raw: str, path: Path) -> ScopedRule:
     if fm:
         header = fm.group(1)
         body = text[fm.end() :].strip()
-        current_list_key: str | None = None
-        for line in header.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if stripped.startswith("- ") and current_list_key in {"globs", "keywords"}:
-                val = stripped[2:].strip().strip('"').strip("'")
-                if val:
-                    (globs if current_list_key == "globs" else keywords).append(val)
-                continue
-            current_list_key = None
-            if ":" not in stripped:
-                continue
-            k, v = stripped.split(":", 1)
-            key = k.strip().lower()
-            val = v.strip()
-            if key == "description":
-                desc = val.strip('"').strip("'")
-            elif key in {"glob", "globs", "paths"}:
-                if val:
-                    globs.extend(_parse_yaml_list(val))
-                else:
-                    current_list_key = "globs"
-            elif key in {"keyword", "keywords", "triggers"}:
-                if val:
-                    keywords.extend(_parse_yaml_list(val))
-                else:
-                    current_list_key = "keywords"
-            elif key in {"alwaysapply", "always_apply"}:
-                always_apply = val.lower() in {"true", "yes", "1"}
+        parsed_yaml: Any = None
+        try:
+            parsed_yaml = yaml.safe_load(header)
+        except yaml.YAMLError:
+            parsed_yaml = None
+
+        if isinstance(parsed_yaml, dict):
+            lowered = {str(k).strip().lower(): v for k, v in parsed_yaml.items()}
+            if lowered.get("description") is not None:
+                desc = str(lowered["description"]).strip()
+            for gk in ("glob", "globs", "paths"):
+                if gk in lowered:
+                    globs.extend(_coerce_str_list(lowered[gk]))
+            for kk in ("keyword", "keywords", "triggers"):
+                if kk in lowered:
+                    keywords.extend(_coerce_str_list(lowered[kk]))
+            for ak in ("alwaysapply", "always_apply"):
+                if ak in lowered:
+                    v = lowered[ak]
+                    always_apply = v if isinstance(v, bool) else str(v).strip().lower() in {"true", "yes", "1"}
+        else:
+            current_list_key: str | None = None
+            for line in header.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("- ") and current_list_key in {"globs", "keywords"}:
+                    val = stripped[2:].strip().strip('"').strip("'")
+                    if val:
+                        (globs if current_list_key == "globs" else keywords).append(val)
+                    continue
+                current_list_key = None
+                if ":" not in stripped:
+                    continue
+                k, v = stripped.split(":", 1)
+                key = k.strip().lower()
+                val = v.strip()
+                if key == "description":
+                    desc = val.strip('"').strip("'")
+                elif key in {"glob", "globs", "paths"}:
+                    if val:
+                        globs.extend(_parse_yaml_list(val))
+                    else:
+                        current_list_key = "globs"
+                elif key in {"keyword", "keywords", "triggers"}:
+                    if val:
+                        keywords.extend(_parse_yaml_list(val))
+                    else:
+                        current_list_key = "keywords"
+                elif key in {"alwaysapply", "always_apply"}:
+                    always_apply = val.lower() in {"true", "yes", "1"}
 
     if not desc:
         for line in body.splitlines():
@@ -166,10 +199,13 @@ class ScopedRuleRegistry:
             if not _RULE_SLUG_RE.match(slug):
                 continue
             try:
-                raw = fp.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+                safe_fp = resolve_safe_path(self.rules_dir, fp.name)
+                if not safe_fp.is_file():
+                    continue
+                raw = safe_fp.read_text(encoding="utf-8", errors="replace")
+            except (OSError, PermissionError):
                 continue
-            rule = parse_rule_markdown(slug, raw, fp)
+            rule = parse_rule_markdown(slug, raw, safe_fp)
             if rule.body:
                 rules.append(rule)
         return rules
@@ -211,18 +247,20 @@ class ScopedRuleRegistry:
         if not clean_body:
             raise ValueError("Rule content cannot be empty.")
         self.rules_dir.mkdir(parents=True, exist_ok=True)
-        fp = self.rules_dir / f"{slug}.md"
-        fm_lines = [
-            "---",
-            f"description: {(description.strip() or slug).replace(chr(10), ' ')}",
-            f"alwaysApply: {'true' if always_apply else 'false'}",
-        ]
-        if globs:
-            fm_lines.append("globs: [" + ", ".join(f'"{g.strip()}"' for g in globs if g.strip()) + "]")
-        if keywords:
-            fm_lines.append("keywords: [" + ", ".join(f'"{k.strip()}"' for k in keywords if k.strip()) + "]")
-        fm_lines.append("---")
-        content = "\n".join(fm_lines) + "\n\n" + clean_body + "\n"
+        fp = resolve_safe_path(self.rules_dir, f"{slug}.md")
+        clean_desc = re.sub(r"[\r\n]+", " ", (description.strip() or slug)).strip()
+        fm_data: dict[str, Any] = {
+            "description": clean_desc,
+            "alwaysApply": bool(always_apply),
+        }
+        clean_globs = [re.sub(r"[\r\n]+", " ", g).strip() for g in (globs or []) if g and g.strip()]
+        clean_keywords = [re.sub(r"[\r\n]+", " ", k).strip() for k in (keywords or []) if k and k.strip()]
+        if clean_globs:
+            fm_data["globs"] = clean_globs
+        if clean_keywords:
+            fm_data["keywords"] = clean_keywords
+        fm_yaml = yaml.safe_dump(fm_data, sort_keys=False, allow_unicode=True).strip()
+        content = f"---\n{fm_yaml}\n---\n\n{clean_body}\n"
         fp.write_text(content, encoding="utf-8")
         return parse_rule_markdown(slug, content, fp)
 
@@ -230,7 +268,10 @@ class ScopedRuleRegistry:
         slug = name.strip().lower()
         if not _RULE_SLUG_RE.match(slug):
             return False
-        fp = self.rules_dir / f"{slug}.md"
+        try:
+            fp = resolve_safe_path(self.rules_dir, f"{slug}.md")
+        except PermissionError:
+            return False
         if fp.is_file():
             fp.unlink()
             return True

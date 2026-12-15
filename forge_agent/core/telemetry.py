@@ -31,11 +31,15 @@ class OTelSpanExporter:
         jsonl_path: Path,
         otlp_endpoint: str = "",
         service_name: str = "forge-agent",
+        max_file_bytes: int = 10 * 1024 * 1024,
     ) -> None:
         self.jsonl_path = jsonl_path
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         self.otlp_endpoint = otlp_endpoint.strip()
         self.service_name = service_name
+        self.max_file_bytes = max(64 * 1024, int(max_file_bytes))
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._http_client: httpx.AsyncClient | None = None
 
     def build_otel_span(
         self,
@@ -91,21 +95,62 @@ class OTelSpanExporter:
             "attributes": attrs,
         }
 
+    def _rotate_if_oversized(self) -> None:
+        try:
+            if not self.jsonl_path.exists():
+                return
+            size = self.jsonl_path.stat().st_size
+            if size <= self.max_file_bytes:
+                return
+            keep_bytes = max(32 * 1024, self.max_file_bytes // 2)
+            with self.jsonl_path.open("rb") as fh:
+                fh.seek(max(0, size - keep_bytes))
+                tail = fh.read()
+            nl = tail.find(b"\n")
+            if nl != -1:
+                tail = tail[nl + 1 :]
+            tmp = self.jsonl_path.with_suffix(".jsonl.tmp")
+            tmp.write_bytes(tail)
+            tmp.replace(self.jsonl_path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _to_otlp_attributes(attrs: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for k, v in attrs.items():
+            if isinstance(v, bool):
+                out.append({"key": k, "value": {"boolValue": v}})
+            elif isinstance(v, int):
+                out.append({"key": k, "value": {"intValue": str(v)}})
+            elif isinstance(v, float):
+                out.append({"key": k, "value": {"doubleValue": v}})
+            else:
+                out.append({"key": k, "value": {"stringValue": str(v)}})
+        return out
+
     def export_span(self, **kwargs: Any) -> dict[str, Any]:
         span = self.build_otel_span(**kwargs)
+        self._rotate_if_oversized()
         with self.jsonl_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(span, ensure_ascii=False) + "\n")
 
         if self.otlp_endpoint:
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._push_otlp(span))
+                task = loop.create_task(self._push_otlp(span))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
             except RuntimeError:
                 pass
         return span
 
-    async def _push_otlp(self, span: dict[str, Any]) -> None:
-        otlp_payload = {
+    def _build_otlp_payload(self, span: dict[str, Any]) -> dict[str, Any]:
+        otlp_span = {
+            **span,
+            "attributes": self._to_otlp_attributes(span.get("attributes") or {}),
+        }
+        return {
             "resourceSpans": [
                 {
                     "resource": {
@@ -113,23 +158,61 @@ class OTelSpanExporter:
                             {"key": "service.name", "value": {"stringValue": self.service_name}}
                         ]
                     },
-                    "scopeSpans": [{"scope": {"name": "forge_agent"}, "spans": [span]}],
+                    "scopeSpans": [{"scope": {"name": "forge_agent"}, "spans": [otlp_span]}],
                 }
             ]
         }
+
+    async def _push_otlp(self, span: dict[str, Any]) -> None:
+        otlp_payload = self._build_otlp_payload(span)
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                await client.post(self.otlp_endpoint, json=otlp_payload)
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.AsyncClient(timeout=3.0)
+            await self._http_client.post(self.otlp_endpoint, json=otlp_payload)
         except Exception:
             # Telemetry export must never disrupt agent execution
             pass
 
+    async def aclose(self) -> None:
+        if self._bg_tasks:
+            tasks = list(self._bg_tasks)
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._bg_tasks.clear()
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+
     def read_recent_spans(self, limit: int = 50) -> list[dict[str, Any]]:
         if not self.jsonl_path.exists():
             return []
-        lines = self.jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        want = max(1, int(limit))
+        try:
+            size = self.jsonl_path.stat().st_size
+            if size == 0:
+                return []
+            # Tail-read bounded bytes instead of loading arbitrarily large JSONL logs into memory
+            chunk_size = min(size, max(64 * 1024, want * 4096))
+            raw_bytes = b""
+            with self.jsonl_path.open("rb") as fh:
+                while True:
+                    offset = max(0, size - chunk_size)
+                    fh.seek(offset)
+                    raw_bytes = fh.read(chunk_size)
+                    if offset == 0 or raw_bytes.count(b"\n") >= want + 1 or chunk_size >= 4 * 1024 * 1024:
+                        break
+                    chunk_size = min(size, chunk_size * 2)
+                if offset > 0:
+                    nl = raw_bytes.find(b"\n")
+                    if nl != -1:
+                        raw_bytes = raw_bytes[nl + 1 :]
+        except OSError:
+            return []
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
         out: list[dict[str, Any]] = []
-        for raw in lines[-max(1, limit) :]:
+        for raw in lines[-want:]:
             try:
                 out.append(json.loads(raw))
             except json.JSONDecodeError:

@@ -3203,7 +3203,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.36.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.37.0</span>
       </button>
     </div>
   </aside>
@@ -4313,6 +4313,7 @@
       sessions: [],
       activeSessionId: null,
       activeSession: null,
+      sessionLoadSeq: 0,
       messages: [],
       traces: [],
       stats: {},
@@ -4495,11 +4496,65 @@
       return esc(s);
     }
 
+    function getApiToken() {
+      try {
+        return sessionStorage.getItem('forge_api_token') || localStorage.getItem('forge_api_token') || '';
+      } catch (_) {
+        return '';
+      }
+    }
+    function setApiToken(tok) {
+      const clean = String(tok || '').trim();
+      try {
+        if (clean) {
+          sessionStorage.setItem('forge_api_token', clean);
+          localStorage.setItem('forge_api_token', clean);
+        } else {
+          sessionStorage.removeItem('forge_api_token');
+          localStorage.removeItem('forge_api_token');
+        }
+      } catch (_) {}
+    }
+    (function captureUrlToken() {
+      try {
+        const u = new URL(window.location.href);
+        const t = (u.searchParams.get('token') || '').trim();
+        if (t) {
+          setApiToken(t);
+          u.searchParams.delete('token');
+          window.history.replaceState({}, '', u.pathname + u.search + u.hash);
+        }
+      } catch (_) {}
+    })();
+    function withAuthTokenUrl(url) {
+      const tok = getApiToken();
+      if (!tok) return url;
+      const sep = url.includes('?') ? '&' : '?';
+      return `${url}${sep}token=${encodeURIComponent(tok)}`;
+    }
+    function safeParseEventData(ev) {
+      try {
+        return JSON.parse(ev.data);
+      } catch (_) {
+        return null;
+      }
+    }
+
     async function api(path, opts = {}) {
-      const res = await fetch(path, {
-        headers: { 'Content-Type': 'application/json' },
-        ...opts,
-      });
+      const { headers: extraHeaders, _retriedAuth, ...restOpts } = opts;
+      const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
+      const tok = getApiToken();
+      if (tok && !headers['X-Forge-Token'] && !headers['Authorization']) {
+        headers['X-Forge-Token'] = tok;
+      }
+      const res = await fetch(path, { ...restOpts, headers });
+      if (res.status === 401 && !_retriedAuth) {
+        const entered = prompt('服务端已开启 FORGE_API_TOKEN 鉴权，请输入 API Token：', tok);
+        if (entered && entered.trim()) {
+          setApiToken(entered.trim());
+          return api(path, { ...opts, _retriedAuth: true });
+        }
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
         throw new Error(err.detail || res.statusText);
@@ -4555,7 +4610,7 @@
       return parts.length >= 2 ? parts.slice(-2).join('/') : (clean || 'examples/buggy_calculator');
     }
 
-    function renderWorkspaceBar() {
+    function renderWorkspaceBar(shouldRefreshFiles = true) {
       const sess = state.activeSession;
       const ws = sess ? sess.workspace : (state.draftWorkspace || 'examples/buggy_calculator');
       const sb = sess ? sess.sandbox_mode : (state.draftSandbox || 'local');
@@ -4569,7 +4624,7 @@
       if ($('wsQuickInput')) $('wsQuickInput').value = ws;
       $('sbModeLocalBtn')?.classList.toggle('active', sb !== 'docker');
       $('sbModeDockerBtn')?.classList.toggle('active', sb === 'docker');
-      refreshWorkspaceFiles(ws);
+      if (shouldRefreshFiles) refreshWorkspaceFiles(ws);
     }
 
     function currentWorkspacePath() {
@@ -4617,9 +4672,9 @@
         return;
       }
       box.innerHTML = filtered.slice(0, 80).map(f => `
-        <div class="file-row ${state.selectedFile === f.path ? 'active' : ''}" onclick="previewWorkspaceFile('${esc(f.path)}')">
+        <div class="file-row ${state.selectedFile === f.path ? 'active' : ''}" data-action="preview-file" data-arg="${esc(f.path)}">
           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.path)}</span>
-          <button type="button" class="fork-mini" title="引用到输入框" onclick="event.stopPropagation(); insertFileMention('${esc(f.path)}')">@</button>
+          <button type="button" class="fork-mini" title="引用到输入框" data-action="insert-file-mention" data-arg="${esc(f.path)}" data-stop="1">@</button>
         </div>
       `).join('');
     }
@@ -4641,7 +4696,7 @@
         }
         box.innerHTML = `<div style="font-size:10.5px;color:var(--ink-3);margin-bottom:2px;">代码匹配 (${hits.length})</div>` +
           hits.slice(0, 25).map(h => `
-            <div class="file-row" style="height:auto;padding:4px 6px;flex-direction:column;align-items:flex-start;gap:1px;" onclick="previewWorkspaceFile('${esc(h.path)}')">
+            <div class="file-row" style="height:auto;padding:4px 6px;flex-direction:column;align-items:flex-start;gap:1px;" data-action="preview-file" data-arg="${esc(h.path)}">
               <span style="font-weight:600;color:var(--warm);font-size:11px;">${esc(h.path)}:${h.line}</span>
               <span style="font-size:11px;color:var(--ink-2);width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(h.text)}</span>
             </div>
@@ -4674,9 +4729,9 @@
             ? `<span class="diff-stat-add">+${f.added || 0}</span><span class="diff-stat-del">-${f.removed || 0}</span>`
             : '';
           const actionBtn = f.checkpoint_id
-            ? `<button type="button" class="fork-mini" onclick="event.preventDefault(); event.stopPropagation(); rollbackCheckpoint('${esc(f.checkpoint_id)}', '${esc(f.path)}')">回滚</button>`
+            ? `<button type="button" class="fork-mini" data-action="rollback-cp" data-arg="${esc(f.checkpoint_id)}" data-arg2="${esc(f.path)}" data-prevent="1" data-stop="1">回滚</button>`
             : (data.is_git_repo && f.status !== '??'
-                ? `<button type="button" class="fork-mini" onclick="event.preventDefault(); event.stopPropagation(); discardGitFile('${esc(f.path)}')">撤销</button>`
+                ? `<button type="button" class="fork-mini" data-action="discard-git-file" data-arg="${esc(f.path)}" data-prevent="1" data-stop="1">撤销</button>`
                 : '');
           return `
             <details class="tool-card" style="margin-left:0;" open>
@@ -4697,8 +4752,8 @@
                         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 7px;background:var(--bg-muted);border-bottom:1px solid var(--border);font-family:var(--mono);font-size:10.5px;">
                           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2);">${esc(hk.header)}</span>
                           <span style="display:inline-flex;gap:4px;flex-shrink:0;">
-                            <button type="button" class="fork-mini" onclick="commentOnDiffHunk(${JSON.stringify(f.path).replace(/"/g, '&quot;')}, ${hi})">评论修改</button>
-                            <button type="button" class="fork-mini" style="color:var(--err);" onclick="revertDiffHunk(${JSON.stringify(f.path).replace(/"/g, '&quot;')}, ${hi})">撤销此块</button>
+                            <button type="button" class="fork-mini" data-action="comment-diff-hunk" data-arg="${esc(f.path)}" data-arg2="${hi}">评论修改</button>
+                            <button type="button" class="fork-mini" style="color:var(--err);" data-action="revert-diff-hunk" data-arg="${esc(f.path)}" data-arg2="${hi}">撤销此块</button>
                           </span>
                         </div>
                         <div style="padding:4px 6px;">${renderToolOutput(hk.lines.join('\n'))}</div>
@@ -4770,7 +4825,7 @@
         q.map((txt, idx) => `
           <div class="queue-item">
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${idx + 1}. ${esc(txt)}</span>
-            <button type="button" class="fork-mini" onclick="removeQueuedPrompt(${idx})" title="取消排队">×</button>
+            <button type="button" class="fork-mini" data-action="remove-queued-prompt" data-arg="${idx}" title="取消排队">×</button>
           </div>
         `).join('');
     }
@@ -4789,14 +4844,14 @@
         ? hooks.map(h => `
             <span class="perm-chip ${h.enabled ? 'allow' : ''}">
               <span title="${esc(h.command)}">${h.event === 'Stop' ? '🏁 [Stop]' : (h.enabled ? '⚡' : '⏸')} ${esc(h.name)}: ${esc(h.command)}</span>
-              <button type="button" onclick="deletePostHook('${esc(h.id)}')" title="删除钩子">×</button>
+              <button type="button" data-action="delete-post-hook" data-arg="${esc(h.id)}" title="删除钩子">×</button>
             </span>
           `).join('')
         : '<span style="font-size:11.5px;color:var(--ink-3);">已默认开启 Python / JSON / TOML 语法自动校验；可按需添加 PostToolUse 或 Stop 完成门禁钩子</span>';
       const row = $('postHookPresetsRow');
       if (row) {
         row.innerHTML = (data.presets || []).map(pr => `
-          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" onclick="quickAddPostHook('${esc(pr.name)}', '${esc(pr.command)}', '${esc(pr.matcher)}', '${esc(pr.event || 'PostToolUse')}')">+ ${esc(pr.name)}</button>
+          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" data-action="add-post-hook-preset" data-arg="${esc(pr.name)}" data-arg2="${esc(pr.command)}" data-arg3="${esc(pr.matcher)}" data-arg4="${esc(pr.event || 'PostToolUse')}">+ ${esc(pr.name)}</button>
         `).join('');
       }
     }
@@ -5034,11 +5089,9 @@
           const badge = c.isPromptTemplate
             ? `<span class="pill" style="font-size:9.5px;padding:1px 5px;margin-left:5px;">${c.source === 'workspace' ? '自定义' : '模板'}</span>`
             : '';
-          const clickAction = c.isPromptTemplate
-            ? `applyPromptSlashCommand('${esc(c.cmd)}')`
-            : `executeSlashCommand('${esc(c.cmd)}')`;
+          const mdAction = c.isPromptTemplate ? 'apply-prompt-slash' : 'exec-slash';
           return `
-            <button type="button" class="at-item ${idx === atActiveIdx ? 'active' : ''}" onmousedown="event.preventDefault(); ${clickAction}">
+            <button type="button" class="at-item ${idx === atActiveIdx ? 'active' : ''}" data-mousedown-action="${mdAction}" data-arg="${esc(c.cmd)}">
               <span style="display:inline-flex;align-items:center;font-weight:600;color:var(--warm);">${esc(c.cmd)}${badge}</span>
               <span style="color:var(--ink-3);font-size:11px;font-family:var(--sans);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.desc)}</span>
             </button>
@@ -5058,7 +5111,7 @@
       atMode = 'file';
       atActiveIdx = Math.min(atActiveIdx, atMatches.length - 1);
       pop.innerHTML = atMatches.map((f, idx) => `
-        <button type="button" class="at-item ${idx === atActiveIdx ? 'active' : ''}" onmousedown="event.preventDefault(); applyAtMention('${esc(f.path)}')">
+        <button type="button" class="at-item ${idx === atActiveIdx ? 'active' : ''}" data-mousedown-action="apply-at-mention" data-arg="${esc(f.path)}">
           <span>@${esc(f.path)}</span>
           <span style="color:var(--ink-3);font-size:10.5px;">${f.size}B</span>
         </button>
@@ -5089,7 +5142,7 @@
     };
 
     function renderWorkspacePopover() {
-      renderWorkspaceBar();
+      renderWorkspaceBar(false);
       const sess = state.activeSession;
       const currentWs = sess ? sess.workspace : (state.draftWorkspace || 'examples/buggy_calculator');
       const seen = new Set();
@@ -5111,7 +5164,7 @@
       $('wsQuickList').innerHTML = candidates.map(c => {
         const isAct = currentWs === c.ws || currentWs.endsWith(c.ws.replace(/\//g, '\\')) || currentWs.endsWith(c.ws);
         return `
-          <button type="button" class="ws-quick-item ${isAct ? 'active' : ''}" onclick="applyWorkspaceChoice('${esc(c.ws.replace(/\\/g, '\\\\'))}')">
+          <button type="button" class="ws-quick-item ${isAct ? 'active' : ''}" data-action="apply-workspace" data-arg="${esc(c.ws)}">
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(formatShortWorkspace(c.ws))}</span>
             <span class="pill" style="font-size:10px;padding:1px 6px;">${esc(c.tag)}</span>
           </button>
@@ -5134,11 +5187,11 @@
         const wts = data.worktrees || [];
         box.innerHTML = wts.map(w => `
           <div class="row" style="gap:4px;">
-            <button type="button" class="ws-quick-item" style="flex:1;min-width:0;" onclick="applyWorkspaceChoice('${esc(w.path.replace(/\\/g, '\\\\'))}')">
+            <button type="button" class="ws-quick-item" style="flex:1;min-width:0;" data-action="apply-workspace" data-arg="${esc(w.path)}">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${w.is_main ? '● ' : '⎇ '}${esc(w.branch)}</span>
               <span class="pill" style="font-size:9.5px;padding:1px 5px;">${w.is_main ? '主分支' : esc(w.head || 'wt')}</span>
             </button>
-            ${w.is_forge_managed ? `<button type="button" class="fork-mini" title="删除隔离 Worktree" onclick="event.stopPropagation(); deleteWorktreeItem('${esc(w.path.replace(/\\/g, '\\\\'))}')">×</button>` : ''}
+            ${w.is_forge_managed ? `<button type="button" class="fork-mini" title="删除隔离 Worktree" data-action="delete-worktree" data-arg="${esc(w.path)}" data-stop="1">×</button>` : ''}
           </div>
         `).join('');
       } catch {
@@ -5492,7 +5545,7 @@
             ? '<span class="pill warn">未配置 Key</span>'
             : (active ? '<span class="pill ok">当前</span>' : (isDefModel ? '<span class="pill warm">★</span>' : ''));
           items.push(`
-            <button type="button" class="popover-item ${active ? 'active' : ''}" onclick="quickSwitchProviderModel('${esc(p.id)}', '${esc(m)}')">
+            <button type="button" class="popover-item ${active ? 'active' : ''}" data-action="switch-provider-model" data-arg="${esc(p.id)}" data-arg2="${esc(m)}">
               <span style="font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(m)}</span>
               ${badge}
             </button>
@@ -5510,7 +5563,7 @@
 
       items.push('<div class="popover-divider"></div>');
       items.push(`
-        <button type="button" class="popover-item" onclick="${closeFnName}(); openProvidersView(${totalOptions === 0 ? 'true' : 'false'});">
+        <button type="button" class="popover-item" data-action="open-providers-from-popover" data-arg="${esc(closeFnName)}" data-arg2="${totalOptions === 0 ? '1' : '0'}">
           <span>${totalOptions === 0 ? '+ 添加第一个模型供应商…' : '管理模型供应商与 API Key…'}</span>
           <span class="pill">供应商</span>
         </button>
@@ -5590,7 +5643,7 @@
       box.innerHTML =
         '<span class="providers-quickbar-label">快速接入</span>' +
         quickPresets.map(p => `
-          <button type="button" class="provider-quick-btn" onclick="openProviderStep2FromPreset('${esc(p.providerType)}')">
+          <button type="button" class="provider-quick-btn" data-action="open-provider-preset" data-arg="${esc(p.providerType)}">
             ${ProviderIcon(p, 20)}
             <span>${esc(p.name.split('/')[0].split('（')[0].trim())}</span>
           </button>
@@ -5636,7 +5689,7 @@
         const modelTagsHtml = models.length
           ? models.map(m => {
               const isDef = p.defaultModel === m;
-              return `<button type="button" class="provider-model-chip ${isDef ? 'is-default' : ''}" title="${isDef ? '当前默认模型' : '点击设为该供应商默认模型'}" onclick="setProviderDefaultModelQuick('${esc(p.id)}', '${esc(m)}')">${isDef ? '★ ' : ''}${esc(m)}</button>`;
+              return `<button type="button" class="provider-model-chip ${isDef ? 'is-default' : ''}" title="${isDef ? '当前默认模型' : '点击设为该供应商默认模型'}" data-action="set-provider-default-model" data-arg="${esc(p.id)}" data-arg2="${esc(m)}">${isDef ? '★ ' : ''}${esc(m)}</button>`;
             }).join('')
           : '<span style="font-size:12px;color:var(--ink-4);">尚未添加模型，点击「编辑」添加或自动拉取 /models</span>';
 
@@ -5655,7 +5708,7 @@
                 </div>
               </div>
               <label class="codex-switch" title="${p.enabled ? '停用该供应商' : '启用该供应商'}">
-                <input type="checkbox" ${p.enabled ? 'checked' : ''} onchange="toggleProviderEnabled('${esc(p.id)}', this.checked)" />
+                <input type="checkbox" ${p.enabled ? 'checked' : ''} data-change-action="toggle-provider-enabled" data-arg="${esc(p.id)}" />
                 <span class="codex-slider"></span>
               </label>
             </div>
@@ -5672,11 +5725,11 @@
 
             <div class="provider-card-foot">
               <div class="provider-card-actions">
-                ${(!p.isDefault && p.enabled) ? `<button type="button" onclick="setDefaultProviderCard('${esc(p.id)}')">设为默认</button>` : ''}
-                <button type="button" id="provTestBtn_${esc(p.id)}" onclick="testProviderCard('${esc(p.id)}')">测试连通</button>
-                <button type="button" onclick="openEditProviderModal('${esc(p.id)}')">编辑</button>
+                ${(!p.isDefault && p.enabled) ? `<button type="button" data-action="set-default-provider" data-arg="${esc(p.id)}">设为默认</button>` : ''}
+                <button type="button" id="provTestBtn_${esc(p.id)}" data-action="test-provider" data-arg="${esc(p.id)}">测试连通</button>
+                <button type="button" data-action="edit-provider" data-arg="${esc(p.id)}">编辑</button>
               </div>
-              <button type="button" class="reject" style="padding:5px 10px;font-size:12px;border-radius:8px;" onclick="deleteProviderCard('${esc(p.id)}', '${esc(p.name)}')">删除</button>
+              <button type="button" class="reject" style="padding:5px 10px;font-size:12px;border-radius:8px;" data-action="delete-provider" data-arg="${esc(p.id)}" data-arg2="${esc(p.name)}">删除</button>
             </div>
           </div>
         `;
@@ -5709,7 +5762,7 @@
             ? searchFiltered.length
             : searchFiltered.filter(p => p.category === c.id).length;
           return `
-            <button type="button" class="provider-cat-pill ${cat === c.id ? 'active' : ''}" onclick="selectProviderCategory('${esc(c.id)}')">
+            <button type="button" class="provider-cat-pill ${cat === c.id ? 'active' : ''}" data-action="select-provider-cat" data-arg="${esc(c.id)}">
               <span>${esc(c.label)}</span>
               <span class="provider-cat-count">${cnt}</span>
             </button>
@@ -5737,7 +5790,7 @@
       }
 
       const html = normalCards.map(p => `
-        <button type="button" class="provider-preset-card" onclick="openProviderStep2FromPreset('${esc(p.providerType)}')">
+        <button type="button" class="provider-preset-card" data-action="open-provider-preset" data-arg="${esc(p.providerType)}">
           ${ProviderIcon(p, 36)}
           <div class="provider-preset-info">
             <div class="provider-preset-name">
@@ -5802,9 +5855,9 @@
       listBox.innerHTML = models.map(m => {
         const isDef = providerWizardState.defaultModel === m;
         return `
-          <span class="provider-edit-tag ${isDef ? 'is-default' : ''}" onclick="setWizardDefaultModel('${esc(m)}')" title="${isDef ? '默认模型' : '点击设为该供应商默认模型'}">
+          <span class="provider-edit-tag ${isDef ? 'is-default' : ''}" data-action="set-wizard-default-model" data-arg="${esc(m)}" title="${isDef ? '默认模型' : '点击设为该供应商默认模型'}">
             <span>${isDef ? '★ ' : ''}${esc(m)}</span>
-            <span class="provider-edit-tag-x" title="移除模型" onclick="event.stopPropagation(); removeWizardModel('${esc(m)}')">×</span>
+            <span class="provider-edit-tag-x" title="移除模型" data-action="remove-wizard-model" data-arg="${esc(m)}" data-stop="1">×</span>
           </span>
         `;
       }).join('');
@@ -6170,7 +6223,7 @@
           summary.innerHTML = '<div style="padding:12px 14px;border:1px dashed var(--border-strong);border-radius:11px;font-size:12.5px;color:var(--ink-3);text-align:center;">暂无已配置的供应商，点击上方「+ 添加供应商」接入任意大模型 API。</div>';
         } else {
           summary.innerHTML = state.providers.map(p => `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid var(--border);border-radius:11px;background:${p.enabled ? '#fff' : '#fafafa'};opacity:${p.enabled ? '1' : '0.6'};">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border:1px solid var(--border);border-radius:11px;background:${p.enabled ? 'var(--bg-surface)' : 'var(--bg-muted)'};opacity:${p.enabled ? '1' : '0.6'};">
               <div class="row" style="gap:9px;min-width:0;">
                 ${ProviderIcon(p, 28)}
                 <div style="min-width:0;">
@@ -6182,7 +6235,7 @@
                   <div style="font-size:11px;font-family:var(--mono);color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.defaultModel || '未设默认模型')} · ${(p.models || []).length} 个模型</div>
                 </div>
               </div>
-              <button type="button" style="padding:4px 9px;font-size:11.5px;border-radius:7px;" onclick="openEditProviderModal('${esc(p.id)}')">编辑</button>
+              <button type="button" style="padding:4px 9px;font-size:11.5px;border-radius:7px;" data-action="edit-provider" data-arg="${esc(p.id)}">编辑</button>
             </div>
           `).join('');
         }
@@ -6346,7 +6399,7 @@
               const isEnabled = s.enabled !== false;
               const tagsHtml = (s.tags || []).slice(0, 4).map(t => `<span>${esc(t)}</span>`).join('');
               return `
-                <div class="skill-card ${isEnabled ? '' : 'is-disabled'}" onclick="openSkillDetailSheet('${esc(s.name)}')">
+                <div class="skill-card ${isEnabled ? '' : 'is-disabled'}" data-action="open-skill" data-arg="${esc(s.name)}">
                   <div class="skill-icon ${vis.tone}">${vis.svg}</div>
                   <div class="skill-card-body">
                     <div class="skill-card-top">
@@ -6356,16 +6409,16 @@
                     <div class="skill-card-desc">${esc(s.description || '')}</div>
                     ${tagsHtml ? `<div class="skill-card-tags">${tagsHtml}</div>` : ''}
                   </div>
-                  <div class="skill-card-action" onclick="event.stopPropagation()">
+                  <div class="skill-card-action">
                     <label class="codex-switch" title="${isEnabled ? '点击停用此技能' : '点击启用此技能'}">
-                      <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleSkillEnabled('${esc(s.name)}', this.checked)" />
+                      <input type="checkbox" ${isEnabled ? 'checked' : ''} data-change-action="toggle-skill-enabled" data-arg="${esc(s.name)}" />
                       <span class="codex-slider"></span>
                     </label>
                   </div>
                 </div>
               `;
             }).join('')
-          : `<div class="empty-subtle" style="grid-column:1/-1;background:#fff;border:1px dashed var(--border);border-radius:14px;">未找到匹配的已安装技能</div>`;
+          : `<div class="empty-subtle" style="grid-column:1/-1;background:var(--bg-surface);border:1px dashed var(--border);border-radius:14px;">未找到匹配的已安装技能</div>`;
       }
 
       const recWrap = $('skillsRecommendedWrap');
@@ -6379,7 +6432,7 @@
             const vis = skillVisualFor(tpl.name, tpl.tags);
             const tagsHtml = (tpl.tags || []).slice(0, 3).map(t => `<span>${esc(t)}</span>`).join('');
             return `
-              <div class="skill-card" onclick="previewRecommendedSkill('${esc(tpl.name)}')">
+              <div class="skill-card" data-action="preview-rec-skill" data-arg="${esc(tpl.name)}">
                 <div class="skill-icon ${vis.tone}">${vis.svg}</div>
                 <div class="skill-card-body">
                   <div class="skill-card-top">
@@ -6389,8 +6442,8 @@
                   <div class="skill-card-desc">${esc(tpl.description || '')}</div>
                   ${tagsHtml ? `<div class="skill-card-tags">${tagsHtml}</div>` : ''}
                 </div>
-                <div class="skill-card-action" onclick="event.stopPropagation()">
-                  <button type="button" class="skill-install-btn" onclick="installRecommendedSkill('${esc(tpl.name)}')">+ 安装</button>
+                <div class="skill-card-action">
+                  <button type="button" class="skill-install-btn" data-action="install-rec-skill" data-arg="${esc(tpl.name)}" data-stop="1">+ 安装</button>
                 </div>
               </div>
             `;
@@ -6731,7 +6784,7 @@
             const toolChips = tools.slice(0, 4).map(t => `<span>${esc(t.name)}</span>`).join('');
             const moreChip = tools.length > 4 ? `<span>+${tools.length - 4}</span>` : '';
             return `
-              <div class="skill-card" onclick="openMcpDetailSheet('${esc(s.name)}')">
+              <div class="skill-card" data-action="open-mcp-detail" data-arg="${esc(s.name)}">
                 <div class="skill-icon ${ok ? 'tone-emerald' : 'tone-warm'}">
                   <svg class="ico" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></svg>
                 </div>
@@ -6748,8 +6801,8 @@
                   }</div>
                   ${toolChips ? `<div class="skill-card-tags">${toolChips}${moreChip}</div>` : ''}
                 </div>
-                <div class="skill-card-action" onclick="event.stopPropagation()">
-                  <button type="button" class="skill-install-btn" style="color:var(--rose);border-color:#fecaca;" onclick="disconnectMcp('${esc(s.name)}')">断开</button>
+                <div class="skill-card-action">
+                  <button type="button" class="skill-install-btn" style="color:var(--rose);border-color:#fecaca;" data-action="disconnect-mcp" data-arg="${esc(s.name)}" data-stop="1">断开</button>
                 </div>
               </div>
             `;
@@ -6764,15 +6817,15 @@
           const tagsHtml = tpl.tags.map(t => `<span>${esc(t)}</span>`).join('');
           const actionHtml = tpl.isDemo
             ? `<label class="codex-switch" title="${hasDemo ? '断开内置示例 MCP' : '一键挂载内置示例 MCP'}">
-                 <input type="checkbox" ${hasDemo ? 'checked' : ''} onchange="toggleDemoMcp(this.checked)" />
+                 <input type="checkbox" ${hasDemo ? 'checked' : ''} data-change-action="toggle-demo-mcp" />
                  <span class="codex-slider"></span>
                </label>`
-            : `<button type="button" class="skill-install-btn" onclick="openMcpTemplate('${esc(tpl.id)}')">+ 配置</button>`;
-          const cardClick = tpl.isDemo
-            ? (hasDemo ? `openMcpDetailSheet('demo-inspector')` : `toggleDemoMcp(true)`)
-            : `openMcpTemplate('${esc(tpl.id)}')`;
+            : `<button type="button" class="skill-install-btn" data-action="open-mcp-template" data-arg="${esc(tpl.id)}" data-stop="1">+ 配置</button>`;
+          const cardAttrs = tpl.isDemo
+            ? (hasDemo ? 'data-action="open-mcp-detail" data-arg="demo-inspector"' : 'data-action="enable-demo-mcp"')
+            : `data-action="open-mcp-template" data-arg="${esc(tpl.id)}"`;
           return `
-            <div class="skill-card" onclick="${cardClick}">
+            <div class="skill-card" ${cardAttrs}>
               <div class="skill-icon ${tpl.tone}">${tpl.svg}</div>
               <div class="skill-card-body">
                 <div class="skill-card-top">
@@ -6782,7 +6835,7 @@
                 <div class="skill-card-desc">${esc(tpl.desc)}</div>
                 <div class="skill-card-tags">${tagsHtml}</div>
               </div>
-              <div class="skill-card-action" onclick="event.stopPropagation()">
+              <div class="skill-card-action">
                 ${actionHtml}
               </div>
             </div>
@@ -6922,10 +6975,10 @@
           </div>
           <span class="session-time">${formatRelTime(s.updated_at)}</span>
           <div class="session-actions">
-            <button type="button" class="session-act-btn" title="${s.is_archived ? '取消归档' : '归档'}" onclick="event.stopPropagation(); toggleArchiveSession('${s.id}', ${!s.is_archived})">
+            <button type="button" class="session-act-btn" title="${s.is_archived ? '取消归档' : '归档'}" data-action="toggle-archive-session" data-arg="${esc(s.id)}" data-arg2="${s.is_archived ? '0' : '1'}" data-stop="1">
               ${archiveIco}
             </button>
-            <button type="button" class="session-act-btn" title="更多操作" onclick="event.stopPropagation(); openSessionContextMenu(event, '${s.id}')">
+            <button type="button" class="session-act-btn" title="更多操作" data-action="open-session-menu" data-arg="${esc(s.id)}" data-stop="1">
               <svg class="ico ico-sm" style="width:14px;height:14px" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none"/></svg>
             </button>
           </div>
@@ -7026,7 +7079,7 @@
       }
     };
 
-    window.openSessionContextMenu = (ev, id) => {
+    window.openSessionContextMenu = (ev, id, anchorEl = null) => {
       const s = state.sessions.find(x => x.id === id);
       const menu = $('sessionContextMenu');
       if (!s || !menu) return;
@@ -7038,51 +7091,51 @@
       document.querySelectorAll('.session-item').forEach(el => el.classList.toggle('menu-open', el.dataset.id === id));
 
       menu.innerHTML = `
-        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); renameSession('${s.id}', '${esc(s.title)}')">
+        <button type="button" class="ctx-item" data-action="ctx-rename-session" data-arg="${esc(s.id)}" data-arg2="${esc(s.title)}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
             <span>重命名</span>
           </span>
         </button>
-        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); togglePinSession('${s.id}', ${!s.is_pinned})">
+        <button type="button" class="ctx-item" data-action="ctx-pin-session" data-arg="${esc(s.id)}" data-arg2="${s.is_pinned ? '0' : '1'}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
             <span>${s.is_pinned ? '取消置顶' : '置顶当前会话'}</span>
           </span>
         </button>
         <div class="ctx-divider"></div>
-        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); forkSessionLatest('${s.id}')">
+        <button type="button" class="ctx-item" data-action="ctx-fork-session" data-arg="${esc(s.id)}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M6 9v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V9M12 14v1"/></svg>
             <span>分支会话</span>
           </span>
         </button>
-        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); exportSessionById('${s.id}')">
+        <button type="button" class="ctx-item" data-action="ctx-export-md" data-arg="${esc(s.id)}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>导出 Markdown</span>
           </span>
         </button>
-        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); exportSessionHtmlById('${s.id}')">
+        <button type="button" class="ctx-item" data-action="ctx-export-html" data-arg="${esc(s.id)}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             <span>导出 HTML 轨迹回放</span>
           </span>
         </button>
-        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); copySessionWorkspace('${esc(s.workspace.replace(/\\/g, '\\\\'))}')">
+        <button type="button" class="ctx-item" data-action="ctx-copy-ws" data-arg="${esc(s.workspace)}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
             <span>复制工作区路径</span>
           </span>
         </button>
         <div class="ctx-divider"></div>
-        <button type="button" class="ctx-item" onclick="closeSessionContextMenu(); toggleArchiveSession('${s.id}', ${!s.is_archived})">
+        <button type="button" class="ctx-item" data-action="ctx-archive-session" data-arg="${esc(s.id)}" data-arg2="${s.is_archived ? '0' : '1'}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
             <span>${s.is_archived ? '取消归档' : '归档'}</span>
           </span>
         </button>
-        <button type="button" class="ctx-item danger" onclick="closeSessionContextMenu(); removeSession('${s.id}')">
+        <button type="button" class="ctx-item danger" data-action="ctx-remove-session" data-arg="${esc(s.id)}">
           <span class="ctx-item-left">
             <svg class="ico" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
             <span>删除</span>
@@ -7091,7 +7144,7 @@
       `;
 
       menu.classList.add('open');
-      const rect = ev.currentTarget.getBoundingClientRect();
+      const rect = (anchorEl || ev.currentTarget || ev.target).getBoundingClientRect();
       const mw = menu.offsetWidth || 200;
       const mh = menu.offsetHeight || 220;
       let left = ev.type === 'contextmenu' ? ev.clientX + 4 : rect.right + 6;
@@ -7156,7 +7209,7 @@
 
     window.exportSessionHtmlById = (id) => {
       const a = document.createElement('a');
-      a.href = `/api/sessions/${encodeURIComponent(id)}/export?format=html`;
+      a.href = withAuthTokenUrl(`/api/sessions/${encodeURIComponent(id)}/export?format=html`);
       a.download = `forge_replay_${id}.html`;
       a.click();
       showToast(`已开始下载交互式 HTML 回放 (forge_replay_${id}.html)`, 'ok');
@@ -7221,6 +7274,7 @@
     };
 
     async function selectSession(id) {
+      const loadSeq = ++state.sessionLoadSeq;
       setActiveView('chat');
       closeContextBreakdownPopover();
       if (state.eventSource) {
@@ -7232,6 +7286,7 @@
       state.activeRunId = null;
       state.activeSessionId = id;
       const data = await api(`/api/sessions/${id}`);
+      if (loadSeq !== state.sessionLoadSeq) return;
       state.activeSession = data.session;
       state.messages = data.messages || [];
       state.traces = data.traces || [];
@@ -7254,7 +7309,7 @@
       if (data.active_run_id) {
         state.activeRunId = data.active_run_id;
         setRunState(true, '运行中…');
-        listenRun(data.active_run_id);
+        listenRun(data.active_run_id, { isReattach: true });
       }
     }
 
@@ -7349,7 +7404,7 @@
           const chipsHtml = mentioned.length
             ? `<div class="mention-chip-row">${mentioned.slice(0, 6).map(p => {
                 const fileOnly = p.split(':')[0];
-                return `<span class="mention-chip" title="点击在右侧预览 ${esc(fileOnly)}" onclick="document.body.classList.add('inspector-open');syncDrawerButtons();setInspectorTab('files');previewWorkspaceFile('${esc(fileOnly)}')">@${esc(p)}</span>`;
+                return `<span class="mention-chip" title="点击在右侧预览 ${esc(fileOnly)}" data-action="preview-mention-file" data-arg="${esc(fileOnly)}">@${esc(p)}</span>`;
               }).join('')}</div>`
             : '';
           parts.push(`
@@ -7358,8 +7413,8 @@
               <div class="md">${renderMarkdown(rawText)}</div>
               <div class="turn-user-actions">
                 <span>#${m.seq}</span>
-                <button class="fork-mini" onclick="rewindAndEdit(${m.seq})" title="回溯到此消息并放回输入框重新编辑">编辑重发</button>
-                <button class="fork-mini" onclick="forkAt(${m.seq})">Fork</button>
+                <button class="fork-mini" data-action="rewind-edit" data-arg="${Number(m.seq)}" title="回溯到此消息并放回输入框重新编辑">编辑重发</button>
+                <button class="fork-mini" data-action="fork-at" data-arg="${Number(m.seq)}">Fork</button>
               </div>
             </div>
           `);
@@ -7405,10 +7460,10 @@
         }
 
         const copyBtn = lastAssistantWithText
-          ? `<button class="fork-mini" onclick="copyTextMsg(${lastAssistantWithText.seq})">复制</button>`
+          ? `<button class="fork-mini" data-action="copy-text-msg" data-arg="${Number(lastAssistantWithText.seq)}">复制</button>`
           : '';
         const forkBtn = lastSeq
-          ? `<button class="fork-mini" onclick="forkAt(${lastSeq})">Fork @#${lastSeq}</button>`
+          ? `<button class="fork-mini" data-action="fork-at" data-arg="${Number(lastSeq)}">Fork @#${lastSeq}</button>`
           : '';
 
         parts.push(`
@@ -7428,7 +7483,7 @@
       }
 
       $('streamArea').innerHTML = parts.join('');
-      scrollStreamBottom();
+      scrollStreamBottom(true);
     }
 
     function renderApprovalHtml(apr) {
@@ -7460,9 +7515,9 @@
           <div class="approval-reason">${esc(apr.reason)}</div>
           ${previewHtml}
           <div class="row">
-            <button class="approve" onclick="decideApproval('${esc(apr.id)}', true, false)">批准执行</button>
-            <button type="button" onclick="decideApproval('${esc(apr.id)}', true, true)" title="批准本次并记住同类工具/命令规则，后续自动放行">始终允许此类</button>
-            <button class="reject" onclick="decideApproval('${esc(apr.id)}', false, false)">拒绝</button>
+            <button class="approve" data-action="decide-approval" data-arg="${esc(apr.id)}" data-arg2="1" data-arg3="0">批准执行</button>
+            <button type="button" data-action="decide-approval" data-arg="${esc(apr.id)}" data-arg2="1" data-arg3="1" title="批准本次并记住同类工具/命令规则，后续自动放行">始终允许此类</button>
+            <button class="reject" data-action="decide-approval" data-arg="${esc(apr.id)}" data-arg2="0" data-arg3="0">拒绝</button>
           </div>
         </div>
       `;
@@ -7599,10 +7654,10 @@
       const p = state.permissions || { allow: [], deny: [], presets: [] };
       const chips = [];
       for (const r of (p.allow || [])) {
-        chips.push(`<span class="perm-chip allow">✓ ${esc(r)}<button type="button" onclick="removePermissionRule('allow', '${esc(r)}')" title="删除规则">×</button></span>`);
+        chips.push(`<span class="perm-chip allow">✓ ${esc(r)}<button type="button" data-action="remove-perm-rule" data-arg="allow" data-arg2="${esc(r)}" title="删除规则">×</button></span>`);
       }
       for (const r of (p.deny || [])) {
-        chips.push(`<span class="perm-chip deny">✕ ${esc(r)}<button type="button" onclick="removePermissionRule('deny', '${esc(r)}')" title="删除规则">×</button></span>`);
+        chips.push(`<span class="perm-chip deny">✕ ${esc(r)}<button type="button" data-action="remove-perm-rule" data-arg="deny" data-arg2="${esc(r)}" title="删除规则">×</button></span>`);
       }
       list.innerHTML = chips.length
         ? chips.join('')
@@ -7611,7 +7666,7 @@
       const presetsRow = $('permPresetsRow');
       if (presetsRow) {
         presetsRow.innerHTML = (p.presets || []).map(pr => `
-          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" onclick="quickAddPermRule('${esc(pr.kind)}', '${esc(pr.rule)}')">+ ${esc(pr.label)}</button>
+          <button type="button" class="fork-mini" style="border:1px solid var(--border);background:var(--bg-muted);" data-action="add-perm-rule" data-arg="${esc(pr.kind)}" data-arg2="${esc(pr.rule)}">+ ${esc(pr.label)}</button>
         `).join('');
       }
     }
@@ -7715,7 +7770,7 @@
       const activeCount = activeCps.length + activeSnaps.length;
       const latestRunId = activeCps.length ? activeCps[0].run_id : null;
       $('cpCountBadge').innerHTML = activeCps.length > 1 && latestRunId
-        ? `${activeCount} 可回滚 <button type="button" class="fork-mini" style="margin-left:4px;color:var(--rose);" onclick="rollbackRun('${esc(latestRunId)}')">整轮回滚</button>`
+        ? `${activeCount} 可回滚 <button type="button" class="fork-mini" style="margin-left:4px;color:var(--rose);" data-action="rollback-run" data-arg="${esc(latestRunId)}">整轮回滚</button>`
         : `${activeCount} 可回滚`;
       const snapHtml = snaps.map(sn => `
         <div class="trace-card" style="padding:7px 9px;border-color:rgba(217,119,87,0.3);">
@@ -7725,7 +7780,7 @@
             </span>
             ${sn.restored
               ? '<span class="pill" style="font-size:10px;padding:1px 6px;">已恢复</span>'
-              : `<button class="fork-mini" style="color:var(--warm);" onclick="restoreWorkspaceSnapshot('${esc(sn.id)}')">恢复工作区</button>`}
+              : `<button class="fork-mini" style="color:var(--warm);" data-action="restore-snapshot" data-arg="${esc(sn.id)}">恢复工作区</button>`}
           </div>
           <div class="trace-sub">
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(sn.trigger_tool)} · ${esc(sn.label || sn.tree_sha.slice(0, 8))}</span>
@@ -7741,7 +7796,7 @@
             </span>
             ${c.rolled_back
               ? '<span class="pill" style="font-size:10px;padding:1px 6px;">已回滚</span>'
-              : `<button class="fork-mini" onclick="rollbackCheckpoint('${esc(c.id)}', '${esc(c.rel_path)}')">回滚</button>`}
+              : `<button class="fork-mini" data-action="rollback-cp" data-arg="${esc(c.id)}" data-arg2="${esc(c.rel_path)}">回滚</button>`}
           </div>
           <div class="trace-sub">
             <span>${esc(c.tool_name)} · ${c.existed ? '覆盖前快照' : '新建前无文件'}</span>
@@ -7779,18 +7834,28 @@
       }
     };
 
-    function scrollStreamBottom() {
+    function isStreamNearBottom(threshold = 120) {
       const box = $('streamScroll');
-      box.scrollTop = box.scrollHeight;
+      if (!box) return true;
+      return (box.scrollHeight - box.scrollTop - box.clientHeight) <= threshold;
     }
 
-    function appendLiveNode(html, container = null) {
+    function scrollStreamBottom(force = false) {
+      const box = $('streamScroll');
+      if (!box) return;
+      if (force || isStreamNearBottom()) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    function appendLiveNode(html, container = null, forceScroll = false) {
       setEmptyStage(false);
+      const shouldScroll = forceScroll || isStreamNearBottom();
       const wrap = document.createElement('div');
       wrap.innerHTML = html.trim();
       const node = wrap.firstElementChild;
       (container || $('streamArea')).appendChild(node);
-      scrollStreamBottom();
+      if (shouldScroll) scrollStreamBottom(true);
       return node;
     }
 
@@ -7897,7 +7962,7 @@
       strip.innerHTML = imgs.map((img, idx) => `
         <div class="att-thumb" title="${esc(img.name || 'image')}">
           <img src="${img.data_url}" alt="${esc(img.name || 'attachment')}" />
-          <button type="button" class="att-thumb-rm" onclick="removeAttachedImage(${idx})" title="移除图片">×</button>
+          <button type="button" class="att-thumb-rm" data-action="remove-attached-img" data-arg="${idx}" title="移除图片">×</button>
         </div>
       `).join('');
     }
@@ -8012,10 +8077,28 @@
       scrollStreamBottom();
     }
 
-    function listenRun(runId) {
+    function listenRun(runId, opts = {}) {
       if (state.eventSource) state.eventSource.close();
-      const es = new EventSource(`/api/runs/${runId}/events`);
+      const es = new EventSource(withAuthTokenUrl(`/api/runs/${runId}/events`));
       state.eventSource = es;
+
+      const isReattach = Boolean(opts.isReattach);
+      const seenEventIds = new Set();
+      const persistedToolCallIds = new Set(
+        isReattach
+          ? (state.messages || []).filter(m => m.role === 'tool' && m.tool_call_id).map(m => m.tool_call_id)
+          : []
+      );
+      const persistedCpIds = new Set(
+        isReattach ? (state.checkpoints || []).map(c => c.id) : []
+      );
+      const claimEvent = (ev) => {
+        if (ev && ev.lastEventId) {
+          if (seenEventIds.has(ev.lastEventId)) return false;
+          seenEventIds.add(ev.lastEventId);
+        }
+        return true;
+      };
 
       // Create ONE unified ForgeAgent assistant turn container for this entire run
       const turnNode = appendLiveNode(`
@@ -8027,7 +8110,7 @@
             <div class="turn-head"><span class="turn-role">ForgeAgent</span></div>
           </div>
         </div>
-      `);
+      `, null, !isReattach);
       const liveBody = turnNode.querySelector('.turn-assistant-body');
       let liveMdNode = null;
       let liveRawText = '';
@@ -8039,8 +8122,9 @@
       const flushLiveMarkdown = () => {
         liveRafPending = false;
         if (!liveMdNode) return;
+        const near = isStreamNearBottom();
         liveMdNode.innerHTML = renderMarkdown(liveRawText);
-        scrollStreamBottom();
+        if (near) scrollStreamBottom(true);
       };
       const finalizeReasoningCard = () => {
         if (!liveReasonNode) return;
@@ -8053,7 +8137,9 @@
       };
 
       es.addEventListener('step_started', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         setRunState(true, `Step ${d.step}/${d.payload.max_steps}`);
         setThinkingIndicator(`正在推理 · Step ${d.step}/${d.payload.max_steps}`, liveBody);
         liveMdNode = null;
@@ -8063,7 +8149,9 @@
       });
 
       es.addEventListener('llm_reasoning_delta', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         setThinkingIndicator(null);
         if (!liveReasonNode) {
           liveReasonStart = Date.now();
@@ -8091,13 +8179,18 @@
       });
 
       es.addEventListener('tool_call_requested', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         setThinkingIndicator(`正在执行 ${d.payload.name}…`, liveBody);
       });
 
       es.addEventListener('tool_output_delta', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         const p = d.payload || {};
+        if (p.tool_call_id && persistedToolCallIds.has(p.tool_call_id)) return;
         const key = p.tool_call_id || p.name || 'run_bash';
         let entry = liveToolStreams[key];
         if (!entry) {
@@ -8135,7 +8228,9 @@
       });
 
       es.addEventListener('llm_delta', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         setThinkingIndicator(null);
         finalizeReasoningCard();
         if (!liveMdNode) {
@@ -8149,7 +8244,9 @@
       });
 
       es.addEventListener('llm_completed', async (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         finalizeReasoningCard();
         if (liveMdNode) {
           flushLiveMarkdown();
@@ -8163,7 +8260,10 @@
       });
 
       es.addEventListener('approval_required', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
+        if (d.payload?.id && document.getElementById(`apr-${d.payload.id}`)) return;
         setRunState(true, '等待审批');
         setThinkingIndicator(null);
         appendLiveNode(renderApprovalHtml(d.payload), liveBody);
@@ -8171,7 +8271,9 @@
       });
 
       es.addEventListener('skill_loaded', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         appendLiveNode(`
           <div class="event-chip skill">
             <span>按需激活技能 <strong>${esc(d.payload.skill_name)}</strong> (${d.payload.skill_chars || 0} chars)</span>
@@ -8180,7 +8282,9 @@
       });
 
       es.addEventListener('subagent_started', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         setRunState(true, '子代理检索中');
         appendLiveNode(`
           <div class="event-chip subagent">
@@ -8190,7 +8294,9 @@
       });
 
       es.addEventListener('subagent_completed', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         appendLiveNode(`
           <div class="event-chip subagent">
             <span>Explorer 完成 · ${d.payload.steps} 步 · 隔离 ${d.payload.isolated_messages} 条消息 · ${d.payload.total_tokens} tok</span>
@@ -8199,8 +8305,11 @@
       });
 
       es.addEventListener('tool_result', async (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         const p = d.payload;
+        if (p.tool_call_id && persistedToolCallIds.has(p.tool_call_id)) return;
         const html = renderToolCardHtml(p.name, p.output, p.latency_ms, p.status || 'ok', p.is_error);
         const streamKey = p.tool_call_id || p.name;
         const existing = streamKey && liveToolStreams[streamKey];
@@ -8216,13 +8325,17 @@
       });
 
       es.addEventListener('todo_updated', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         state.todos = d.payload.todos || [];
         renderTodoStrip();
       });
 
       es.addEventListener('doom_loop_warning', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         const stage = d.payload.recovery_stage === 'halt' ? '熔断中止' : '自愈纠偏';
         appendLiveNode(`
           <div class="event-chip err">
@@ -8232,7 +8345,9 @@
       });
 
       es.addEventListener('context_compacted', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         appendLiveNode(`
           <div class="event-chip">
             <span>上下文压缩：合并 ${d.payload.compacted_messages} 条消息 (${d.payload.before_tokens} → ${d.payload.after_tokens} tok)</span>
@@ -8241,7 +8356,9 @@
       });
 
       es.addEventListener('post_hook_result', (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
         const results = d.payload.results || [];
         const failed = results.filter(r => !r.passed);
         if (failed.length) {
@@ -8279,7 +8396,10 @@
       };
 
       es.addEventListener('checkpoint_created', async (ev) => {
-        const d = JSON.parse(ev.data);
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (!d) return;
+        if (d.payload?.checkpoint_id && persistedCpIds.has(d.payload.checkpoint_id)) return;
         appendLiveNode(`
           <div class="event-chip">
             <span>已保存回滚快照：${esc(d.payload.rel_path)} (${esc(d.payload.checkpoint_id)})</span>
@@ -8288,20 +8408,23 @@
         await refreshActiveObservability();
       });
 
-      es.addEventListener('run_completed', () => {
+      es.addEventListener('run_completed', (ev) => {
+        if (!claimEvent(ev)) return;
         notifyBackgroundEvent('[已完成]', 'ForgeAgent 任务已执行完成');
         finish(false);
       });
-      es.addEventListener('run_cancelled', () => {
+      es.addEventListener('run_cancelled', (ev) => {
+        if (!claimEvent(ev)) return;
         const banner = `<div class="event-chip">运行已由用户手动终止</div>`;
         appendLiveNode(banner, liveBody);
         finish(true, banner);
       });
       es.addEventListener('run_failed', (ev) => {
-        const d = JSON.parse(ev.data);
-        const banner = `<div class="event-chip err">运行失败：${esc(d.payload?.error || '未知错误')}</div>`;
+        if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        const banner = `<div class="event-chip err">运行失败：${esc(d?.payload?.error || '未知错误')}</div>`;
         appendLiveNode(banner, liveBody);
-        notifyBackgroundEvent('[运行异常]', `ForgeAgent 运行失败：${d.payload?.error || ''}`);
+        notifyBackgroundEvent('[运行异常]', `ForgeAgent 运行失败：${d?.payload?.error || ''}`);
         finish(true, banner);
       });
       es.onerror = () => {
@@ -8353,7 +8476,7 @@
 
     async function refreshActiveObservability() {
       if (!state.activeSessionId) return;
-      const data = await api(`/api/sessions/${state.activeSessionId}`);
+      const data = await api(`/api/sessions/${state.activeSessionId}?light=1`);
       state.traces = data.traces || [];
       state.stats = data.stats || {};
       state.checkpoints = data.checkpoints || [];
@@ -8442,7 +8565,7 @@
           const isCur = cur === m.id;
           const isFromSettings = fromSet === m.id;
           return `
-            <button type="button" class="perm-mode-opt ${isCur ? 'active' : ''}" onclick="selectPermMode('${m.id}')">
+            <button type="button" class="perm-mode-opt ${isCur ? 'active' : ''}" data-action="select-perm-mode" data-arg="${esc(m.id)}">
               <span class="perm-mode-ico">${m.svg}</span>
               <span class="perm-mode-body">
                 <span class="perm-mode-title-row">
@@ -9216,7 +9339,7 @@
           lastGroup = it.group;
         }
         html.push(`
-          <button type="button" class="cmd-item ${idx === cmdIdx ? 'active' : ''}" onmousedown="event.preventDefault(); runCmdPaletteIdx(${idx})">
+          <button type="button" class="cmd-item ${idx === cmdIdx ? 'active' : ''}" data-mousedown-action="run-cmd-palette" data-arg="${idx}">
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.label)}</span>
             <span class="cmd-item-sub">${esc(it.sub)}</span>
           </button>
@@ -9287,6 +9410,103 @@
 
     document.querySelectorAll('.modal-backdrop').forEach(bg => {
       bg.onclick = (e) => { if (e.target === bg) bg.classList.remove('open'); };
+    });
+
+    /* ==================== GLOBAL DELEGATED ACTION DISPATCHER (ZERO INLINE JS INTERPOLATION) ==================== */
+    document.addEventListener('click', (e) => {
+      if (e.target.closest('[data-change-action], .codex-switch')) return;
+      const el = e.target.closest('[data-action]');
+      if (!el) return;
+      if (el.dataset.prevent === '1') e.preventDefault();
+      if (el.dataset.stop === '1') e.stopPropagation();
+      const action = el.dataset.action;
+      const a1 = el.dataset.arg ?? '';
+      const a2 = el.dataset.arg2 ?? '';
+      const a3 = el.dataset.arg3 ?? '';
+      const a4 = el.dataset.arg4 ?? '';
+      switch (action) {
+        case 'preview-file': previewWorkspaceFile(a1); break;
+        case 'preview-mention-file':
+          document.body.classList.add('inspector-open');
+          syncDrawerButtons();
+          setInspectorTab('files');
+          previewWorkspaceFile(a1);
+          break;
+        case 'insert-file-mention': insertFileMention(a1); break;
+        case 'rollback-cp': rollbackCheckpoint(a1, a2); break;
+        case 'rollback-run': rollbackRun(a1); break;
+        case 'restore-snapshot': restoreWorkspaceSnapshot(a1); break;
+        case 'discard-git-file': discardGitFile(a1); break;
+        case 'comment-diff-hunk': commentOnDiffHunk(a1, Number(a2)); break;
+        case 'revert-diff-hunk': revertDiffHunk(a1, Number(a2)); break;
+        case 'remove-queued-prompt': removeQueuedPrompt(Number(a1)); break;
+        case 'delete-post-hook': deletePostHook(a1); break;
+        case 'add-post-hook-preset': quickAddPostHook(a1, a2, a3, a4 || 'PostToolUse'); break;
+        case 'apply-workspace': applyWorkspaceChoice(a1); break;
+        case 'delete-worktree': deleteWorktreeItem(a1); break;
+        case 'switch-provider-model': quickSwitchProviderModel(a1, a2); break;
+        case 'open-providers-from-popover':
+          if (a1 === 'closeModelPopover') closeModelPopover();
+          else if (a1 === 'closeTopbarModelPopover') closeTopbarModelPopover();
+          openProvidersView(a2 === '1');
+          break;
+        case 'open-provider-preset': openProviderStep2FromPreset(a1); break;
+        case 'set-provider-default-model': setProviderDefaultModelQuick(a1, a2); break;
+        case 'set-default-provider': setDefaultProviderCard(a1); break;
+        case 'test-provider': testProviderCard(a1); break;
+        case 'edit-provider': openEditProviderModal(a1); break;
+        case 'delete-provider': deleteProviderCard(a1, a2); break;
+        case 'select-provider-cat': selectProviderCategory(a1); break;
+        case 'set-wizard-default-model': setWizardDefaultModel(a1); break;
+        case 'remove-wizard-model': removeWizardModel(a1); break;
+        case 'open-skill': openSkillDetailSheet(a1); break;
+        case 'preview-rec-skill': previewRecommendedSkill(a1); break;
+        case 'install-rec-skill': installRecommendedSkill(a1); break;
+        case 'open-mcp-detail': openMcpDetailSheet(a1); break;
+        case 'disconnect-mcp': disconnectMcp(a1); break;
+        case 'open-mcp-template': openMcpTemplate(a1); break;
+        case 'enable-demo-mcp': toggleDemoMcp(true); break;
+        case 'toggle-archive-session': toggleArchiveSession(a1, a2 === '1'); break;
+        case 'open-session-menu': openSessionContextMenu(e, a1, el); break;
+        case 'ctx-rename-session': closeSessionContextMenu(); renameSession(a1, a2); break;
+        case 'ctx-pin-session': closeSessionContextMenu(); togglePinSession(a1, a2 === '1'); break;
+        case 'ctx-fork-session': closeSessionContextMenu(); forkSessionLatest(a1); break;
+        case 'ctx-export-md': closeSessionContextMenu(); exportSessionById(a1); break;
+        case 'ctx-export-html': closeSessionContextMenu(); exportSessionHtmlById(a1); break;
+        case 'ctx-copy-ws': closeSessionContextMenu(); copySessionWorkspace(a1); break;
+        case 'ctx-archive-session': closeSessionContextMenu(); toggleArchiveSession(a1, a2 === '1'); break;
+        case 'ctx-remove-session': closeSessionContextMenu(); removeSession(a1); break;
+        case 'rewind-edit': rewindAndEdit(Number(a1)); break;
+        case 'fork-at': forkAt(Number(a1)); break;
+        case 'copy-text-msg': copyTextMsg(Number(a1)); break;
+        case 'decide-approval': decideApproval(a1, a2 === '1', a3 === '1'); break;
+        case 'remove-perm-rule': removePermissionRule(a1, a2); break;
+        case 'add-perm-rule': quickAddPermRule(a1, a2); break;
+        case 'remove-attached-img': removeAttachedImage(Number(a1)); break;
+        case 'select-perm-mode': selectPermMode(a1); break;
+      }
+    });
+
+    document.addEventListener('change', (e) => {
+      const el = e.target.closest('[data-change-action]');
+      if (!el) return;
+      const action = el.dataset.changeAction;
+      const a1 = el.dataset.arg ?? '';
+      if (action === 'toggle-provider-enabled') toggleProviderEnabled(a1, Boolean(el.checked));
+      else if (action === 'toggle-skill-enabled') toggleSkillEnabled(a1, Boolean(el.checked));
+      else if (action === 'toggle-demo-mcp') toggleDemoMcp(Boolean(el.checked));
+    });
+
+    document.addEventListener('mousedown', (e) => {
+      const el = e.target.closest('[data-mousedown-action]');
+      if (!el) return;
+      e.preventDefault();
+      const action = el.dataset.mousedownAction;
+      const a1 = el.dataset.arg ?? '';
+      if (action === 'apply-prompt-slash') applyPromptSlashCommand(a1);
+      else if (action === 'exec-slash') executeSlashCommand(a1);
+      else if (action === 'apply-at-mention') applyAtMention(a1);
+      else if (action === 'run-cmd-palette') runCmdPaletteIdx(Number(a1));
     });
 
     init().catch(err => showToast('初始化失败: ' + err.message, 'err'));

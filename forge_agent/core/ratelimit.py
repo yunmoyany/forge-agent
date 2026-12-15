@@ -36,14 +36,26 @@ class _Bucket:
 class TenantRateLimiter:
     """Per-tenant RPM (runs/min) and TPM (tokens/min) Token Bucket governance limiter."""
 
-    def __init__(self, rpm_limit: int = 30, tpm_limit: int = 200_000) -> None:
+    def __init__(self, rpm_limit: int = 30, tpm_limit: int = 200_000, max_tenants: int = 1000) -> None:
         self.rpm_limit = max(1, rpm_limit)
         self.tpm_limit = max(1000, tpm_limit)
+        self.max_tenants = max(16, int(max_tenants))
         self._rpm_buckets: dict[str, _Bucket] = {}
         self._tpm_buckets: dict[str, _Bucket] = {}
 
+    def _evict_oldest_if_full(self) -> None:
+        if len(self._rpm_buckets) < self.max_tenants:
+            return
+        oldest_tid = min(
+            self._rpm_buckets,
+            key=lambda tid: max(self._rpm_buckets[tid].last_ts, self._tpm_buckets[tid].last_ts),
+        )
+        self._rpm_buckets.pop(oldest_tid, None)
+        self._tpm_buckets.pop(oldest_tid, None)
+
     def _get_buckets(self, tenant_id: str, now: float) -> tuple[_Bucket, _Bucket]:
         if tenant_id not in self._rpm_buckets:
+            self._evict_oldest_if_full()
             self._rpm_buckets[tenant_id] = _Bucket(
                 capacity=float(self.rpm_limit),
                 refill_per_sec=self.rpm_limit / 60.0,
@@ -63,18 +75,22 @@ class TenantRateLimiter:
     ) -> tuple[bool, float, str]:
         now = time.monotonic()
         rpm, tpm = self._get_buckets(tenant_id, now)
+        rpm.refill(now)
+        tpm.refill(now)
 
-        ok_rpm, retry_rpm = rpm.try_consume(1.0, now)
-        if not ok_rpm:
+        if rpm.tokens < 1.0:
+            retry_rpm = round((1.0 - rpm.tokens) / rpm.refill_per_sec, 2) if rpm.refill_per_sec > 0 else 60.0
             return False, retry_rpm, f"RPM quota exceeded ({self.rpm_limit}/min) for tenant '{tenant_id}'."
 
-        tpm.refill(now)
-        if tpm.tokens < min(estimated_tokens, self.tpm_limit):
-            retry_tpm = round(
-                (min(estimated_tokens, self.tpm_limit) - tpm.tokens) / tpm.refill_per_sec, 2
+        needed_tokens = min(estimated_tokens, self.tpm_limit)
+        if tpm.tokens < needed_tokens:
+            retry_tpm = (
+                round((needed_tokens - tpm.tokens) / tpm.refill_per_sec, 2) if tpm.refill_per_sec > 0 else 60.0
             )
             return False, retry_tpm, f"TPM quota exceeded ({self.tpm_limit}/min) for tenant '{tenant_id}'."
 
+        # Commit RPM deduction only after both RPM and TPM checks succeed
+        rpm.tokens -= 1.0
         return True, 0.0, "ok"
 
     def record_token_usage(self, tenant_id: str, tokens: int) -> None:

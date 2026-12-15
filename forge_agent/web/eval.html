@@ -328,7 +328,7 @@
       <span class="badge-lab">Eval Studio</span>
     </div>
     <div class="row">
-      <span class="pill" id="versionBadge">v0.36.0</span>
+      <span class="pill" id="versionBadge">v0.37.0</span>
       <button type="button" id="themeToggleBtn" title="切换深色 / 浅色主题">深色</button>
       <a class="btn" href="/">← 返回用户工作台</a>
     </div>
@@ -413,8 +413,47 @@
       setTimeout(() => t.classList.remove('show'), 2200);
     }
 
+    function getApiToken() {
+      try {
+        return sessionStorage.getItem('forge_api_token') || localStorage.getItem('forge_api_token') || '';
+      } catch (_) {
+        return '';
+      }
+    }
+    function setApiToken(tok) {
+      const clean = String(tok || '').trim();
+      try {
+        if (clean) {
+          sessionStorage.setItem('forge_api_token', clean);
+          localStorage.setItem('forge_api_token', clean);
+        } else {
+          sessionStorage.removeItem('forge_api_token');
+          localStorage.removeItem('forge_api_token');
+        }
+      } catch (_) {}
+    }
+    function withAuthTokenUrl(url) {
+      const tok = getApiToken();
+      if (!tok) return url;
+      const sep = url.includes('?') ? '&' : '?';
+      return `${url}${sep}token=${encodeURIComponent(tok)}`;
+    }
+
     async function api(path, opts = {}) {
-      const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      const { headers: extraHeaders, _retriedAuth, ...restOpts } = opts;
+      const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
+      const tok = getApiToken();
+      if (tok && !headers['X-Forge-Token'] && !headers['Authorization']) {
+        headers['X-Forge-Token'] = tok;
+      }
+      const res = await fetch(path, { ...restOpts, headers });
+      if (res.status === 401 && !_retriedAuth) {
+        const entered = prompt('服务端已开启 FORGE_API_TOKEN 鉴权，请输入 API Token：', tok);
+        if (entered && entered.trim()) {
+          setApiToken(entered.trim());
+          return api(path, { ...opts, _retriedAuth: true });
+        }
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
         throw new Error(err.detail || res.statusText);
@@ -610,7 +649,7 @@
         });
         activeEvalId = res.eval_id;
         if (evalEventSource) evalEventSource.close();
-        const es = new EventSource(`/api/eval/runs/${res.eval_id}/events`);
+        const es = new EventSource(withAuthTokenUrl(`/api/eval/runs/${res.eval_id}/events`));
         evalEventSource = es;
 
         es.addEventListener('task_started', (ev) => {

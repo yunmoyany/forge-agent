@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+
+from forge_agent.sandbox.base import resolve_safe_path
+
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
@@ -83,19 +87,30 @@ BUILTIN_COMMANDS: tuple[SlashCommand, ...] = (
 
 
 def _parse_command_markdown(name: str, raw: str, path: Path) -> SlashCommand:
-    text = raw.replace("\r\n", "\n").strip()
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
     desc = ""
     body = text
     fm = _FM_RE.match(text)
     if fm:
         header = fm.group(1)
         body = text[fm.end() :].strip()
-        for line in header.splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                if k.strip().lower() == "description":
-                    desc = v.strip().strip('"').strip("'")
+        parsed_yaml: Any = None
+        try:
+            parsed_yaml = yaml.safe_load(header)
+        except yaml.YAMLError:
+            parsed_yaml = None
+        if isinstance(parsed_yaml, dict):
+            for k, v in parsed_yaml.items():
+                if str(k).strip().lower() == "description" and v is not None:
+                    desc = str(v).strip()
                     break
+        else:
+            for line in header.splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    if k.strip().lower() == "description":
+                        desc = v.strip().strip('"').strip("'")
+                        break
     if not desc:
         for line in body.splitlines():
             clean = line.strip().lstrip("#").strip()
@@ -127,10 +142,13 @@ class SlashCommandRegistry:
                 if not _SLUG_RE.match(slug):
                     continue
                 try:
-                    raw = fp.read_text(encoding="utf-8", errors="replace")
-                except OSError:
+                    safe_fp = resolve_safe_path(self.commands_dir, fp.name)
+                    if not safe_fp.is_file():
+                        continue
+                    raw = safe_fp.read_text(encoding="utf-8", errors="replace")
+                except (OSError, PermissionError):
                     continue
-                merged[slug] = _parse_command_markdown(slug, raw, fp)
+                merged[slug] = _parse_command_markdown(slug, raw, safe_fp)
         # Put workspace-defined commands first, then built-in sorted by name
         return sorted(merged.values(), key=lambda c: (0 if c.source == "workspace" else 1, c.name))
 
@@ -149,9 +167,10 @@ class SlashCommandRegistry:
         if not body:
             raise ValueError("指令提示词模板不能为空。")
         self.commands_dir.mkdir(parents=True, exist_ok=True)
-        fp = self.commands_dir / f"{slug}.md"
-        desc_clean = description.strip().replace("\n", " ") or f"自定义指令 /{slug}"
-        content = f"---\ndescription: {desc_clean}\n---\n\n{body}\n"
+        fp = resolve_safe_path(self.commands_dir, f"{slug}.md")
+        desc_clean = re.sub(r"[\r\n]+", " ", description.strip()).strip() or f"自定义指令 /{slug}"
+        fm_yaml = yaml.safe_dump({"description": desc_clean}, sort_keys=False, allow_unicode=True).strip()
+        content = f"---\n{fm_yaml}\n---\n\n{body}\n"
         fp.write_text(content, encoding="utf-8")
         return _parse_command_markdown(slug, content, fp)
 
@@ -159,7 +178,10 @@ class SlashCommandRegistry:
         slug = name.strip().lstrip("/").lower()
         if not _SLUG_RE.match(slug):
             return False
-        fp = self.commands_dir / f"{slug}.md"
+        try:
+            fp = resolve_safe_path(self.commands_dir, f"{slug}.md")
+        except PermissionError:
+            return False
         if fp.is_file():
             fp.unlink()
             return True

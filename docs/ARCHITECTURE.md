@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.36.0`）。  
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.37.0`）。  
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -138,7 +138,8 @@ flowchart TB
 | **v0.33** | ✅ 已完成 | **真实 92 文件 Java+Vue 全栈项目实战反哺**：在实战自主审计并优化 `yunmo-edu-platform`（15 个 Java 文件改造 + 62 项 JUnit 5 测试 100% `mvn test` 通过）过程中捕获并修复 2 项真实大仓痛点——修复 `cli.py` 非 TTY 环境下传入位置 `prompt` 时阻塞读 `sys.stdin.read()` 的死锁 Bug；将默认上下文与预算阈值面向现代 128k+ 模型与真实多文件仓库调优为 `tool_output_max_chars=12000` / `compact_threshold_tokens=64000` / `max_token_budget=400000` / `max_steps=25` |
 | **v0.34** | ✅ 已完成 | **AES-256-GCM 多模型供应商管理 & Tauri 2 桌面客户端**：移除硬编码默认模型，内置 15 家主流/聚合/本地预置供应商、AES-256-GCM 加密密钥落库、`/models` 自动探测、真实最小 Token 探活、纯内联矢量品牌图标、以及 Windows/Linux **Tauri 2 + PyInstaller Sidecar** 跨平台桌面端 |
 | **v0.35** | ✅ 已完成 | **全栈安全、推理模型与可靠性深度加固**：修复 Stale Read Guard 跨工具指纹接线；完善 `reasoning_content` 持久化与 DeepSeek/OpenAI 线缆协议隔离（`o1`/`o3`/`o4` 自动省略 `temperature`）；`web_fetch` & `providers` 纵深 SSRF 防护（拦截 CGNAT/云元数据 IPv4/IPv6-mapped/十六进制及跨源跳转泄漏）；`LocalSandbox`/后台进程跨平台进程树强杀与 8 KiB 分块流式读取；SQLite 历史库平滑迁移与原子 `fork_session`；CLI `chat`/`recipe`/`/compact` 全链路修复；Web/Eval/Tauri 健壮性加固 |
-| **v0.36（当前）** | ✅ 已完成 | **Agentic 工具人体工学、后端安全中间件、深色主题与生态打磨**：`edit_file` 支持 `replace_all` + 多命中行号 + `difflib` 近似行提示；`grep_search` 支持 `glob`/`case_insensitive`/`fixed_strings`/`context_lines`/`files_only`（`rg` 与 Python 双引擎对齐）；新增 `process_list` 与 `process_output(since_line)` 增量游标、`git_inspect(blame / show --patch)`、`read_file` 超长压缩行截断；MCP 64 字符工具名确定性截断 + 图像块摘要 + 流式有界 SSE 与 `DELETE` 会话释放；`DockerSandbox` 超时孤儿容器强杀；`RepoMap` 查询优先排序与 Java/Rust 符号增强；FastAPI DNS-Rebinding `Host` / Cross-Origin CSRF / 可选 `FORGE_API_TOKEN` 安全中间件 + `POST /api/recipes/run`；Web & Eval Studio 同步深浅色主题与动态 `/api/modes` 选择器；Tauri Windows 进程树清理与非 root 生产 `Dockerfile` |
+| **v0.36** | ✅ 已完成 | **Agentic 工具人体工学、后端安全中间件、深色主题与生态打磨**：`edit_file` 支持 `replace_all` + 多命中行号 + `difflib` 近似行提示；`grep_search` 支持 `glob`/`case_insensitive`/`fixed_strings`/`context_lines`/`files_only`（`rg` 与 Python 双引擎对齐）；新增 `process_list` 与 `process_output(since_line)` 增量游标、`git_inspect(blame / show --patch)`、`read_file` 超长压缩行截断；MCP 64 字符工具名确定性截断 + 图像块摘要 + 流式有界 SSE 与 `DELETE` 会话释放；`DockerSandbox` 超时孤儿容器强杀；`RepoMap` 查询优先排序与 Java/Rust 符号增强；FastAPI DNS-Rebinding `Host` / Cross-Origin CSRF / 可选 `FORGE_API_TOKEN` 安全中间件 + `POST /api/recipes/run`；Web & Eval Studio 同步深浅色主题与动态 `/api/modes` 选择器；Tauri Windows 进程树清理与非 root 生产 `Dockerfile` |
+| **v0.37（当前）** | ✅ 已完成 | **纵深安全封口、零内联 DOM XSS 与高并发可靠性加固**：彻底移除 Web 前端 50+ 处内联事件字符串拼接改用统一 `data-*` 安全事件委托并补齐 `FORGE_API_TOKEN` 鉴权透传（含 `EventSource` 与导出链接）；FastAPI 升级端口感知 Localhost CSRF 守卫、有界 SSE 队列/历史缓冲与停机广播、`_worker`/`compact` 连接清理及 `?light=1` 非阻塞异步化；封堵 `POST /api/recipes/run` 任意路径探测与 `verify_cmd` 审批绕过；阻止恶意仓库 `.forge/modes.json` 覆盖内置只读模式或提权 `turbo`；`rules`/`commands`/`skills` 全面切换 `yaml.safe_dump`、软链隔离与 Skill L3 子目录越权/禁用拦截；`OTelSpanExporter` 10 MB 轮转 + 尾部倒读 + 标准 OTLP 属性格式，`TenantRateLimiter` 原子双检不误扣 RPM + 租户上限淘汰；前端补齐会话切换竞态守卫、智能滚底与 SSE 重连去重 |
 
 ---
 

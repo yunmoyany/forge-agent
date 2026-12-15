@@ -890,7 +890,7 @@ def recipe_run(
 ) -> None:
     """Execute a parameterized multi-stage YAML recipe workflow."""
     ws = Path(workspace).resolve()
-    spec = RecipeRegistry(ws).get(recipe)
+    spec = RecipeRegistry(ws).get(recipe, allow_arbitrary_path=True)
     if spec is None:
         console.print(f"[red]Recipe '{recipe}' not found.[/red]")
         raise typer.Exit(code=1)

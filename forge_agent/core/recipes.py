@@ -20,8 +20,9 @@ from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient
+from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.core.redaction import redact_text
-from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 from forge_agent.storage.store import SessionStore
 
 _PARAM_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
@@ -158,6 +159,19 @@ def render_recipe_template(text: str, params: dict[str, str]) -> str:
     return _PARAM_RE.sub(_sub, text)
 
 
+def _safe_nonneg_int(val: Any, *, field_name: str, cap: int | None = None) -> int:
+    if val is None or val == "":
+        return 0
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        raise ValueError(f"Recipe field '{field_name}' must be an integer.")
+    try:
+        parsed = int(val)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Recipe field '{field_name}' must be an integer.") from exc
+    parsed = max(0, parsed)
+    return min(cap, parsed) if cap is not None else parsed
+
+
 def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "file", path: str = "") -> RecipeSpec:
     data = yaml.safe_load(raw)
     if not isinstance(data, dict):
@@ -168,8 +182,11 @@ def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "
     desc = str(data.get("description") or f"Workflow recipe '{name}'").strip()
     mode = str(data.get("mode") or "code").strip().lower()
 
+    raw_params = data.get("parameters")
+    if raw_params is not None and not isinstance(raw_params, list):
+        raise ValueError(f"Recipe '{name}' field 'parameters' must be a list.")
     params: list[RecipeParameter] = []
-    for item in data.get("parameters") or []:
+    for item in raw_params or []:
         if not isinstance(item, dict) or not item.get("name"):
             continue
         params.append(
@@ -181,8 +198,11 @@ def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "
             )
         )
 
+    raw_steps = data.get("steps")
+    if raw_steps is not None and not isinstance(raw_steps, list):
+        raise ValueError(f"Recipe '{name}' field 'steps' must be a list.")
     steps: list[RecipeStep] = []
-    for idx, st in enumerate(data.get("steps") or [], start=1):
+    for idx, st in enumerate(raw_steps or [], start=1):
         if isinstance(st, str) and st.strip():
             steps.append(RecipeStep(id=f"step_{idx}", prompt=st.strip()))
         elif isinstance(st, dict) and str(st.get("prompt") or "").strip():
@@ -192,8 +212,12 @@ def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "
                     prompt=str(st["prompt"]).strip(),
                     mode=str(st.get("mode") or "").strip().lower(),
                     verify_cmd=str(st.get("verify_cmd") or "").strip(),
-                    max_steps=max(0, int(st.get("max_steps", 0) or 0)),
-                    max_retries=max(0, min(5, int(st.get("max_retries", st.get("verify_retries", 0)) or 0))),
+                    max_steps=_safe_nonneg_int(st.get("max_steps", 0), field_name="max_steps"),
+                    max_retries=_safe_nonneg_int(
+                        st.get("max_retries", st.get("verify_retries", 0)),
+                        field_name="max_retries",
+                        cap=5,
+                    ),
                 )
             )
     if not steps:
@@ -264,19 +288,28 @@ class RecipeRegistry:
         if self.recipes_dir.is_dir():
             for fp in sorted(list(self.recipes_dir.glob("*.yaml")) + list(self.recipes_dir.glob("*.yml"))):
                 try:
-                    raw = fp.read_text(encoding="utf-8", errors="replace")
-                    spec = parse_recipe_yaml(raw, default_name=fp.stem, source="workspace", path=str(fp))
+                    safe_fp = resolve_safe_path(self.recipes_dir, fp.name)
+                    if not safe_fp.is_file():
+                        continue
+                    raw = safe_fp.read_text(encoding="utf-8", errors="replace")
+                    spec = parse_recipe_yaml(raw, default_name=safe_fp.stem, source="workspace", path=str(safe_fp))
                     merged[spec.name] = spec
-                except (OSError, ValueError, yaml.YAMLError):
+                except (OSError, PermissionError, ValueError, TypeError, yaml.YAMLError):
                     continue
         return sorted(merged.values(), key=lambda r: (0 if r.source == "workspace" else 1, r.name))
 
-    def get(self, name_or_path: str) -> RecipeSpec | None:
-        candidate = Path(name_or_path)
-        if candidate.is_file():
-            raw = candidate.read_text(encoding="utf-8", errors="replace")
-            return parse_recipe_yaml(raw, default_name=candidate.stem, source="file", path=str(candidate.resolve()))
-        slug = name_or_path.strip().lower()
+    def get(self, name_or_path: str, *, allow_arbitrary_path: bool = False) -> RecipeSpec | None:
+        raw_ref = (name_or_path or "").strip()
+        if not raw_ref:
+            return None
+        if allow_arbitrary_path:
+            candidate = Path(raw_ref)
+            if candidate.is_file():
+                raw = candidate.read_text(encoding="utf-8", errors="replace")
+                return parse_recipe_yaml(raw, default_name=candidate.stem, source="file", path=str(candidate.resolve()))
+        slug = raw_ref.lower()
+        if not _RECIPE_SLUG_RE.match(slug):
+            return None
         for r in self.list_recipes():
             if r.name == slug:
                 return r
@@ -355,14 +388,18 @@ async def run_recipe(
                 break
 
             vcmd = render_recipe_template(step_spec.verify_cmd, resolved_params)
+            perm_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
             verify_policy = SecurityPolicyHook(
                 require_approval_for_edits=not auto_approve,
                 permission_mode="turbo" if auto_approve else "default",
+                permission_store=perm_store,
             )
             vdecision = verify_policy.evaluate("run_bash", {"command": vcmd})
-            if vdecision.action == HookAction.DENY:
+            if vdecision.action == HookAction.DENY or (
+                vdecision.action == HookAction.REQUIRE_APPROVAL and not auto_approve
+            ):
                 verify_exit = -1
-                verify_out = f"Verification command blocked by security policy: {vdecision.reason}"
+                verify_out = f"Verification command blocked by security policy ({vdecision.action.value}): {vdecision.reason}"
                 st_status = "verify_failed"
                 break
             vres = await sandbox.run_command(vcmd, timeout=30)

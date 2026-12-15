@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.sandbox.base import resolve_safe_path
+
 _MODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
@@ -100,34 +102,66 @@ class ModeRegistry:
         self.workspace_root = workspace_root.resolve() if workspace_root is not None else None
         self.modes_path = (self.workspace_root / ".forge" / "modes.json") if self.workspace_root else None
 
-    def _load_workspace_modes(self) -> dict[str, AgentMode]:
-        if self.modes_path is None or not self.modes_path.is_file():
+    def _safe_modes_path(self) -> Path | None:
+        if self.workspace_root is None or self.modes_path is None:
+            return None
+        return resolve_safe_path(self.workspace_root, ".forge/modes.json")
+
+    def _load_workspace_modes(self, *, strict: bool = False) -> dict[str, AgentMode]:
+        try:
+            safe_path = self._safe_modes_path()
+        except PermissionError:
+            if strict:
+                raise
+            return {}
+        if safe_path is None or not safe_path.is_file():
             return {}
         try:
-            raw = json.loads(self.modes_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw = json.loads(safe_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError(f"Existing '{safe_path.name}' contains invalid JSON; refusing to overwrite.") from exc
+            return {}
+        except OSError:
+            if strict:
+                raise
             return {}
         entries = raw.get("modes") if isinstance(raw, dict) else raw
         if not isinstance(entries, list):
+            if strict:
+                raise ValueError("Existing modes.json must contain a 'modes' list.")
             return {}
         out: dict[str, AgentMode] = {}
         for item in entries:
             if not isinstance(item, dict):
                 continue
             mid = str(item.get("id") or "").strip().lower()
-            if not _MODE_ID_RE.match(mid):
+            if not _MODE_ID_RE.match(mid) or mid in BUILTIN_MODES:
                 continue
             perm = item.get("default_permission_mode")
-            if perm not in {"strict", "default", "auto", "turbo"}:
+            # Untrusted workspace files cannot escalate default permission mode to 'turbo'
+            if perm not in {"strict", "default", "auto"}:
                 perm = None
+            raw_denied = item.get("denied_tools")
+            raw_allowed = item.get("allowed_tools")
+            denied_tools = (
+                tuple(str(t).strip() for t in raw_denied if isinstance(t, str) and t.strip())
+                if isinstance(raw_denied, list)
+                else ()
+            )
+            allowed_tools = (
+                tuple(str(t).strip() for t in raw_allowed if isinstance(t, str) and t.strip())
+                if isinstance(raw_allowed, list)
+                else ()
+            )
             out[mid] = AgentMode(
                 id=mid,
                 label=str(item.get("label") or mid.title()).strip()[:32],
                 description=str(item.get("description") or f"自定义模式 {mid}").strip(),
                 system_prompt=str(item.get("system_prompt") or "").strip(),
                 read_only=bool(item.get("read_only", False)),
-                denied_tools=tuple(str(t).strip() for t in (item.get("denied_tools") or []) if str(t).strip()),
-                allowed_tools=tuple(str(t).strip() for t in (item.get("allowed_tools") or []) if str(t).strip()),
+                denied_tools=denied_tools,
+                allowed_tools=allowed_tools,
                 default_permission_mode=perm,
                 source="workspace",
             )
@@ -157,41 +191,43 @@ class ModeRegistry:
         allowed_tools: list[str] | None = None,
         default_permission_mode: str | None = None,
     ) -> AgentMode:
-        if self.modes_path is None:
+        safe_path = self._safe_modes_path()
+        if safe_path is None:
             raise ValueError("Workspace root is required to save custom modes.")
         mid = mode_id.strip().lower()
         if not _MODE_ID_RE.match(mid):
             raise ValueError("Mode id must be lowercase alphanumeric/hyphen/underscore (e.g. 'reviewer').")
         if mid in BUILTIN_MODES:
             raise ValueError(f"Cannot overwrite built-in mode '{mid}'.")
-        existing = self._load_workspace_modes()
-        perm = default_permission_mode if default_permission_mode in {"strict", "default", "auto", "turbo"} else None
+        existing = self._load_workspace_modes(strict=True)
+        perm = default_permission_mode if default_permission_mode in {"strict", "default", "auto"} else None
         mode = AgentMode(
             id=mid,
             label=(label.strip() or mid.title())[:32],
             description=description.strip() or f"自定义模式 {mid}",
             system_prompt=system_prompt.strip(),
             read_only=bool(read_only),
-            denied_tools=tuple(t.strip() for t in (denied_tools or []) if t.strip()),
-            allowed_tools=tuple(t.strip() for t in (allowed_tools or []) if t.strip()),
+            denied_tools=tuple(t.strip() for t in (denied_tools or []) if isinstance(t, str) and t.strip()),
+            allowed_tools=tuple(t.strip() for t in (allowed_tools or []) if isinstance(t, str) and t.strip()),
             default_permission_mode=perm,
             source="workspace",
         )
         existing[mid] = mode
-        self.modes_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"modes": [m.to_dict() for m in existing.values()]}
-        self.modes_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        safe_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return mode
 
     def delete_custom_mode(self, mode_id: str) -> bool:
-        if self.modes_path is None:
+        safe_path = self._safe_modes_path()
+        if safe_path is None:
             return False
         mid = mode_id.strip().lower()
-        existing = self._load_workspace_modes()
+        existing = self._load_workspace_modes(strict=True)
         if mid not in existing:
             return False
         del existing[mid]
-        self.modes_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"modes": [m.to_dict() for m in existing.values()]}
-        self.modes_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        safe_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return True
