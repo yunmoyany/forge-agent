@@ -112,6 +112,7 @@
     [data-theme="dark"] ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
     [data-theme="dark"] .diff-add { color: #86efac; background: rgba(22, 163, 74, 0.18); }
     [data-theme="dark"] .diff-del { color: #fca5a5; background: rgba(220, 38, 38, 0.18); }
+    [data-theme="dark"] .diff-hunk { color: #7dd3fc; background: rgba(14, 165, 233, 0.16); }
     [data-theme="dark"] .approval-card {
       border-color: rgba(245, 158, 11, 0.55);
       background: linear-gradient(180deg, rgba(245, 158, 11, 0.14) 0%, var(--bg-surface) 100%);
@@ -1158,14 +1159,14 @@
     .md li { margin: 3px 0; }
     .md code {
       font-family: var(--mono); font-size: 12.5px;
-      background: rgba(24, 24, 27, 0.06);
-      padding: 1.5px 5px; border-radius: 5px; color: #27272a;
+      background: var(--bg-subtle);
+      padding: 1.5px 5px; border-radius: 5px; color: var(--ink);
     }
     .md pre {
       margin: 10px 0; padding: 13px 14px;
       background: var(--bg-code); border: 1px solid var(--border);
       border-radius: 12px; overflow-x: auto;
-      font-family: var(--mono); font-size: 12px; line-height: 1.58; color: #27272a;
+      font-family: var(--mono); font-size: 12px; line-height: 1.58; color: var(--ink);
     }
     .md pre code { background: none; padding: 0; }
     .code-wrap {
@@ -1521,7 +1522,7 @@
       background: var(--bg-code);
       padding: 11px 13px;
       font-family: var(--mono); font-size: 11.5px; line-height: 1.58;
-      max-height: 300px; overflow: auto; white-space: pre; color: #27272a;
+      max-height: 300px; overflow: auto; white-space: pre; color: var(--ink);
     }
     .diff-add { color: #166534; background: #dcfce7; display: block; margin: 0 -13px; padding: 0 13px; }
     .diff-del { color: #991b1b; background: #fee2e2; display: block; margin: 0 -13px; padding: 0 13px; }
@@ -1647,7 +1648,7 @@
       max-height: 280px;
       overflow: auto;
       white-space: pre;
-      color: #27272a;
+      color: var(--ink);
     }
     .composer:focus-within {
       box-shadow: 0 4px 20px rgba(24, 24, 27, 0.08), 0 0 0 1.5px rgba(24, 24, 27, 0.22);

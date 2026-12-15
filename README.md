@@ -2,13 +2,31 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.37.0-18181b.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-v0.37.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Tests](https://img.shields.io/badge/tests-173%20passed-059669.svg)](tests/)
+[![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
-> 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
+> 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、深浅色可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
 
-[系统架构文档](docs/ARCHITECTURE.md) · [评测基准报告](docs/BENCHMARK_REPORT.md) · [桌面端构建说明](desktop/README.md)
+[系统架构文档](docs/ARCHITECTURE.md) · [评测基准报告](docs/BENCHMARK_REPORT.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
+
+---
+
+## 界面预览
+
+> **白盒可观测 Web 工作台（深色模式）**：实时流式思维链与 Unified Diff 补丁视图、AST 语法守卫、右侧 Trace 瀑布图（KV-Cache 命中率 / 美元成本 / 延迟）与 File Checkpoints 一键回滚。
+
+![ForgeAgent Dark Mode Workbench — Unified Diff, KV-Cache & Trace Waterfall](docs/screenshots/workbench-dark.png)
+
+> **独立 Mini-SWE-Bench 自动化评测台（`/eval`）**：16 题跨语言（Python + JS）隔离沙箱 + 100% 隐藏测试客观判题、多策略 A/B 对比与真实 Token / KV-Cache / 成本量化矩阵。
+
+![ForgeAgent Eval Studio — Cross-Language Mini-SWE-Bench A/B Benchmark](docs/screenshots/eval-studio-dark.png)
+
+> **多模型供应商管理中心（浅色模式）**：15 家主流/聚合/本地预置 + 任意自定义 OpenAI 兼容网关，API Key 经 AES-256-GCM 加密落库、自动拉取 `/models` 与真实探活。
+
+![ForgeAgent Multi-Provider Management — AES-256-GCM Encrypted Keys & Inline Brand Icons](docs/screenshots/providers-light.png)
 
 ---
 
@@ -17,11 +35,11 @@
 | 能力域 | 核心实现 |
 | :--- | :--- |
 | **多模型供应商管理** | 彻底去除固定模型硬编码；内置 15 家主流云端/聚合/本地预置（含 OneAPI / NewAPI / Ollama 免密），**AES-256-GCM 加密落库**、脱敏展示、自动探测 `/models`、最小 Token 真实探活与纯内联官方矢量品牌图标 |
-| **白盒异步 Harness** | 手写事件驱动 Agent Loop：只读波次并发（`asyncio.gather`）、原生 `reasoning_content` 思维链流式折叠、`run_bash` 实时逐行输出、Stuck Detector 两阶段自愈、运行中优雅取消与后续消息排队 |
-| **上下文与 KV-Cache** | 零原生依赖 **AST Repo Map**、`.gitignore`/`.forgeignore` 统一过滤、冻结前缀与 Anthropic `cache_control` 断点、实时 KV-Cache 命中率（实测 90%+）与美元成本监控、60% 压力门控两级压缩与超限自愈 |
-| **安全护栏与双重回滚** | 四档本地权限（`strict` / `default` / `auto` / `turbo`）、引号感知 Shell 子句级拦截、全链路敏感凭证脱敏、**File Checkpoints + Shadow Git 整库影子快照**、Stale Read Guard 与 LSP/AST 静态诊断钩子 |
-| **沙箱与多代理** | `LocalSandbox` 路径防逃逸 + `DockerSandboxPool` 无网常驻复用容器；`Code / Plan / Debug / Ask` 多模式 + 条件规则；只读 **Explorer** 与独立 Git Worktree **Worker** 子代理 |
-| **生态扩展与评测** | 原生 JSON-RPC 2.0 **MCP Client**（Tools + Resources + Prompts）、渐进式 `SKILL.md`、多阶段 YAML Recipes 工作流、**16 题跨语言 Mini-SWE-Bench** 并发评测（`/eval`）、**Tauri 2** Windows/Linux 桌面端 |
+| **白盒异步 Harness** | 手写事件驱动 Agent Loop：只读波次并发（`asyncio.gather`）、原生 `reasoning_content` 思维链流式折叠与 `o1/o3/o4` 协议适配、`run_bash` 实时逐行输出、Stuck Detector 两阶段自愈、运行中优雅取消与后续消息排队 |
+| **上下文与 KV-Cache** | 零原生依赖 **AST Repo Map**（支持查询优先排序与 Py/JS/TS/Go/Rust/Java）、`.gitignore`/`.forgeignore` 统一过滤、冻结前缀与 Anthropic `cache_control` 断点、实时 KV-Cache 命中率（实测 **91.3%**）与美元成本监控、60% 压力门控两级压缩与超限自愈 |
+| **纵深安全与双重回滚** | 四档本地权限（`strict` / `default` / `auto` / `turbo`）、引号感知 Shell 子句级拦截、全链路敏感凭证脱敏、**端口感知 CSRF / DNS-Rebinding / 可选 `FORGE_API_TOKEN` / SSRF 防护 / 零内联 DOM XSS**、**File Checkpoints + Shadow Git** 双重回滚与 Stale Read Guard |
+| **沙箱与多代理** | `LocalSandbox` 路径防逃逸 + 跨平台进程树强杀 + 敏感环境变量擦除；`DockerSandboxPool` 无网常驻复用容器；`Code / Plan / Debug / Ask` 动态工作模式 + 条件规则；只读 **Explorer** 与独立 Git Worktree **Worker** 子代理 |
+| **生态扩展与评测** | 原生 JSON-RPC 2.0 **MCP Client**（Tools + Resources + Prompts）、渐进式 `SKILL.md` L1–L3、多阶段 YAML Recipes 工作流（`POST /api/recipes/run` + `verify_cmd` 门禁）、**16 题跨语言 Mini-SWE-Bench** 并发评测（`/eval`）、**173 项自动化测试** 与 **Tauri 2** 桌面端 |
 
 ---
 
@@ -161,7 +179,7 @@ uv run forge map examples/buggy_calculator
 评测采用 `clean-workspace-v1` 独立判分协议：仅提取题目声明的业务文件到全新临时目录，恢复原始文件并执行 **100% 覆盖的隐藏边界测试（`hidden_tests`）**，防止测试作弊与环境污染。
 
 ```bash
-# 1. 运行全量离线单元测试与 API 集成测试（140+ 项，不消耗 Token）
+# 1. 运行全量离线单元测试与 API 集成测试（173 项，不消耗 Token）
 uv run pytest -v -m "not live"
 
 # 2. 运行真实 LLM 端到端测试（自动读取已配置供应商或环境变量）
@@ -184,8 +202,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.33.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.33.0
+docker build -t forge-agent:v0.37.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.37.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
@@ -217,13 +235,13 @@ forge-agent/
 │   ├── eval/          # 16 题跨语言 Mini-SWE-Bench 并发评测与独立判题器
 │   ├── storage/       # SQLite WAL 存储（会话分支、Checkpoints、Shadow Snapshots、Traces）
 │   ├── api/           # FastAPI REST API + Replay-Buffered SSE 服务
-│   ├── web/           # 零构建极简浅色 Web 工作台（index.html）与独立评测台（eval.html）
+│   ├── web/           # 零构建深浅色双主题 Web 工作台（index.html）与独立评测台（eval.html）
 │   └── cli.py         # Typer + Rich 命令行工具
 ├── desktop/           # Tauri 2 (Rust) + PyInstaller 跨平台桌面客户端
 ├── skills/            # 内置 SKILL.md 技能库
 ├── examples/          # 示例 Buggy 仓库与零依赖参考 stdio MCP Server
-├── tests/             # 140+ 项确定性单测、集成测试与真实 API E2E 套件
-└── docs/              # 架构文档与评测报告
+├── tests/             # 173 项确定性单测、集成测试与 12 项真实 API E2E 套件
+└── docs/              # 架构文档、评测报告与界面高清截图
 ```
 
 ## License
