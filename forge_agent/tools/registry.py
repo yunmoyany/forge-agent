@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.tools.validation import argument_error
 
 
 @dataclass(slots=True)
@@ -71,6 +72,14 @@ class ToolRegistry:
     def to_openai_schemas(self) -> list[dict[str, Any]]:
         return [tool.to_openai_schema() for tool in self._tools.values()]
 
+    def validate_arguments(self, name: str, arguments: dict[str, Any]) -> str | None:
+        tool = self.get(name)
+        if tool is None:
+            return None
+        if not isinstance(arguments, dict):
+            return "$: expected object"
+        return argument_error(arguments, tool.parameters)
+
     async def execute(
         self, name: str, arguments: dict[str, Any], ctx: ToolContext
     ) -> ToolExecutionResult:
@@ -79,6 +88,11 @@ class ToolRegistry:
             return ToolExecutionResult(
                 output=f"Unknown tool '{name}'. Available tools: {', '.join(self.list_names())}",
                 is_error=True,
+            )
+        if error := self.validate_arguments(name, arguments):
+            return ToolExecutionResult(
+                output=f"Invalid arguments for {name}: {error}. Correct the call and retry.",
+                is_error=True, metadata={"error_type": "invalid_arguments", "detail": error},
             )
         try:
             return await tool.handler(arguments, ctx)

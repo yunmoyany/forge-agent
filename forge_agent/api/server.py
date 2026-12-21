@@ -20,9 +20,43 @@ from urllib.parse import urlparse
 import yaml
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
 
 from forge_agent import __version__
+from forge_agent.api.schemas import (
+    ApprovalDecisionRequest,
+    CompactSessionRequest,
+    ConnectMCPServerRequest,
+    CreatePostHookRequest,
+    CreateProviderRequest,
+    CreateSessionRequest,
+    CreateWorktreeRequest,
+    FetchProviderModelsRequest,
+    ForkSessionRequest,
+    GetMCPPromptRequest,
+    ImportMCPJsonRequest,
+    PermissionRuleRequest,
+    ReadMCPResourceRequest,
+    RevertHunkRequest,
+    RewindSessionRequest,
+    RunRecipeRequest,
+    SaveModeRequest,
+    SaveRuleRequest,
+    SaveSkillRequest,
+    SaveSlashCommandRequest,
+    SaveWorkspaceMemoryRequest,
+    StartEvalRequest,
+    StartRunRequest,
+    TestLLMConfigRequest,
+    TestProviderRequest,
+    TogglePostHookRequest,
+    ToggleSkillRequest,
+    UpdateGlobalSettingsRequest,
+    UpdateLLMConfigRequest,
+    UpdateProviderRequest,
+    UpdateSessionRequest,
+    WorkspaceGitCommitRequest,
+    WorkspaceGitDiscardRequest,
+)
 from forge_agent.config import Settings, get_settings
 from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.checkpoints import rollback_checkpoint, rollback_run_checkpoints
@@ -38,7 +72,6 @@ from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.providers import (
-    DEFAULT_COMPLETIONS_PATH,
     PROVIDER_CATEGORIES,
     PROVIDER_PRESETS,
     QUICK_PROVIDER_IDS,
@@ -71,266 +104,6 @@ from forge_agent.skills.loader import (
 )
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.process_manager import get_process_manager
-
-
-class CreateSessionRequest(BaseModel):
-    title: str | None = None
-    workspace: str = Field(default="examples/buggy_calculator")
-    sandbox_mode: str | None = None
-    provider: str | None = None
-    provider_id: str | None = None
-    model: str | None = None
-
-
-class UpdateSessionRequest(BaseModel):
-    provider: str | None = None
-    provider_id: str | None = None
-    model: str | None = None
-    sandbox_mode: Literal["local", "docker"] | None = None
-    title: str | None = None
-    is_pinned: bool | None = None
-    is_archived: bool | None = None
-
-
-class ForkSessionRequest(BaseModel):
-    up_to_seq: int | None = Field(default=None, ge=1)
-    title: str | None = None
-
-
-class RewindSessionRequest(BaseModel):
-    up_to_seq: int = Field(ge=0)
-    rollback_files: bool = False
-
-
-class StartRunRequest(BaseModel):
-    prompt: str = Field(min_length=1)
-    require_approval_for_edits: bool = True
-    permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None
-    enable_explorer: bool = True
-    plan_only: bool = False
-    agent_mode: str = Field(default="code", max_length=40)
-    images: list[dict[str, str]] = Field(default_factory=list)
-
-
-class SaveModeRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
-    id: str = Field(min_length=1, max_length=32)
-    label: str = Field(default="", max_length=32)
-    description: str = Field(default="", max_length=240)
-    system_prompt: str = Field(default="", max_length=4000)
-    read_only: bool = False
-    denied_tools: list[str] = Field(default_factory=list)
-    allowed_tools: list[str] = Field(default_factory=list)
-    default_permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None
-
-
-class SaveRuleRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
-    name: str = Field(min_length=1, max_length=48)
-    description: str = Field(default="", max_length=240)
-    body: str = Field(min_length=1, max_length=12000)
-    globs: list[str] = Field(default_factory=list)
-    keywords: list[str] = Field(default_factory=list)
-    always_apply: bool = False
-
-
-class RunRecipeRequest(BaseModel):
-    recipe: str = Field(min_length=1, max_length=200)
-    workspace: str = Field(default="examples/buggy_calculator")
-    params: dict[str, str] = Field(default_factory=dict)
-    provider_id: str | None = None
-    model: str | None = None
-    sandbox_mode: Literal["local", "docker"] | None = None
-    auto_approve: bool = True
-
-
-class ReadMCPResourceRequest(BaseModel):
-    server: str = Field(min_length=1)
-    uri: str = Field(min_length=1)
-
-
-class GetMCPPromptRequest(BaseModel):
-    server: str = Field(min_length=1)
-    name: str = Field(min_length=1)
-    arguments: dict[str, str] = Field(default_factory=dict)
-
-
-class RevertHunkRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
-    path: str = Field(min_length=1)
-    diff: str = Field(min_length=1)
-    hunk_index: int = Field(ge=0)
-
-
-class CompactSessionRequest(BaseModel):
-    focus: str = Field(default="", max_length=300)
-    use_llm: bool = False
-
-
-class ApprovalDecisionRequest(BaseModel):
-    approved: bool
-    comment: str = ""
-    remember_rule: bool = False
-
-
-class PermissionRuleRequest(BaseModel):
-    kind: Literal["allow", "deny"] = "allow"
-    rule: str = Field(min_length=1, max_length=200)
-
-
-class CreatePostHookRequest(BaseModel):
-    name: str = Field(default="", max_length=80)
-    matcher: str = Field(default="edit_file|write_file|multi_edit", max_length=120)
-    command: str = Field(min_length=1, max_length=300)
-    timeout: int = Field(default=15, ge=2, le=60)
-    event: Literal["PostToolUse", "Stop"] = "PostToolUse"
-
-
-class TogglePostHookRequest(BaseModel):
-    enabled: bool
-
-
-class WorkspaceGitCommitRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
-    message: str = Field(min_length=1, max_length=300)
-
-
-class WorkspaceGitDiscardRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
-    path: str = Field(min_length=1, max_length=400)
-
-
-class CreateWorktreeRequest(BaseModel):
-    workspace: str = Field(default=".")
-    name: str = Field(min_length=1, max_length=60)
-
-
-class ConnectMCPServerRequest(BaseModel):
-    name: str = Field(min_length=1)
-    transport: Literal["stdio", "http"] = "stdio"
-    command: str = ""
-    args: list[str] = Field(default_factory=list)
-    env: dict[str, str] = Field(default_factory=dict)
-    cwd: str | None = None
-    url: str = ""
-    headers: dict[str, str] = Field(default_factory=dict)
-    timeout: float = 30.0
-
-
-class UpdateLLMConfigRequest(BaseModel):
-    provider: Literal["openai"] | None = None
-    provider_id: str | None = None
-    base_url: str | None = None
-    model: str | None = None
-    api_key: str | None = None
-    clear_api_key: bool = False
-    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-
-
-class CreateProviderRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    providerType: str = Field(default="custom", max_length=48)
-    baseUrl: str = Field(min_length=1, max_length=500)
-    completionsPath: str = Field(default=DEFAULT_COMPLETIONS_PATH, max_length=200)
-    apiKey: str = Field(default="", max_length=1000)
-    models: list[str] = Field(default_factory=list)
-    defaultModel: str = Field(default="", max_length=200)
-    enabled: bool = True
-    isDefault: bool | None = None
-
-
-class UpdateProviderRequest(BaseModel):
-    name: str | None = Field(default=None, max_length=120)
-    providerType: str | None = Field(default=None, max_length=48)
-    baseUrl: str | None = Field(default=None, max_length=500)
-    completionsPath: str | None = Field(default=None, max_length=200)
-    apiKey: str | None = Field(default=None, max_length=1000)
-    clearApiKey: bool = False
-    models: list[str] | None = None
-    defaultModel: str | None = Field(default=None, max_length=200)
-    enabled: bool | None = None
-    isDefault: bool | None = None
-
-
-class FetchProviderModelsRequest(BaseModel):
-    baseUrl: str = Field(min_length=1, max_length=500)
-    apiKey: str = Field(default="", max_length=1000)
-    providerId: str | None = None
-
-
-class TestProviderRequest(BaseModel):
-    model: str | None = None
-
-
-class TestLLMConfigRequest(BaseModel):
-    provider: Literal["openai"] | None = None
-    base_url: str | None = None
-    model: str | None = None
-    api_key: str | None = None
-
-
-class UpdateGlobalSettingsRequest(BaseModel):
-    provider: Literal["openai"] | None = None
-    base_url: str | None = None
-    model: str | None = None
-    api_key: str | None = None
-    clear_api_key: bool = False
-    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
-    fallback_base_url: str | None = None
-    fallback_model: str | None = None
-    fallback_api_key: str | None = None
-    clear_fallback_api_key: bool = False
-    default_workspace: str | None = None
-    sandbox_mode: Literal["local", "docker"] | None = None
-    permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None
-    docker_image: str | None = None
-    max_steps: int | None = None
-    max_token_budget: int | None = None
-    max_cost_usd: float | None = Field(default=None, ge=0.0, le=100.0)
-    compact_threshold_tokens: int | None = None
-    tool_output_max_chars: int | None = None
-    doom_loop_threshold: int | None = None
-    subagent_max_steps: int | None = None
-    tenant_rpm_limit: int | None = None
-    tenant_tpm_limit: int | None = None
-    otlp_endpoint: str | None = None
-
-
-class SaveSkillRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=64)
-    description: str = Field(min_length=1, max_length=300)
-    tags: list[str] = Field(default_factory=list)
-    body: str = Field(min_length=1)
-
-
-class SaveSlashCommandRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=48)
-    description: str = Field(default="", max_length=200)
-    template: str = Field(min_length=1)
-    workspace: str = Field(default="examples/buggy_calculator")
-
-
-class ToggleSkillRequest(BaseModel):
-    enabled: bool
-
-
-class ImportMCPJsonRequest(BaseModel):
-    config_json: str = Field(min_length=2)
-
-
-class SaveWorkspaceMemoryRequest(BaseModel):
-    workspace: str = Field(min_length=1)
-    content: str = Field(default="")
-
-
-class StartEvalRequest(BaseModel):
-    strategies: list[str] = Field(default_factory=lambda: ["baseline_react", "full_harness"])
-    task_ids: list[str] | None = None
-    provider: str | None = None
-    provider_id: str | None = None
-    model: str | None = None
-    sandbox_mode: Literal["local", "docker"] = "local"
-    max_concurrency: int = Field(default=3, ge=1, le=8)
 
 
 _SSE_MAX_HISTORY = 4096
@@ -811,6 +584,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "Pragma": "no-cache",
                 "Expires": "0",
             },
+        )
+
+    @app.get("/assets/workbench.css")
+    async def workbench_styles() -> Response:
+        return Response(
+            (web_dir / "workbench.css").read_bytes(),
+            media_type="text/css", headers={"Cache-Control": "no-cache"},
         )
 
     @app.get("/eval", response_class=HTMLResponse)

@@ -517,7 +517,10 @@ async def test_web_dark_mode_dynamic_modes_and_packaging(tmp_path: Path) -> None
     app = create_app(Settings(forge_provider="openai", forge_db_path=str(tmp_path / "ui.db")))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
         idx = (await client.get("/")).text
-        assert '[data-theme="dark"]' in idx
+        assert 'href="/assets/workbench.css"' in idx
+        css = await client.get("/assets/workbench.css")
+        assert css.status_code == 200 and css.headers["content-type"].startswith("text/css")
+        assert '[data-theme="dark"]' in css.text
         assert "themeToggleBtn" in idx
         assert "forge_theme" in idx
         assert "/api/modes?workspace=" in idx

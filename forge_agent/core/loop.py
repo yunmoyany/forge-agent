@@ -649,22 +649,27 @@ class AgentHarness:
 
                 for tc in llm_resp.tool_calls:
                     # Structured self-correction feedback when LLM emitted unrecoverable malformed JSON arguments
-                    if isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments:
+                    malformed = isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments
+                    validation_error = None if malformed else self.tools.validate_arguments(tc.name, tc.arguments)
+                    if malformed or validation_error:
                         if pending_readonly_wave:
                             await _flush_readonly_wave(pending_readonly_wave)
                             pending_readonly_wave.clear()
                             if exceeded := await check_budget():
                                 return exceeded
-                        raw_snippet = str(tc.arguments.get("_parse_error", ""))[:300]
+                        raw_snippet = redact_text(str(tc.arguments.get("_parse_error", ""))[:300]) if malformed else ""
+                        error_status = "parse_error" if malformed else "invalid_arguments"
                         parse_msg = (
                             f"Error: Malformed JSON arguments for tool '{tc.name}'. "
                             f"Could not parse arguments: {raw_snippet!r}. "
                             "Please re-issue the tool call with strictly valid JSON matching its schema."
                         )
+                        if validation_error:
+                            parse_msg = f"Invalid arguments for {tc.name}: {validation_error}. Correct the call and retry."
                         await emit(
                             EventType.TOOL_CALL_REQUESTED,
                             step,
-                            {"tool_call_id": tc.id, "name": tc.name, "arguments": tc.arguments},
+                            {"tool_call_id": tc.id, "name": tc.name, "arguments": {}},
                         )
                         self._record_trace(
                             session_id=session_id,
@@ -672,8 +677,8 @@ class AgentHarness:
                             step=step,
                             kind="tool",
                             name=tc.name,
-                            status="parse_error",
-                            metadata={"raw_arguments": raw_snippet},
+                            status=error_status,
+                            metadata={"detail": validation_error} if validation_error else {"raw_arguments": raw_snippet},
                         )
                         self.store.append_message(
                             session_id=session_id,
@@ -690,7 +695,7 @@ class AgentHarness:
                                 "name": tc.name,
                                 "is_error": True,
                                 "output": parse_msg,
-                                "status": "parse_error",
+                                "status": error_status,
                             },
                         )
                         continue

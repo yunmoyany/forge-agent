@@ -461,7 +461,7 @@ async def test_api_markdown_export_redaction_and_cross_origin_fetch_guard(tmp_pa
         assert "&#39;" in idx_html
         assert "es.onerror" in idx_html
         assert "m.reasoning_content" in idx_html
-        assert "--shadow-lg:" in idx_html
+        assert "--shadow-lg:" in (await client.get("/assets/workbench.css")).text
 
         eval_html = (await client.get("/eval")).text
         assert "bug-15-async-race-cache" in eval_html
