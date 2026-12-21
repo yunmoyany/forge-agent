@@ -282,7 +282,8 @@ class ContextManager:
 
             entry: dict[str, Any] = {"role": role, "content": content}
             if role == "system" and m.get("name") == "context_compaction":
-                compaction_notes.append(entry)
+                # Summaries contain historical user text. Do not elevate it to system policy.
+                compaction_notes.append({"role": "user", "content": content})
                 continue
             if role == "assistant" and m.get("tool_calls"):
                 entry["tool_calls"] = m["tool_calls"]
@@ -445,8 +446,35 @@ class ContextManager:
         if spilled_files:
             summary_sections.append("Spilled full outputs:\n  * " + "\n  * ".join(spilled_files[:5]))
         summary_sections.append("Condensed timeline:")
-        summary_sections.extend(timeline[:22])
+        summary_sections.extend([line for line in timeline if not line.startswith("- user:")][-8:])
         return "\n".join(summary_sections), files_read, files_edited
+
+    @staticmethod
+    def _task_snapshot(store: SessionStore, session_id: str, older: list[dict[str, Any]]) -> str:
+        requests = store.archived_requests(session_id, max(m["seq"] for m in older))
+        if not requests:
+            return ""
+        lines = ["Archived requests (historical excerpts, later corrections take precedence):"]
+        for row in requests:
+            text = row["head"] + (" … " + row["tail"] if row["tail"] else "")
+            lines.append(f'#{row["seq"]} {text.strip()}')
+        return "\n".join(lines)
+
+    @staticmethod
+    def _transcript(older: list[dict[str, Any]], snapshot: str) -> str:
+        """Retain the previous digest, goal and recent evidence within a 12k character cap."""
+        prior = []
+        lines = []
+        for m in older:
+            text = str(m.get("content") or "").strip()
+            if m.get("name") == "context_compaction" and m["role"] == "system":
+                prior.append(text.split("\nArchived requests (", 1)[0][:2400])
+                continue
+            excerpt = text if len(text) <= 800 else text[:400] + " … " + text[-390:]
+            lines.append(f'#{m["seq"]} [{m["role"]} {m.get("name") or ""}] {excerpt}')
+        prefix = "\n".join([*prior[-1:], snapshot, *lines[:1]]) + "\n"
+        tail = "\n".join(lines[1:])
+        return prefix + tail[-(12000 - len(prefix)):]
 
     def _plan_compaction_split(
         self,
@@ -463,6 +491,9 @@ class ContextManager:
         before_tokens = max(est_tokens, int(observed_prompt_tokens or 0))
         if not force and before_tokens < self.compact_threshold_tokens:
             return None
+        # A prior summary has a late SQLite sequence but logically precedes retained turns.
+        summaries = [m for m in active if m["role"] == "system" and m.get("name") == "context_compaction"]
+        active = [m for m in active if m["role"] != "system" or m.get("name") != "context_compaction"]
         min_keep = 2 if force else self.keep_recent_messages
         if len(active) <= min_keep + 1:
             return None
@@ -471,7 +502,7 @@ class ContextManager:
             split_idx -= 1
         if split_idx <= 1:
             return None
-        return active[:split_idx], before_tokens
+        return summaries + active[:split_idx], before_tokens
 
     def maybe_compact(
         self,
@@ -490,21 +521,16 @@ class ContextManager:
         if plan is None:
             return None
         older, before_tokens = plan
+        snapshot = self._task_snapshot(store, session_id, older)
         summary_text, files_read, files_edited = self._build_rule_summary(older, focus=focus)
-        compacted_seqs = [int(m["seq"]) for m in older]
-        store.mark_messages_compacted(session_id, compacted_seqs)
-        store.append_message(
-            session_id=session_id,
-            role="system",
-            content=summary_text,
-            name="context_compaction",
-        )
+        summary_text = summary_text.rstrip() + "\n" + snapshot
+        store.commit_compaction(session_id, older, summary_text)
         refreshed = store.get_messages(session_id, include_compacted=False)
         after_tokens = self.estimate_tokens(
             self.to_openai_messages(refreshed, workspace_root, sandbox_mode)
         )
         return {
-            "compacted_messages": len(compacted_seqs),
+            "compacted_messages": len(older),
             "before_tokens": before_tokens,
             "after_tokens": after_tokens,
             "files_read": len(files_read),
@@ -532,6 +558,7 @@ class ContextManager:
         if plan is None:
             return None
         older, before_tokens = plan
+        snapshot = self._task_snapshot(store, session_id, older)
         rule_summary, files_read, files_edited = self._build_rule_summary(older, focus=focus)
         summary_text = rule_summary
         mode = "rule_based"
@@ -539,13 +566,7 @@ class ContextManager:
         usage = None
         # Use LLM semantic distillation whenever an LLM client is supplied
         if llm is not None:
-            transcript_lines: list[str] = []
-            for m in older:
-                role = m.get("role", "unknown")
-                tname = f"({m['name']})" if m.get("name") else ""
-                body = str(m.get("content") or "").strip()[:800]
-                transcript_lines.append(f"[{role}{tname}]: {body}")
-            transcript = "\n".join(transcript_lines)[:12000]
+            transcript = self._transcript(older, snapshot)
             focus_clause = (
                 f"\nUser preservation focus: prioritize retaining details about: {focus.strip()}"
                 if focus.strip()
@@ -584,25 +605,20 @@ class ContextManager:
                         "[Context Compaction Summary — LLM semantic handoff]\n"
                         + (f"Focus: {focus.strip()}\n" if focus.strip() else "")
                         + llm_out
+                        + "\n" + rule_summary.split("Condensed timeline:", 1)[0].split("\n", 1)[-1]
                     )
                     mode = "llm_semantic"
             except Exception:
                 mode = "rule_fallback"
 
-        compacted_seqs = [int(m["seq"]) for m in older]
-        store.mark_messages_compacted(session_id, compacted_seqs)
-        store.append_message(
-            session_id=session_id,
-            role="system",
-            content=summary_text,
-            name="context_compaction",
-        )
+        summary_text = summary_text.rstrip() + "\n" + snapshot
+        store.commit_compaction(session_id, older, summary_text)
         refreshed = store.get_messages(session_id, include_compacted=False)
         after_tokens = self.estimate_tokens(
             self.to_openai_messages(refreshed, workspace_root, sandbox_mode)
         )
         return {
-            "compacted_messages": len(compacted_seqs),
+            "compacted_messages": len(older),
             "before_tokens": before_tokens,
             "after_tokens": after_tokens,
             "files_read": len(files_read),

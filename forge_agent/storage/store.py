@@ -452,6 +452,55 @@ class SessionStore:
             result.append(item)
         return result
 
+    def archived_requests(self, session_id: str, through: int) -> list[dict[str, Any]]:
+        """Bound the task snapshot independently of the number of compactions."""
+        with self._connect() as conn:
+            query = """
+                SELECT seq, substr(content, 1, CASE WHEN length(content) > 260 THEN 180 ELSE 260 END) AS head,
+                       CASE WHEN length(content) > 260 THEN substr(content, -80) ELSE '' END AS tail
+                FROM messages WHERE session_id = ? AND seq <= ? AND role = 'user'
+                AND content NOT LIKE '[Stop Completion Gate Blocked%'
+                AND content NOT LIKE 'Output limit reached. Continue exactly%'
+            """
+            first = conn.execute(query + " ORDER BY seq LIMIT 1", (session_id, through)).fetchall()
+            recent = conn.execute(query + " ORDER BY seq DESC LIMIT 6", (session_id, through)).fetchall()
+        selected = {row["seq"]: dict(row) for row in [*first, *recent]}
+        return [selected[k] for k in sorted(selected)]
+
+    def commit_compaction(self, session_id: str, older: list[dict[str, Any]], summary: str) -> None:
+        """Archive exactly the inspected rows and publish their replacement atomically."""
+        now = _utc_now()
+        with self._connect(immediate=True) as conn:
+            for start in range(0, len(older), 400):
+                ids = [m["id"] for m in older[start:start + 400]]
+                marks = ",".join("?" for _ in ids)
+                cur = conn.execute(
+                    f"UPDATE messages SET is_compacted = 1 WHERE session_id = ? "
+                    f"AND is_compacted = 0 AND id IN ({marks})", [session_id, *ids],
+                )
+                if cur.rowcount != len(ids):
+                    raise ValueError("History changed during compaction. Refresh and try again.")
+            conn.execute(
+                """INSERT INTO messages (session_id, seq, role, content, name, created_at)
+                   SELECT ?, COALESCE(MAX(seq), 0) + 1, 'system', ?, 'context_compaction', ?
+                   FROM messages WHERE session_id = ?""",
+                (session_id, summary, now, session_id),
+            )
+            conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+
+    @staticmethod
+    def _restore_before_summary(conn: sqlite3.Connection, session_id: str) -> None:
+        """A historical cut may discard the only live summary. Restore original turns then."""
+        conn.execute(
+            """UPDATE messages SET is_compacted = 0
+               WHERE session_id = ? AND is_compacted = 1
+               AND NOT (role = 'system' AND COALESCE(name, '') = 'context_compaction')
+               AND NOT EXISTS (
+                   SELECT 1 FROM messages WHERE session_id = ? AND is_compacted = 0
+                   AND role = 'system' AND name = 'context_compaction'
+               )""", (session_id, session_id),
+        )
+
     def mark_messages_compacted(self, session_id: str, seqs: list[int]) -> None:
         if not seqs:
             return
@@ -482,6 +531,7 @@ class SessionStore:
                 "DELETE FROM messages WHERE session_id = ? AND seq > ?",
                 (session_id, cutoff),
             )
+            self._restore_before_summary(conn, session_id)
             deleted_traces = 0
             if cutoff == 0:
                 deleted_traces = conn.execute(
@@ -558,6 +608,7 @@ class SessionStore:
                 """,
                 (new_id, source_session_id, up_to_seq),
             )
+            self._restore_before_summary(conn, new_id)
         return self.get_session(new_id)  # type: ignore[return-value]
 
     def add_trace(
