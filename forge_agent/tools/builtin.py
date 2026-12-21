@@ -1159,7 +1159,10 @@ def build_todo_write_tool(store: Any) -> Tool:
                 output="Error: 'todos' must be an array of {id, content, status} items.",
                 is_error=True,
             )
-        saved = store.set_todos(ctx.session_id, raw_todos)
+        try:
+            saved = store.set_todos(ctx.session_id, raw_todos)
+        except ValueError as exc:
+            return ToolExecutionResult(output=f"Invalid task checklist: {exc}", is_error=True)
         if ctx.emit_event is not None:
             await ctx.emit_event(
                 AgentEvent(
@@ -1174,7 +1177,9 @@ def build_todo_write_tool(store: Any) -> Tool:
         lines = [f"Task checklist updated ({done}/{len(saved)} completed):"]
         icon = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
         for t in saved:
-            lines.append(f"  {icon.get(t['status'], '[ ]')} {t['content']}")
+            deps = ", ".join(t.get("depends_on", []))
+            suffix = f" (depends on {deps})" if deps else ""
+            lines.append(f"  {icon.get(t['status'], '[ ]')} [{t['id']}] {t['content']}{suffix}")
         return ToolExecutionResult(
             output="\n".join(lines),
             metadata={"total": len(saved), "completed": done, "todos": saved},
@@ -1196,6 +1201,10 @@ def build_todo_write_tool(store: Any) -> Tool:
                         "properties": {
                             "id": {"type": "string", "description": "Short unique task id."},
                             "content": {"type": "string", "description": "Concise task description."},
+                            "depends_on": {
+                                "type": "array", "items": {"type": "string"},
+                                "description": "Prerequisite task IDs. Stay pending until all are completed.",
+                            },
                             "status": {
                                 "type": "string",
                                 "enum": ["pending", "in_progress", "completed"],
@@ -1210,7 +1219,7 @@ def build_todo_write_tool(store: Any) -> Tool:
             "required": ["todos"],
         },
         handler=_todo_write,
-        read_only=True,
+        read_only=False,  # Checklist updates are barriers before linked delegations.
     )
 
 

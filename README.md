@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.41.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.42.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -136,6 +136,12 @@ flowchart TB
 
 ---
 
+## 任务依赖与 Worker 验收
+
+`todo_write` 支持为任务添加 `depends_on`，值为前置任务 ID 数组。未完成的依赖会阻止任务进入执行中或已完成状态。重复 ID、未知依赖和循环依赖会拒绝整次更新，保留原清单。
+
+`delegate_task` 可传入 `task_id` 关联清单。默认返回 `reported` 表示 Worker 已提交报告，主代理仍需核对变更。启用 `require_verification` 时必须已配置 Stop 检查。检查在 Worker 实际使用的工作区执行，全部通过才返回 `verified`。主代理仍负责最终验收和更新清单。建议将 Stop 检查配置为可重复运行的测试。
+
 ## 快速开始
 
 ### 1. 安装依赖（推荐 `uv`）
@@ -202,8 +208,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.41.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.41.0
+docker build -t forge-agent:v0.42.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.42.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。

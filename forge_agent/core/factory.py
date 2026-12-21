@@ -87,6 +87,13 @@ def assemble_harness(
         registry.register(build_load_skill_tool(skill_registry))
         skills_catalog = skill_registry.format_catalog()
 
+    effective_post_hook_store = (
+        post_hook_store or PostHookStore(cfg.resolved_db_path().parent / "hooks.json")
+        if use_user_post_hooks
+        else None
+    )
+    post_hooks = PostToolHookRunner(hook_store=effective_post_hook_store)
+
     # 2. Isolated Read-Only Explorer Subagent & General-Purpose Worker Subagent (optional Git Worktree)
     use_explorer = (
         cfg.forge_enable_explorer_subagent if enable_explorer is None else enable_explorer
@@ -105,6 +112,8 @@ def assemble_harness(
                     llm=llm,
                     sandbox=sandbox,
                     max_steps=max(6, cfg.forge_subagent_max_steps + 2),
+                    store=store if include_todo_tool else None,
+                    post_hooks=post_hooks,
                 )
             )
 
@@ -145,18 +154,13 @@ def assemble_harness(
         plan_only=effective_plan_only,
         mode_prompt=active_mode.system_prompt,
     )
-    effective_post_hook_store = (
-        post_hook_store or PostHookStore(cfg.resolved_db_path().parent / "hooks.json")
-        if use_user_post_hooks
-        else None
-    )
     harness = AgentHarness(
         llm=llm,
         tools=registry,
         sandbox=sandbox,
         store=store,
         hooks=hooks,
-        post_hooks=PostToolHookRunner(hook_store=effective_post_hook_store),
+        post_hooks=post_hooks,
         context_manager=context_mgr,
         approval_manager=approvals,
         telemetry_exporter=telemetry_exporter,

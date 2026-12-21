@@ -13,7 +13,10 @@ from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
+from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.redaction import redact_text
+from forge_agent.storage.store import SessionStore
+from forge_agent.storage.tasks import check_delegation
 from forge_agent.sandbox import create_sandbox
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.sandbox.worktree import create_worktree
@@ -361,6 +364,8 @@ class WorkerSubagentResult:
     completion_tokens: int = 0
     cached_tokens: int = 0
     estimated_cost_usd: float = 0.0
+    status: str = "reported"
+    verification: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_worker_registry() -> ToolRegistry:
@@ -413,6 +418,8 @@ class WorkerSubagent:
         use_worktree: bool = False,
         branch_name: str = "",
         parent_ctx: ToolContext | None = None,
+        verifier: PostToolHookRunner | None = None,
+        task_id: str = "",
     ) -> WorkerSubagentResult:
         sub_id = f"wrk_{uuid.uuid4().hex[:8]}"
         start = time.perf_counter()
@@ -460,6 +467,7 @@ class WorkerSubagent:
             {
                 "subagent_id": sub_id,
                 "role": "worker",
+                "task_id": task_id,
                 "task": task,
                 "focus_paths": focus_paths or [],
                 "use_worktree": use_worktree,
@@ -488,6 +496,7 @@ class WorkerSubagent:
         steps_taken = 0
         files_modified: list[str] = []
         final_report = ""
+        status = "reported"
         worker_fingerprints: dict[str, tuple[int, str]] = {}
 
         child_ctx = ToolContext(
@@ -517,6 +526,14 @@ class WorkerSubagent:
                 6,
             )
 
+            if total_tokens >= self.max_token_budget:
+                status = "budget_exceeded"
+                final_report = "Worker token budget reached."
+                break
+            if resp.finish_reason in {"length", "max_tokens", "content_filter"}:
+                status = "incomplete"
+                final_report = "Worker response was incomplete."
+                break
             if not resp.tool_calls:
                 final_report = resp.content or "Worker subagent completed without text summary."
                 break
@@ -574,36 +591,25 @@ class WorkerSubagent:
                     }
                 )
 
-            if total_tokens >= self.max_token_budget:
-                break
-
         if not final_report:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": "Subtask step/token budget reached. Summarize changes made and verification status concisely.",
-                }
-            )
-            synth = await self.llm.complete(messages=messages, tools=[])
-            total_tokens += synth.prompt_tokens + synth.completion_tokens
-            prompt_tokens += synth.prompt_tokens
-            completion_tokens += synth.completion_tokens
-            cached_tokens += synth.cached_tokens
-            cost_usd = round(
-                cost_usd
-                + estimate_llm_cost_usd(
-                    synth.model or self.llm.model,
-                    synth.prompt_tokens,
-                    synth.completion_tokens,
-                    synth.cached_tokens,
-                ),
-                6,
-            )
-            final_report = synth.content or "Worker subagent reached budget limit."
+            status = "max_steps_exceeded"
+            final_report = "Worker step limit reached before the task was finished."
+
+        verification = []
+        if verifier is not None and status == "reported":
+            # The parent supplies the verifier. Run it on the actual worker tree,
+            # not the main checkout, and never accept a model's assertion as proof.
+            checks = await verifier.run_stop_hooks(workspace_root=workspace_root, sandbox=active_sandbox)
+            verification = [check.to_dict() for check in checks]
+            status = "verified" if checks and all(check.passed for check in checks) else "verification_failed"
+            details = "\n".join(check.message for check in checks) or "No active Stop checks."
+            final_report += "\nParent verification:\n" + details
 
         latency_ms = int((time.perf_counter() - start) * 1000)
         result = WorkerSubagentResult(
             subagent_id=sub_id,
+            status=status,
+            verification=verification,
             report=final_report,
             steps=steps_taken,
             total_tokens=total_tokens,
@@ -623,6 +629,9 @@ class WorkerSubagent:
             {
                 "subagent_id": sub_id,
                 "role": "worker",
+                "task_id": task_id,
+                "status": result.status,
+                "verification": result.verification,
                 "steps": result.steps,
                 "total_tokens": result.total_tokens,
                 "estimated_cost_usd": result.estimated_cost_usd,
@@ -641,6 +650,8 @@ def build_worker_subagent_tool(
     sandbox: SandboxBackend,
     max_steps: int = 8,
     max_token_budget: int = 24000,
+    store: SessionStore | None = None,
+    post_hooks: PostToolHookRunner | None = None,
 ) -> Tool:
     """Expose `delegate_task` as a writable worker subagent tool (supports optional isolated Git Worktree)."""
 
@@ -657,6 +668,16 @@ def build_worker_subagent_tool(
             return ToolExecutionResult(output="Error: 'task' is required.", is_error=True)
         raw_focus = args.get("focus_paths") or []
         focus_paths = [str(p) for p in raw_focus] if isinstance(raw_focus, list) else []
+        task_id = str(args.get("task_id") or "").strip()
+        if task_id:
+            if store is None:
+                return ToolExecutionResult("Task linkage unavailable in this session.", is_error=True)
+            if error := check_delegation(store.get_todos(ctx.session_id), task_id):
+                return ToolExecutionResult(error, is_error=True, metadata={"task_id": task_id, "status": "blocked"})
+        verify = args.get("require_verification") is True
+        if verify and (not post_hooks or not post_hooks.hook_store or
+                       not any(h.matches_stop() for h in post_hooks.hook_store.load())):
+            return ToolExecutionResult("Verification requires a configured Stop hook.", is_error=True)
         use_worktree = bool(args.get("use_worktree", False))
         branch_name = str(args.get("branch_name") or "").strip()
 
@@ -666,15 +687,21 @@ def build_worker_subagent_tool(
             use_worktree=use_worktree,
             branch_name=branch_name,
             parent_ctx=ctx,
+            task_id=task_id,
+            verifier=post_hooks if verify else None,
         )
         wt_str = f" | worktree={res.worktree_branch} ({res.worktree_path})" if res.worktree_branch else ""
         header = (
-            f"[Worker Subagent {res.subagent_id} | steps={res.steps} | tokens={res.total_tokens} | "
+            f"[Worker Subagent {res.subagent_id} | status={res.status} | steps={res.steps} | tokens={res.total_tokens} | "
             f"modified={', '.join(res.files_modified) or 'none'}{wt_str}]\n\n"
         )
         return ToolExecutionResult(
             output=header + res.report,
+            is_error=res.status not in {"reported", "verified"},
             metadata={
+                "task_id": task_id,
+                "status": res.status,
+                "verification": res.verification,
                 "subagent_id": res.subagent_id,
                 "role": "worker",
                 "subagent_steps": res.steps,
@@ -708,6 +735,14 @@ def build_worker_subagent_tool(
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional list of target files or directories.",
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Optional existing checklist ID. Only unblocked tasks can be delegated.",
+                },
+                "require_verification": {
+                    "type": "boolean",
+                    "description": "Require configured Stop checks on the worker tree. Review before marking the task complete.",
                 },
                 "use_worktree": {
                     "type": "boolean",

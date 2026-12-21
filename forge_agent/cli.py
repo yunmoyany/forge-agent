@@ -251,12 +251,12 @@ async def _run_async(
                 )
             elif ev.type == EventType.SUBAGENT_STARTED:
                 console.print(
-                    f"[bold blue]🔍 Explorer Subagent Started[/bold blue] ({ev.payload.get('subagent_id')}): "
+                    f"[bold blue]🔍 {ev.payload.get('role', 'explorer')} Subagent Started[/bold blue] ({ev.payload.get('subagent_id')}): "
                     f"{ev.payload.get('task')}"
                 )
             elif ev.type == EventType.SUBAGENT_COMPLETED:
                 console.print(
-                    f"[bold blue]✓ Explorer Subagent Done[/bold blue] "
+                    f"[bold blue]{ev.payload.get('role', 'explorer')} · {ev.payload.get('status', 'completed')}[/bold blue] "
                     f"(steps={ev.payload.get('steps')}, isolated_msgs={ev.payload.get('isolated_messages')}, "
                     f"tokens={ev.payload.get('total_tokens')})"
                 )

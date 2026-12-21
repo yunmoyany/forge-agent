@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from forge_agent.storage.tasks import validate_dependencies
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -245,7 +247,11 @@ class SessionStore:
             if status not in valid_statuses:
                 status = "pending"
             todo_id = str(item.get("id") or f"t{idx}").strip()
-            normalized.append({"id": todo_id, "content": content, "status": status})
+            task: dict[str, Any] = {"id": todo_id, "content": content, "status": status}
+            if "depends_on" in item:
+                task["depends_on"] = item["depends_on"]
+            normalized.append(task)
+        validate_dependencies(normalized)
         with self._connect() as conn:
             conn.execute(
                 "UPDATE sessions SET todos_json = ? WHERE id = ?",

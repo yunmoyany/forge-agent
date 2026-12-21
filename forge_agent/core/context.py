@@ -298,7 +298,8 @@ class ContextManager:
         if active_todos:
             icon = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
             todo_lines = [
-                f"- {icon.get(str(t.get('status', 'pending')), '[ ]')} {t.get('content', '')}"
+                f"- {icon.get(str(t.get('status', 'pending')), '[ ]')} [{t.get('id', '')}] {t.get('content', '')}"
+                + (f" (depends on {', '.join(t['depends_on'])})" if t.get("depends_on") else "")
                 for t in active_todos
                 if t.get("content")
             ]
