@@ -4,6 +4,8 @@ and Web Workbench HTML replay / slash command surface verification (zero offline
 
 from __future__ import annotations
 
+import json
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -78,7 +80,17 @@ async def test_web_workbench_html_surface_and_no_offline_mock(tmp_path: Path) ->
         assert 'value="mock"' not in r_eval.text
 
 
-def test_version_is_0_37_0() -> None:
+def test_release_versions_match_project_metadata() -> None:
     import forge_agent
 
-    assert forge_agent.__version__ == "0.37.0"
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    expected = project["version"]
+    assert forge_agent.__version__ == expected
+
+    desktop = root / "desktop"
+    tauri = desktop / "src-tauri"
+    cargo = tomllib.loads((tauri / "Cargo.toml").read_text(encoding="utf-8"))
+    assert cargo["package"]["version"] == expected
+    for manifest in (desktop / "package.json", tauri / "tauri.conf.json"):
+        assert json.loads(manifest.read_text(encoding="utf-8"))["version"] == expected, manifest

@@ -3204,7 +3204,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.37.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.38.0</span>
       </button>
     </div>
   </aside>
@@ -8117,6 +8117,7 @@
       let liveRawText = '';
       let liveRafPending = false;
       let liveReasonNode = null;
+      let attemptReasonNode = null;
       let liveReasonRaw = '';
       let liveReasonStart = 0;
       const liveToolStreams = {};
@@ -8145,8 +8146,21 @@
         setThinkingIndicator(`正在推理 · Step ${d.step}/${d.payload.max_steps}`, liveBody);
         liveMdNode = null;
         liveRawText = '';
+        attemptReasonNode = null;
         liveRafPending = false;
         finalizeReasoningCard();
+      });
+
+      es.addEventListener('llm_stream_reset', (ev) => {
+        if (!claimEvent(ev)) return;
+        liveMdNode?.remove();
+        liveMdNode = null;
+        liveRawText = '';
+        attemptReasonNode?.remove();
+        attemptReasonNode = null;
+        liveReasonNode = null;
+        liveReasonRaw = '';
+        setThinkingIndicator('连接中断，已丢弃本次草稿', liveBody);
       });
 
       es.addEventListener('llm_reasoning_delta', (ev) => {
@@ -8167,6 +8181,7 @@
             </details>
           `, liveBody);
         }
+        attemptReasonNode = liveReasonNode;
         liveReasonRaw += d.payload.delta || '';
         const bodyEl = liveReasonNode.querySelector('.reasoning-body');
         if (bodyEl) {
@@ -8411,8 +8426,21 @@
 
       es.addEventListener('run_completed', (ev) => {
         if (!claimEvent(ev)) return;
-        notifyBackgroundEvent('[已完成]', 'ForgeAgent 任务已执行完成');
-        finish(false);
+        const payload = safeParseEventData(ev)?.payload;
+        if (payload?.status === 'completed') {
+          notifyBackgroundEvent('[已完成]', 'ForgeAgent 任务已执行完成');
+          finish(false);
+          return;
+        }
+        const labels = {
+          verification_failed: '验收未通过', incomplete: '模型输出不完整',
+          budget_exceeded: '已达到预算上限', stuck: '检测到重复操作',
+          max_steps_exceeded: '已达到步数上限'
+        };
+        const label = labels[payload?.status] || '任务未完成';
+        const detail = payload?.status === 'verification_failed' ? esc(payload.final_answer || '') : '';
+        notifyBackgroundEvent('[未完成]', label);
+        finish(true, '<div class="event-chip err">' + label + ' ' + detail + '</div>');
       });
       es.addEventListener('run_cancelled', (ev) => {
         if (!claimEvent(ev)) return;

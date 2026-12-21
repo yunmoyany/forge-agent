@@ -41,7 +41,7 @@ ApprovalResolver = Callable[[dict[str, Any]], Awaitable[ApprovalResult]]
 class RunResult:
     run_id: str
     session_id: str
-    status: str  # completed | failed | budget_exceeded | max_steps_exceeded
+    status: str
     final_answer: str
     steps: int
     total_tokens: int
@@ -187,6 +187,40 @@ class AgentHarness:
         def _cache_hit_rate(cached: int, prompt: int) -> float:
             return round((cached / prompt) * 100.0, 1) if prompt > 0 else 0.0
 
+        async def finish(status: str, answer: str) -> RunResult:
+            result = RunResult(
+                run_id=run_id, session_id=session_id, status=status, final_answer=answer,
+                steps=current_step, total_tokens=total_tokens, prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens, cached_tokens=total_cached_tokens,
+                estimated_cost_usd=total_cost_usd,
+            )
+            await emit(EventType.RUN_COMPLETED, current_step, {
+                "status": status, "final_answer": answer, "steps": current_step,
+                "total_tokens": total_tokens, "prompt_tokens": total_prompt_tokens,
+                "completion_tokens": total_completion_tokens, "cached_tokens": total_cached_tokens,
+                "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
+                "estimated_cost_usd": total_cost_usd,
+            })
+            return result
+
+        async def check_budget() -> RunResult | None:
+            if total_tokens >= self.max_token_budget:
+                reason = f"Stopped: token budget exceeded ({total_tokens} >= {self.max_token_budget})."
+            elif self.max_cost_usd > 0 and total_cost_usd >= self.max_cost_usd:
+                reason = f"Stopped: cost budget exceeded (${total_cost_usd:.4f} >= ${self.max_cost_usd:.4f})."
+            else:
+                return None
+            self._record_trace(
+                session_id=session_id, run_id=run_id, step=current_step, kind="guard",
+                name="budget_guardrail", status="halted",
+                metadata={"reason": reason, "total_tokens": total_tokens,
+                          "max_token_budget": self.max_token_budget, "estimated_cost_usd": total_cost_usd,
+                          "max_cost_usd": self.max_cost_usd},
+            )
+            return await finish("budget_exceeded", reason)
+
+        partial = ""
+        continued = False
         current_step = 0
         try:
             for step in range(1, self.max_steps + 1):
@@ -203,6 +237,18 @@ class AgentHarness:
                     llm=self.llm,
                 )
                 if compaction_info is not None:
+                    if usage := compaction_info.get("usage"):
+                        total_prompt_tokens += usage["prompt_tokens"]
+                        total_completion_tokens += usage["completion_tokens"]
+                        total_tokens += usage["prompt_tokens"] + usage["completion_tokens"]
+                        total_cached_tokens += usage["cached_tokens"]
+                        total_cost_usd = round(total_cost_usd + usage["cost_usd"], 6)
+                        self._record_trace(
+                            session_id=session_id, run_id=run_id, step=step, kind="llm",
+                            name=usage["model"], status="ok", latency_ms=usage["latency_ms"],
+                            prompt_tokens=usage["prompt_tokens"], completion_tokens=usage["completion_tokens"],
+                            metadata={**usage, "purpose": "compaction"},
+                        )
                     self._record_trace(
                         session_id=session_id,
                         run_id=run_id,
@@ -213,6 +259,8 @@ class AgentHarness:
                         metadata=compaction_info,
                     )
                     await emit(EventType.CONTEXT_COMPACTED, step, compaction_info)
+                    if exceeded := await check_budget():
+                        return exceeded
 
                 # 2. Assemble KV-cache-friendly prompt messages (preserving active task checklist & scoped rules at tail)
                 stored_msgs = self.store.get_messages(session_id, include_compacted=False)
@@ -239,6 +287,9 @@ class AgentHarness:
                 async def on_reasoning_delta(chunk: str) -> None:
                     await emit(EventType.LLM_REASONING_DELTA, step, {"delta": chunk})
 
+                async def on_stream_reset() -> None:
+                    await emit(EventType.LLM_STREAM_RESET, step, {})
+
                 complete_sig = inspect.signature(self.llm.complete)
 
                 async def _invoke_llm(msgs_payload: list[dict[str, Any]]) -> Any:
@@ -248,6 +299,7 @@ class AgentHarness:
                             tools=tool_schemas,
                             on_delta=on_delta,
                             on_reasoning_delta=on_reasoning_delta,
+                            **({"on_stream_reset": on_stream_reset} if "on_stream_reset" in complete_sig.parameters else {}),
                         )
                     return await self.llm.complete(
                         messages=msgs_payload, tools=tool_schemas, on_delta=on_delta
@@ -300,7 +352,7 @@ class AgentHarness:
                 total_cached_tokens += llm_resp.cached_tokens
                 last_prompt_tokens = llm_resp.prompt_tokens
                 step_cost = estimate_llm_cost_usd(
-                    llm_resp.model,
+                    llm_resp.model or self.llm.model,
                     llm_resp.prompt_tokens,
                     llm_resp.completion_tokens,
                     llm_resp.cached_tokens,
@@ -314,7 +366,7 @@ class AgentHarness:
                     run_id=run_id,
                     step=step,
                     kind="llm",
-                    name=llm_resp.model,
+                    name=llm_resp.model or self.llm.model,
                     status="ok",
                     latency_ms=llm_resp.latency_ms,
                     prompt_tokens=llm_resp.prompt_tokens,
@@ -348,138 +400,71 @@ class AgentHarness:
                     },
                 )
 
-                # Persist assistant turn (including reasoning chain for UI reload & DeepSeek-R1 multi-turn tool use)
+                # Never persist or dispatch a partial tool call. A length-limited text
+                # response may continue once and still counts against the step budget.
+                if exceeded := await check_budget():
+                    if llm_resp.content and not llm_resp.tool_calls:
+                        self.store.append_message(session_id=session_id, role="assistant", content=llm_resp.content)
+                    return exceeded
+                if llm_resp.finish_reason in {"length", "max_tokens", "content_filter"}:
+                    if llm_resp.finish_reason == "content_filter" or llm_resp.tool_calls:
+                        return await finish("incomplete", "Stopped before a complete response was received.")
+                    self.store.append_message(session_id=session_id, role="assistant", content=llm_resp.content)
+                    partial += llm_resp.content
+                    if continued or step == self.max_steps:
+                        return await finish("incomplete", partial or "Output limit reached.")
+                    continued = True
+                    self.store.append_message(
+                        session_id=session_id, role="user",
+                        content="Output limit reached. Continue exactly where you stopped, without repeating text.",
+                    )
+                    continue
+
                 self.store.append_message(
-                    session_id=session_id,
-                    role="assistant",
-                    content=llm_resp.content,
+                    session_id=session_id, role="assistant", content=llm_resp.content,
                     tool_calls=[tc.to_openai_dict() for tc in llm_resp.tool_calls] or None,
                     reasoning_content=llm_resp.reasoning_content or "",
                 )
 
-                # 4. Termination check: no tool calls -> evaluate deterministic `Stop` completion gates first!
                 if not llm_resp.tool_calls:
-                    if stop_gate_retries < max_stop_retries:
-                        stop_results = await self.post_hooks.run_stop_hooks(
-                            workspace_root=workspace_root,
-                            sandbox=self.sandbox,
+                    # The limit bounds repairs, never the final verification itself.
+                    stop_results = await self.post_hooks.run_stop_hooks(
+                        workspace_root=workspace_root,
+                        sandbox=self.sandbox,
+                    )
+                    if stop_results:
+                        stop_passed = all(r.passed for r in stop_results)
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="hook",
+                            name="stop_gate",
+                            status="ok" if stop_passed else "blocked",
+                            latency_ms=sum(r.latency_ms for r in stop_results),
+                            metadata={"hook_event": "Stop", "results": [r.to_dict() for r in stop_results]},
                         )
-                        if stop_results:
-                            stop_passed = all(r.passed for r in stop_results)
-                            self._record_trace(
-                                session_id=session_id,
-                                run_id=run_id,
-                                step=step,
-                                kind="hook",
-                                name="stop_gate",
-                                status="ok" if stop_passed else "blocked",
-                                latency_ms=sum(r.latency_ms for r in stop_results),
-                                metadata={"hook_event": "Stop", "results": [r.to_dict() for r in stop_results]},
-                            )
-                            await emit(
-                                EventType.POST_HOOK_RESULT,
-                                step,
-                                {
-                                    "tool_name": "stop_gate",
-                                    "hook_event": "Stop",
-                                    "all_passed": stop_passed,
-                                    "results": [r.to_dict() for r in stop_results],
-                                },
-                            )
-                            if not stop_passed:
-                                stop_gate_retries += 1
-                                feedback = format_stop_gate_feedback(stop_results)
-                                self.store.append_message(
-                                    session_id=session_id,
-                                    role="user",
-                                    content=feedback,
-                                )
-                                continue
+                        await emit(
+                            EventType.POST_HOOK_RESULT,
+                            step,
+                            {
+                                "tool_name": "stop_gate",
+                                "hook_event": "Stop",
+                                "all_passed": stop_passed,
+                                "results": [r.to_dict() for r in stop_results],
+                            },
+                        )
+                        if not stop_passed:
+                            feedback = format_stop_gate_feedback(stop_results)
+                            if stop_gate_retries >= max_stop_retries or step == self.max_steps:
+                                return await finish("verification_failed", feedback)
+                            stop_gate_retries += 1
+                            self.store.append_message(session_id=session_id, role="user", content=feedback)
+                            partial = ""
+                            continue
+                    return await finish("completed", partial + llm_resp.content)
 
-                    final_answer = llm_resp.content
-                    run_cache_rate = _cache_hit_rate(total_cached_tokens, total_prompt_tokens)
-                    await emit(
-                        EventType.RUN_COMPLETED,
-                        step,
-                        {
-                            "status": "completed",
-                            "final_answer": final_answer,
-                            "steps": step,
-                            "total_tokens": total_tokens,
-                            "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": total_completion_tokens,
-                            "cached_tokens": total_cached_tokens,
-                            "cache_hit_rate": run_cache_rate,
-                            "estimated_cost_usd": total_cost_usd,
-                        },
-                    )
-                    return RunResult(
-                        run_id=run_id,
-                        session_id=session_id,
-                        status="completed",
-                        final_answer=final_answer,
-                        steps=step,
-                        total_tokens=total_tokens,
-                        prompt_tokens=total_prompt_tokens,
-                        completion_tokens=total_completion_tokens,
-                        cached_tokens=total_cached_tokens,
-                        estimated_cost_usd=total_cost_usd,
-                    )
-
-                # 5. Token & USD cost budget guardrails
-                budget_exceeded_msg: str | None = None
-                if total_tokens > self.max_token_budget:
-                    budget_exceeded_msg = (
-                        f"Stopped: token budget exceeded ({total_tokens} > {self.max_token_budget})."
-                    )
-                elif self.max_cost_usd > 0.0 and total_cost_usd >= self.max_cost_usd:
-                    budget_exceeded_msg = (
-                        f"Stopped: cost budget exceeded (${total_cost_usd:.4f} >= ${self.max_cost_usd:.4f})."
-                    )
-                if budget_exceeded_msg is not None:
-                    self._record_trace(
-                        session_id=session_id,
-                        run_id=run_id,
-                        step=step,
-                        kind="guard",
-                        name="budget_guardrail",
-                        status="halted",
-                        metadata={
-                            "reason": budget_exceeded_msg,
-                            "total_tokens": total_tokens,
-                            "max_token_budget": self.max_token_budget,
-                            "estimated_cost_usd": round(total_cost_usd, 6),
-                            "max_cost_usd": self.max_cost_usd,
-                        },
-                    )
-                    await emit(
-                        EventType.RUN_COMPLETED,
-                        step,
-                        {
-                            "status": "budget_exceeded",
-                            "final_answer": budget_exceeded_msg,
-                            "steps": step,
-                            "total_tokens": total_tokens,
-                            "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": total_completion_tokens,
-                            "cached_tokens": total_cached_tokens,
-                            "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
-                            "estimated_cost_usd": total_cost_usd,
-                        },
-                    )
-                    return RunResult(
-                        run_id=run_id,
-                        session_id=session_id,
-                        status="budget_exceeded",
-                        final_answer=budget_exceeded_msg,
-                        steps=step,
-                        total_tokens=total_tokens,
-                        prompt_tokens=total_prompt_tokens,
-                        completion_tokens=total_completion_tokens,
-                        cached_tokens=total_cached_tokens,
-                        estimated_cost_usd=total_cost_usd,
-                    )
-
+                partial = ""
                 # 6. Process tool calls via Segment-Level Wave Parallel Execution:
                 # Contiguous ALLOW-ed read-only tool calls run concurrently via asyncio.gather even in
                 # mixed read+write turns, while preserving deterministic tool-result order, uniform
@@ -668,6 +653,8 @@ class AgentHarness:
                         if pending_readonly_wave:
                             await _flush_readonly_wave(pending_readonly_wave)
                             pending_readonly_wave.clear()
+                            if exceeded := await check_budget():
+                                return exceeded
                         raw_snippet = str(tc.arguments.get("_parse_error", ""))[:300]
                         parse_msg = (
                             f"Error: Malformed JSON arguments for tool '{tc.name}'. "
@@ -741,6 +728,8 @@ class AgentHarness:
                     if pending_readonly_wave:
                         await _flush_readonly_wave(pending_readonly_wave)
                         pending_readonly_wave.clear()
+                        if exceeded := await check_budget():
+                            return exceeded
 
                     await emit(
                         EventType.TOOL_CALL_REQUESTED,
@@ -1018,71 +1007,20 @@ class AgentHarness:
                             )
 
                     await _record_tool_execution(tc, exec_res, t_ms, parallel_batch_size=1)
+                    if exceeded := await check_budget():
+                        return exceeded
 
                 # Flush any trailing read-only wave
                 if pending_readonly_wave:
                     await _flush_readonly_wave(pending_readonly_wave)
                     pending_readonly_wave.clear()
 
+                if exceeded := await check_budget():
+                    return exceeded
                 if stuck_halt_reason.get("message"):
-                    halt_msg = f"Stopped (Stuck Guard): {stuck_halt_reason['message']}"
-                    await emit(
-                        EventType.RUN_COMPLETED,
-                        step,
-                        {
-                            "status": "stuck",
-                            "final_answer": halt_msg,
-                            "steps": step,
-                            "total_tokens": total_tokens,
-                            "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": total_completion_tokens,
-                            "cached_tokens": total_cached_tokens,
-                            "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
-                            "estimated_cost_usd": total_cost_usd,
-                        },
-                    )
-                    return RunResult(
-                        run_id=run_id,
-                        session_id=session_id,
-                        status="stuck",
-                        final_answer=halt_msg,
-                        steps=step,
-                        total_tokens=total_tokens,
-                        prompt_tokens=total_prompt_tokens,
-                        completion_tokens=total_completion_tokens,
-                        cached_tokens=total_cached_tokens,
-                        estimated_cost_usd=total_cost_usd,
-                    )
+                    return await finish("stuck", f"Stopped (Stuck Guard): {stuck_halt_reason['message']}")
 
-            # Max steps reached
-            msg = f"Stopped: reached maximum step limit ({self.max_steps})."
-            await emit(
-                EventType.RUN_COMPLETED,
-                self.max_steps,
-                {
-                    "status": "max_steps_exceeded",
-                    "final_answer": msg,
-                    "steps": self.max_steps,
-                    "total_tokens": total_tokens,
-                    "prompt_tokens": total_prompt_tokens,
-                    "completion_tokens": total_completion_tokens,
-                    "cached_tokens": total_cached_tokens,
-                    "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
-                    "estimated_cost_usd": total_cost_usd,
-                },
-            )
-            return RunResult(
-                run_id=run_id,
-                session_id=session_id,
-                status="max_steps_exceeded",
-                final_answer=msg,
-                steps=self.max_steps,
-                total_tokens=total_tokens,
-                prompt_tokens=total_prompt_tokens,
-                completion_tokens=total_completion_tokens,
-                cached_tokens=total_cached_tokens,
-                estimated_cost_usd=total_cost_usd,
-            )
+            return await finish("max_steps_exceeded", f"Stopped: reached maximum step limit ({self.max_steps}).")
         except asyncio.CancelledError:
             self.approvals.cancel_for_run(run_id)
             self._record_trace(

@@ -14,6 +14,7 @@ class EventType(str, Enum):
     STEP_STARTED = "step_started"
     LLM_REASONING_DELTA = "llm_reasoning_delta"
     LLM_DELTA = "llm_delta"
+    LLM_STREAM_RESET = "llm_stream_reset"
     LLM_COMPLETED = "llm_completed"
     TOOL_CALL_REQUESTED = "tool_call_requested"
     TOOL_OUTPUT_DELTA = "tool_output_delta"

@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.37.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
-[![Tests](https://img.shields.io/badge/tests-173%20passed-059669.svg)](tests/)
+[![Version](https://img.shields.io/badge/version-v0.38.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
 
@@ -39,7 +39,7 @@
 | **上下文与 KV-Cache** | 零原生依赖 **AST Repo Map**（支持查询优先排序与 Py/JS/TS/Go/Rust/Java）、`.gitignore`/`.forgeignore` 统一过滤、冻结前缀与 Anthropic `cache_control` 断点、实时 KV-Cache 命中率（实测 **91.3%**）与美元成本监控、60% 压力门控两级压缩与超限自愈 |
 | **纵深安全与双重回滚** | 四档本地权限（`strict` / `default` / `auto` / `turbo`）、引号感知 Shell 子句级拦截、全链路敏感凭证脱敏、**端口感知 CSRF / DNS-Rebinding / 可选 `FORGE_API_TOKEN` / SSRF 防护 / 零内联 DOM XSS**、**File Checkpoints + Shadow Git** 双重回滚与 Stale Read Guard |
 | **沙箱与多代理** | `LocalSandbox` 路径防逃逸 + 跨平台进程树强杀 + 敏感环境变量擦除；`DockerSandboxPool` 无网常驻复用容器；`Code / Plan / Debug / Ask` 动态工作模式 + 条件规则；只读 **Explorer** 与独立 Git Worktree **Worker** 子代理 |
-| **生态扩展与评测** | 原生 JSON-RPC 2.0 **MCP Client**（Tools + Resources + Prompts）、渐进式 `SKILL.md` L1–L3、多阶段 YAML Recipes 工作流（`POST /api/recipes/run` + `verify_cmd` 门禁）、**16 题跨语言 Mini-SWE-Bench** 并发评测（`/eval`）、**173 项自动化测试** 与 **Tauri 2** 桌面端 |
+| **生态扩展与评测** | 原生 JSON-RPC 2.0 **MCP Client**（Tools + Resources + Prompts）、渐进式 `SKILL.md` L1–L3、多阶段 YAML Recipes 工作流（`POST /api/recipes/run` + `verify_cmd` 门禁）、**16 题跨语言 Mini-SWE-Bench** 并发评测（`/eval`）、**自动化测试** 与 **Tauri 2** 桌面端 |
 
 ---
 
@@ -179,7 +179,7 @@ uv run forge map examples/buggy_calculator
 评测采用 `clean-workspace-v1` 独立判分协议：仅提取题目声明的业务文件到全新临时目录，恢复原始文件并执行 **100% 覆盖的隐藏边界测试（`hidden_tests`）**，防止测试作弊与环境污染。
 
 ```bash
-# 1. 运行全量离线单元测试与 API 集成测试（173 项，不消耗 Token）
+# 1. 运行全量离线单元测试与 API 集成测试（不调用真实模型）
 uv run pytest -v -m "not live"
 
 # 2. 运行真实 LLM 端到端测试（自动读取已配置供应商或环境变量）
@@ -202,8 +202,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.37.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.37.0
+docker build -t forge-agent:v0.38.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.38.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
@@ -212,7 +212,7 @@ docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.37.0
 
 ## 跨语言基准评测结果（`clean-workspace-v1`）
 
-在统一装配底座与 `clean-workspace-v1` 独立判分 + 100% `hidden_tests` 协议下，4 路并发运行跨语言 BugFix 题库对比结果（完整逐题矩阵见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）：
+下表来自 [2026 年 12 月 9 日的 14 题评测报告](docs/BENCHMARK_REPORT.md)。两组策略均使用 `deepseek-chat`，以 4 路并发运行，由 `clean-workspace-v1` 在独立工作区执行隐藏测试判分。当前题库共 16 题，下表未覆盖后来新增的 Python 异步缓存并发题和 JavaScript 多文件工作流状态机题。
 
 | 策略（4 路并发 · 全量独立隐藏测试） | Pass@1 | 平均步数 | 平均 Token | 真实 KV-Cache 命中率 | 总预估成本 | 平均耗时 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -240,7 +240,7 @@ forge-agent/
 ├── desktop/           # Tauri 2 (Rust) + PyInstaller 跨平台桌面客户端
 ├── skills/            # 内置 SKILL.md 技能库
 ├── examples/          # 示例 Buggy 仓库与零依赖参考 stdio MCP Server
-├── tests/             # 173 项确定性单测、集成测试与 12 项真实 API E2E 套件
+├── tests/             # 确定性单测、集成测试与 12 项真实 API E2E 套件
 └── docs/              # 架构文档、评测报告与界面高清截图
 ```
 

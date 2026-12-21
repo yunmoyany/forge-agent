@@ -536,6 +536,7 @@ class ContextManager:
         summary_text = rule_summary
         mode = "rule_based"
 
+        usage = None
         # Use LLM semantic distillation whenever an LLM client is supplied
         if llm is not None:
             transcript_lines: list[str] = []
@@ -565,7 +566,19 @@ class ContextManager:
             ]
             try:
                 resp = await asyncio.wait_for(llm.complete(messages=condense_msgs, tools=[]), timeout=25.0)
-                llm_out = (resp.content or "").strip()
+                from forge_agent.core.llm import estimate_llm_cost_usd
+
+                model = resp.model or llm.model
+                usage = {
+                    "model": model, "prompt_tokens": resp.prompt_tokens,
+                    "completion_tokens": resp.completion_tokens, "cached_tokens": resp.cached_tokens,
+                    "latency_ms": resp.latency_ms,
+                    "cost_usd": estimate_llm_cost_usd(
+                        model, resp.prompt_tokens, resp.completion_tokens, resp.cached_tokens,
+                        base_url=str(getattr(llm, "base_url", "") or ""),
+                    ),
+                }
+                llm_out = (resp.content or "").strip() if resp.finish_reason == "stop" else ""
                 if llm_out:
                     summary_text = (
                         "[Context Compaction Summary — LLM semantic handoff]\n"
@@ -595,5 +608,6 @@ class ContextManager:
             "files_read": len(files_read),
             "files_edited": len(files_edited),
             "compaction_mode": mode,
+            "usage": usage,
             "focus": focus.strip(),
         }

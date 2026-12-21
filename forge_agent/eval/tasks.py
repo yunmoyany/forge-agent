@@ -1,7 +1,7 @@
-"""Curated Mini-SWE-Bench suite: 14 self-contained multi-language (12 Python + 2 JS/Node) BugFix tasks.
+"""Curated Mini-SWE-Bench suite of self-contained Python and JavaScript bug-fix tasks.
 
 Each task ships an isolated workspace (`files`) containing buggy source code plus a visible
-test suite, and an objective `pytest` verification command so Pass@1 is graded strictly by
+test suite, and a `pytest` or `node --test` verification command so Pass@1 is graded by
 real test execution inside a fresh temporary sandbox.
 """
 

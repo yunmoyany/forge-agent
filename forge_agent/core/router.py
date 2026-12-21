@@ -9,7 +9,7 @@ import inspect
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 from forge_agent.core.llm import DeltaCallback, LLMClient, LLMResponse, is_context_overflow_error
 
@@ -153,6 +153,7 @@ class ModelRouterClient:
         tools: list[dict[str, Any]],
         on_delta: DeltaCallback | None = None,
         on_reasoning_delta: DeltaCallback | None = None,
+        on_stream_reset: Callable[[], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         self.stats.total_calls += 1
         last_exc: Exception | None = None
@@ -160,6 +161,19 @@ class ModelRouterClient:
 
         # Skip providers whose circuit breaker is open unless ALL providers are open (emergency probe).
         all_open = all(self._is_circuit_open(i, now) for i in range(len(self.clients)))
+
+        streamed = False
+
+        def track(callback: DeltaCallback | None) -> DeltaCallback | None:
+            if callback is None:
+                return None
+
+            async def forward(chunk: str) -> None:
+                nonlocal streamed
+                streamed = True
+                await callback(chunk)
+
+            return forward
 
         for idx, client in enumerate(self.clients):
             if not all_open and self._is_circuit_open(idx, now):
@@ -173,20 +187,26 @@ class ModelRouterClient:
                         resp = await client.complete(
                             messages=messages,
                             tools=tools,
-                            on_delta=on_delta,
-                            on_reasoning_delta=on_reasoning_delta,
+                            on_delta=track(on_delta),
+                            on_reasoning_delta=track(on_reasoning_delta),
                         )
                     else:
                         resp = await client.complete(
                             messages=messages,
                             tools=tools,
-                            on_delta=on_delta,
+                            on_delta=track(on_delta),
                         )
                     self._record_success(idx)
                     if idx > 0:
                         self.stats.failovers += 1
                     return resp
                 except Exception as exc:
+                    if streamed:
+                        if on_stream_reset is None:
+                            # A consumer without rollback cannot safely concatenate attempts.
+                            raise
+                        await on_stream_reset()
+                        streamed = False
                     category, retry_after = classify_llm_error(exc)
                     # Context-window overflow must propagate immediately to AgentHarness for compaction recovery
                     # without wasting retries or poisoning the provider's circuit breaker.

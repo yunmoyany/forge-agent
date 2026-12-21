@@ -1,4 +1,4 @@
-# Multi-stage production Dockerfile for ForgeAgent v0.36.0
+# Multi-stage production Dockerfile for ForgeAgent
 FROM python:3.12-slim AS builder
 
 WORKDIR /app

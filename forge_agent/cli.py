@@ -235,6 +235,8 @@ async def _run_async(
                 return
             if ev.type == EventType.STEP_STARTED:
                 console.print(f"\n[bold cyan]── Step {ev.step} ──[/bold cyan]")
+            elif ev.type == EventType.LLM_STREAM_RESET:
+                console.print("\n[yellow]Stream interrupted. Discard the previous draft.[/yellow]")
             elif ev.type == EventType.LLM_DELTA:
                 console.print(ev.payload.get("delta", ""), end="")
             elif ev.type == EventType.LLM_COMPLETED:
@@ -279,8 +281,9 @@ async def _run_async(
             elif ev.type == EventType.RUN_COMPLETED:
                 kv = ev.payload.get("cache_hit_rate", 0.0)
                 cost = ev.payload.get("estimated_cost_usd", 0.0)
+                label = "[bold green]Done[/bold green]" if ev.payload["status"] == "completed" else "[yellow]Stopped[/yellow]"
                 console.print(
-                    f"\n[bold green]Done[/bold green] status={ev.payload['status']} "
+                    f"\n{label} status={ev.payload['status']} "
                     f"steps={ev.payload['steps']} total_tokens={ev.payload['total_tokens']} "
                     f"kv_cache={kv}% cost=${cost:.4f}"
                 )
@@ -828,7 +831,9 @@ async def _chat_repl_async(
             )
 
             async def _on_event(ev: AgentEvent) -> None:
-                if ev.type == EventType.LLM_DELTA:
+                if ev.type == EventType.LLM_STREAM_RESET:
+                    console.print("\n[yellow]Stream interrupted. Discard the previous draft.[/yellow]")
+                elif ev.type == EventType.LLM_DELTA:
                     console.print(ev.payload.get("delta", ""), end="")
                 elif ev.type == EventType.LLM_COMPLETED:
                     console.print()

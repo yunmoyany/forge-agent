@@ -293,7 +293,7 @@ class EvalRunner:
                 failure_reason = ""
             elif run_res.status == "stuck":
                 failure_reason = "stuck_loop"
-            elif run_res.status in {"max_steps_exceeded", "budget_exceeded", "failed"}:
+            elif run_res.status in {"max_steps_exceeded", "budget_exceeded", "failed", "verification_failed", "incomplete"}:
                 failure_reason = run_res.status
             elif grade.timed_out:
                 failure_reason = "grader_timeout"
