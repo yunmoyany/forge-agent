@@ -127,6 +127,8 @@ class TogglePostHookRequest(BaseModel):
 
 
 class WorkspaceGitCommitRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=256)
+    preview_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     workspace: str = Field(default="examples/buggy_calculator")
     message: str = Field(min_length=1, max_length=300)
 

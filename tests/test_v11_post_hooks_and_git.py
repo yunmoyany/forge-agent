@@ -178,9 +178,11 @@ async def test_api_git_diff_stats_discard_and_commit(tmp_path: Path) -> None:
 
         # Mutate again and commit via API
         (repo / "app.py").write_text("x = 99\ny = 2\n", encoding="utf-8")
+        preview = (await client.get("/api/workspace/diff", params={"workspace": str(repo)})).json()
         cm = await client.post(
             "/api/workspace/git/commit",
-            json={"workspace": str(repo), "message": "fix: update x to 99"},
+            json={"workspace": str(repo), "message": "fix: update x to 99",
+                  "paths": ["app.py"], "preview_id": preview["preview_id"]},
         )
         assert cm.status_code == 200
         d2 = (await client.get("/api/workspace/diff", params={"workspace": str(repo)})).json()

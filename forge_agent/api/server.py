@@ -95,7 +95,8 @@ from forge_agent.mcp.client import MCPServerConfig
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.paths import get_bundle_root, get_web_dir, is_desktop_mode, is_frozen
 from forge_agent.sandbox import DockerSandboxPool, create_sandbox, resolve_safe_path
-from forge_agent.sandbox.worktree import create_worktree, list_worktrees, remove_worktree
+from forge_agent.core import git_review
+from forge_agent.sandbox.worktree import create_worktree, list_worktrees, remove_worktree, resolve_git_root
 from forge_agent.skills.loader import (
     SkillRegistry,
     default_skill_dirs,
@@ -1510,67 +1511,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
-        # 1. Try real Git diff when workspace is inside a Git repository
-        if (ws / ".git").exists():
+        root = await resolve_git_root(ws)
+        if root:
             try:
-                st_rc, st_out, _ = await _run_git_cmd(ws, "status", "--porcelain", timeout=5.0)
-                if st_rc == 0:
-                    df_rc, raw_diff, _ = await _run_git_cmd(ws, "diff", "HEAD", timeout=5.0)
-                    if df_rc != 0:
-                        _, raw_diff, _ = await _run_git_cmd(ws, "diff", timeout=5.0)
-
-                    # Split combined git diff into per-file sections
-                    diff_by_file: dict[str, str] = {}
-                    cur_file = ""
-                    cur_lines: list[str] = []
-                    for ln in raw_diff.splitlines(keepends=True):
-                        if ln.startswith("diff --git "):
-                            if cur_file:
-                                diff_by_file[cur_file] = "".join(cur_lines)
-                            parts = ln.strip().split(" b/", 1)
-                            cur_file = parts[1] if len(parts) == 2 else ""
-                            cur_lines = [ln]
-                        elif cur_file:
-                            cur_lines.append(ln)
-                    if cur_file:
-                        diff_by_file[cur_file] = "".join(cur_lines)
-
-                    def _diff_counts(dtext: str) -> tuple[int, int]:
-                        added = 0
-                        removed = 0
-                        for ln in dtext.splitlines():
-                            if ln.startswith("+") and not ln.startswith("+++"):
-                                added += 1
-                            elif ln.startswith("-") and not ln.startswith("---"):
-                                removed += 1
-                        return added, removed
-
-                    changed: list[dict[str, Any]] = []
-                    for row in st_out.splitlines():
-                        if len(row) < 4:
-                            continue
-                        status_code = row[:2].strip() or "M"
-                        rel_p = row[3:].strip().strip('"')
-                        if " -> " in rel_p:
-                            rel_p = rel_p.split(" -> ", 1)[1].strip().strip('"')
-                        if _is_denied_secret_path(rel_p):
-                            continue
-                        d_str = diff_by_file.get(rel_p, "")
-                        add_n, del_n = _diff_counts(d_str)
-                        changed.append(
-                            {
-                                "path": rel_p,
-                                "status": status_code,
-                                "diff": d_str,
-                                "added": add_n,
-                                "removed": del_n,
-                                "checkpoint_id": None,
-                                "hunks": [h.to_dict() for h in parse_diff_hunks(d_str)],
-                            }
-                        )
-                    return {"workspace": str(ws), "source": "git", "is_git_repo": True, "files": changed}
-            except (FileNotFoundError, asyncio.TimeoutError, OSError):
-                pass
+                return await git_review.review(ws, root, _run_git_cmd, _is_denied_secret_path)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         # 2. Fallback for non-Git workspaces: compute live unified diffs from active SQLite file checkpoints!
         files_out: list[dict[str, Any]] = []
@@ -1652,20 +1598,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws = _resolve_workspace_dir(req.workspace)
         if not ws.exists():
             raise HTTPException(status_code=404, detail="Workspace not found.")
-        chk_rc, chk_out, _ = await _run_git_cmd(ws, "rev-parse", "--is-inside-work-tree", timeout=5.0)
-        if chk_rc != 0 or chk_out.strip() != "true":
-            raise HTTPException(status_code=400, detail="当前工作区不是 Git 仓库，无法执行提交。")
-
-        # Scope staging to `.` inside workspace so subfolder workspaces never stage parent repo files
-        add_rc, _, add_err = await _run_git_cmd(ws, "add", "-A", "--", ".", timeout=8.0)
-        if add_rc != 0:
-            raise HTTPException(status_code=400, detail=add_err.strip() or "git add failed")
-
-        cm_rc, cm_out, cm_err = await _run_git_cmd(ws, "commit", "-m", req.message.strip(), timeout=10.0)
-        if cm_rc != 0:
-            detail = (cm_err or cm_out).strip()
-            raise HTTPException(status_code=400, detail=detail or "git commit failed")
-        return {"status": "committed", "output": cm_out.strip()}
+        root = await resolve_git_root(ws)
+        if not root:
+            raise HTTPException(status_code=400, detail="当前工作区不在 Git 仓库内")
+        try:
+            output = await git_review.commit(ws, root, req, _run_git_cmd, _is_denied_secret_path)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": "committed", "output": output}
 
     @app.post("/api/workspace/git/discard")
     async def discard_workspace_git_file(req: WorkspaceGitDiscardRequest) -> dict[str, Any]:
