@@ -77,7 +77,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.44.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.45.0</span>
       </button>
     </div>
   </aside>
@@ -1697,18 +1697,25 @@
         return;
       }
       box.style.display = 'flex';
-      box.innerHTML = `<div style="font-size:11px;font-weight:600;color:#b45309;">后续消息队列（当前步骤结束后自动发送 · ${q.length}）</div>` +
+      box.innerHTML = `<div style="font-size:11px;font-weight:600;color:#b45309;">后续消息队列（成功结束后依次发送 · ${q.length}）</div>` +
         q.map((txt, idx) => `
           <div class="queue-item">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${idx + 1}. ${esc(txt)}</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${idx + 1}. ${esc(txt.prompt)}</span>
             <button type="button" class="fork-mini" data-action="remove-queued-prompt" data-arg="${idx}" title="取消排队">×</button>
           </div>
         `).join('');
     }
 
-    window.removeQueuedPrompt = (idx) => {
-      state.queuedPrompts.splice(idx, 1);
-      renderQueueStrip();
+    window.removeQueuedPrompt = async (idx) => {
+      const item = state.queuedPrompts[idx];
+      const sid = state.activeSessionId;
+      if (!item || !sid) return;
+      try {
+        await api(`/api/sessions/${sid}/queue/${item.id}`, { method: 'DELETE' });
+        if (state.activeSessionId !== sid) return;
+        state.queuedPrompts = state.queuedPrompts.filter(q => q.id !== item.id);
+        renderQueueStrip();
+      } catch (e) { showToast(e.message, 'err'); }
     };
 
     function renderPostHooks() {
@@ -4061,7 +4068,7 @@
         const data = await api(`/api/sessions/${id}/fork`, { method: 'POST', body: JSON.stringify({}) });
         await refreshSessions();
         await selectSession(data.session.id);
-        showToast('已创建分支会话', 'ok');
+        showToast('已分叉会话和任务，仍共享同一工作目录', 'ok');
       } catch (e) {
         showToast('分支失败: ' + e.message, 'err');
       }
@@ -4161,9 +4168,13 @@
       setRunState(false);
       state.activeRunId = null;
       state.activeSessionId = id;
+      state.queuedPrompts = [];
+      renderQueueStrip();
       const data = await api(`/api/sessions/${id}`);
       if (loadSeq !== state.sessionLoadSeq) return;
       state.activeSession = data.session;
+      state.queuedPrompts = data.queue || [];
+      renderQueueStrip();
       state.messages = data.messages || [];
       state.traces = data.traces || [];
       state.stats = data.stats || {};
@@ -4182,6 +4193,15 @@
       renderTodoStrip();
       renderTraces();
       refreshWorkspaceDiff();
+      const progress = data.progress;
+      if (progress?.interrupted) {
+        appendLiveNode(`<div class="event-chip err">上次运行在第 ${Number(progress.step)} 步中断 · ${esc(progress.tool || progress.phase)}。请核对工作区，旧审批已失效。
+          <button type="button" class="fork-mini" data-action="review-interruption">准备恢复检查</button></div>`);
+        state.interruptedPrompt = progress.prompt;
+      } else if (progress?.acceptance) {
+        const labels = {verified: '验收通过', not_verified: '未执行独立验收', pending: '本轮仍有待办', failed: '验收失败'};
+        appendLiveNode(`<div class="event-chip">上次运行 · ${esc(labels[progress.acceptance] || progress.phase)}</div>`);
+      }
       if (data.active_run_id) {
         state.activeRunId = data.active_run_id;
         setRunState(true, '运行中…');
@@ -4802,6 +4822,7 @@
         });
         await refreshSessions();
         await selectSession(data.session.id);
+        showToast('已分叉会话和任务，仍共享同一工作目录', 'ok');
       } catch (e) {
         showToast('分叉失败: ' + e.message, 'err');
       }
@@ -4871,11 +4892,16 @@
       }
     }
 
-    async function sendPrompt(explicitText = null) {
+    async function sendPrompt(explicitText = null, queueId = null) {
       if (state.running && explicitText === null) {
         const queued = $('promptInput').value.trim();
         if (queued) {
-          state.queuedPrompts.push(queued);
+          const sid = state.activeSessionId;
+          try {
+            const item = await api(`/api/sessions/${sid}/queue`, {method: 'POST', body: JSON.stringify({prompt: queued})});
+            if (sid !== state.activeSessionId) return;
+            state.queuedPrompts.push(item);
+          } catch (e) { showToast(e.message, 'err'); return; }
           $('promptInput').value = '';
           $('promptInput').style.height = '46px';
           renderQueueStrip();
@@ -4889,7 +4915,7 @@
       const attachedImgs = explicitText === null ? [...(state.attachedImages || [])] : [];
       if (!text && !attachedImgs.length) return;
       const finalPrompt = text || '请分析我附上的图片并给出诊断建议。';
-      if (finalPrompt.startsWith('/') && !attachedImgs.length && await executeSlashCommand(finalPrompt)) return;
+      if (!queueId && finalPrompt.startsWith('/') && !attachedImgs.length && await executeSlashCommand(finalPrompt)) return;
       if (!state.hasAvailableProvider && !(state.llmConfig && state.llmConfig.has_api_key)) {
         showToast('尚未配置可用的模型供应商，请先添加供应商后再开始对话', 'err');
         openProvidersView(true);
@@ -4915,7 +4941,7 @@
         const res = await api(`/api/sessions/${state.activeSessionId}/runs`, {
           method: 'POST',
           body: JSON.stringify({
-            prompt: finalPrompt,
+            prompt: finalPrompt, queue_id: queueId,
             require_approval_for_edits: state.permissionMode === 'strict' || state.permissionMode === 'default',
             permission_mode: state.permissionMode || 'default',
             enable_explorer: $('explorerCheckbox').checked,
@@ -4958,6 +4984,7 @@
       const es = new EventSource(withAuthTokenUrl(`/api/runs/${runId}/events`));
       state.eventSource = es;
 
+      const runSession = state.activeSessionId;
       const isReattach = Boolean(opts.isReattach);
       const seenEventIds = new Set();
       const persistedToolCallIds = new Set(
@@ -5272,17 +5299,18 @@
         setThinkingIndicator(null);
         setRunState(false);
         await refreshSessions();
+        if (runSession !== state.activeSessionId) return;
         if (state.activeSessionId) {
           await selectSession(state.activeSessionId);
           if (terminalBannerHtml) {
             appendLiveNode(terminalBannerHtml);
           }
         }
-        if (!wasCancelled && state.queuedPrompts.length > 0) {
+        if (!wasCancelled && runSession === state.activeSessionId && !state.running && state.queuedPrompts.length > 0) {
           const nextPrompt = state.queuedPrompts.shift();
           renderQueueStrip();
           if (nextPrompt) {
-            await sendPrompt(nextPrompt);
+            await sendPrompt(nextPrompt.prompt, nextPrompt.id);
           }
         }
       };
@@ -5304,8 +5332,8 @@
         if (!claimEvent(ev)) return;
         const payload = safeParseEventData(ev)?.payload;
         if (payload?.status === 'completed') {
-          notifyBackgroundEvent('[已完成]', 'ForgeAgent 任务已执行完成');
-          finish(false);
+          notifyBackgroundEvent('[运行结束]', payload.acceptance === 'verified' ? '验收通过' : '请查看任务和验收状态');
+          finish(payload.acceptance === 'pending');
           return;
         }
         const labels = {
@@ -6346,6 +6374,12 @@
         case 'discard-git-file': discardGitFile(a1); break;
         case 'comment-diff-hunk': commentOnDiffHunk(a1, Number(a2)); break;
         case 'revert-diff-hunk': revertDiffHunk(a1, Number(a2)); break;
+        case 'review-interruption':
+          $('promptInput').value = '请先检查当前文件和历史记录，说明哪些操作已完成、哪些结果不确定，不要重复执行或修改文件。中断前的任务如下\n' + state.interruptedPrompt;
+          $('planModeCheckbox').checked = true;
+          $('planModeCheckbox').dispatchEvent(new Event('change'));
+          $('promptInput').focus();
+          break;
         case 'remove-queued-prompt': removeQueuedPrompt(Number(a1)); break;
         case 'delete-post-hook': deletePostHook(a1); break;
         case 'add-post-hook-preset': quickAddPostHook(a1, a2, a3, a4 || 'PostToolUse'); break;

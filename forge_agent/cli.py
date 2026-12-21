@@ -283,7 +283,7 @@ async def _run_async(
                 cost = ev.payload.get("estimated_cost_usd", 0.0)
                 label = "[bold green]Done[/bold green]" if ev.payload["status"] == "completed" else "[yellow]Stopped[/yellow]"
                 console.print(
-                    f"\n{label} status={ev.payload['status']} "
+                    f"\n{label} status={ev.payload['status']} acceptance={ev.payload.get('acceptance')} "
                     f"steps={ev.payload['steps']} total_tokens={ev.payload['total_tokens']} "
                     f"kv_cache={kv}% cost=${cost:.4f}"
                 )
@@ -327,6 +327,7 @@ async def _run_async(
                         "session_id": result.session_id,
                         "run_id": result.run_id,
                         "status": result.status,
+                        "acceptance": result.acceptance,
                         "final_answer": result.final_answer,
                         "steps": result.steps,
                         "total_tokens": result.total_tokens,
@@ -863,7 +864,7 @@ async def _chat_repl_async(
                 inline_approval_resolver=_resolver,
             )
             console.print(
-                f"[dim][{res.status} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
+                f"[dim][{res.status} | {res.acceptance} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
             )
     finally:
         closer = getattr(llm, "aclose", None)

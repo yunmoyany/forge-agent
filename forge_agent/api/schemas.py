@@ -38,7 +38,13 @@ class RewindSessionRequest(BaseModel):
     rollback_files: bool = False
 
 
+class QueuedPrompt(BaseModel):
+    prompt: str = Field(min_length=1, max_length=100000)
+
+
 class StartRunRequest(BaseModel):
+    queue_id: int | None = None
+    required_task_ids: list[str] = Field(default_factory=list, max_length=200)
     prompt: str = Field(min_length=1)
     require_approval_for_edits: bool = True
     permission_mode: Literal["strict", "default", "auto", "turbo"] | None = None

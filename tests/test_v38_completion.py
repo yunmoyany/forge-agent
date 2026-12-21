@@ -46,6 +46,7 @@ async def test_third_stop_is_verified(tmp_path, passes):
     ])
     h, sid = harness(tmp_path, Script(*[LLMResponse("done")] * 3), post_hooks=hooks)
     result = await h.run(sid, "test")
+    assert result.acceptance == ("verified" if passes else "failed")
     assert hooks.run_stop_hooks.await_count == 3
     assert result.status == ("completed" if passes else "verification_failed")
 
@@ -98,3 +99,12 @@ async def test_retry_resets_stream(tmp_path):
     result = await h.run(sid, "test", on_event=emit)
     assert events == ["discard", "reset", "ok"]
     assert result.final_answer == "ok"
+
+
+async def test_explicit_acceptance_does_not_block_unrelated_questions(tmp_path):
+    h, sid = harness(tmp_path, Script(LLMResponse("reply"), LLMResponse("done")))
+    h.store.set_todos(sid, [{"id": "a", "content": "fix", "status": "pending"}])
+    reply = await h.run(sid, "What is this file?")
+    assert reply.status == "completed" and reply.acceptance == "not_verified"
+    delivery = await h.run(sid, "Finish a", required_task_ids=["a"])
+    assert delivery.status == "incomplete" and delivery.acceptance == "pending"

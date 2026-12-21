@@ -49,6 +49,7 @@ class RunResult:
     completion_tokens: int = 0
     cached_tokens: int = 0
     estimated_cost_usd: float = 0.0
+    acceptance: str = "not_verified"
 
 
 class AgentHarness:
@@ -132,6 +133,7 @@ class AgentHarness:
         inline_approval_resolver: ApprovalResolver | None = None,
         run_id: str | None = None,
         images: list[dict[str, str]] | None = None,
+        required_task_ids: list[str] | None = None,
     ) -> RunResult:
         run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
         workspace_root: Path = self.sandbox.workspace_root
@@ -155,6 +157,8 @@ class AgentHarness:
         touched_files: set[str] = {m.rel_path for m in mention_res.mentions}
         run_file_fingerprints: dict[str, tuple[int, str]] = {}
 
+        initial_tasks = {t["id"]: t for t in self.store.get_todos(session_id)}
+        acceptance = "not_verified"
         # Persist user message
         self.store.append_message(session_id=session_id, role="user", content=user_input)
         await emit(
@@ -192,10 +196,10 @@ class AgentHarness:
                 run_id=run_id, session_id=session_id, status=status, final_answer=answer,
                 steps=current_step, total_tokens=total_tokens, prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens, cached_tokens=total_cached_tokens,
-                estimated_cost_usd=total_cost_usd,
+                estimated_cost_usd=total_cost_usd, acceptance=acceptance,
             )
             await emit(EventType.RUN_COMPLETED, current_step, {
-                "status": status, "final_answer": answer, "steps": current_step,
+                "acceptance": acceptance, "status": status, "final_answer": answer, "steps": current_step,
                 "total_tokens": total_tokens, "prompt_tokens": total_prompt_tokens,
                 "completion_tokens": total_completion_tokens, "cached_tokens": total_cached_tokens,
                 "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
@@ -457,11 +461,20 @@ class AgentHarness:
                         if not stop_passed:
                             feedback = format_stop_gate_feedback(stop_results)
                             if stop_gate_retries >= max_stop_retries or step == self.max_steps:
+                                acceptance = "failed"
                                 return await finish("verification_failed", feedback)
                             stop_gate_retries += 1
                             self.store.append_message(session_id=session_id, role="user", content=feedback)
                             partial = ""
                             continue
+                    tasks = self.store.get_todos(session_id)
+                    completed = {t["id"] for t in tasks if t["status"] == "completed"}
+                    outstanding = set(required_task_ids or []) - completed
+                    outstanding.update(t["id"] for t in tasks
+                                       if t["status"] != "completed" and initial_tasks.get(t["id"]) != t)
+                    acceptance = "pending" if outstanding else ("verified" if stop_results else "not_verified")
+                    if required_task_ids and outstanding:
+                        return await finish("incomplete", "Required tasks still open: " + ", ".join(sorted(outstanding)))
                     return await finish("completed", partial + llm_resp.content)
 
                 partial = ""

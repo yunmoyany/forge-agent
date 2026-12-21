@@ -89,6 +89,22 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS idx_messages_session_seq
                     ON messages(session_id, seq);
 
+                CREATE TABLE IF NOT EXISTS todo_history (
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    seq INTEGER NOT NULL, todos_json TEXT NOT NULL, PRIMARY KEY(session_id,seq)
+                );
+                CREATE TABLE IF NOT EXISTS run_progress (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    run_id TEXT NOT NULL, phase TEXT NOT NULL, step INTEGER NOT NULL,
+                    tool TEXT NOT NULL, prompt TEXT NOT NULL, acceptance TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS prompt_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    prompt TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS traces (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL,
@@ -160,6 +176,13 @@ class SessionStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
             if "todos_json" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'")
+            # Old databases only have the current list. Never assign it to earlier turns.
+            conn.execute("""
+                INSERT OR IGNORE INTO todo_history
+                SELECT s.id, COALESCE((SELECT MAX(seq) FROM messages WHERE session_id=s.id),0), s.todos_json
+                FROM sessions s WHERE s.todos_json != '[]'
+                AND NOT EXISTS (SELECT 1 FROM todo_history h WHERE h.session_id=s.id)
+            """)
             if "provider_id" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''")
             if "after_version" not in {r["name"] for r in conn.execute("PRAGMA table_info(file_checkpoints)")}:
@@ -259,7 +282,62 @@ class SessionStore:
                 "UPDATE sessions SET todos_json = ? WHERE id = ?",
                 (json.dumps(normalized, ensure_ascii=False), session_id),
             )
+            conn.execute("""
+                INSERT OR REPLACE INTO todo_history
+                SELECT ?, COALESCE(MAX(seq),0), ? FROM messages WHERE session_id=?
+            """, (session_id, json.dumps(normalized, ensure_ascii=False), session_id))
         return normalized
+
+    @staticmethod
+    def _todos_at(conn, session_id, seq):
+        row = conn.execute(
+            "SELECT todos_json FROM todo_history WHERE session_id=? AND seq<=? ORDER BY seq DESC LIMIT 1",
+            (session_id, seq),
+        ).fetchone()
+        return row[0] if row else "[]"
+
+    def queue_prompt(self, sid: str, prompt: str) -> int:
+        with self._connect(immediate=True) as conn:
+            return conn.execute("INSERT INTO prompt_queue(session_id,prompt) VALUES (?,?)", (sid, prompt)).lastrowid
+
+    def queued_prompts(self, sid: str) -> list[dict]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id,prompt FROM prompt_queue WHERE session_id=? ORDER BY id", (sid,)
+            )]
+
+    def dequeue(self, sid: str, item: int) -> bool:
+        with self._connect() as conn:
+            return bool(conn.execute("DELETE FROM prompt_queue WHERE session_id=? AND id=?", (sid, item)).rowcount)
+
+    def begin_run(self, sid: str, rid: str, prompt: str, queue_id: int | None = None) -> None:
+        with self._connect(immediate=True) as conn:
+            if queue_id is not None and not conn.execute(
+                "DELETE FROM prompt_queue WHERE session_id=? AND id=? AND prompt=?", (sid, queue_id, prompt)
+            ).rowcount:
+                raise ValueError("该排队消息已取消或已发送")
+            conn.execute("""
+                INSERT OR REPLACE INTO run_progress(session_id,run_id,phase,step,tool,prompt,updated_at)
+                VALUES (?,?,'starting',0,'',?,?)
+            """, (sid, rid, prompt, _utc_now()))
+
+    def record_progress(self, sid: str, rid: str, phase: str, step: int, tool="", acceptance="") -> None:
+        with self._connect() as conn:
+            conn.execute("""
+                UPDATE run_progress SET phase=?,step=?,tool=?,acceptance=?,updated_at=?
+                WHERE session_id=? AND run_id=?
+            """, (phase, step, tool, acceptance, _utc_now(), sid, rid))
+
+    def run_progress(self, sid: str, active_id: str | None = None) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM run_progress WHERE session_id=?", (sid,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        unfinished = data["phase"] in ("starting", "step_started", "tool_call_requested",
+                                       "approval_required", "approval_resolved", "tool_result")
+        data["interrupted"] = unfinished and data["run_id"] != active_id
+        return data
 
     def update_session(
         self,
@@ -540,6 +618,12 @@ class SessionStore:
                 (session_id, cutoff),
             )
             self._restore_before_summary(conn, session_id)
+            conn.execute("DELETE FROM todo_history WHERE session_id=? AND seq>?", (session_id, cutoff))
+            conn.execute("UPDATE sessions SET todos_json=? WHERE id=?",
+                         (self._todos_at(conn, session_id, cutoff), session_id))
+            if cur_msg.rowcount or cutoff == 0:
+                conn.execute("DELETE FROM run_progress WHERE session_id=?", (session_id,))
+                conn.execute("DELETE FROM prompt_queue WHERE session_id=?", (session_id,))
             deleted_traces = 0
             if cutoff == 0:
                 deleted_traces = conn.execute(
@@ -596,7 +680,7 @@ class SessionStore:
                     source["model"],
                     source_session_id,
                     up_to_seq,
-                    source.get("todos_json") or "[]",
+                    self._todos_at(conn, source_session_id, up_to_seq),
                     now,
                     now,
                 ),
@@ -616,6 +700,10 @@ class SessionStore:
                 """,
                 (new_id, source_session_id, up_to_seq),
             )
+            conn.execute("""
+                INSERT INTO todo_history SELECT ?,seq,todos_json FROM todo_history
+                WHERE session_id=? AND seq<=?
+            """, (new_id, source_session_id, up_to_seq))
             self._restore_before_summary(conn, new_id)
         return self.get_session(new_id)  # type: ignore[return-value]
 

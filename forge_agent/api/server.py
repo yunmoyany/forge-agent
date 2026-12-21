@@ -45,6 +45,7 @@ from forge_agent.api.schemas import (
     SaveSlashCommandRequest,
     SaveWorkspaceMemoryRequest,
     StartEvalRequest,
+    QueuedPrompt,
     StartRunRequest,
     TestLLMConfigRequest,
     TestProviderRequest,
@@ -356,6 +357,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     channels: dict[str, _RunChannel] = {}
     active_run_tasks: dict[str, asyncio.Task[None]] = {}
     active_session_runs: dict[str, str] = {}
+    shutting_down = False
     eval_channels: dict[str, _EvalChannel] = {}
     active_eval_tasks: dict[str, asyncio.Task[None]] = {}
     _favicon_svg = (
@@ -429,6 +431,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal shutting_down
+        shutting_down = False
         if cfg.forge_mcp_config.strip():
             mcp_path = Path(cfg.forge_mcp_config.strip())
             if not mcp_path.is_absolute():
@@ -450,6 +454,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            shutting_down = True
             reaper_task.cancel()
             try:
                 await reaper_task
@@ -1121,6 +1126,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "snapshots": store.list_workspace_snapshots(session_id),
             "pending_approvals": approvals.list_pending(session_id=session_id),
             "active_run_id": running_id,
+            "progress": store.run_progress(session_id, running_id),
+            "queue": store.queued_prompts(session_id),
         }
 
     @app.patch("/api/sessions/{session_id}")
@@ -1931,6 +1938,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"session": forked}
 
+    @app.post("/api/sessions/{session_id}/queue")
+    async def enqueue_prompt(session_id: str, req: QueuedPrompt) -> dict[str, Any]:
+        if not store.get_session(session_id):
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"id": store.queue_prompt(session_id, req.prompt), "prompt": req.prompt}
+
+    @app.delete("/api/sessions/{session_id}/queue/{item_id}")
+    async def dequeue_prompt(session_id: str, item_id: int) -> dict[str, bool]:
+        return {"removed": store.dequeue(session_id, item_id)}
+
     @app.post("/api/sessions/{session_id}/runs")
     async def start_run(
         session_id: str,
@@ -1968,6 +1985,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        run_id = ""
         worker_started = False
         try:
             sandbox = create_sandbox(
@@ -2042,14 +2060,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if url.startswith("data:image/") and len(url) <= 6_000_000:
                         safe_images.append({"name": str(img.get("name") or "image")[:80], "data_url": url})
 
+            async def publish_progress(event: AgentEvent) -> None:
+                if not shutting_down and event.type in {
+                    EventType.STEP_STARTED, EventType.TOOL_CALL_REQUESTED, EventType.TOOL_RESULT,
+                    EventType.APPROVAL_REQUIRED, EventType.APPROVAL_RESOLVED,
+                    EventType.RUN_COMPLETED, EventType.RUN_CANCELLED, EventType.RUN_FAILED,
+                }:
+                    data = event.payload
+                    phase = data.get("status", event.type.value) if event.type == EventType.RUN_COMPLETED else event.type.value
+                    store.record_progress(session_id, run_id, phase, event.step,
+                                          data.get("tool_name") or data.get("name") or "",
+                                          data.get("acceptance", ""))
+                await channel.publish(event)
+
             async def _worker() -> None:
                 try:
                     result = await harness.run(
                         session_id=session_id,
                         user_input=effective_prompt,
-                        on_event=channel.publish,
+                        on_event=publish_progress,
                         run_id=run_id,
                         images=safe_images or None,
+                        required_task_ids=req.required_task_ids,
                     )
                     rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
                 except asyncio.CancelledError:
@@ -2084,12 +2116,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if callable(closer):
                         await closer()
 
+            if session_id in active_session_runs:
+                raise HTTPException(status_code=409, detail="该会话已有任务在运行")
+            try:
+                store.begin_run(session_id, run_id, req.prompt, req.queue_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             active_session_runs[session_id] = run_id
             active_run_tasks[run_id] = asyncio.create_task(_worker())
             worker_started = True
             return {"run_id": run_id, "session_id": session_id, "tenant_id": x_tenant_id}
         finally:
             if not worker_started:
+                if run_id:
+                    channels.pop(run_id, None)
                 closer = getattr(llm, "aclose", None)
                 if callable(closer):
                     await closer()
