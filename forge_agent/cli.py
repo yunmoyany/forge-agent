@@ -501,15 +501,16 @@ def eval_run(
     provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID"),
     model: str | None = typer.Option(None, "--model", "-m"),
     concurrency: int = typer.Option(3, "--concurrency", "-c", help="Parallel sandbox workers (1-8)"),
+    trials: int = typer.Option(1, "--trials", min=1, max=5, help="Repeat each strategy/task pair (multiplies model usage)"),
     output: str | None = typer.Option(None, "--output", "-o", help="Optional Markdown report path"),
 ) -> None:
     """Run Mini-SWE-Bench across strategies and print quantitative comparison table."""
-    asyncio.run(_eval_run_async(strategies, tasks, provider, model, concurrency, output, provider_id))
+    asyncio.run(_eval_run_async(strategies, tasks, provider, model, concurrency, output, provider_id, trials))
 
 
 @eval_app.command("rotate")
 def eval_rotate(
-    count: int = typer.Option(3, "--count", "-n", help="Number of rotating tasks to sample (1-16)"),
+    count: int = typer.Option(3, "--count", "-n", help="Number of rotating tasks to sample (1-18)"),
     strategies: str = typer.Option(
         "adaptive_harness", "--strategies", help="Comma-separated strategy IDs"
     ),
@@ -539,6 +540,7 @@ async def _eval_run_async(
     concurrency: int,
     output_path: str | None,
     provider_id: str | None = None,
+    trials: int = 1,
 ) -> None:
     cfg = get_settings()
     runner = EvalRunner(cfg)
@@ -563,13 +565,15 @@ async def _eval_run_async(
         provider_id=provider_id,
         model=model,
         max_concurrency=concurrency,
+        trials=trials,
         on_progress=on_progress,
     )
 
     table = Table(title=f"Mini-SWE-Bench Results ({summary.eval_id} · {summary.provider}/{summary.model})")
     table.add_column("Strategy", style="cyan")
     table.add_column("Pass@1", justify="right", style="bold")
-    table.add_column("Solved", justify="right")
+    table.add_column("Graded", justify="right")
+    table.add_column("All trials passed", justify="right")
     table.add_column("Avg Steps", justify="right")
     table.add_column("Avg Tokens", justify="right")
     table.add_column("KV-Cache", justify="right", style="green")
@@ -580,6 +584,7 @@ async def _eval_run_async(
             f"{a.label} ({a.strategy_id})",
             f"{a.pass_at_1}%",
             f"{a.passed_tasks}/{a.total_tasks}",
+            f"{a.always_passed_tasks}/{len(summary.task_ids)}",
             str(a.avg_steps),
             str(a.avg_tokens),
             f"{a.avg_cache_hit_rate:.1f}%",

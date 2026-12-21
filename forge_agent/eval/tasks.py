@@ -41,6 +41,66 @@ class BenchmarkTask:
         }
 
 
+def _invoice_task(*, with_adapter: bool) -> BenchmarkTask:
+    """Paired 8/9-file fixtures keep behavior constant across the adaptive threshold."""
+    files = {
+        "billing/__init__.py": "from .service import quote\n",
+        "billing/currency.py": (
+            "from decimal import Decimal, ROUND_HALF_UP\n\n"
+            "def cents(amount):\n"
+            "    return int(Decimal(str(amount)) * 100)\n"
+        ),
+        "billing/discount.py": "def discount(subtotal, coupon):\n    return coupon\n",
+        "billing/tax.py": "def tax(net, rate):\n    return (net * rate + 50) // 100\n",
+        "billing/service.py": (
+            "from .currency import cents\nfrom .discount import discount\nfrom .tax import tax\n\n"
+            "def quote(lines, coupon=0, rate=0):\n"
+            "    subtotal = sum(cents(price) * qty for price, qty in lines)\n"
+            "    net = subtotal - discount(subtotal, coupon)\n"
+            "    return net + tax(subtotal, rate)\n"
+        ),
+        "README.md": (
+            "Prices are nonnegative decimal strings. Round EACH unit to cents (half up) before multiplying. "
+            "Clamp integer-cent coupons to [0, subtotal]. Apply integer percent tax to the discounted net. "
+            "Return integer cents. All entry points use billing.quote.\n"
+        ),
+        "test_checkout.py": (
+            "from billing import quote\n\n"
+            "def test_discount_tax():\n    assert quote([('10', 1)], coupon=200, rate=10) == 880\n\n"
+            "def test_units():\n    assert quote([('1.005', 2)]) == 202\n"
+        ),
+        "test_empty.py": "from billing import quote\n\ndef test_empty():\n    assert quote([], coupon=5) == 0\n",
+    }
+    if with_adapter:
+        files["billing/adapter.py"] = (
+            "from .service import quote\n\n"
+            "def from_cart(cart):\n"
+            "    return quote(cart['lines'], cart.get('coupon', 0), cart.get('rate', 0))\n"
+        )
+    return BenchmarkTask(
+        id="bug-18-invoice-adapter" if with_adapter else "bug-17-invoice-core",
+        title="Invoice rounding, coupon and tax" + (" with cart adapter" if with_adapter else ""),
+        category="multi_file", difficulty="hard",
+        prompt="Repair billing.quote according to README.md. Run the suite and verify the public contract.",
+        files=files, editable_files=("billing/currency.py", "billing/discount.py", "billing/service.py"),
+        hidden_tests={"test_contract.py": (
+            "from billing import quote\n\n"
+            "def test_boundaries():\n"
+            "    assert quote([('1.006', 3), ('0.004', 1)], 3, 5) == 315\n"
+            "    assert quote([('1', 1)], -40, 5) == 105\n"
+            "    assert quote([('0.05', 1)], 0, 10) == 6\n"
+            "    assert quote([('0.01', 1)], 5, 20) == 0\n"
+        )},
+        reference_edits=[
+            {"path": "billing/currency.py", "old_text": "int(Decimal(str(amount)) * 100)",
+             "new_text": "int((Decimal(str(amount)) * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))"},
+            {"path": "billing/discount.py", "old_text": "return coupon",
+             "new_text": "return max(0, min(subtotal, coupon))"},
+            {"path": "billing/service.py", "old_text": "tax(subtotal, rate)", "new_text": "tax(net, rate)"},
+        ],
+    )
+
+
 BENCHMARK_TASKS: list[BenchmarkTask] = [
     BenchmarkTask(
         id="bug-01-calculator",
@@ -1361,6 +1421,8 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
             },
         ],
     ),
+    _invoice_task(with_adapter=False),
+    _invoice_task(with_adapter=True),
 ]
 
 

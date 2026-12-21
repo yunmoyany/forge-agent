@@ -19,16 +19,16 @@ from forge_agent.eval.tasks import BENCHMARK_TASKS, select_rotating_tasks
 def test_select_rotating_tasks_cycles_full_pool_without_repeats(tmp_path: Path) -> None:
     state_file = tmp_path / "rot.json"
     all_py_ids = {t.id for t in BENCHMARK_TASKS if t.category != "javascript"}
-    assert len(all_py_ids) == 13
+    assert len(all_py_ids) == 15
 
     seen_cycle_1: list[str] = []
-    # Batches of 4 + 4 + 5 must visit all 13 Python tasks with ZERO repeats!
-    for idx, cnt in enumerate((4, 4, 5)):
+    # Batches of 4 + 4 + 7 must visit all 15 Python tasks with ZERO repeats!
+    for idx, cnt in enumerate((4, 4, 7)):
         batch = select_rotating_tasks(count=cnt, state_path=state_file, language="python", seed=100 + idx)
         assert len(batch) == cnt
         seen_cycle_1.extend(t.id for t in batch)
 
-    assert len(seen_cycle_1) == 13
+    assert len(seen_cycle_1) == 15
     assert set(seen_cycle_1) == all_py_ids
 
     # Next batch starts a fresh cycle cleanly

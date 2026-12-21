@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.39.0`）。
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.40.0`）。
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -38,7 +38,7 @@ flowchart TB
     subgraph Persist["持久化、可观测与评测"]
         SQLite["SQLite SessionStore<br/>(WAL · Sessions/Fork · Encrypted Providers · Messages+Reasoning · Traces · Checkpoints)"]
         OTel["OTelSpanExporter<br/>(OpenTelemetry GenAI JSONL / OTLP HTTP)"]
-        Eval["Mini-SWE-Bench EvalRunner<br/>(16 题跨语言并发沙箱评测与多策略 A/B 对比)"]
+        Eval["Mini-SWE-Bench EvalRunner<br/>(18 题跨语言并发沙箱评测与多策略 A/B 对比)"]
     end
 
     Web <--> Rest
@@ -193,7 +193,7 @@ forge-agent/
 │   │   ├── client.py             # 标准 JSON-RPC 2.0 MCP Client (Stdio & Streamable HTTP)
 │   │   └── manager.py            # 多 MCP Server 生命周期管理与 ToolRegistry 动态挂载
 │   ├── eval/
-│   │   ├── tasks.py              # 16 道内置跨语言 Mini-SWE-Bench 评测题库 (13 Py + 3 JS, 100% hidden_tests)
+│   │   ├── tasks.py              # 18 道内置跨语言 Mini-SWE-Bench 评测题库 (15 Py + 3 JS, 100% hidden_tests)
 │   │   ├── grader.py             # clean-workspace-v1 独立隔离判题器
 │   │   ├── runner.py             # 并发多策略隔离沙箱评测引擎 (统一生产 assemble_harness 装配)
 │   │   └── report.py             # Markdown 策略对比报告生成器

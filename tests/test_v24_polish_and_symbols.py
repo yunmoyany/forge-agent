@@ -150,12 +150,12 @@ async def test_code_symbols_definition_and_references(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. 100% Holdout `hidden_tests` Coverage Across All 14 Eval Tasks
+# 3. 100% Holdout `hidden_tests` Coverage Across All Eval Tasks
 # ---------------------------------------------------------------------------
 
 
-async def test_all_14_eval_tasks_have_holdout_tests_and_reference_fixes_pass(tmp_path: Path) -> None:
-    assert len(BENCHMARK_TASKS) == 16
+async def test_all_eval_tasks_have_holdout_tests_and_reference_fixes_pass(tmp_path: Path) -> None:
+    assert len(BENCHMARK_TASKS) == 18
     has_node = bool(shutil.which("node"))
 
     for task in BENCHMARK_TASKS:

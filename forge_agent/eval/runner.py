@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import tempfile
 import time
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from forge_agent import __version__
 from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.factory import assemble_harness
@@ -109,6 +111,7 @@ class TaskRunOutcome:
     cache_hit_rate: float = 0.0
     estimated_cost_usd: float = 0.0
     failure_reason: str = ""
+    trial: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -132,6 +135,8 @@ class StrategyAggregate:
     total_cost_usd: float = 0.0
     avg_cost_usd: float = 0.0
     failure_breakdown: dict[str, int] = field(default_factory=dict)
+    always_passed_tasks: int = 0
+    successful_runs: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -148,11 +153,13 @@ class EvalRunSummary:
     task_ids: list[str]
     aggregates: list[StrategyAggregate] = field(default_factory=list)
     outcomes: list[TaskRunOutcome] = field(default_factory=list)
+    experiment: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "eval_id": self.eval_id,
             "grading_protocol": "clean-workspace-v1",
+            "experiment": self.experiment,
             "created_at": self.created_at,
             "provider": self.provider,
             "model": self.model,
@@ -356,7 +363,10 @@ class EvalRunner:
         for o in outcomes:
             if not o.passed and o.failure_reason:
                 failures[o.failure_reason] = failures.get(o.failure_reason, 0) + 1
+        consistently_passed = {o.task_id for o in outcomes} - {o.task_id for o in outcomes if not o.passed}
         return StrategyAggregate(
+            always_passed_tasks=len(consistently_passed),
+            successful_runs=sum(o.status == "completed" for o in outcomes),
             strategy_id=strategy.id,
             label=strategy.label,
             total_tasks=len(outcomes),
@@ -387,7 +397,12 @@ class EvalRunner:
         max_concurrency: int = 3,
         on_progress: ProgressCallback | None = None,
         eval_id: str | None = None,
+        trials: int = 1,
     ) -> EvalRunSummary:
+        if not 1 <= trials <= 5:
+            raise ValueError("trials must be between 1 and 5")
+        if strategy_ids and len(set(strategy_ids)) != len(strategy_ids):
+            raise ValueError("Use trials to repeat a strategy")
         chosen_strategies: list[EvalStrategyConfig] = []
         for sid in strategy_ids or ["baseline_react", "full_harness"]:
             if sid not in EVAL_STRATEGIES:
@@ -395,6 +410,8 @@ class EvalRunner:
             chosen_strategies.append(EVAL_STRATEGIES[sid])
 
         tasks = get_tasks(task_ids)
+        if task_ids and set(task_ids) != {t.id for t in tasks}:
+            raise ValueError("Unknown benchmark task ID")
         if not tasks:
             raise ValueError("No benchmark tasks matched the requested task_ids.")
 
@@ -409,7 +426,7 @@ class EvalRunner:
             if on_progress is not None:
                 await on_progress(ev, payload)
 
-        total_units = len(chosen_strategies) * len(tasks)
+        total_units = len(chosen_strategies) * len(tasks) * trials
         completed_units = 0
         progress_lock = asyncio.Lock()
 
@@ -428,7 +445,12 @@ class EvalRunner:
         all_outcomes: list[TaskRunOutcome] = []
         aggregates: list[StrategyAggregate] = []
 
-        for strat in chosen_strategies:
+        # Rotate strategy order to reduce order effects. Finish each batch before advancing.
+        schedule = [
+            (trial + 1, chosen_strategies[(index + trial) % len(chosen_strategies)])
+            for trial in range(trials) for index in range(len(chosen_strategies))
+        ]
+        for trial, strat in schedule:
             sem = asyncio.Semaphore(concurrency)
 
             async def _run_task_bounded(task_item: BenchmarkTask) -> TaskRunOutcome:
@@ -441,6 +463,7 @@ class EvalRunner:
                         {
                             "eval_id": eid,
                             "strategy_id": strat.id,
+                            "trial": trial,
                             "task_id": task_item.id,
                             "title": task_item.title,
                             "completed": cur_done,
@@ -477,6 +500,7 @@ class EvalRunner:
                             grader_output=f"{type(exc).__name__}: {exc}"[:600],
                             failure_reason="failed",
                         )
+                    outcome.trial = trial
                     async with progress_lock:
                         completed_units += 1
                         done_after = completed_units
@@ -495,7 +519,9 @@ class EvalRunner:
                 await asyncio.gather(*(_run_task_bounded(t) for t in tasks))
             )
             all_outcomes.extend(strat_outcomes)
-            agg = self._aggregate(strat, strat_outcomes)
+
+        for strat in chosen_strategies:
+            agg = self._aggregate(strat, [o for o in all_outcomes if o.strategy_id == strat.id])
             aggregates.append(agg)
             await _emit("strategy_completed", {"eval_id": eid, "aggregate": agg.to_dict()})
 
@@ -509,6 +535,15 @@ class EvalRunner:
             task_ids=[t.id for t in tasks],
             aggregates=aggregates,
             outcomes=all_outcomes,
+            experiment={
+                "forge_version": __version__, "trials": trials, "concurrency": concurrency,
+                "strategies": [s.to_dict() for s in chosen_strategies],
+                "order": [s.id for _, s in schedule],
+                "task_digests": {
+                    task.id: hashlib.sha256(json.dumps(asdict(task), sort_keys=True).encode()).hexdigest()
+                    for task in tasks
+                },
+            },
         )
         self.save_summary(summary)
         await _emit("eval_completed", {"eval_id": eid, "summary": summary.to_dict()})

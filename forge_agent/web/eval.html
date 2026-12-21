@@ -328,7 +328,7 @@
       <span class="badge-lab">Eval Studio</span>
     </div>
     <div class="row">
-      <span class="pill" id="versionBadge">v0.39.0</span>
+      <span class="pill" id="versionBadge">v0.40.0</span>
       <button type="button" id="themeToggleBtn" title="切换深色 / 浅色主题">深色</button>
       <a class="btn" href="/">← 返回用户工作台</a>
     </div>
@@ -361,9 +361,10 @@
           <select id="evalScopeSelect">
             <option value="quick">快速对比 (4 题：含 18 文件大仓库)</option>
             <option value="deep">深度压力集 (6 题：跨文件 + 微服务 + 大日志)</option>
-            <option value="hard">仅 Hard 难题 (6 题：含异步竞态与状态机)</option>
+            <option value="hard">仅 Hard 难题 (8 题：含异步竞态与状态机)</option>
             <option value="js">跨语言 JS 专项 (3 题：Node.js ESM)</option>
-            <option value="all">全量题库 (16 题：13 Py + 3 JS)</option>
+            <option value="threshold">自适应边界对照 (8 / 9 文件)</option>
+            <option value="all">全量题库 (18 题：15 Py + 3 JS)</option>
           </select>
           <select id="evalProviderSelect">
             <option value="">正在加载已启用的模型供应商…</option>
@@ -573,7 +574,7 @@
       const stratLabels = {};
       for (const a of aggs) stratLabels[a.strategy_id] = a.label;
       for (const o of outcomes) {
-        lookup[`${o.task_id}::${o.strategy_id}`] = o;
+        (lookup[`${o.task_id}::${o.strategy_id}`] ??= []).push(o);
         metaByTask[o.task_id] = o;
       }
 
@@ -581,10 +582,14 @@
       const body = taskIds.map(tid => {
         const m = metaByTask[tid] || {};
         const cols = strategies.map(sid => {
-          const o = lookup[`${tid}::${sid}`];
-          if (!o) return '<td>-</td>';
-          const kvTag = Number(o.cache_hit_rate || 0) > 0 ? ` · ${Math.round(o.cache_hit_rate)}%kv` : '';
-          return `<td><span class="pill ${o.passed ? 'ok' : 'err'}">${o.passed ? 'PASS' : 'FAIL'}</span> <span style="font-family:var(--mono);font-size:11.5px;color:var(--ink-3)">${o.steps}s · ${o.total_tokens}t${kvTag}</span></td>`;
+          const trials = lookup[`${tid}::${sid}`];
+          if (!trials) return '<td>-</td>';
+          const lines = trials.map(o => {
+            const kvTag = Number(o.cache_hit_rate || 0) > 0 ? ` · ${Math.round(o.cache_hit_rate)}%kv` : '';
+            const state = o.status && o.status !== 'completed' ? ' · ' + esc(o.status) : '';
+            return `<span class="pill ${o.passed ? 'ok' : 'err'}">${o.passed ? 'PASS' : 'FAIL'}</span> <span style="font-family:var(--mono);font-size:11.5px;color:var(--ink-3)">${Number(o.steps)} 步 · ${Number(o.total_tokens)}t${kvTag}${state}</span>`;
+          });
+          return '<td>' + lines.join('<br>') + '</td>';
         }).join('');
         return `<tr><td style="font-family:var(--mono);font-weight:500;">${esc(tid)}</td><td><span class="pill">${esc(m.difficulty || '-')}</span></td><td>${esc(m.category || '-')}</td>${cols}</tr>`;
       }).join('');
@@ -601,13 +606,15 @@
       let task_ids = null;
       if (scope === 'quick') {
         task_ids = ['bug-01-calculator', 'bug-04-lru-cache', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
+      } else if (scope === 'threshold') {
+        task_ids = ['bug-17-invoice-core', 'bug-18-invoice-adapter'];
       } else if (scope === 'deep') {
         task_ids = ['bug-01-calculator', 'bug-04-lru-cache', 'bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill'];
       } else if (scope === 'hard') {
         const dynamicHard = evalTaskCatalog.filter(t => t.difficulty === 'hard').map(t => t.id);
         task_ids = dynamicHard.length
           ? dynamicHard
-          : ['bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill', 'bug-15-async-race-cache', 'bug-16-js-workflow-state'];
+          : ['bug-09-multifile-ledger', 'bug-10-event-dedup', 'bug-11-microservice-order', 'bug-12-noisy-pipeline-spill', 'bug-15-async-race-cache', 'bug-16-js-workflow-state', 'bug-17-invoice-core', 'bug-18-invoice-adapter'];
       } else if (scope === 'js') {
         const dynamicJs = evalTaskCatalog.filter(t => t.category === 'javascript' || (t.id || '').includes('-js-')).map(t => t.id);
         task_ids = dynamicJs.length

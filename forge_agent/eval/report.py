@@ -12,6 +12,8 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
     strategies: list[str] = summary.get("strategies", [])
     task_ids: list[str] = summary.get("task_ids", [])
 
+    experiment = summary.get("experiment") or {}
+    trials = int(experiment.get("trials", 1))
     baseline = next((a for a in aggs if a["strategy_id"] == "baseline_react"), aggs[0] if aggs else None)
     base_tokens = float(baseline["avg_tokens"]) if baseline and baseline.get("avg_tokens") else 0.0
 
@@ -24,9 +26,11 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         f"- **判分协议**: `{summary.get('grading_protocol', 'legacy-workspace')}`",
         f"- **题库规模**: `{len(task_ids)}` 道跨语言隔离 BugFix 用例（`pytest` / `node --test` + 100% 隐藏边界测试客观判题）",
         "",
+        f"每道题独立运行 {trials} 次。通过率按全部独立尝试计算，判题通过和正常结束分别统计。",
+        "",
         "## 一、策略量化对比总览",
         "",
-        "| 策略 (Strategy) | Pass@1 | 通过题数 | 平均步数 | 平均 Token | 相对基线 Token 变化 | KV-Cache 命中率 | 平均耗时 (ms) | 总预估成本 | 子代理 / 技能激活 |",
+        "| 策略 (Strategy) | Pass@1 | 通过次数 | 平均步数 | 平均 Token | 相对基线 Token 变化 | KV-Cache 命中率 | 平均耗时 (ms) | 总预估成本 | 子代理 / 技能激活 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
@@ -56,28 +60,33 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
         ]
     )
 
-    lookup: dict[tuple[str, str], dict[str, Any]] = {
-        (o["task_id"], o["strategy_id"]): o for o in outcomes
-    }
-    meta_by_task: dict[str, dict[str, Any]] = {o["task_id"]: o for o in outcomes}
-
+    lookup = {(o["task_id"], o["strategy_id"], o.get("trial", 1)): o for o in outcomes}
+    meta_by_task = {o["task_id"]: o for o in outcomes}
     for tid in task_ids:
         meta = meta_by_task.get(tid, {})
-        cells: list[str] = []
+        cells = []
         for sid in strategies:
-            o = lookup.get((tid, sid))
-            if not o:
-                cells.append("-")
-            else:
-                mark = "PASS" if o["passed"] else f"FAIL({o.get('failure_reason') or 'err'})"
-                cache_pct = float(o.get("cache_hit_rate", 0.0))
-                cache_tag = f" / {cache_pct:.0f}%kv" if cache_pct > 0 else ""
-                cells.append(f"{mark} ({o['steps']}s / {o['total_tokens']}t{cache_tag})")
-        lines.append(
-            f"| `{tid}` | {meta.get('difficulty', '-')} | {meta.get('category', '-')} | "
-            + " | ".join(cells)
-            + " |"
-        )
+            marks = []
+            for trial in range(1, trials + 1):
+                row = lookup.get((tid, sid, trial))
+                if not row:
+                    marks.append("-")
+                    continue
+                mark = "PASS" if row["passed"] else f"FAIL({row.get('failure_reason') or 'err'})"
+                if row.get("status", "completed") != "completed":
+                    mark += f" [{row['status']}]"
+                marks.append(f"{mark} ({row['steps']} steps / {row['total_tokens']}t / {row.get('cache_hit_rate', 0):.0f}%kv)")
+            cells.append("<br>".join(marks))
+        lines.append(f"| `{tid}` | {meta.get('difficulty', '-')} | {meta.get('category', '-')} | "
+                     + " | ".join(cells) + " |")
+
+    if experiment:
+        lines.extend(["", "### 重复运行与配置", "",
+                      f"ForgeAgent {experiment['forge_version']}，并发 {experiment['concurrency']}。",
+                      "每题结果按试验轮次排列。完整配置和题目摘要保存在同名 JSON。", ""])
+        for agg in aggs:
+            lines.append(f"- {agg['label']} · 每轮均通过 {agg['always_passed_tasks']}/{len(task_ids)} 题，"
+                         f"正常结束 {agg['successful_runs']}/{agg['total_tasks']} 次")
 
     # Failure taxonomy section if any failure occurred
     has_failures = any(bool(a.get("failure_breakdown")) for a in aggs)

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.39.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.40.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -20,7 +20,7 @@
 
 ![ForgeAgent Dark Mode Workbench — Unified Diff, KV-Cache & Trace Waterfall](docs/screenshots/workbench-dark.png)
 
-> **独立 Mini-SWE-Bench 自动化评测台（`/eval`）**：16 题跨语言（Python + JS）隔离沙箱 + 100% 隐藏测试客观判题、多策略 A/B 对比与真实 Token / KV-Cache / 成本量化矩阵。
+> **独立 Mini-SWE-Bench 自动化评测台（`/eval`）**：18 题跨语言（Python + JS）隔离沙箱 + 100% 隐藏测试客观判题、多策略 A/B 对比与真实 Token / KV-Cache / 成本量化矩阵。
 
 ![ForgeAgent Eval Studio — Cross-Language Mini-SWE-Bench A/B Benchmark](docs/screenshots/eval-studio-dark.png)
 
@@ -39,7 +39,7 @@
 | **上下文与 KV-Cache** | 零原生依赖 **AST Repo Map**（支持查询优先排序与 Py/JS/TS/Go/Rust/Java）、`.gitignore`/`.forgeignore` 统一过滤、冻结前缀与 Anthropic `cache_control` 断点、实时 KV-Cache 命中率（实测 **91.3%**）与美元成本监控、60% 压力门控两级压缩与超限自愈 |
 | **纵深安全与双重回滚** | 四档本地权限（`strict` / `default` / `auto` / `turbo`）、引号感知 Shell 子句级拦截、全链路敏感凭证脱敏、**端口感知 CSRF / DNS-Rebinding / 可选 `FORGE_API_TOKEN` / SSRF 防护 / 零内联 DOM XSS**、**File Checkpoints + Shadow Git** 双重回滚与 Stale Read Guard |
 | **沙箱与多代理** | `LocalSandbox` 路径防逃逸 + 跨平台进程树强杀 + 敏感环境变量擦除；`DockerSandboxPool` 无网常驻复用容器；`Code / Plan / Debug / Ask` 动态工作模式 + 条件规则；只读 **Explorer** 与独立 Git Worktree **Worker** 子代理 |
-| **生态扩展与评测** | 原生 JSON-RPC 2.0 **MCP Client**（Tools + Resources + Prompts）、渐进式 `SKILL.md` L1–L3、多阶段 YAML Recipes 工作流（`POST /api/recipes/run` + `verify_cmd` 门禁）、**16 题跨语言 Mini-SWE-Bench** 并发评测（`/eval`）、**自动化测试** 与 **Tauri 2** 桌面端 |
+| **生态扩展与评测** | 原生 JSON-RPC 2.0 **MCP Client**（Tools + Resources + Prompts）、渐进式 `SKILL.md` L1–L3、多阶段 YAML Recipes 工作流（`POST /api/recipes/run` + `verify_cmd` 门禁）、**18 题跨语言 Mini-SWE-Bench** 并发评测（`/eval`）、**自动化测试** 与 **Tauri 2** 桌面端 |
 
 ---
 
@@ -75,7 +75,7 @@ flowchart TB
     subgraph Data["持久化、可观测与评测"]
         SQLite["SQLite Store (WAL · Sessions Fork · Encrypted Providers · Checkpoints · Traces)"]
         OTel["OpenTelemetry GenAI Span Exporter (JSONL / OTLP HTTP)"]
-        Eval["16-Task Cross-Language Mini-SWE-Bench Runner (clean-workspace-v1)"]
+        Eval["18-Task Cross-Language Mini-SWE-Bench Runner (clean-workspace-v1)"]
     end
 
     UI <--> API
@@ -185,7 +185,7 @@ uv run pytest -v -m "not live"
 # 2. 运行真实 LLM 端到端测试（自动读取已配置供应商或环境变量）
 uv run pytest -v -m live
 
-# 3. 查看 16 道跨语言 BugFix 题（13 Python + 3 JS/Node.js）与 4 种策略
+# 3. 查看 18 道跨语言 BugFix 题（15 Python + 3 JS/Node.js）与 4 种策略
 uv run forge eval list
 
 # 4. 并发 A/B 对比评测并导出 Markdown 报告（也可访问独立页面 http://127.0.0.1:8000/eval）
@@ -202,17 +202,29 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.39.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.39.0
+docker build -t forge-agent:v0.40.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.40.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
 
 ---
 
+## 重复评测与自适应策略对照
+
+两道发票计价题共用业务规则、错误与隐藏测试，其中一题额外提供购物车适配器。可在评测页选择「自适应边界对照」观察 8 与 9 个文件时的工具装配。两题是配对样本，不能当作两个独立业务场景。
+
+从命令行对照 Explorer 的影响时，可固定技能、压缩阈值和步数，仅切换 Explorer。以下命令需要真实模型，共执行 2 个策略 × 2 题 × 3 轮，费用随调用量增加。默认仅运行 1 轮。
+
+```bash
+uv run forge eval run --strategies compact_guided,full_harness --tasks bug-17-invoice-core,bug-18-invoice-adapter --trials 3 --output comparison.md
+```
+
+各轮轮换策略执行顺序。报告同时记录判题通过次数、每轮均通过的题数和正常结束次数，JSON 另存策略配置、题目内容摘要、版本及并发度。
+
 ## 跨语言基准评测结果（`clean-workspace-v1`）
 
-下表来自 [2026 年 12 月 9 日的 14 题评测报告](docs/BENCHMARK_REPORT.md)。两组策略均使用 `deepseek-chat`，以 4 路并发运行，由 `clean-workspace-v1` 在独立工作区执行隐藏测试判分。当前题库共 16 题，下表未覆盖后来新增的 Python 异步缓存并发题和 JavaScript 多文件工作流状态机题。
+下表来自 [2026 年 12 月 9 日的 14 题评测报告](docs/BENCHMARK_REPORT.md)。两组策略均使用 `deepseek-chat`，以 4 路并发运行，由 `clean-workspace-v1` 在独立工作区执行隐藏测试判分。当前题库共 18 题，下表未覆盖后来新增的 Python 异步缓存并发题、JavaScript 多文件工作流状态机题及两道发票计价对照题。
 
 | 策略（4 路并发 · 全量独立隐藏测试） | Pass@1 | 平均步数 | 平均 Token | 真实 KV-Cache 命中率 | 总预估成本 | 平均耗时 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -232,7 +244,7 @@ forge-agent/
 │   ├── sandbox/       # LocalSandbox、DockerSandboxPool 与 Git Worktree 隔离
 │   ├── mcp/           # 原生 JSON-RPC 2.0 MCP Client（Stdio & Streamable HTTP）
 │   ├── skills/        # SKILL.md L1–L3 渐进式按需加载引擎
-│   ├── eval/          # 16 题跨语言 Mini-SWE-Bench 并发评测与独立判题器
+│   ├── eval/          # 18 题跨语言 Mini-SWE-Bench 并发评测与独立判题器
 │   ├── storage/       # SQLite WAL 存储（会话分支、Checkpoints、Shadow Snapshots、Traces）
 │   ├── api/           # FastAPI REST API + Replay-Buffered SSE 服务
 │   ├── web/           # 零构建深浅色双主题 Web 工作台（index.html）与独立评测台（eval.html）
