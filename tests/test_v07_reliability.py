@@ -167,18 +167,20 @@ async def test_api_checkpoint_rollback_and_graceful_run_cancel_sse(tmp_path: Pat
         snap = capture_pre_edit_snapshot(ws, "calculator.py")
         assert snap is not None
         existed, before_content = snap
+        calc.write_text(
+            calc.read_text(encoding="utf-8").replace("price * discount_rate", "price * (1 - discount_rate)"),
+            encoding="utf-8",
+        )
+        from forge_agent.core.checkpoints import file_version
         app.state.store.record_file_checkpoint(
             session_id=sid,
             run_id="run_cp_1",
             step=1,
+            after_version=file_version(calc.parent, calc.name),
             tool_name="edit_file",
             rel_path="calculator.py",
             existed=existed,
             before_content=before_content,
-        )
-        calc.write_text(
-            calc.read_text(encoding="utf-8").replace("price * discount_rate", "price * (1 - discount_rate)"),
-            encoding="utf-8",
         )
         assert "price * (1 - discount_rate)" in calc.read_text(encoding="utf-8")
 

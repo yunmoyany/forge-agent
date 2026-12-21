@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
-from forge_agent.core.checkpoints import capture_pre_edit_snapshot
+from forge_agent.core.checkpoints import capture_pre_edit_snapshot, file_version
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
@@ -957,6 +957,7 @@ class AgentHarness:
                                 rel_path=rel_p,
                                 existed=existed,
                                 before_content=before_content,
+                                after_version=file_version(workspace_root, rel_p),
                                 diff_text=diff_text_val,
                             )
                             created_cp_ids.append(cp["id"])

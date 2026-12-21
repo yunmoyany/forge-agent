@@ -121,17 +121,19 @@ async def test_api_session_rewind_with_checkpoint_rollback(tmp_path: Path) -> No
         store.append_message(sid, role="assistant", content="reply 1")
         m3 = store.append_message(sid, role="user", content="turn 2")
         # Record a checkpoint created during turn 2 and mutate file on disk
+        target.write_text("orig = 2\n", encoding="utf-8")
+        from forge_agent.core.checkpoints import file_version
         store.record_file_checkpoint(
             session_id=sid,
             run_id="run_2",
             step=1,
+            after_version=file_version(target.parent, target.name),
             tool_name="edit_file",
             rel_path="calc.py",
             existed=True,
             before_content="orig = 1\n",
             diff_text="-orig = 1\n+orig = 2\n",
         )
-        target.write_text("orig = 2\n", encoding="utf-8")
         store.append_message(sid, role="assistant", content="reply 2")
 
         # Rewind back to seq=2 (before turn 2) with rollback_files=True

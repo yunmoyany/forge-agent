@@ -59,7 +59,7 @@ from forge_agent.api.schemas import (
 )
 from forge_agent.config import Settings, get_settings
 from forge_agent.core.approval import ApprovalManager
-from forge_agent.core.checkpoints import rollback_checkpoint, rollback_run_checkpoints
+from forge_agent.core.checkpoints import rollback_batch, rollback_checkpoint, rollback_run_checkpoints
 from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import ContextManager
 from forge_agent.core.diagnostics import detect_available_providers, run_diagnostics
@@ -1705,7 +1705,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Query param 'path' is required.")
         ws = _resolve_workspace_dir(workspace)
         try:
+            target = Path(path).resolve()
+            for sid in active_session_runs:
+                session = store.get_session(sid)
+                if session and Path(session["workspace"]).resolve().is_relative_to(target):
+                    raise ValueError("该工作树仍有任务在运行")
             res = await remove_worktree(ws, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:
@@ -1944,6 +1951,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"run_id": run_id, "rolled_back_count": len(rolled), "results": rolled}
 
     @app.post("/api/sessions/{session_id}/rewind")
@@ -1952,22 +1961,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         await _cancel_session_active_run(session_id)
-        info = store.rewind_session(session_id, up_to_seq=req.up_to_seq)
         rolled_files: list[dict[str, Any]] = []
         if req.rollback_files:
-            cutoff_ts = info.get("cutoff_timestamp")
-            cps = store.list_checkpoints(session_id, include_content=False)
-            # Roll back active checkpoints created at/after cutoff in LIFO order (list_checkpoints is newest-first)
-            for cp in cps:
-                if cp["rolled_back"]:
-                    continue
-                if req.up_to_seq == 0 or (cutoff_ts and str(cp["created_at"]) >= str(cutoff_ts)):
-                    try:
-                        rolled_files.append(
-                            rollback_checkpoint(store, Path(session["workspace"]), cp["id"])
-                        )
-                    except (ValueError, PermissionError):
-                        continue
+            messages = store.get_messages(session_id, include_compacted=True)
+            cutoff = next((m["created_at"] for m in messages if m["seq"] > req.up_to_seq), None)
+            cps = store.list_checkpoints(session_id, include_content=True)
+            selected = [cp for cp in cps if not cp["rolled_back"] and cp["tool_name"] != "undo_rollback"
+                        and (req.up_to_seq == 0 or (cutoff and cp["created_at"] >= cutoff))]
+            try:
+                rolled_files = rollback_batch(store, Path(session["workspace"]), selected)
+            except (ValueError, PermissionError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        info = store.rewind_session(session_id, up_to_seq=req.up_to_seq)
         return {**info, "rolled_back_files": rolled_files}
 
     @app.post("/api/sessions/{session_id}/fork")

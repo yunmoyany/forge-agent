@@ -168,7 +168,7 @@ async def create_worktree(workspace: Path, name: str) -> WorktreeInfo:
     )
 
 
-async def remove_worktree(workspace: Path, worktree_path: str, *, force: bool = True) -> dict[str, Any]:
+async def remove_worktree(workspace: Path, worktree_path: str, *, force: bool = False) -> dict[str, Any]:
     repo_root = await resolve_git_root(workspace)
     if repo_root is None:
         raise ValueError("Current workspace is not inside a Git repository.")
@@ -180,6 +180,10 @@ async def remove_worktree(workspace: Path, worktree_path: str, *, force: bool = 
     except ValueError as exc:
         raise PermissionError("Only Forge-managed worktrees under .forge/worktrees/ can be removed.") from exc
 
+    if not force:
+        rc, changes, err = await _run_git(target, "status", "--porcelain", "--untracked-files=all", "--ignored")
+        if rc or changes:
+            raise ValueError(f"工作树有未保存文件或无法核对状态，请先保存。{(changes or err)[:500]}")
     args = ["worktree", "remove"]
     if force:
         args.append("--force")

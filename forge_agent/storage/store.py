@@ -162,6 +162,8 @@ class SessionStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN todos_json TEXT NOT NULL DEFAULT '[]'")
             if "provider_id" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''")
+            if "after_version" not in {r["name"] for r in conn.execute("PRAGMA table_info(file_checkpoints)")}:
+                conn.execute("ALTER TABLE file_checkpoints ADD COLUMN after_version TEXT")
             msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "reasoning_content" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT NOT NULL DEFAULT ''")
@@ -811,6 +813,7 @@ class SessionStore:
         rel_path: str,
         existed: bool,
         before_content: str | None,
+        after_version: str | None = None,
         diff_text: str = "",
     ) -> dict[str, Any]:
         cp_id = f"cp_{uuid.uuid4().hex[:10]}"
@@ -820,8 +823,8 @@ class SessionStore:
                 """
                 INSERT INTO file_checkpoints (
                     id, session_id, run_id, step, tool_name, rel_path,
-                    existed, before_content, diff_text, rolled_back, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    existed, before_content, after_version, diff_text, rolled_back, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     cp_id,
@@ -832,6 +835,7 @@ class SessionStore:
                     rel_path,
                     1 if existed else 0,
                     before_content,
+                    after_version,
                     diff_text,
                     now,
                 ),
