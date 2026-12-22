@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52、v0.53 已完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)）；v0.54–v0.55 待启动。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)，开发分支为 `feat/forge-reliability`。以下版本号用于安排工作顺序，发布日期待定。
+**状态：v0.52、v0.53 已完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)）；v0.54–v0.55 待启动。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)，开发分支为 `feat/forge-reliability`。以下版本号用于安排工作顺序，发布日期待定。
 
 下一阶段先回答一个问题：在真实仓库里连续读文件、改代码、跑测试时，ForgeAgent 能否维持 **95% 的热缓存命中率**，同时减少完成一个任务所需的费用？
 
@@ -26,12 +26,12 @@
 
 ## v0.53 · 真实工单评测
 
-- [ ] **E1　选取至少 12 个独立工单。** 从公开历史修复中选择单文件缺陷、多文件联动、工具调用和中断恢复任务。为每题记录起始提交、允许改动范围与隐藏验收条件。
-- [ ] **E2　建立独立判分。** 在干净工作区先确认原始缺陷可以复现，再验证参考修复能够通过。评测时只应用候选补丁，单独检查范围外改动及测试文件篡改。
-- [ ] **E3　运行成对对照。** 同一模型和预算下比较基础策略与自适应策略，每题每种策略独立运行三次。另列现有 8 文件与 9 文件发票题，检查工具启用阈值对结果的影响。
-- [ ] **E4　公开逐题结果。** 列出首轮通过率、三轮均通过率、人工返工、超时、重试、未命中 Token 和失败类型。未知价格单列。
+- [x] **E1　选取至少 12 个独立工单。** 提交 [ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71) · 从 `yunmoyany/forge-agent` 12 个互不重叠的公开历史修复提交构建 [tickets.py](../forge_agent/eval/tickets.py)（单文件/多文件联动/工具调用/中断恢复 4 类各 3 题），逐题记录 40 位 `base_commit`、`source_commit`、`allowed_paths` 与隐藏验收测试，以 `git archive` 无 `.git` 导出防历史泄露。
+- [x] **E2　建立独立判分。** 提交 [ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71) · 在 [grader.py](../forge_agent/eval/grader.py) 实现 `clean-patch-v2` 独立判分与 `verify_ticket_integrity`，在干净工作区确认 12/12 基线复现缺陷、12/12 参考补丁通过；评测时仅将允许范围候选补丁应用于干净基线，单独拦截并记录范围外改动与测试文件篡改（详见 [test_v53_real_tickets.py](../tests/test_v53_real_tickets.py)）。
+- [x] **E3　运行成对对照。** 提交 [ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71) · 通过 [eval_tickets_v53.py](../scripts/eval_tickets_v53.py) 在阿里云 `deepseek-v4.1-flash-1214` 同模型同预算下完成 12 题 × 2 策略 × 3 轮 = 72 条真实工单交错对照，另列 8 文件 `bug-17-invoice-core` 与 9 文件 `bug-18-invoice-adapter` 阈值对照 12 条（合计 84 条）；并据此发现及修复 `adaptive_harness` 静态 `16k` 压缩阈值缺陷为按模型上下文窗口动态 `60% / 512k`，全量复测验证前后跃升。
+- [x] **E4　公开逐题结果。** 提交 [ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71) · 在 [EVAL_V53.md](EVAL_V53.md) 与 [eval-v53.csv](eval-v53.csv) 完整公开逐题首轮通过率、三轮均通过率、人工返工（仅清理/需重修）、超时、重试、未命中 Token、失败类型、未知价格单列及含失败/重试开销的单成功成本（0 成功题明确标为 `无法计算`）。
 
-**验收**　至少 12 题 × 2 种策略 × 3 轮，共 72 条可追溯记录。单个成功任务成本包含同组全部失败和重试开销。若没有成功任务，报告明确标为无法计算。
+**验收结果**　共 84 条可追溯记录（72 条真实工单 + 12 条 8/9 文件发票对照，均通过零凭据/零源码泄露校验）；`baseline_react` 严格通过 **24/36 (66.7%)**（首轮 50.0%，三轮均通过 4/12=33.3%，缓存 92.33%，超时 2）；修复动态 `60% / 512k` 压缩阈值后的 `adaptive_harness` 严格通过 **23/36 (63.9%)**（由 16k 修复前的 14/36=38.9% 提升 +25.0pp，未命中降 50.1%，缓存升至 **92.77%**，超时 0，首轮 **66.7%** 与三轮均通过 **7/12=58.3%** 均反超基线）；全量离线单测 `264 passed, 2 skipped`。
 
 ## v0.54 · Worker 交接与改动保护
 
