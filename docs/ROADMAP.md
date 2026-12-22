@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52 已完成；v0.53–v0.55 待启动。** 基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)，开发分支为 `feat/forge-reliability`。以下版本号用于安排工作顺序，发布日期待定。
+**状态：v0.52 已完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)）；v0.53–v0.55 待启动。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)，开发分支为 `feat/forge-reliability`。以下版本号用于安排工作顺序，发布日期待定。
 
 下一阶段先回答一个问题：在真实仓库里连续读文件、改代码、跑测试时，ForgeAgent 能否维持 **95% 的热缓存命中率**，同时减少完成一个任务所需的费用？
 
@@ -17,10 +17,10 @@
 
 ## v0.52 · 真实开发中的缓存表现
 
-- [x] **C1　冻结对照条件。** 已冻结 `yunmoyany/forge-agent @ a4754cb`、20 项排序工具列表（SHA-256 记录）、上下文上限（常规 `64k` / 压缩 `11k`）、串行 `concurrency=1` 与成本护栏（单试验 `$0.25` / 单组 `$1.50`），并以独立子进程保留 `v0.51.0` 对照；详见 [benchmark_cache_real.py](../scripts/benchmark_cache_real.py) 与 [CACHE_V52.md](CACHE_V52.md#c1--冻结对照条件)。
-- [x] **C2　准备四类任务。** 已覆盖短问答（`short_qa`）、连续读写与测试（`continuous_dev`）、跨会话重启续跑（`cross_session_resume`）与触发上下文压缩（`compaction_trigger`），逐轮记录输入/命中/输出/延迟/客观成功判定，经 [summarize_cache_v52.py](../scripts/summarize_cache_v52.py) 校验零源码与零凭据泄露后导出至 [cache-v52.csv](cache-v52.csv)。
-- [x] **C3　按供应商复测。** 已在阿里云千问 OpenAI 兼容网关完成双模型各 4 场景 × 3 轮前后实测（`deepseek-v4.1-flash-1214` 与 `qwen4-35b-a3b`，分开统计 `first_main`、`warm_main`、`subagent`、`compaction`）；探活无缓存读数的 `qwen3-coder-flash-2025-07-28` 标记为数据不足；DeepSeek 官方端点因余额不足（HTTP 402）且改用阿里云网关，仅保留部分基线并标为待补充。
-- [x] **C4　定位并修正损失。** 按未命中 Token 排序并修复了 7 项损失源（`todo_write` 重复尾部/用户注入归零、Tier-1 批量水位线防滑动裁剪、压缩防抖与保留工作区基线、非推理模型线上传回 `reasoning_content` 瘦身与 400 回退、路由切换端点追踪、`@file` 回合锚定、自适应工具集按会话锁定），全量 48 组试验总未命中降低 **38.6%**（`774,613 → 475,411`），新增 [test_v52_cache_hardening.py](../tests/test_v52_cache_hardening.py) 与 [test_v52_report_summary.py](../tests/test_v52_report_summary.py)。
+- [x] **C1　冻结对照条件。** 提交 [4680541](https://github.com/yunmoyany/forge-agent/commit/4680541) · 已冻结 `yunmoyany/forge-agent @ a4754cb`、20 项排序工具列表（SHA-256 记录）、上下文上限（常规 `64k` / 压缩 `11k`）、串行 `concurrency=1` 与成本护栏（单试验 `$0.25` / 单组 `$1.50`），并以独立子进程保留 `v0.51.0` 对照；详见 [benchmark_cache_real.py](../scripts/benchmark_cache_real.py) 与 [CACHE_V52.md](CACHE_V52.md#c1--冻结对照条件)。
+- [x] **C2　准备四类任务。** 提交 [4680541](https://github.com/yunmoyany/forge-agent/commit/4680541) · 已覆盖短问答（`short_qa`）、连续读写与测试（`continuous_dev`）、跨会话重启续跑（`cross_session_resume`）与触发上下文压缩（`compaction_trigger`），逐轮记录输入/命中/输出/延迟/客观成功判定，经 [summarize_cache_v52.py](../scripts/summarize_cache_v52.py) 校验零源码与零凭据泄露后导出至 [cache-v52.csv](cache-v52.csv)。
+- [x] **C3　按供应商复测。** 提交 [4680541](https://github.com/yunmoyany/forge-agent/commit/4680541) · 已在阿里云千问 OpenAI 兼容网关完成双模型各 4 场景 × 3 轮前后实测（`deepseek-v4.1-flash-1214` 与 `qwen4-35b-a3b`，分开统计 `first_main`、`warm_main`、`subagent`、`compaction`）；探活无缓存读数的 `qwen3-coder-flash-2025-07-28` 标记为数据不足；DeepSeek 官方端点因余额不足（HTTP 402）且改用阿里云网关，仅保留部分基线并标为待补充。
+- [x] **C4　定位并修正损失。** 提交 [4680541](https://github.com/yunmoyany/forge-agent/commit/4680541) · 按未命中 Token 排序并修复了 7 项损失源（`todo_write` 重复尾部/用户注入归零、Tier-1 批量水位线防滑动裁剪、压缩防抖与保留工作区基线、非推理模型线上传回 `reasoning_content` 瘦身与 400 回退、路由切换端点追踪、`@file` 回合锚定、自适应工具集按会话锁定），全量 48 组试验总未命中降低 **38.6%**（`774,613 → 475,411`），新增 [test_v52_cache_hardening.py](../tests/test_v52_cache_hardening.py) 与 [test_v52_report_summary.py](../tests/test_v52_report_summary.py)。
 
 **验收结果**　详见 [CACHE_V52.md](CACHE_V52.md#c3--分模型对照结果与验收判定)：`deepseek-v4.1-flash-1214` 连续开发后续主请求覆盖率 **100%**、未四舍五入命中率 **96.409%**（达标 ≥95%），未命中降 31.1%，单成功成本由 `$0.07672` 降至 `$0.07386`；`qwen4-35b-a3b` 已实现 100% 零客户端失效且未命中降 19.5%、总费用降 20.3%、单成功成本降至 `$0.04003`，因服务端 256-token 分页粒度与更小分母未达 95%（94.526%），已在报告单列说明并保留基线对照；短问答与压缩场景均已单列（压缩场景未命中分别降 54.8% 与 43.5%）。
 
