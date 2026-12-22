@@ -6,6 +6,7 @@ import asyncio
 import json
 import platform
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,46 @@ eval_app = typer.Typer(help="Mini-SWE-Bench automated evaluation & A/B strategy 
 recipe_app = typer.Typer(help="Parameterized multi-stage YAML workflow recipes (`forge recipe run`)")
 app.add_typer(eval_app, name="eval")
 app.add_typer(recipe_app, name="recipe")
+verify_app = typer.Typer(help="Run local browser checks or inspect a JUnit report")
+app.add_typer(verify_app, name="verify")
 console = Console()
+
+
+@verify_app.command("web")
+def verify_web(
+    scenario: Path = typer.Argument(..., exists=True, dir_okay=False),
+    workspace: Path = typer.Option(Path("."), "--workspace", "-w", exists=True, file_okay=False),
+    browser: str = typer.Option("chromium", "--browser", help="chromium, chrome or msedge"),
+    baseline: Path | None = typer.Option(None, "--baseline", exists=True, file_okay=False),
+) -> None:
+    """Verify a local page with Playwright. Write screenshots, HTML and JSON under .forge/evidence."""
+    from forge_agent.core.web_check import WebCheck, run_check
+
+    if browser not in {"chromium", "chrome", "msedge"}:
+        raise typer.BadParameter("Expected chromium, chrome or msedge")
+    try:
+        check = WebCheck.model_validate_json(scenario.read_bytes())
+        folder, result = run_check(check, workspace, browser, baseline)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(str(folder / "index.html"))
+    if not result["passed"]:
+        typer.echo("Verification failed. See the report for details.", err=True)
+        raise typer.Exit(1)
+
+
+@verify_app.command("junit")
+def verify_junit(report: Path = typer.Argument(..., exists=True, dir_okay=False)) -> None:
+    """Summarize a JUnit XML file without executing tests. Exit 1 on failure or no executed cases."""
+    from forge_agent.core.evidence import junit_summary
+
+    try:
+        summary = junit_summary(report)
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(summary, ensure_ascii=False))
+    if summary["failures"] or not summary["passed"]:
+        raise typer.Exit(1)
 
 
 @app.command()

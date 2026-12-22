@@ -1,0 +1,11 @@
+{
+  "title": "从对话工作台打开技能库",
+  "url": "http://127.0.0.1:8000/",
+  "steps": [
+    {"action": "visible", "selector": "#promptInput"},
+    {"action": "click", "selector": "#openSkillsModalBtn"},
+    {"action": "text", "selector": "#skillsInstalledMeta", "expected": "已启用"}
+  ],
+  "files": ["forge_agent/web/index.html"],
+  "not_covered": ["技能安装与写入", "真实模型调用", "桌面端窗口行为"]
+}

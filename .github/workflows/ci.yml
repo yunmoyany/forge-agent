@@ -42,7 +42,12 @@ jobs:
           uvx ruff check --select E9,F63,F7,F82 forge_agent tests
 
       - name: Run deterministic component & grader tests
-        run: uv run pytest -v -m "not live"
+        id: offline
+        run: uv run pytest -v -m "not live" --junitxml=.forge/offline.xml
+
+      - name: Summarize failed tests from JUnit XML
+        if: failure() && steps.offline.outcome == 'failure'
+        run: uv run forge verify junit .forge/offline.xml
 
   live-api-e2e:
     name: Live API End-to-End Tests (Real LLM)

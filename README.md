@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.46.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.47.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -142,6 +142,29 @@ flowchart TB
 
 `delegate_task` 可传入 `task_id` 关联清单。默认返回 `reported` 表示 Worker 已提交报告，主代理仍需核对变更。启用 `require_verification` 时必须已配置 Stop 检查。检查在 Worker 实际使用的工作区执行，全部通过才返回 `verified`。主代理仍负责最终验收和更新清单。建议将 Stop 检查配置为可重复运行的测试。
 
+## 本地浏览器验收与失败分诊
+
+新建两个终端，在项目根目录执行。第一个终端启动工作台。
+
+```bash
+uv run --extra browser forge serve
+```
+
+第二个终端使用已安装的 Chrome 运行[工作台验收场景](examples/verify-workbench.json)。如果没有 Chrome，可以先执行 `uv run --extra browser playwright install chromium`，再省略 `--browser chrome`。
+
+```bash
+uv run --extra browser forge verify web examples/verify-workbench.json --browser chrome
+```
+
+命令会打开独立的无头浏览器，检查输入框、进入技能库并核对技能启用统计。报告保存在 `.forge/evidence/<运行编号>/index.html`。同一目录包含截图、可复跑的场景和 JSON 结果。每次复跑都创建新目录。使用 `--baseline .forge/evidence/<上次运行编号>` 可对照相同场景的上次截图，是否通过仍由断言决定。
+
+- 场景支持 `visible`、`click` 和 `text`。最后一步必须是断言。页面异常、控制台错误、拦截请求、断言失败或验收期间指定文件发生变化都会使检查失败。
+- 请只运行可信的本地测试页面。使用不含凭据、查询参数和片段的本机地址，默认拦截非同源请求、写入请求和 WebSocket。需要写入的业务流程应先接入测试替身。浏览器检查不能替代系统沙箱。
+- `files` 只列本次检查涉及的源码。报告记录工作区文件指纹、Git HEAD 和所选路径的差异节选。请确保运行中的服务来自该工作区。截图和差异可能含私人内容，分享前请检查。用 `not_covered` 写明尚未验证的流程。
+- `forge verify web` 可作为 Recipe 阶段的 `verify_cmd`，使用本地已安装的 CLI 和正在运行的测试服务。检查本身无需模型。
+
+运行 `uv run forge verify junit .forge/offline.xml` 可读取已有的 JUnit XML，输出失败用例、错误摘要、通过数和跳过数。不会重跑测试。验收命令通过时退出码为 0，检查失败为 1，输入错误为 2。仓库 CI 在离线测试失败时自动输出摘要。
+
 ## 快速开始
 
 ### 1. 安装依赖（推荐 `uv`）
@@ -208,8 +231,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.46.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.46.0
+docker build -t forge-agent:v0.47.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.47.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
