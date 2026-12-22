@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.51.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.52.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -14,11 +14,11 @@
 
 ---
 
-## v0.51.0 提示缓存
+## v0.52.0 真实开发提示缓存
 
-在本地 llama.cpp 的 40 轮固定对话回放中，含冷启动的输入缓存命中率从 40.785% 提升至 95.035%，后续轮次达到 96.014%。总输入增加 1.97%，未命中输入减少 91.45%。这组结果仅适用于该回放，云端实际表现请结合工作台的命中率和数据覆盖率判断。
+在冻结提交 `a4754cb` 的 130 文件真实代码仓上完成 4 类场景 × 3 轮的 `v0.51.0` vs `v0.52.0` 云端实测：消除 `todo_write` 重复尾部/用户注入、Tier-1 滑动裁剪破缓存、连续压缩风暴及非推理模型 `reasoning_content` 冗余回传后，全部 48 组试验未命中 Token 下降 **38.6%**（`774,613 → 475,411`），非压缩热请求实现 **471/471 零客户端前缀失效**。其中 `deepseek-v4.1-flash-1214` 连续开发后续主请求命中率由 **94.378%** 提升至 **96.409%**（100% 覆盖率，达标 ≥95%），压缩场景未命中下降 **54.8%**、成本下降 **33.9%**；`qwen4-35b-a3b` 连续开发费用下降 **20.3%**、压缩未命中下降 **43.5%**。
 
-[缓存机制与复现步骤](docs/CACHE.md) · [逐轮原始计数](docs/cache-v51.csv) · [评测脚本](scripts/benchmark_cache.py)
+[v0.52 真实开发缓存报告](docs/CACHE_V52.md) · [逐轮脱敏数据](docs/cache-v52.csv) · [v0.51 本地固定回放](docs/CACHE.md) · [真实场景评测脚本](scripts/benchmark_cache_real.py)
 
 ## 安装与试用
 
@@ -257,8 +257,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.51.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.51.0
+docker build -t forge-agent:v0.52.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.52.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。

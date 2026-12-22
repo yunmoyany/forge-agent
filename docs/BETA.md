@@ -1,6 +1,6 @@
-# ForgeAgent v0.51.0 试用指南
+# ForgeAgent v0.52.0 试用指南
 
-开发分支为 `feat/forge-reliability`。本轮没有发布 PyPI 包或 GitHub Release。缓存统计和迁移细节见 [提示缓存验证](CACHE.md)。
+开发分支为 `feat/forge-reliability`。本轮没有发布 PyPI 包或 GitHub Release。真实开发云端缓存对照见 [v0.52.0 提示缓存报告](CACHE_V52.md)，本地固定回放与迁移细节见 [v0.51.0 提示缓存验证](CACHE.md)。
 
 ## 从源码构建并安装
 
@@ -9,7 +9,7 @@
 ```sh
 uv build --wheel
 uv venv --python 3.12 .venv-beta
-uv pip install --python .venv-beta dist/forge_agent-0.51.0-py3-none-any.whl
+uv pip install --python .venv-beta dist/forge_agent-0.52.0-py3-none-any.whl
 ```
 
 Windows PowerShell 用 `.\.venv-beta\Scripts\Activate.ps1` 激活环境，Linux 用 `source .venv-beta/bin/activate`。进入一个可写的空目录，运行以下命令。

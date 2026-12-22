@@ -43,6 +43,8 @@ class LLMResponse:
     finish_reason: str = "stop"
     reasoning_content: str = ""
     cache_reported: bool | None = None
+    response_model: str = ""
+    endpoint: str = ""
 
     @property
     def has_cache_usage(self) -> bool:
@@ -246,10 +248,9 @@ def is_anthropic_model(model: str, base_url: str = "") -> bool:
 
 
 def supports_wire_reasoning_content(model: str, base_url: str = "") -> bool:
-    """True for DeepSeek/reasoning gateways that expect `reasoning_content` preserved on assistant tool-call turns."""
+    """True for explicit reasoning models that require `reasoning_content` preserved on tool-call turns."""
     m = (model or "").lower()
-    u = (base_url or "").lower()
-    return "deepseek" in m or "deepseek" in u or "qwq" in m or "r1" in m or "thinking" in m
+    return any(tok in m for tok in ("reasoner", "r1", "qwq", "thinking"))
 
 
 def _prepare_wire_messages(
@@ -348,6 +349,7 @@ class OpenAICompatibleClient:
         self.base_url = sdk_base_url
         self.completions_path = completions_path or DEFAULT_COMPLETIONS_PATH
         self.temperature = temperature
+        self._wire_reasoning_override: bool | None = None
 
         stream_timeout = Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
         http_client = None
@@ -392,7 +394,11 @@ class OpenAICompatibleClient:
 
         start = time.perf_counter()
         use_anthropic_cache = is_anthropic_model(self.model, self.base_url)
-        keep_reasoning = supports_wire_reasoning_content(self.model, self.base_url)
+        keep_reasoning = (
+            supports_wire_reasoning_content(self.model, self.base_url)
+            if self._wire_reasoning_override is None
+            else self._wire_reasoning_override
+        )
         sanitized_msgs = _prepare_wire_messages(messages, keep_reasoning_content=keep_reasoning)
         wire_messages = (
             inject_anthropic_cache_control(sanitized_msgs) if use_anthropic_cache else sanitized_msgs
@@ -426,9 +432,16 @@ class OpenAICompatibleClient:
                 kwargs.pop("stream_options", None)
             if "temperature" in err_low:
                 kwargs.pop("temperature", None)
-            if "reasoning_content" in err_low or (use_anthropic_cache and (
-                "cache_control" in err_low or "temperature" not in err_low and "stream_options" not in err_low
-            )):
+            if "reasoning_content" in err_low:
+                flipped = not keep_reasoning
+                self._wire_reasoning_override = flipped
+                retried_msgs = _prepare_wire_messages(messages, keep_reasoning_content=flipped)
+                kwargs["messages"] = (
+                    inject_anthropic_cache_control(retried_msgs) if use_anthropic_cache else retried_msgs
+                )
+            elif use_anthropic_cache and (
+                "cache_control" in err_low or ("temperature" not in err_low and "stream_options" not in err_low)
+            ):
                 kwargs["messages"] = _prepare_wire_messages(messages, keep_reasoning_content=False)
             stream = await self._client.chat.completions.create(**kwargs)
 
@@ -440,8 +453,12 @@ class OpenAICompatibleClient:
         cached_tokens = 0
         cache_reported = False
         finish_reason = "stop"
+        response_model = ""
 
         async for chunk in stream:
+            chunk_model = getattr(chunk, "model", None)
+            if chunk_model:
+                response_model = str(chunk_model)
             usage = getattr(chunk, "usage", None)
             if usage is not None:
                 prompt, output, hits, reported = parse_cache_usage(usage)
@@ -521,4 +538,6 @@ class OpenAICompatibleClient:
             model=self.model,
             finish_reason=finish_reason,
             reasoning_content=reasoning_content,
+            response_model=response_model,
+            endpoint=self.base_url,
         )

@@ -165,7 +165,8 @@ class AgentHarness:
         acceptance = "not_verified"
         revision = ""
         # Persist user message
-        self.store.append_message(session_id=session_id, role="user", content=user_input)
+        saved_user_msg = self.store.append_message(session_id=session_id, role="user", content=user_input)
+        user_msg_seq = int(saved_user_msg["seq"])
         await emit(
             EventType.RUN_STARTED,
             0,
@@ -255,6 +256,8 @@ class AgentHarness:
         current_step = 0
         try:
             await asyncio.to_thread(self.context.bind_session, self.store, session_id, workspace_root, self.sandbox.mode)
+            if attached_mentions_ctx:
+                self.context.anchor_turn_attachment(user_msg_seq, attached_mentions_ctx)
             for step in range(1, self.max_steps + 1):
                 current_step = step
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
@@ -303,8 +306,7 @@ class AgentHarness:
                     prompt=user_input, file_paths=touched_files
                 )
                 rules_tail = format_rules_block(matched_rules)
-                tail_parts = [p for p in (attached_mentions_ctx, rules_tail) if p]
-                combined_tail_ctx = "\n\n".join(tail_parts)
+                combined_tail_ctx = rules_tail
                 llm_messages = self.context.to_openai_messages(
                     stored_msgs,
                     workspace_root=workspace_root,
@@ -387,17 +389,23 @@ class AgentHarness:
                     cache_prompt_tokens += llm_resp.prompt_tokens
                     total_cached_tokens += llm_resp.cached_tokens
                 last_prompt_tokens = llm_resp.prompt_tokens
+                served_endpoint = str(
+                    getattr(llm_resp, "endpoint", "")
+                    or getattr(self.llm, "last_base_url", "")
+                    or getattr(self.llm, "base_url", "")
+                    or ""
+                )
                 step_cost = estimate_llm_cost_usd(
                     llm_resp.model or self.llm.model,
                     llm_resp.prompt_tokens,
                     llm_resp.completion_tokens,
                     llm_resp.cached_tokens,
-                    base_url=str(getattr(self.llm, "base_url", "") or ""),
+                    base_url=served_endpoint,
                 )
                 total_cost_usd = round(total_cost_usd + step_cost, 6)
                 signature, reason = diagnose(
                     self.context.previous_request, llm_messages, self.context.history_length,
-                    tool_schemas, llm_resp.model or self.llm.model, str(getattr(self.llm, "base_url", "")),
+                    tool_schemas, llm_resp.model or self.llm.model, served_endpoint,
                 )
                 self.context.previous_request = signature
                 self.store.save_request_signature(session_id, signature)
@@ -406,6 +414,11 @@ class AgentHarness:
                     "cache_reason": reason,
                     "cache_warm": reason != "cold",
                     "cache_hit_rate": rate(llm_resp.cached_tokens, llm_resp.prompt_tokens) if llm_resp.has_cache_usage else None,
+                    **(
+                        {"response_model": llm_resp.response_model}
+                        if getattr(llm_resp, "response_model", "")
+                        else {}
+                    ),
                 }
 
                 self._record_trace(

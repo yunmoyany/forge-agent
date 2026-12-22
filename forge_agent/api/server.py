@@ -2085,6 +2085,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 telemetry_exporter=telemetry,
                 permission_store=permission_store,
                 post_hook_store=post_hook_store,
+                session_id=session_id,
             )
 
             run_id = f"run_{uuid.uuid4().hex[:10]}"

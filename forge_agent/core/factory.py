@@ -53,6 +53,7 @@ def assemble_harness(
     use_user_permissions: bool = True,
     use_user_post_hooks: bool = True,
     use_personal_context: bool = True,
+    session_id: str | None = None,
 ) -> tuple[AgentHarness, SkillRegistry]:
     """Build a fully configured AgentHarness with Skills, MCP, Explorer/Worker Subagents, and Adaptive Gating.
 
@@ -68,8 +69,21 @@ def assemble_harness(
         if adaptive_file_threshold is None
         else adaptive_file_threshold
     )
+    pinned_complex: bool | None = None
+    if session_id:
+        old_prefix, _ = store.prefix_state(session_id)
+        old_scope = old_prefix.get("scope")
+        if (
+            isinstance(old_scope, list)
+            and old_scope
+            and old_scope[0] == str(workspace_root.resolve())
+            and isinstance(old_prefix.get("complex_repo"), bool)
+        ):
+            pinned_complex = old_prefix["complex_repo"]
     is_complex_repo = (
-        threshold <= 0 or count_workspace_files(workspace_root, limit=threshold + 1) > threshold
+        pinned_complex
+        if pinned_complex is not None
+        else (threshold <= 0 or count_workspace_files(workspace_root, limit=threshold + 1) > threshold)
     )
 
     # 1. Progressive Disclosure Skills (built-in + user-created under .forge/skills + extra + workspace)
@@ -160,6 +174,7 @@ def assemble_harness(
         plan_only=effective_plan_only,
         mode_prompt=active_mode.system_prompt,
         use_personal_context=use_personal_context,
+        complex_repo=is_complex_repo,
     )
     harness = AgentHarness(
         llm=llm,

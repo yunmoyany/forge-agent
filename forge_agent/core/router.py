@@ -112,6 +112,7 @@ class ModelRouterClient:
         self.clients: list[LLMClient] = [primary, *(fallbacks or [])]
         self.model: str = primary.model
         self.base_url: str = str(getattr(primary, "base_url", "") or "")
+        self.last_base_url: str = self.base_url
         self.max_retries_per_provider = max(0, max_retries_per_provider)
         self.base_backoff_sec = base_backoff_sec
         self.circuit_failure_threshold = max(1, circuit_failure_threshold)
@@ -197,6 +198,10 @@ class ModelRouterClient:
                             on_delta=track(on_delta),
                         )
                     self._record_success(idx)
+                    client_ep = str(getattr(client, "base_url", "") or "")
+                    if not getattr(resp, "endpoint", "") and client_ep:
+                        resp.endpoint = client_ep
+                    self.last_base_url = getattr(resp, "endpoint", "") or client_ep
                     if idx > 0:
                         self.stats.failovers += 1
                     return resp

@@ -117,6 +117,7 @@ class LocalSandbox:
             command,
             cwd=str(self.workspace_root),
             env=env,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **popen_kwargs,  # type: ignore[arg-type]

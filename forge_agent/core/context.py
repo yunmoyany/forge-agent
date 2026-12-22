@@ -7,7 +7,7 @@ import hashlib
 import json
 import platform
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from forge_agent.core.cache_metrics import rate
 from forge_agent.core.ignore import iter_workspace_files
@@ -15,7 +15,9 @@ from forge_agent.core.memory import load_layered_memory
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.rules import ScopedRuleRegistry
-from forge_agent.storage.store import SessionStore
+
+if TYPE_CHECKING:
+    from forge_agent.storage.store import SessionStore
 
 _IGNORED_PREVIEW_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
 
@@ -124,6 +126,7 @@ class ContextManager:
         plan_only: bool = False,
         mode_prompt: str = "",
         use_personal_context: bool = True,
+        complex_repo: bool | None = None,
     ) -> None:
         self.tool_output_max_chars = tool_output_max_chars
         self.compact_threshold_tokens = compact_threshold_tokens
@@ -134,6 +137,7 @@ class ContextManager:
         self.plan_only = plan_only
         self.mode_prompt = mode_prompt.strip()
         self.use_personal_context = use_personal_context
+        self.complex_repo = complex_repo
         # Cache initial workspace file listing, FORGE.md memory, always-on rules & AST Repo Map per resolved workspace root
         # so mid-run writes never mutate the system prefix and invalidate the provider's LLM KV Cache!
         self._frozen_file_previews: dict[str, str] = {}
@@ -142,17 +146,89 @@ class ContextManager:
         self._frozen_repo_maps: dict[str, str] = {}
 
         self._index_updates: dict[str, str] = {}
+        self._turn_attachments: dict[str, str] = {}
+        self._pruned_through_seq: int | None = None
+        self._bound_store: SessionStore | None = None
+        self._bound_sid: str = ""
+        self._prefix_state: dict[str, Any] = {}
         self.previous_request: dict = {}
         self.history_length = 0
+
+    @staticmethod
+    def _format_todo_tool_output(todos: list[dict[str, Any]]) -> str:
+        """Match `build_todo_write_tool`'s rendered output to detect already-visible checklists."""
+        done = sum(1 for t in todos if t.get("status") == "completed")
+        lines = [f"Task checklist updated ({done}/{len(todos)} completed):"]
+        icon = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+        for t in todos:
+            deps = ", ".join(t.get("depends_on") or [])
+            suffix = f" (depends on {deps})" if deps else ""
+            lines.append(
+                f"  {icon.get(t.get('status'), '[ ]')} [{t.get('id', '')}] {t.get('content', '')}{suffix}"
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _diff_workspace_index(previous: dict[str, Any], current: dict[str, Any]) -> list[str]:
+        """Produce a compact delta between two workspace file/AST-map snapshots."""
+        added = [f for f in current["files"] if f not in previous["files"]]
+        removed = [f for f in previous["files"] if f not in current["files"]]
+        changes = ["+" + f for f in added] + ["-" + f for f in removed]
+        if current["map"] != previous["map"]:
+            def sections(text: str) -> dict[str, list[str]]:
+                result: dict[str, list[str]] = {}
+                heading = ""
+                for line in text.splitlines():
+                    if not line.startswith(" "):
+                        heading = line
+                    result.setdefault(heading, []).append(line)
+                return result
+
+            before, after = sections(previous["map"]), sections(current["map"])
+            changes = [c for c in changes if c[1:] + ":" not in (after if c.startswith("+") else before)]
+            changes.extend("-" + name for name in before if name not in after)
+            for name, lines in after.items():
+                prev_lines = before.get(name)
+                if prev_lines == lines:
+                    continue
+                if prev_lines is None:
+                    changes.append("\n".join(lines))
+                else:
+                    prev_set = set(prev_lines[1:])
+                    curr_set = set(lines[1:])
+                    delta_lines = [name]
+                    delta_lines.extend(f"  -{ln.strip()}" for ln in prev_lines[1:] if ln not in curr_set)
+                    delta_lines.extend(f"  +{ln.strip()}" for ln in lines[1:] if ln not in prev_set)
+                    compact = "\n".join(delta_lines)
+                    full = "\n".join(lines)
+                    changes.append(compact if len(compact) < len(full) else full)
+        return changes
+
+    def anchor_turn_attachment(self, seq: int, block: str) -> None:
+        """Anchor per-turn `@file` excerpts onto the triggering user turn so multi-step runs stay cached."""
+        clean = block.strip()
+        if not clean:
+            return
+        key = str(seq)
+        if self._turn_attachments.get(key) == clean:
+            return
+        self._turn_attachments[key] = clean
+        if self._bound_store is not None and self._bound_sid and self._prefix_state:
+            self._prefix_state["turn_attachments"] = dict(self._turn_attachments)
+            self._bound_store.save_prefix(self._bound_sid, self._prefix_state)
 
     def bind_session(self, store: SessionStore, sid: str, root: Path, sandbox: str) -> None:
         """Pin an index per conversation and anchor small changes to the turn that saw them."""
         key = str(root.resolve())
+        self._bound_store = store
+        self._bound_sid = sid
         # Refresh policy and project memory on every new run, including CLI / Recipe reuse.
         for cache in (self._frozen_project_memory, self._frozen_always_rules, self._frozen_repo_maps,
                       self._frozen_file_previews):
             cache.clear()
         self._index_updates = {}
+        self._turn_attachments = {}
+        self._pruned_through_seq = None
         old, self.previous_request = store.prefix_state(sid)
         policy = []
         for name in (".gitignore", ".forgeignore"):
@@ -166,37 +242,54 @@ class ContextManager:
         files = [redact_text(rel) for rel, _ in iter_workspace_files(root, limit=40)]
         current = {"files": files, "map": redact_text(self._get_stable_repo_map(root))}
         active = store.get_messages(sid, include_compacted=False)
+        active_seqs = {str(m["seq"]) for m in active if m.get("seq") is not None}
         anchor = next((str(m["seq"]) for m in reversed(active) if m["role"] == "user"), "")
         summary = next((m["seq"] for m in active if m.get("name") == "context_compaction"), None)
-        state = {"scope": scope, "base": current, "last": current, "updates": {}, "summary": summary}
-        if old.get("scope") == scope and old.get("summary") == summary and anchor:
-            previous = old["last"]
-            updates = dict(old["updates"])
-            if current != previous:
-                added = [f for f in files if f not in previous["files"]]
-                removed = [f for f in previous["files"] if f not in files]
-                changes = (["+" + f for f in added] + ["-" + f for f in removed])
-                if current["map"] != previous["map"]:
-                    # Include file headings with changed signatures, even if the heading was unchanged.
-                    def sections(text):
-                        result = {}
-                        heading = ""
-                        for line in text.splitlines():
-                            if not line.startswith(" "):
-                                heading = line
-                            result.setdefault(heading, []).append(line)
-                        return result
-
-                    before, after = sections(previous["map"]), sections(current["map"])
-                    changes = [c for c in changes if c[1:] + ":" not in (after if c.startswith("+") else before)]
-                    changes.extend("-" + name for name in before if name not in after)
-                    changes.extend("\n".join(lines) for name, lines in after.items() if before.get(name) != lines)
-                if changes:
-                    updates[anchor] = "Index update\n" + "\n".join(changes)
-            # Rebase large changes instead of accumulating stale scaffolding indefinitely.
-            if sum(map(len, updates.values())) <= 1600 and len(updates) <= 12:
+        pinned_complex = (
+            old["complex_repo"]
+            if old.get("scope") == scope and isinstance(old.get("complex_repo"), bool)
+            else self.complex_repo
+        )
+        state: dict[str, Any] = {
+            "scope": scope,
+            "base": current,
+            "last": current,
+            "updates": {},
+            "summary": summary,
+        }
+        if isinstance(pinned_complex, bool):
+            state["complex_repo"] = pinned_complex
+        if old.get("scope") == scope and anchor:
+            same_summary = old.get("summary") == summary
+            if same_summary and isinstance(old.get("pruned_through_seq"), int):
+                state["pruned_through_seq"] = old["pruned_through_seq"]
+            raw_att = old.get("turn_attachments")
+            if isinstance(raw_att, dict):
+                kept_att = {k: v for k, v in raw_att.items() if k in active_seqs and isinstance(v, str)}
+                if kept_att:
+                    state["turn_attachments"] = kept_att
+            updates = {
+                k: v for k, v in dict(old.get("updates") or {}).items() if k in active_seqs
+            }
+            if same_summary:
+                previous = old["last"]
+                if current != previous:
+                    changes = self._diff_workspace_index(previous, current)
+                    if changes:
+                        updates[anchor] = "Index update\n" + "\n".join(changes)
+            else:
+                # Preserve messages[1] workspace base across compaction so tools + system + workspace stay cached.
+                if current != old["base"]:
+                    changes = self._diff_workspace_index(old["base"], current)
+                    if changes:
+                        updates[anchor] = "Index update\n" + "\n".join(changes)
+            # Rebase only on very large drift so routine multi-file edits never wipe warm conversation caches.
+            if sum(map(len, updates.values())) <= 4800 and len(updates) <= 24:
                 state.update(base=old["base"], updates=updates)
         self._index_updates = state["updates"]
+        self._turn_attachments = dict(state.get("turn_attachments") or {})
+        self._pruned_through_seq = state.get("pruned_through_seq")
+        self._prefix_state = state
         initial = state["base"]["files"]
         self._frozen_file_previews[key] = "[" + ", ".join(initial) + (", ..." if len(initial) >= 40 else "") + "]"
         self._frozen_repo_maps[key] = state["base"]["map"]
@@ -330,25 +423,71 @@ class ContextManager:
         regular_turns: list[dict[str, Any]] = []
         active_raw = [m for m in stored_messages if not m.get("is_compacted")]
         total_active = len(active_raw)
-        # Only activate Tier-1 stale tool-output pruning under real context pressure (>=60% of compact threshold)
-        # so short/normal runs keep 100% immutable prefixes and maximize LLM Prompt/KV Cache hit rates!
-        raw_chars = sum(len(str(m.get("content") or "")) for m in active_raw)
-        under_pressure = (raw_chars // 4) >= int(self.compact_threshold_tokens * 0.6)
+        # Watermark-pinned batch Tier-1 pruning: advance the pruning frontier only in discrete batches
+        # under real pressure (>=75% of compact threshold) instead of mutating one historical tool
+        # output per step, preserving immutable KV-cache prefixes across subsequent turns.
+        pressure_limit = int(self.compact_threshold_tokens * 0.75)
+        pruned_wm = self._pruned_through_seq
+        effective_chars = 0
+        for m in active_raw:
+            raw_c = str(m.get("content") or "")
+            seq_val = m.get("seq")
+            if (
+                pruned_wm is not None
+                and seq_val is not None
+                and int(seq_val) <= pruned_wm
+                and m.get("role") == "tool"
+                and len(raw_c) >= self.prune_tool_min_chars
+                and not raw_c.startswith("[Pruned stale ")
+            ):
+                effective_chars += len(self._condense_stale_tool_output(m.get("name") or "tool", raw_c))
+            else:
+                effective_chars += len(raw_c)
+        fallback_stateless_prune = False
+        if (
+            self.prune_tool_age_messages > 0
+            and (effective_chars // 4) >= pressure_limit
+            and total_active > self.prune_tool_age_messages
+        ):
+            cutoff_msg = active_raw[total_active - 1 - self.prune_tool_age_messages]
+            if cutoff_msg.get("seq") is not None:
+                new_wm = int(cutoff_msg["seq"])
+                if pruned_wm is None or new_wm > pruned_wm:
+                    pruned_wm = new_wm
+                    self._pruned_through_seq = new_wm
+                    if self._bound_store is not None and self._bound_sid and self._prefix_state:
+                        self._prefix_state["pruned_through_seq"] = new_wm
+                        self._bound_store.save_prefix(self._bound_sid, self._prefix_state)
+            else:
+                fallback_stateless_prune = True
+
+        latest_todo_tool_content: str | None = None
         for idx, m in enumerate(active_raw):
             role = m["role"]
             content = m.get("content", "")
-            if role == "user" and (update := self._index_updates.get(str(m.get("seq")))):
-                content = f"{update}\n\n{content}"
+            seq_key = str(m.get("seq")) if m.get("seq") is not None else ""
+            if role == "user" and seq_key:
+                if update := self._index_updates.get(seq_key):
+                    content = f"{update}\n\n{content}"
+                if att := self._turn_attachments.get(seq_key):
+                    content = f"{content}\n\n{att}"
             age = total_active - 1 - idx
+            should_prune = False
             if (
-                under_pressure
-                and role == "tool"
+                role == "tool"
                 and self.prune_tool_age_messages > 0
-                and age >= self.prune_tool_age_messages
                 and len(content) >= self.prune_tool_min_chars
                 and not content.startswith("[Pruned stale ")
             ):
+                if pruned_wm is not None and m.get("seq") is not None:
+                    should_prune = int(m["seq"]) <= pruned_wm
+                elif fallback_stateless_prune:
+                    should_prune = age >= self.prune_tool_age_messages
+            if should_prune:
                 content = self._condense_stale_tool_output(m.get("name") or "tool", content)
+
+            if role == "tool" and m.get("name") == "todo_write":
+                latest_todo_tool_content = content
 
             entry: dict[str, Any] = {"role": role, "content": content}
             if role == "system" and m.get("name") == "context_compaction":
@@ -367,9 +506,14 @@ class ContextManager:
         msgs.extend(compaction_notes)
         msgs.extend(sanitize_tool_call_history(regular_turns))
         self.history_length = len(msgs)
-        if active_todos:
-            # Only annotate the outgoing copy. Keep assistant/tool pairs intact and
-            # avoid extra system turns for providers that require strict role order.
+        todos_already_visible = bool(
+            active_todos
+            and latest_todo_tool_content is not None
+            and latest_todo_tool_content == self._format_todo_tool_output(active_todos)
+        )
+        if active_todos and not todos_already_visible:
+            # Only inject ephemeral checklist when external/post-compaction todos are not already
+            # verbatim in the active `todo_write` tool output — avoiding per-step prefix churn.
             labels = {"pending": "?", "in_progress": "~", "completed": "="}
             checklist = "\n".join(
                 f"{t.get('id', '')}{labels.get(t.get('status'), '?')}{t['content']}"
@@ -565,14 +709,54 @@ class ContextManager:
         # A prior summary has a late SQLite sequence but logically precedes retained turns.
         summaries = [m for m in active if m["role"] == "system" and m.get("name") == "context_compaction"]
         active = [m for m in active if m["role"] != "system" or m.get("name") != "context_compaction"]
+
+        def _align_split(keep: int) -> int:
+            idx = len(active) - keep
+            while idx > 1 and active[idx].get("role") == "tool":
+                idx -= 1
+            return idx
+
         min_keep = 2 if force else self.keep_recent_messages
         if len(active) <= min_keep + 1:
-            return None
-        split_idx = len(active) - min_keep
-        while split_idx > 1 and active[split_idx].get("role") == "tool":
-            split_idx -= 1
+            if force or len(active) <= 3:
+                return None
+            min_keep = max(2, len(active) - 2)
+
+        split_idx = _align_split(min_keep)
+        if not force:
+            # Account for tool schema overhead missing from message-only char estimates and shrink
+            # `min_keep` down to 2 when needed so one compaction achieves real headroom (~60% target)
+            # instead of thrashing on every subsequent step.
+            overhead = max(0, before_tokens - est_tokens)
+            prefix_est = self.estimate_tokens(openai_msgs[:2])
+            summary_est = 450
+            target_tokens = int(self.compact_threshold_tokens * 0.62)
+            while min_keep > 2:
+                cand_idx = _align_split(min_keep)
+                if cand_idx <= 1:
+                    min_keep -= 1
+                    continue
+                recent_est = self.estimate_tokens(active[cand_idx:])
+                if overhead + prefix_est + summary_est + recent_est <= target_tokens:
+                    split_idx = cand_idx
+                    break
+                min_keep -= 1
+                split_idx = _align_split(min_keep)
+
         if split_idx <= 1:
             return None
+
+        if not force:
+            older_turns = active[:split_idx]
+            reclaimed_est = self.estimate_tokens(older_turns)
+            min_reclaim = max(350, int(self.compact_threshold_tokens * 0.12))
+            if (
+                reclaimed_est < min_reclaim
+                and len(older_turns) < 4
+                and before_tokens < int(self.compact_threshold_tokens * 1.30)
+            ):
+                return None
+
         return summaries + active[:split_idx], before_tokens
 
     def maybe_compact(

@@ -374,6 +374,7 @@ async def run_recipe(
             approvals=ApprovalManager(),
             require_approval_for_edits=not auto_approve,
             agent_mode=step_mode,
+            session_id=session["id"],
         )
         if step_spec.max_steps > 0:
             harness.max_steps = step_spec.max_steps

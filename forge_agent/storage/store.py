@@ -11,8 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from forge_agent.core.cache_metrics import rate
 from forge_agent.storage.tasks import validate_dependencies
+
+
+def _cache_rate(hits: int, total: int) -> float | None:
+    return round(100 * hits / total, 2) if total else None
 
 
 def _utc_now() -> str:
@@ -929,10 +932,10 @@ class SessionStore:
             "warm_prompt_tokens", "warm_cached_tokens",
         )}
         for stats in [*buckets, totals]:
-            stats["cache_hit_rate"] = rate(stats["cached_tokens"], stats["cache_prompt_tokens"])
-            stats["cache_coverage"] = rate(stats["cache_prompt_tokens"], stats["prompt_tokens"])
-            stats["warm_cache_hit_rate"] = rate(stats["warm_cached_tokens"], stats["warm_prompt_tokens"])
-            stats["warm_cache_coverage"] = rate(stats["warm_prompt_tokens"], stats["warm_total_tokens"])
+            stats["cache_hit_rate"] = _cache_rate(stats["cached_tokens"], stats["cache_prompt_tokens"])
+            stats["cache_coverage"] = _cache_rate(stats["cache_prompt_tokens"], stats["prompt_tokens"])
+            stats["warm_cache_hit_rate"] = _cache_rate(stats["warm_cached_tokens"], stats["warm_prompt_tokens"])
+            stats["warm_cache_coverage"] = _cache_rate(stats["warm_prompt_tokens"], stats["warm_total_tokens"])
         totals.pop("prompt_tokens")
         return dict(llm_calls=sum(b["calls"] for b in buckets), **totals,
                     estimated_cost_usd=round(sum(b["cost_usd"] for b in buckets), 6),
