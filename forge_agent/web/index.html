@@ -77,7 +77,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.50.0-beta.1</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.51.0</span>
       </button>
     </div>
   </aside>
@@ -374,11 +374,12 @@
       <div class="kpi-grid">
         <div class="kpi"><div class="kpi-label">Total Tokens</div><div class="kpi-val" id="statTokens">0</div></div>
         <div class="kpi"><div class="kpi-label">Latency</div><div class="kpi-val" id="statLatency">0 ms</div></div>
-        <div class="kpi"><div class="kpi-label">KV-Cache</div><div class="kpi-val" id="statCacheHit" style="color:var(--ok)">0%</div></div>
+        <div class="kpi"><div class="kpi-label">KV-Cache</div><div class="kpi-val" id="statCacheHit" style="color:var(--ok)">—</div></div>
         <div class="kpi"><div class="kpi-label">Est. Cost</div><div class="kpi-val" id="statCost">$0.0000</div></div>
         <div class="kpi"><div class="kpi-label">LLM Calls</div><div class="kpi-val" id="statLlm">0</div></div>
         <div class="kpi"><div class="kpi-label">Tool Calls</div><div class="kpi-val" id="statTools">0</div></div>
       </div>
+      <div id="cacheDetails" style="font-size:11px;color:var(--ink-3);margin:6px 0 10px;line-height:1.5"></div>
       <div id="checkpointsSection" style="display:none;margin-bottom:10px;">
         <div class="sb-section" style="margin-top:4px;">
           <span>文件变更回滚（Checkpoints）</span>
@@ -4518,9 +4519,9 @@
       const estLabel = est >= 1000 ? `${(est / 1000).toFixed(1)}k` : `${est}`;
       const limLabel = limit >= 1000 ? `${Math.round(limit / 1000)}k` : `${limit}`;
       $('ctxGaugeLabel').textContent = `${pct}% · ${estLabel}/${limLabel}`;
-      const kv = Number(s.cache_hit_rate || 0).toFixed(1);
+      const kv = cachePercent(s.cache_hit_rate);
       const cost = Number(s.estimated_cost_usd || 0).toFixed(4);
-      pill.title = `上下文占用 ${est.toLocaleString()} / ${limit.toLocaleString()} tok (${pct}%) · KV-Cache ${kv}% · $${cost}（点击展开 /context 构成透视）`;
+      pill.title = `上下文占用 ${est.toLocaleString()} / ${limit.toLocaleString()} tok (${pct}%) · KV-Cache ${kv} · $${cost}（点击展开 /context 构成透视）`;
     }
 
     function renderTodoStrip() {
@@ -4609,12 +4610,21 @@
       }
     };
 
+    function cachePercent(n) {
+      return typeof n === 'number' ? n.toFixed(2) + '%' : '未报告';
+    }
+
     function renderTraces() {
       renderContextGauge();
       const s = state.stats || {};
       $('statTokens').textContent = (s.total_tokens || 0).toLocaleString();
       $('statLatency').textContent = (s.total_latency_ms || 0).toLocaleString() + ' ms';
-      $('statCacheHit').textContent = `${Number(s.cache_hit_rate || 0).toFixed(1)}%`;
+      $('statCacheHit').textContent = cachePercent(s.cache_hit_rate);
+      $('statCacheHit').title = `已报告 ${s.cache_prompt_tokens || 0} / ${s.prompt_tokens || 0} 输入 Token，命中 ${s.cached_tokens || 0}。热缓存从同一会话第二次主请求开始统计。`;
+      const complete = s.warm_total_tokens > 0 && s.warm_prompt_tokens === s.warm_total_tokens;
+      const goal = !complete ? '数据不足' :
+        (s.warm_cached_tokens * 100 >= s.warm_prompt_tokens * 95 ? '达标' : '未达标');
+      $('cacheDetails').textContent = '热缓存目标 95% · ' + goal + ' ｜ ' + `后续主请求 ${cachePercent(s.warm_cache_hit_rate)} · 覆盖 ${cachePercent(s.warm_cache_coverage)} ｜ 全部输入覆盖 ${cachePercent(s.cache_coverage)}`;
       $('statCost').textContent = `$${Number(s.estimated_cost_usd || 0).toFixed(4)}`;
       $('statLlm').textContent = s.llm_calls || 0;
       $('statTools').textContent = s.tool_calls || 0;
@@ -4643,9 +4653,11 @@
         const isErr = ['denied', 'rejected', 'error'].includes(t.status);
         const statusCls = (t.status === 'ok' || t.status === 'approved') ? 'ok' : isErr ? 'err' : 'warn';
         const tok = (t.prompt_tokens || 0) + (t.completion_tokens || 0);
-        const kvRate = t.metadata && typeof t.metadata.cache_hit_rate === 'number' && t.metadata.cache_hit_rate > 0
-          ? ` · KV ${t.metadata.cache_hit_rate.toFixed(0)}%`
-          : '';
+        const reasons = {cold: '首次请求', route: '模型或接口变化', tools: '工具定义变化',
+          system: '系统指令或技能变化', workspace: '工作区前缀变化', history: '历史消息变化或压缩', stable: '历史前缀稳定'};
+        const reason = reasons[t.metadata?.cache_reason];
+        const kvRate = t.kind === 'llm'
+          ? ' · KV ' + cachePercent(t.metadata?.cache_hit_rate) + (reason ? ' · ' + esc(reason) : '') : '';
         return `
           <div class="trace-card" onclick="this.classList.toggle('expanded')">
             <div class="trace-top">
@@ -5677,7 +5689,7 @@
         const kpis = [
           { lbl: '累计会话', val: `${usage.total_sessions || 0}` },
           { lbl: '累计 Token', val: tokLabel },
-          { lbl: 'KV-Cache 命中', val: `${Number(usage.cache_hit_rate || 0).toFixed(1)}%` },
+          { lbl: 'KV-Cache 命中', val: cachePercent(usage.cache_hit_rate) },
           { lbl: '预估总费用', val: `$${Number(usage.estimated_cost_usd || 0).toFixed(4)}` },
         ];
         $('usageSummaryGrid').innerHTML = kpis.map(k => `
@@ -5688,7 +5700,7 @@
         `).join('');
         const models = usage.by_model || [];
         $('usageByModelBox').innerHTML = models.length
-          ? models.map(m => `<span class="pill" style="font-family:var(--mono);font-size:11px;">${esc(m.model)} · ${m.calls}次 · ${Number(m.tokens || 0).toLocaleString()} tok · $${Number(m.cost_usd || 0).toFixed(4)}</span>`).join('')
+          ? models.map(m => `<span class="pill" style="font-family:var(--mono);font-size:11px;">${esc(m.model)} · KV ${cachePercent(m.cache_hit_rate)} · 覆盖 ${cachePercent(m.cache_coverage)} · ${m.calls}次 · ${Number(m.tokens || 0).toLocaleString()} tok · $${Number(m.cost_usd || 0).toFixed(4)}</span>`).join('')
           : '<span>暂无模型调用统计（完成任一对话后自动汇总）</span>';
       }
       await Promise.all([

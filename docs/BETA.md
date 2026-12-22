@@ -1,6 +1,6 @@
-# ForgeAgent v0.50.0-beta.1 试用指南
+# ForgeAgent v0.51.0 试用指南
 
-开发分支为 `feat/forge-reliability`。本轮没有发布 PyPI 包或 GitHub Release。Python 包采用 PEP 440 版本 `0.50.0b1`，桌面端与网页显示 `0.50.0-beta.1`。
+开发分支为 `feat/forge-reliability`。本轮没有发布 PyPI 包或 GitHub Release。缓存统计和迁移细节见 [提示缓存验证](CACHE.md)。
 
 ## 从源码构建并安装
 
@@ -9,7 +9,7 @@
 ```sh
 uv build --wheel
 uv venv --python 3.12 .venv-beta
-uv pip install --python .venv-beta dist/forge_agent-0.50.0b1-py3-none-any.whl
+uv pip install --python .venv-beta dist/forge_agent-0.51.0-py3-none-any.whl
 ```
 
 Windows PowerShell 用 `.\.venv-beta\Scripts\Activate.ps1` 激活环境，Linux 用 `source .venv-beta/bin/activate`。进入一个可写的空目录，运行以下命令。
@@ -37,5 +37,4 @@ forge serve
 
 - Windows 本地已验证 wheel 独立安装、CLI、Web、Chrome、旧数据库升级和 PyInstaller 后端启动。以上检查不涉及真实模型计费。
 - Windows 和 Linux 桌面安装包由 [桌面构建任务](https://github.com/yunmoyany/forge-agent/actions/workflows/release.yml) 分别构建，在两端启动打包后的后端，检查安装文件存在且非空。桌面界面的安装、启动与卸载仍需在目标系统实际验收。仅版本标签触发公开发布。
-- MSI 使用纯数字版本 `0.49.65001`，在 Windows Installer 的三段排序中位于 0.49.0 和 0.50.0 之间。后续 Beta 递增末段，正式版要移除 WiX 版本覆盖。
 - 「验收通过」仅覆盖配置的命令和可核对文件。新增或改动未完成的任务会中止自动交付。外部修改后重新打开会话检查状态。具体范围见 [交付验收与会话恢复](../README.md#交付验收与会话恢复)。

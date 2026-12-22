@@ -328,7 +328,7 @@
       <span class="badge-lab">Eval Studio</span>
     </div>
     <div class="row">
-      <span class="pill" id="versionBadge">v0.50.0-beta.1</span>
+      <span class="pill" id="versionBadge">v0.51.0</span>
       <button type="button" id="themeToggleBtn" title="切换深色 / 浅色主题">深色</button>
       <a class="btn" href="/">← 返回用户工作台</a>
     </div>
@@ -545,7 +545,8 @@
         }
         const isWinner = Number(a.pass_at_1) === bestPass && a.strategy_id !== 'baseline_react';
         const hasKv = a.avg_cache_hit_rate !== undefined && a.avg_cache_hit_rate !== null;
-        const kvDisplay = hasKv ? `${Number(a.avg_cache_hit_rate).toFixed(1)}%` : 'N/A';
+        const coverage = a.cache_coverage == null ? '' : ' · 覆盖 ' + Number(a.cache_coverage).toFixed(1) + '%';
+        const kvDisplay = hasKv ? `${Number(a.avg_cache_hit_rate).toFixed(2)}%${coverage}` : '未报告';
         const costDisplay = (a.total_cost_usd !== undefined && a.total_cost_usd !== null) ? `$${Number(a.total_cost_usd || 0).toFixed(4)}` : 'N/A';
         return `
           <div class="card ${isWinner ? 'winner' : ''}">
@@ -585,7 +586,7 @@
           const trials = lookup[`${tid}::${sid}`];
           if (!trials) return '<td>-</td>';
           const lines = trials.map(o => {
-            const kvTag = Number(o.cache_hit_rate || 0) > 0 ? ` · ${Math.round(o.cache_hit_rate)}%kv` : '';
+            const kvTag = o.cache_hit_rate != null ? ` · ${Math.round(o.cache_hit_rate)}%kv` : '';
             const state = o.status && o.status !== 'completed' ? ' · ' + esc(o.status) : '';
             return `<span class="pill ${o.passed ? 'ok' : 'err'}">${o.passed ? 'PASS' : 'FAIL'}</span> <span style="font-family:var(--mono);font-size:11.5px;color:var(--ink-3)">${Number(o.steps)} 步 · ${Number(o.total_tokens)}t${kvTag}${state}</span>`;
           });

@@ -51,7 +51,8 @@ def render_session_replay_html(
     sandbox = _esc(session.get("sandbox_mode") or "local")
 
     total_tokens = int(stats.get("total_tokens", 0) or 0)
-    cache_rate = float(stats.get("cache_hit_rate", 0.0) or 0.0)
+    kv = stats.get("cache_hit_rate")
+    cache_rate = f"{float(kv):.2f}%" if kv is not None else "N/A"
     cost_usd = float(stats.get("estimated_cost_usd", 0.0) or 0.0)
     total_ms = sum(int(t.get("latency_ms", 0) or 0) for t in traces)
     cp_count = len(checkpoints or [])
@@ -210,7 +211,7 @@ def render_session_replay_html(
     </div>
     <div class="kpis">
       <div class="kpi"><div class="k">Total Tokens</div><div class="v">{total_tokens:,}</div></div>
-      <div class="kpi"><div class="k">KV-Cache Hit</div><div class="v">{cache_rate:.1f}%</div></div>
+      <div class="kpi"><div class="k">KV-Cache Hit</div><div class="v">{cache_rate}</div></div>
       <div class="kpi"><div class="k">Est. Cost (USD)</div><div class="v">${cost_usd:.4f}</div></div>
       <div class="kpi"><div class="k">Trace Spans</div><div class="v">{len(traces)} ({total_ms}ms)</div></div>
       <div class="kpi"><div class="k">Checkpoints</div><div class="v">{cp_count}</div></div>

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
+from forge_agent.core.cache_metrics import diagnose, rate
 from forge_agent.core.checkpoints import capture_pre_edit_snapshot, file_version
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
@@ -51,6 +52,7 @@ class RunResult:
     estimated_cost_usd: float = 0.0
     acceptance: str = "not_verified"
     revision: str = ""
+    cache_prompt_tokens: int = 0
 
 
 class AgentHarness:
@@ -183,6 +185,7 @@ class AgentHarness:
         total_prompt_tokens = 0
         total_completion_tokens = 0
         total_cached_tokens = 0
+        cache_prompt_tokens = 0
         total_cost_usd = 0.0
         last_prompt_tokens = 0
         final_answer = ""
@@ -191,21 +194,20 @@ class AgentHarness:
         stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
         tool_schemas = self.tools.to_openai_schemas()
 
-        def _cache_hit_rate(cached: int, prompt: int) -> float:
-            return round((cached / prompt) * 100.0, 1) if prompt > 0 else 0.0
-
         async def finish(status: str, answer: str) -> RunResult:
             result = RunResult(
                 run_id=run_id, session_id=session_id, status=status, final_answer=answer,
                 steps=current_step, total_tokens=total_tokens, prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens, cached_tokens=total_cached_tokens,
+                cache_prompt_tokens=cache_prompt_tokens,
                 estimated_cost_usd=total_cost_usd, acceptance=acceptance, revision=revision,
             )
             await emit(EventType.RUN_COMPLETED, current_step, {
                 "acceptance": acceptance, "revision": revision, "status": status, "final_answer": answer, "steps": current_step,
                 "total_tokens": total_tokens, "prompt_tokens": total_prompt_tokens,
                 "completion_tokens": total_completion_tokens, "cached_tokens": total_cached_tokens,
-                "cache_hit_rate": _cache_hit_rate(total_cached_tokens, total_prompt_tokens),
+                "cache_prompt_tokens": cache_prompt_tokens,
+                "cache_hit_rate": rate(total_cached_tokens, cache_prompt_tokens),
                 "estimated_cost_usd": total_cost_usd,
             })
             return result
@@ -216,6 +218,7 @@ class AgentHarness:
             )
 
         def record_child_usage(call: dict[str, Any]) -> None:
+            nonlocal cache_prompt_tokens
             nonlocal total_tokens, total_prompt_tokens, total_completion_tokens, total_cached_tokens, total_cost_usd
             self._record_trace(
                 session_id=session_id, run_id=run_id, step=current_step, kind="llm",
@@ -226,7 +229,9 @@ class AgentHarness:
             total_prompt_tokens += call["prompt_tokens"]
             total_completion_tokens += call["completion_tokens"]
             total_tokens += call["prompt_tokens"] + call["completion_tokens"]
-            total_cached_tokens += call["cached_tokens"]
+            if call["cache_reported"]:
+                cache_prompt_tokens += call["prompt_tokens"]
+                total_cached_tokens += call["cached_tokens"]
             total_cost_usd = round(total_cost_usd + call["cost_usd"], 6)
 
         async def check_budget() -> RunResult | None:
@@ -249,6 +254,7 @@ class AgentHarness:
         continued = False
         current_step = 0
         try:
+            await asyncio.to_thread(self.context.bind_session, self.store, session_id, workspace_root, self.sandbox.mode)
             for step in range(1, self.max_steps + 1):
                 current_step = step
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
@@ -267,7 +273,9 @@ class AgentHarness:
                         total_prompt_tokens += usage["prompt_tokens"]
                         total_completion_tokens += usage["completion_tokens"]
                         total_tokens += usage["prompt_tokens"] + usage["completion_tokens"]
-                        total_cached_tokens += usage["cached_tokens"]
+                        if usage["cache_reported"]:
+                            cache_prompt_tokens += usage["prompt_tokens"]
+                            total_cached_tokens += usage["cached_tokens"]
                         total_cost_usd = round(total_cost_usd + usage["cost_usd"], 6)
                         self._record_trace(
                             session_id=session_id, run_id=run_id, step=step, kind="llm",
@@ -375,7 +383,9 @@ class AgentHarness:
                 total_tokens += step_tokens
                 total_prompt_tokens += llm_resp.prompt_tokens
                 total_completion_tokens += llm_resp.completion_tokens
-                total_cached_tokens += llm_resp.cached_tokens
+                if llm_resp.has_cache_usage:
+                    cache_prompt_tokens += llm_resp.prompt_tokens
+                    total_cached_tokens += llm_resp.cached_tokens
                 last_prompt_tokens = llm_resp.prompt_tokens
                 step_cost = estimate_llm_cost_usd(
                     llm_resp.model or self.llm.model,
@@ -385,7 +395,18 @@ class AgentHarness:
                     base_url=str(getattr(self.llm, "base_url", "") or ""),
                 )
                 total_cost_usd = round(total_cost_usd + step_cost, 6)
-                step_cache_rate = _cache_hit_rate(llm_resp.cached_tokens, llm_resp.prompt_tokens)
+                signature, reason = diagnose(
+                    self.context.previous_request, llm_messages, self.context.history_length,
+                    tool_schemas, llm_resp.model or self.llm.model, str(getattr(self.llm, "base_url", "")),
+                )
+                self.context.previous_request = signature
+                self.store.save_request_signature(session_id, signature)
+                cache_details = {
+                    "cache_reported": llm_resp.has_cache_usage,
+                    "cache_reason": reason,
+                    "cache_warm": reason != "cold",
+                    "cache_hit_rate": rate(llm_resp.cached_tokens, llm_resp.prompt_tokens) if llm_resp.has_cache_usage else None,
+                }
 
                 self._record_trace(
                     session_id=session_id,
@@ -401,7 +422,7 @@ class AgentHarness:
                         "finish_reason": llm_resp.finish_reason,
                         "tool_call_count": len(llm_resp.tool_calls),
                         "cached_tokens": llm_resp.cached_tokens,
-                        "cache_hit_rate": step_cache_rate,
+                        **cache_details,
                         "model": llm_resp.model or self.llm.model,
                         "cost_usd": step_cost,
                         **(
@@ -421,7 +442,7 @@ class AgentHarness:
                         "prompt_tokens": llm_resp.prompt_tokens,
                         "completion_tokens": llm_resp.completion_tokens,
                         "cached_tokens": llm_resp.cached_tokens,
-                        "cache_hit_rate": step_cache_rate,
+                        **cache_details,
                         "cost_usd": step_cost,
                         "latency_ms": llm_resp.latency_ms,
                     },
@@ -1085,6 +1106,7 @@ class AgentHarness:
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
                 cached_tokens=total_cached_tokens,
+                cache_prompt_tokens=cache_prompt_tokens,
                 estimated_cost_usd=total_cost_usd,
             )
         except Exception as exc:
@@ -1100,6 +1122,7 @@ class AgentHarness:
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
                 cached_tokens=total_cached_tokens,
+                cache_prompt_tokens=cache_prompt_tokens,
                 estimated_cost_usd=total_cost_usd,
             )
         finally:

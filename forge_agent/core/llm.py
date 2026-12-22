@@ -10,8 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
-import httpx
-from openai import AsyncOpenAI, BadRequestError
+from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient, Timeout
 
 
 @dataclass(slots=True)
@@ -43,6 +42,34 @@ class LLMResponse:
     model: str = ""
     finish_reason: str = "stop"
     reasoning_content: str = ""
+    cache_reported: bool | None = None
+
+    @property
+    def has_cache_usage(self) -> bool:
+        if self.prompt_tokens <= 0 or not 0 <= self.cached_tokens <= self.prompt_tokens:
+            return False
+        return self.cache_reported if self.cache_reported is not None else self.cached_tokens > 0
+
+
+def parse_cache_usage(usage) -> tuple[int, int, int, bool]:
+    """Return total input, output, hits and whether input and hits were both observed."""
+    def count(obj, name):
+        n = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        return n if type(n) is int and n >= 0 else None
+
+    prompt = count(usage, "prompt_tokens")
+    output = count(usage, "completion_tokens")
+    details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else getattr(usage, "prompt_tokens_details", None)
+    hits = next((v for v in (count(usage, "prompt_cache_hit_tokens"), count(details, "cached_tokens"),
+                              count(usage, "cache_read_input_tokens")) if v is not None), None)
+    if prompt is None and (raw := count(usage, "input_tokens")) is not None:
+        # Native Anthropic input_tokens excludes cache reads and writes.
+        prompt = raw + (count(usage, "cache_read_input_tokens") or 0) + (count(usage, "cache_creation_input_tokens") or 0)
+        output = count(usage, "output_tokens")
+    if prompt is None and hits is not None and (miss := count(usage, "prompt_cache_miss_tokens")) is not None:
+        prompt = hits + miss
+    reported = bool(prompt and hits is not None and hits <= prompt)
+    return prompt or 0, output or 0, hits if reported else 0, reported
 
 
 def estimate_llm_cost_usd(
@@ -322,16 +349,14 @@ class OpenAICompatibleClient:
         self.completions_path = completions_path or DEFAULT_COMPLETIONS_PATH
         self.temperature = temperature
 
-        stream_timeout = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
-        http_client: httpx.AsyncClient | None = None
+        stream_timeout = Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
+        http_client = None
         if custom_full_url:
-            target_url = httpx.URL(custom_full_url)
-
-            async def _rewrite_completions_url(request: httpx.Request) -> None:
+            async def _rewrite_completions_url(request: Any) -> None:
                 if request.url.path.endswith("/chat/completions"):
-                    request.url = target_url
+                    request.url = type(request.url)(custom_full_url)
 
-            http_client = httpx.AsyncClient(
+            http_client = DefaultAsyncHttpxClient(
                 timeout=stream_timeout,
                 event_hooks={"request": [_rewrite_completions_url]},
             )
@@ -393,11 +418,17 @@ class OpenAICompatibleClient:
                 raise
             # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1),
             # reasoning_content, or structured cache_control blocks; retry cleanly.
-            kwargs.pop("stream_options", None)
             err_low = str(exc).lower()
+            # A retry for temperature or content format should still collect usage.
+            if ("stream_options" in err_low or "include_usage" in err_low or not any(
+                key in err_low for key in ("temperature", "reasoning_content", "cache_control")
+            )):
+                kwargs.pop("stream_options", None)
             if "temperature" in err_low:
                 kwargs.pop("temperature", None)
-            if use_anthropic_cache or "reasoning_content" in err_low:
+            if "reasoning_content" in err_low or (use_anthropic_cache and (
+                "cache_control" in err_low or "temperature" not in err_low and "stream_options" not in err_low
+            )):
                 kwargs["messages"] = _prepare_wire_messages(messages, keep_reasoning_content=False)
             stream = await self._client.chat.completions.create(**kwargs)
 
@@ -407,24 +438,18 @@ class OpenAICompatibleClient:
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
+        cache_reported = False
         finish_reason = "stop"
 
         async for chunk in stream:
             usage = getattr(chunk, "usage", None)
             if usage is not None:
-                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-                completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-                # Extract real KV-cache hit tokens across DeepSeek, Anthropic, and OpenAI schemas
-                ds_cache = getattr(usage, "prompt_cache_hit_tokens", None)
-                anth_cache = getattr(usage, "cache_read_input_tokens", None)
-                if ds_cache is not None:
-                    cached_tokens = int(ds_cache or 0)
-                elif anth_cache is not None:
-                    cached_tokens = int(anth_cache or 0)
-                else:
-                    details = getattr(usage, "prompt_tokens_details", None)
-                    if details is not None:
-                        cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+                prompt, output, hits, reported = parse_cache_usage(usage)
+                if prompt:
+                    if reported or prompt != prompt_tokens:
+                        cached_tokens, cache_reported = hits, reported
+                    prompt_tokens = prompt
+                completion_tokens = output or completion_tokens
 
             if not chunk.choices:
                 continue
@@ -490,7 +515,8 @@ class OpenAICompatibleClient:
             tool_calls=parsed_calls,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            cached_tokens=min(cached_tokens, prompt_tokens),
+            cached_tokens=cached_tokens,
+            cache_reported=cache_reported,
             latency_ms=latency_ms,
             model=self.model,
             finish_reason=finish_reason,

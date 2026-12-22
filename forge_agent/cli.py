@@ -20,6 +20,7 @@ from rich.table import Table
 from forge_agent import __version__
 from forge_agent.config import get_settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
+from forge_agent.core.cache_metrics import rate
 from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
@@ -326,13 +327,14 @@ async def _run_async(
                 preview = str(ev.payload.get("output", ""))[:600]
                 console.print(Panel(preview, title=f"Tool Result [{status}]", border_style=color))
             elif ev.type == EventType.RUN_COMPLETED:
-                kv = ev.payload.get("cache_hit_rate", 0.0)
+                kv = ev.payload.get("cache_hit_rate")
+                kv = f"{kv}%" if kv is not None else "N/A"
                 cost = ev.payload.get("estimated_cost_usd", 0.0)
                 label = "[bold green]Done[/bold green]" if ev.payload["status"] == "completed" else "[yellow]Stopped[/yellow]"
                 console.print(
                     f"\n{label} status={ev.payload['status']} acceptance={ev.payload.get('acceptance')} "
                     f"steps={ev.payload['steps']} total_tokens={ev.payload['total_tokens']} "
-                    f"kv_cache={kv}% cost=${cost:.4f}"
+                    f"kv_cache={kv} cost=${cost:.4f}"
                 )
 
         async def resolve_cli_approval(req: dict[str, Any]) -> ApprovalResult:
@@ -384,6 +386,8 @@ async def _run_async(
                         "prompt_tokens": result.prompt_tokens,
                         "completion_tokens": result.completion_tokens,
                         "cached_tokens": result.cached_tokens,
+                        "cache_prompt_tokens": result.cache_prompt_tokens,
+                        "cache_hit_rate": rate(result.cached_tokens, result.cache_prompt_tokens),
                         "estimated_cost_usd": result.estimated_cost_usd,
                     },
                     ensure_ascii=False,
@@ -602,7 +606,7 @@ async def _eval_run_async(
         if ev == "task_completed":
             o = payload["outcome"]
             badge = "[green]PASS[/green]" if o["passed"] else "[red]FAIL[/red]"
-            kv_part = f", kv={o['cache_hit_rate']}%" if o.get("cache_hit_rate") else ""
+            kv_part = f", kv={o['cache_hit_rate']}%" if o.get("cache_hit_rate") is not None else ""
             console.print(
                 f"  [{payload['completed']}/{payload['total']}] {badge} "
                 f"[cyan]{o['strategy_id']}[/cyan] · {o['task_id']} "
@@ -638,7 +642,7 @@ async def _eval_run_async(
             f"{a.always_passed_tasks}/{len(summary.task_ids)}",
             str(a.avg_steps),
             str(a.avg_tokens),
-            f"{a.avg_cache_hit_rate:.1f}%",
+            f"{a.avg_cache_hit_rate:.2f}%" if a.avg_cache_hit_rate is not None else "N/A",
             f"${a.total_cost_usd:.4f}",
             f"{a.avg_latency_ms} ms",
         )

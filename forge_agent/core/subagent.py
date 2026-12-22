@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.cache_metrics import rate
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
@@ -52,6 +53,8 @@ def _record_call(parent: ToolContext | None, sub_id: str, purpose: str,
         parent.record_usage({
             "subagent_id": sub_id, "purpose": purpose, "model": model,
             "prompt_tokens": response.prompt_tokens, "completion_tokens": response.completion_tokens,
+            "cache_reported": response.has_cache_usage,
+            "cache_hit_rate": rate(response.cached_tokens, response.prompt_tokens) if response.has_cache_usage else None,
             "cached_tokens": response.cached_tokens, "cost_usd": cost, "latency_ms": response.latency_ms,
         })
     return cost

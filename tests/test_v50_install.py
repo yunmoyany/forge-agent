@@ -66,6 +66,10 @@ def test_browser_drafts_and_recheck(tmp_path):
     store.rewind_session(sid, 0)
     store.begin_run(sid, "run", "test")
     store.record_progress(sid, "run", "completed", 2, acceptance="verified", revision="old")
+    store.add_trace(sid, "run", 1, "llm", "local", "ok", prompt_tokens=100, metadata={
+        "cache_reported": True, "cached_tokens": 95, "cache_warm": True, "cache_reason": "stable",
+        "cache_hit_rate": 95,
+    })
     PostHookStore(tmp_path / "hooks.json").add_hook(name="ok", matcher="*", event="Stop", command="python -V")
 
     with socket.socket() as sock:
@@ -90,6 +94,9 @@ def test_browser_drafts_and_recheck(tmp_path):
                 page.goto(f"http://127.0.0.1:{port}/")
                 status = page.locator("#acceptanceStatus")
                 status.filter(has_text="请重新验收").wait_for()
+                assert page.locator("#statCacheHit").text_content() == "95.00%"
+                assert "95% · 达标" in page.locator("#cacheDetails").text_content()
+                assert "历史前缀稳定" in page.locator(".trace-sub").first.text_content()
                 page.click('[data-action="copy-draft"]')
                 assert page.input_value("#promptInput") == "keep me"
                 page.click('[data-action="delete-draft"]')

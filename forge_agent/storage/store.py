@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from forge_agent.core.cache_metrics import rate
 from forge_agent.storage.tasks import validate_dependencies
 
 
@@ -104,6 +105,12 @@ class SessionStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     prompt TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS session_prefix (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    state_json TEXT NOT NULL,
+                    request_json TEXT NOT NULL DEFAULT '{}'
                 );
 
                 CREATE TABLE IF NOT EXISTS usage_ledger (
@@ -202,6 +209,12 @@ class SessionStore:
                 conn.execute("ALTER TABLE prompt_queue ADD COLUMN draft INTEGER NOT NULL DEFAULT 0")
             if "revision" not in {r["name"] for r in conn.execute("PRAGMA table_info(run_progress)")}:
                 conn.execute("ALTER TABLE run_progress ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+            ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(usage_ledger)")}
+            if "cache_reported" not in ledger_cols:
+                # Preserve historical rates. Old rows cannot distinguish missing data from zero.
+                conn.execute("ALTER TABLE usage_ledger ADD COLUMN cache_reported INTEGER DEFAULT 1")
+            if "cache_warm" not in ledger_cols:
+                conn.execute("ALTER TABLE usage_ledger ADD COLUMN cache_warm INTEGER DEFAULT 0")
             if conn.execute("INSERT OR IGNORE INTO store_migrations VALUES ('usage_v1')").rowcount:
                 for trace in conn.execute("SELECT id FROM traces WHERE kind IN ('llm','subagent','tool')"):
                     self._bill_trace(conn, trace["id"], "legacy")
@@ -270,6 +283,26 @@ class SessionStore:
         except (TypeError, json.JSONDecodeError):
             d["todos"] = []
         return d
+
+    def prefix_state(self, sid: str) -> tuple[dict, dict]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT state_json,request_json FROM session_prefix WHERE session_id=?",
+                               (sid,)).fetchone()
+        if not row:
+            return {}, {}
+        return json.loads(row[0]), json.loads(row[1])
+
+    def save_prefix(self, sid: str, state: dict) -> None:
+        with self._connect() as conn:
+            conn.execute("""
+                INSERT INTO session_prefix(session_id,state_json) VALUES (?,?)
+                ON CONFLICT(session_id) DO UPDATE SET state_json=excluded.state_json
+            """, (sid, json.dumps(state, ensure_ascii=False)))
+
+    def save_request_signature(self, sid: str, signature: dict) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE session_prefix SET request_json=? WHERE session_id=?",
+                         (json.dumps(signature), sid))
 
     def get_todos(self, session_id: str) -> list[dict[str, Any]]:
         session = self.get_session(session_id)
@@ -646,6 +679,7 @@ class SessionStore:
             conn.execute("UPDATE sessions SET todos_json=? WHERE id=?",
                          (self._todos_at(conn, session_id, cutoff), session_id))
             if cur_msg.rowcount or cutoff == 0:
+                conn.execute("DELETE FROM session_prefix WHERE session_id=?", (session_id,))
                 conn.execute("DELETE FROM run_progress WHERE session_id=?", (session_id,))
                 conn.execute("UPDATE prompt_queue SET draft=1 WHERE session_id=?", (session_id,))
             deleted_traces = 0
@@ -812,10 +846,13 @@ class SessionStore:
         """, (trace_id,)).fetchone()
         if row and (entry := SessionStore._usage_entry(row)):
             conn.execute("""
-                INSERT INTO usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO usage_ledger (trace_id,kind,model,calls,prompt_tokens,completion_tokens,
+                    cached_tokens,cost_usd,price_revision,created_at,cache_reported,cache_warm)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
             """, (trace_id, row["kind"], entry["model"], entry["calls"], row["prompt_tokens"],
                   row["completion_tokens"], entry["cached_tokens"], entry["cost_usd"],
-                  price_revision, row["created_at"]))
+                  price_revision, row["created_at"], int(entry["cache_prompt_tokens"] > 0),
+                  int(entry["warm_total_tokens"] > 0)))
 
     @staticmethod
     def _usage_entry(row: sqlite3.Row) -> dict | None:
@@ -839,9 +876,17 @@ class SessionStore:
         tool = row["kind"] == "tool"
         model = "legacy-subagent" if legacy else str(meta.get("model") or row["model"] or "unknown")
         prefix = "subagent_" if legacy else ""
+        prompt = row["prompt_tokens"]
+        hits = int(number(prefix + "cached_tokens"))
+        known = not tool and meta.get("cache_reported", prefix + "cached_tokens" in meta) and 0 <= hits <= prompt
+        warm = meta.get("cache_warm") is True
         return dict(model="" if tool else model, calls=(int(number("subagent_steps")) or 1) if legacy else 1,
                     tokens=row["prompt_tokens"] + row["completion_tokens"],
-                    cached_tokens=0 if tool else int(number(prefix + "cached_tokens")),
+                    prompt_tokens=prompt, cached_tokens=hits if known else 0,
+                    cache_prompt_tokens=prompt if known else 0,
+                    warm_prompt_tokens=prompt if warm and known else 0,
+                    warm_cached_tokens=hits if warm and known else 0,
+                    warm_total_tokens=prompt if warm else 0,
                     cost_usd=0 if tool else number(prefix + "cost_usd"))
 
     @staticmethod
@@ -861,7 +906,7 @@ class SessionStore:
                 legacy += int(row["kind"] == "subagent")
                 bucket = grouped.setdefault(entry["model"], dict.fromkeys(entry, 0))
                 bucket["model"] = entry["model"]
-                for key in ("calls", "tokens", "cached_tokens", "cost_usd"):
+                for key in entry.keys() - {"model"}:
                     bucket[key] += entry[key]
                 bucket["cost_usd"] = round(bucket["cost_usd"], 6)
             buckets = sorted(grouped.values(), key=lambda b: b["tokens"], reverse=True)
@@ -869,13 +914,27 @@ class SessionStore:
             rows = conn.execute("""
                 SELECT model,SUM(calls) calls,SUM(prompt_tokens+completion_tokens) tokens,
                        SUM(cached_tokens) cached_tokens,ROUND(SUM(cost_usd),6) cost_usd,
+                       SUM(prompt_tokens) prompt_tokens,
+                       SUM(prompt_tokens*cache_reported) cache_prompt_tokens,
+                       SUM(prompt_tokens*cache_warm) warm_total_tokens,
+                       SUM(prompt_tokens*cache_warm*cache_reported) warm_prompt_tokens,
+                       SUM(cached_tokens*cache_warm) warm_cached_tokens,
                        SUM(kind='subagent') legacy
                 FROM usage_ledger WHERE kind!='tool' GROUP BY model ORDER BY tokens DESC
             """)
             buckets = [dict(r) for r in rows]
             legacy = sum(b.pop("legacy") for b in buckets)
-        return dict(llm_calls=sum(b["calls"] for b in buckets),
-                    cached_tokens=sum(b["cached_tokens"] for b in buckets),
+        totals = {key: sum(b[key] for b in buckets) for key in (
+            "prompt_tokens", "cached_tokens", "cache_prompt_tokens", "warm_total_tokens",
+            "warm_prompt_tokens", "warm_cached_tokens",
+        )}
+        for stats in [*buckets, totals]:
+            stats["cache_hit_rate"] = rate(stats["cached_tokens"], stats["cache_prompt_tokens"])
+            stats["cache_coverage"] = rate(stats["cache_prompt_tokens"], stats["prompt_tokens"])
+            stats["warm_cache_hit_rate"] = rate(stats["warm_cached_tokens"], stats["warm_prompt_tokens"])
+            stats["warm_cache_coverage"] = rate(stats["warm_prompt_tokens"], stats["warm_total_tokens"])
+        totals.pop("prompt_tokens")
+        return dict(llm_calls=sum(b["calls"] for b in buckets), **totals,
                     estimated_cost_usd=round(sum(b["cost_usd"] for b in buckets), 6),
                     legacy_subagent_spans=legacy, by_model=buckets)
 
@@ -914,7 +973,6 @@ class SessionStore:
         stats["total_tokens"] = prompt_tokens + completion_tokens
 
         stats.update(usage)
-        stats["cache_hit_rate"] = round(100 * usage["cached_tokens"] / prompt_tokens, 1) if prompt_tokens else 0.0
         stats["checkpoints_count"] = int(cp_row["cnt"]) if cp_row else 0
         return stats
 
@@ -937,7 +995,6 @@ class SessionStore:
 
         prompt_tokens = int(agg_row["prompt_tokens"]) if agg_row else 0
         completion_tokens = int(agg_row["completion_tokens"]) if agg_row else 0
-        cached_tokens = usage["cached_tokens"]
         return {
             "total_sessions": int(sess_row["total_sessions"]) if sess_row else 0,
             **usage,
@@ -945,7 +1002,6 @@ class SessionStore:
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
-            "cache_hit_rate": round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens > 0 else 0.0,
         }
 
     # ==================== v0.7: TRANSACTIONAL FILE CHECKPOINTS ====================

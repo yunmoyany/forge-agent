@@ -1780,7 +1780,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"- **Workspace**: `{session['workspace']}`",
             f"- **Model**: `{session['provider']} / {session['model']}`",
             f"- **Sandbox**: `{session['sandbox_mode']}`",
-            f"- **Tokens**: `{stats.get('total_tokens', 0)}` (KV-Cache `{stats.get('cache_hit_rate', 0)}%`, Est. Cost `${stats.get('estimated_cost_usd', 0):.4f}`)",
+            f"- **Tokens**: `{stats.get('total_tokens', 0)}` (KV-Cache `{str(stats['cache_hit_rate']) + '%' if stats.get('cache_hit_rate') is not None else 'N/A'}`, Est. Cost `${stats.get('estimated_cost_usd', 0):.4f}`)",
             "",
             "---",
             "",

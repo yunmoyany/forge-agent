@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.50.0--beta.1-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.51.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -14,7 +14,13 @@
 
 ---
 
-## v0.50 Beta 试用
+## v0.51.0 提示缓存
+
+在本地 llama.cpp 的 40 轮固定对话回放中，含冷启动的输入缓存命中率从 40.785% 提升至 95.035%，后续轮次达到 96.014%。总输入增加 1.97%，未命中输入减少 91.45%。这组结果仅适用于该回放，云端实际表现请结合工作台的命中率和数据覆盖率判断。
+
+[缓存机制与复现步骤](docs/CACHE.md) · [逐轮原始计数](docs/cache-v51.csv) · [评测脚本](scripts/benchmark_cache.py)
+
+## 安装与试用
 
 [安装、升级与回退指南](docs/BETA.md) · [开发分支 CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml?query=branch%3Afeat%2Fforge-reliability)
 
@@ -50,7 +56,7 @@
 | :--- | :--- |
 | **多模型供应商管理** | 彻底去除固定模型硬编码；内置 15 家主流云端/聚合/本地预置（含 OneAPI / NewAPI / Ollama 免密），**AES-256-GCM 加密落库**、脱敏展示、自动探测 `/models`、最小 Token 真实探活与纯内联官方矢量品牌图标 |
 | **白盒异步 Harness** | 手写事件驱动 Agent Loop：只读波次并发（`asyncio.gather`）、原生 `reasoning_content` 思维链流式折叠与 `o1/o3/o4` 协议适配、`run_bash` 实时逐行输出、Stuck Detector 两阶段自愈、运行中优雅取消与后续消息排队 |
-| **上下文与 KV-Cache** | 零原生依赖 **AST Repo Map**（支持查询优先排序与 Py/JS/TS/Go/Rust/Java）、`.gitignore`/`.forgeignore` 统一过滤、冻结前缀与 Anthropic `cache_control` 断点、实时 KV-Cache 命中率（实测 **91.3%**）与美元成本监控、60% 压力门控两级压缩与超限自愈 |
+| **上下文与 KV-Cache** | 零原生依赖 **AST Repo Map**（支持查询优先排序与 Py/JS/TS/Go/Rust/Java）、`.gitignore`/`.forgeignore` 统一过滤、冻结前缀与 Anthropic `cache_control` 断点、实时 KV-Cache 命中率、覆盖率与前缀变化诊断与美元成本监控、60% 压力门控两级压缩与超限自愈 |
 | **纵深安全与双重回滚** | 四档本地权限（`strict` / `default` / `auto` / `turbo`）、引号感知 Shell 子句级拦截、全链路敏感凭证脱敏、**端口感知 CSRF / DNS-Rebinding / 可选 `FORGE_API_TOKEN` / SSRF 防护 / 零内联 DOM XSS**、**File Checkpoints + Shadow Git** 双重回滚与 Stale Read Guard |
 | **沙箱与多代理** | `LocalSandbox` 路径防逃逸 + 跨平台进程树强杀 + 敏感环境变量擦除；`DockerSandboxPool` 无网常驻复用容器；`Code / Plan / Debug / Ask` 动态工作模式 + 条件规则；只读 **Explorer** 与独立 Git Worktree **Worker** 子代理 |
 | **生态扩展与评测** | 原生 JSON-RPC 2.0 **MCP Client**（Tools + Resources + Prompts）、渐进式 `SKILL.md` L1–L3、多阶段 YAML Recipes 工作流（`POST /api/recipes/run` + `verify_cmd` 门禁）、**18 题跨语言 Mini-SWE-Bench** 并发评测（`/eval`）、**自动化测试** 与 **Tauri 2** 桌面端 |
@@ -251,8 +257,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.50.0-beta.1 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.50.0-beta.1
+docker build -t forge-agent:v0.51.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.51.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。

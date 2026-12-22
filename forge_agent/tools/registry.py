@@ -75,7 +75,7 @@ class ToolRegistry:
         return {name for name, tool in self._tools.items() if tool.read_only}
 
     def to_openai_schemas(self) -> list[dict[str, Any]]:
-        return [tool.to_openai_schema() for tool in self._tools.values()]
+        return [self._tools[name].to_openai_schema() for name in sorted(self._tools)]
 
     def validate_arguments(self, name: str, arguments: dict[str, Any]) -> str | None:
         tool = self.get(name)

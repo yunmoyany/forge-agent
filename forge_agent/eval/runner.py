@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from forge_agent import __version__
+from forge_agent.core.cache_metrics import rate
 from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.factory import assemble_harness
@@ -108,7 +109,8 @@ class TaskRunOutcome:
     grader_output: str = ""
     prompt_tokens: int = 0
     cached_tokens: int = 0
-    cache_hit_rate: float = 0.0
+    cache_hit_rate: float | None = None
+    cache_prompt_tokens: int = 0
     estimated_cost_usd: float = 0.0
     failure_reason: str = ""
     trial: int = 1
@@ -132,7 +134,8 @@ class StrategyAggregate:
     total_tool_calls: int
     total_subagent_calls: int
     total_skills_loaded: int
-    avg_cache_hit_rate: float = 0.0
+    avg_cache_hit_rate: float | None = None
+    cache_coverage: float | None = None
     total_cost_usd: float = 0.0
     avg_cost_usd: float = 0.0
     failure_breakdown: dict[str, int] = field(default_factory=dict)
@@ -295,9 +298,7 @@ class EvalRunner:
             total_tokens = run_res.total_tokens
             prompt_tokens = run_res.prompt_tokens
             cached_tokens = run_res.cached_tokens
-            cache_hit_rate = (
-                round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens > 0 else 0.0
-            )
+            cache_hit_rate = rate(cached_tokens, run_res.cache_prompt_tokens)
             if passed:
                 failure_reason = ""
             elif run_res.status == "stuck":
@@ -345,6 +346,7 @@ class EvalRunner:
                 grader_output=grader_out,
                 prompt_tokens=prompt_tokens,
                 cached_tokens=cached_tokens,
+                cache_prompt_tokens=run_res.cache_prompt_tokens,
                 cache_hit_rate=cache_hit_rate,
                 estimated_cost_usd=run_res.estimated_cost_usd,
                 failure_reason=failure_reason,
@@ -358,9 +360,8 @@ class EvalRunner:
         total_tokens = sum(o.total_tokens for o in outcomes)
         total_prompt = sum(o.prompt_tokens for o in outcomes)
         total_cached = sum(o.cached_tokens for o in outcomes)
-        avg_cache_hit = (
-            round((total_cached / total_prompt) * 100.0, 1) if total_prompt > 0 else 0.0
-        )
+        measured = sum(o.cache_prompt_tokens for o in outcomes)
+        avg_cache_hit = rate(total_cached, measured)
         total_cost = round(sum(o.estimated_cost_usd for o in outcomes), 6)
         failures: dict[str, int] = {}
         for o in outcomes:
@@ -383,6 +384,7 @@ class EvalRunner:
             total_subagent_calls=sum(o.subagent_calls for o in outcomes),
             total_skills_loaded=sum(o.skills_loaded for o in outcomes),
             avg_cache_hit_rate=avg_cache_hit,
+            cache_coverage=rate(measured, total_prompt),
             total_cost_usd=total_cost,
             avg_cost_usd=round(total_cost / n, 6),
             failure_breakdown=failures,

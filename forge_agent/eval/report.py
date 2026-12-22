@@ -40,13 +40,16 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
             delta_str = f"{delta_pct:+.1f}%"
         else:
             delta_str = "baseline"
-        cache_rate = float(a.get("avg_cache_hit_rate", 0.0))
+        cache_rate = a.get("avg_cache_hit_rate")
+        cache_display = f"{cache_rate:.2f}%" if cache_rate is not None else "N/A"
+        if a.get("cache_coverage") is not None:
+            cache_display += f" (覆盖 {a['cache_coverage']:.1f}%)"
         total_cost = float(a.get("total_cost_usd", 0.0))
         cost_str = f"${total_cost:.4f}" if total_cost > 0 else "$0.0000"
         lines.append(
             f"| **{a['label']}** (`{a['strategy_id']}`) | **{a['pass_at_1']}%** | "
             f"{a['passed_tasks']}/{a['total_tasks']} | {a['avg_steps']} | "
-            f"{a['avg_tokens']} | {delta_str} | {cache_rate:.1f}% | {a['avg_latency_ms']} | "
+            f"{a['avg_tokens']} | {delta_str} | {cache_display} | {a['avg_latency_ms']} | "
             f"{cost_str} | {a['total_subagent_calls']} sub / {a['total_skills_loaded']} skill |"
         )
 
@@ -75,7 +78,9 @@ def format_markdown_report(summary: dict[str, Any]) -> str:
                 mark = "PASS" if row["passed"] else f"FAIL({row.get('failure_reason') or 'err'})"
                 if row.get("status", "completed") != "completed":
                     mark += f" [{row['status']}]"
-                marks.append(f"{mark} ({row['steps']} steps / {row['total_tokens']}t / {row.get('cache_hit_rate', 0):.0f}%kv)")
+                kv = row.get("cache_hit_rate")
+                kv_text = f"{kv:.0f}%kv" if kv is not None else "N/A"
+                marks.append(f"{mark} ({row['steps']} steps / {row['total_tokens']}t / {kv_text})")
             cells.append("<br>".join(marks))
         lines.append(f"| `{tid}` | {meta.get('difficulty', '-')} | {meta.get('category', '-')} | "
                      + " | ".join(cells) + " |")
