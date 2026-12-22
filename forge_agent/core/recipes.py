@@ -22,6 +22,7 @@ from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.verification import workspace_revision
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 from forge_agent.storage.store import SessionStore
 
@@ -53,6 +54,8 @@ class RecipeStep:
     verify_cmd: str = ""
     max_steps: int = 0
     max_retries: int = 0
+    required_task_ids: list[str] = field(default_factory=list)
+    require_verification: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +65,8 @@ class RecipeStep:
             "verify_cmd": self.verify_cmd,
             "max_steps": self.max_steps,
             "max_retries": self.max_retries,
+            "required_task_ids": self.required_task_ids,
+            "require_verification": self.require_verification,
         }
 
 
@@ -114,6 +119,8 @@ class RecipeStepOutcome:
     verify_exit_code: int | None = None
     verify_output: str = ""
     attempts: int = 1
+    acceptance: str = "not_verified"
+    revision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +133,8 @@ class RecipeStepOutcome:
             "verify_exit_code": self.verify_exit_code,
             "verify_output": self.verify_output,
             "attempts": self.attempts,
+            "acceptance": self.acceptance,
+            "revision": self.revision,
         }
 
 
@@ -206,8 +215,16 @@ def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "
         if isinstance(st, str) and st.strip():
             steps.append(RecipeStep(id=f"step_{idx}", prompt=st.strip()))
         elif isinstance(st, dict) and str(st.get("prompt") or "").strip():
+            ids = st.get("required_task_ids", [])
+            required = st.get("require_verification", False)
+            if not isinstance(ids, list) or not all(isinstance(i, str) and i.strip() for i in ids):
+                raise ValueError("required_task_ids must be a list of task IDs")
+            if not isinstance(required, bool):
+                raise ValueError("require_verification must be boolean")
             steps.append(
                 RecipeStep(
+                    required_task_ids=ids,
+                    require_verification=required,
                     id=str(st.get("id") or f"step_{idx}").strip(),
                     prompt=str(st["prompt"]).strip(),
                     mode=str(st.get("mode") or "").strip().lower(),
@@ -378,7 +395,10 @@ async def run_recipe(
                 session_id=session["id"],
                 user_input=current_prompt,
                 inline_approval_resolver=_auto_resolve,
+                required_task_ids=step_spec.required_task_ids,
+                require_verification=step_spec.require_verification and not step_spec.verify_cmd,
             )
+            acceptance, revision = res.acceptance, res.revision
             step_tokens += res.total_tokens
             step_cost = round(step_cost + res.estimated_cost_usd, 6)
             step_agent_steps += res.steps
@@ -402,12 +422,18 @@ async def run_recipe(
                 verify_out = f"Verification command blocked by security policy ({vdecision.action.value}): {vdecision.reason}"
                 st_status = "verify_failed"
                 break
+            before = await workspace_revision(sandbox.workspace_root)
             vres = await sandbox.run_command(vcmd, timeout=30)
             verify_exit = vres.exit_code
             verify_out = redact_text(
                 ((vres.stdout or "") + ("\n" + vres.stderr if vres.stderr else "")).strip()
             )[:600]
+            if not before or before != await workspace_revision(sandbox.workspace_root):
+                verify_out = "Workspace changed or could not be fingerprinted"
+                st_status = "verify_failed"
+                break
             if vres.exit_code == 0 and not vres.timed_out:
+                acceptance, revision = "verified", before
                 st_status = "completed"
                 break
             st_status = "verify_failed"
@@ -431,6 +457,8 @@ async def run_recipe(
                 verify_exit_code=verify_exit,
                 verify_output=verify_out,
                 attempts=attempts,
+                acceptance="failed" if st_status == "verify_failed" else acceptance,
+                revision=revision if st_status == "completed" else "",
             )
         )
         if st_status != "completed":

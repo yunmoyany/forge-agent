@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.48.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.49.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,14 @@
 [系统架构文档](docs/ARCHITECTURE.md) · [评测基准报告](docs/BENCHMARK_REPORT.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## 交付验收与会话恢复
+
+- 本轮新增或修改的待办仍未完成时，运行返回 `incomplete`，不会自动执行下一条消息或下一步 Recipe。旧待办不影响无关问答。Web 中可勾选「必做」，命令行可重复传入 `--require-task ID`。
+- 勾选「必须验收」或执行 `forge run "修复并验证" --require-verification` 可要求 Stop 命令通过，未配置或执行失败时退出码非零。Recipe 步骤可指定 `required_task_ids` 和 `require_verification: true`，也可用 `verify_cmd` 作为独立验证。
+- 验收前后核对工作区文件路径和内容。会话详情保留历史 `acceptance`，用 `current_acceptance` 标明当前结果。外部编辑后重新打开会话即可核对，点击「重新验收」只执行配置的 Stop 命令。请仅在可信项目启用命令。
+- 核对遵循 Forge 忽略规则，跳过 .db 及其日志。遇到链接、读取失败、超过 2 万个条目或 128 MiB 将无法确认版本。请把生成物放入忽略目录，避免测试写文件使验收失效。
+- 回退时排队消息转为草稿，可填入输入框或删除。全局累计用量独立保留，回退或删除会话不会扣减。旧库首次启动按尚存的轨迹回填。设置中的「清空累计用量」只清除全局记录，保留会话明细。
 
 ## 界面预览
 
@@ -237,8 +245,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.48.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.48.0
+docker build -t forge-agent:v0.49.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.49.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。

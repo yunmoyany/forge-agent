@@ -44,6 +44,7 @@ class QueuedPrompt(BaseModel):
 
 class StartRunRequest(BaseModel):
     queue_id: int | None = None
+    require_verification: bool = False
     required_task_ids: list[str] = Field(default_factory=list, max_length=200)
     prompt: str = Field(min_length=1)
     require_approval_for_edits: bool = True

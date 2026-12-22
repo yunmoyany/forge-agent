@@ -24,6 +24,7 @@ from typing import Any
 
 from forge_agent.core.diagnostics import run_diagnostics
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.verification import workspace_revision
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 
 
@@ -43,6 +44,9 @@ class PostHookResult:
     passed: bool
     message: str
     latency_ms: int = 0
+    revision: str = ""
+    command: str = ""
+    exit_code: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -50,6 +54,9 @@ class PostHookResult:
             "passed": self.passed,
             "message": self.message,
             "latency_ms": self.latency_ms,
+            "revision": self.revision,
+            "command": self.command,
+            "exit_code": self.exit_code,
         }
 
 
@@ -345,6 +352,7 @@ class PostToolHookRunner:
         if not stop_hooks:
             return []
         results: list[PostHookResult] = []
+        before = await workspace_revision(workspace_root)
         for hook in stop_hooks:
             t0 = time.perf_counter()
             res = await sandbox.run_command(hook.command, timeout=hook.timeout)
@@ -360,11 +368,18 @@ class PostToolHookRunner:
             results.append(
                 PostHookResult(
                     name=f"stop:{hook.name}",
+                    command=redact_text(hook.command),
+                    exit_code=res.exit_code,
                     passed=passed,
                     message=msg,
                     latency_ms=ms,
                 )
             )
+        if not before or before != await workspace_revision(workspace_root):
+            results.append(PostHookResult("revision", False, "Workspace changed or could not be fingerprinted"))
+        else:
+            for result in results:
+                result.revision = before
         return results
 
 

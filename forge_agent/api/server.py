@@ -72,7 +72,7 @@ from forge_agent.core.hooks import SecurityPolicyHook
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
-from forge_agent.core.post_hooks import PostHookStore
+from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
 from forge_agent.core.providers import (
     PROVIDER_CATEGORIES,
     PROVIDER_PRESETS,
@@ -84,6 +84,7 @@ from forge_agent.core.providers import (
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.verification import workspace_revision
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.rules import ScopedRuleRegistry
@@ -1117,6 +1118,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if rtask is None or rtask.done():
                 active_session_runs.pop(session_id, None)
                 running_id = None
+        progress = store.run_progress(session_id, running_id)
+        if progress:
+            progress["current_acceptance"] = progress["acceptance"]
+            if progress["acceptance"] == "verified":
+                revision = progress["revision"]
+                if not revision or revision != await workspace_revision(Path(session["workspace"])):
+                    progress["current_acceptance"] = "stale"
         return {
             "session": session,
             "messages": all_msgs,
@@ -1126,9 +1134,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "checkpoints": store.list_checkpoints(session_id, include_content=False),
             "snapshots": store.list_workspace_snapshots(session_id),
             "pending_approvals": approvals.list_pending(session_id=session_id),
-            "active_run_id": running_id,
-            "progress": store.run_progress(session_id, running_id),
+            "active_run_id": running_id if running_id in channels else None,
+            "progress": progress,
             "queue": store.queued_prompts(session_id),
+            "drafts": store.drafts(session_id),
         }
 
     @app.patch("/api/sessions/{session_id}")
@@ -1398,6 +1407,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/usage/summary")
     async def get_usage_summary() -> dict[str, Any]:
         return store.get_global_usage_summary()
+
+    @app.delete("/api/usage/summary")
+    async def clear_usage_summary() -> dict[str, int]:
+        return {"cleared": store.clear_usage()}
 
     @app.get("/api/workspace/files")
     async def list_workspace_files_direct(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
@@ -1974,6 +1987,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def dequeue_prompt(session_id: str, item_id: int) -> dict[str, bool]:
         return {"removed": store.dequeue(session_id, item_id)}
 
+    @app.post("/api/sessions/{session_id}/reverify")
+    async def reverify(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        progress = store.run_progress(session_id)
+        if session_id in active_session_runs or not progress or progress["phase"] != "completed":
+            raise HTTPException(status_code=409, detail="Only an idle completed run can be checked again")
+        sandbox = create_sandbox(
+            mode=session["sandbox_mode"], workspace_root=session["workspace"],
+            docker_image=cfg.forge_docker_image, session_id=session_id, docker_pool=docker_pool,
+        )
+        rid = "check_" + uuid.uuid4().hex[:10]
+        task = asyncio.create_task(PostToolHookRunner(post_hook_store).run_stop_hooks(
+            workspace_root=sandbox.workspace_root, sandbox=sandbox,
+        ))
+        active_run_tasks[rid] = task
+        active_session_runs[session_id] = rid
+        try:
+            results = await task
+            if not results:
+                raise HTTPException(status_code=409, detail="请先在设置中配置 Stop 验收命令")
+            passed = all(r.passed for r in results)
+            acceptance = "verified" if passed else "failed"
+            metadata = {"hook_event": "Stop", "results": [r.to_dict() for r in results]}
+            store.add_trace(session_id, progress["run_id"], progress["step"], "hook",
+                            "reverify", "ok" if passed else "blocked", sum(r.latency_ms for r in results),
+                            metadata=metadata)
+            store.record_progress(session_id, progress["run_id"], "completed", progress["step"],
+                                  acceptance=acceptance, revision=results[0].revision if passed else "")
+            return {"acceptance": acceptance, **metadata}
+        finally:
+            active_run_tasks.pop(rid, None)
+            if active_session_runs.get(session_id) == rid:
+                active_session_runs.pop(session_id, None)
+
     @app.post("/api/sessions/{session_id}/runs")
     async def start_run(
         session_id: str,
@@ -2096,7 +2145,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     phase = data.get("status", event.type.value) if event.type == EventType.RUN_COMPLETED else event.type.value
                     store.record_progress(session_id, run_id, phase, event.step,
                                           data.get("tool_name") or data.get("name") or "",
-                                          data.get("acceptance", ""))
+                                          data.get("acceptance", ""), data.get("revision", ""))
                 await channel.publish(event)
 
             async def _worker() -> None:
@@ -2108,6 +2157,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         run_id=run_id,
                         images=safe_images or None,
                         required_task_ids=req.required_task_ids,
+                        require_verification=req.require_verification,
                     )
                     rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
                 except asyncio.CancelledError:

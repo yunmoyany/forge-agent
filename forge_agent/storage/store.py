@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -105,6 +106,14 @@ class SessionStore:
                     prompt TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS usage_ledger (
+                    trace_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, model TEXT NOT NULL,
+                    calls INTEGER NOT NULL, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, price_revision TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);
+
                 CREATE TABLE IF NOT EXISTS traces (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL,
@@ -189,6 +198,13 @@ class SessionStore:
                 conn.execute("ALTER TABLE file_checkpoints ADD COLUMN after_version TEXT")
             if "after_tree" not in {r["name"] for r in conn.execute("PRAGMA table_info(workspace_snapshots)")}:
                 conn.execute("ALTER TABLE workspace_snapshots ADD COLUMN after_tree TEXT")
+            if "draft" not in {r["name"] for r in conn.execute("PRAGMA table_info(prompt_queue)")}:
+                conn.execute("ALTER TABLE prompt_queue ADD COLUMN draft INTEGER NOT NULL DEFAULT 0")
+            if "revision" not in {r["name"] for r in conn.execute("PRAGMA table_info(run_progress)")}:
+                conn.execute("ALTER TABLE run_progress ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+            if conn.execute("INSERT OR IGNORE INTO store_migrations VALUES ('usage_v1')").rowcount:
+                for trace in conn.execute("SELECT id FROM traces WHERE kind IN ('llm','subagent','tool')"):
+                    self._bill_trace(conn, trace["id"], "legacy")
             msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "reasoning_content" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT NOT NULL DEFAULT ''")
@@ -305,7 +321,13 @@ class SessionStore:
     def queued_prompts(self, sid: str) -> list[dict]:
         with self._connect() as conn:
             return [dict(r) for r in conn.execute(
-                "SELECT id,prompt FROM prompt_queue WHERE session_id=? ORDER BY id", (sid,)
+                "SELECT id,prompt FROM prompt_queue WHERE session_id=? AND draft=0 ORDER BY id", (sid,)
+            )]
+
+    def drafts(self, sid: str) -> list[dict]:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id,prompt FROM prompt_queue WHERE session_id=? AND draft=1 ORDER BY id", (sid,)
             )]
 
     def dequeue(self, sid: str, item: int) -> bool:
@@ -315,7 +337,7 @@ class SessionStore:
     def begin_run(self, sid: str, rid: str, prompt: str, queue_id: int | None = None) -> None:
         with self._connect(immediate=True) as conn:
             if queue_id is not None and not conn.execute(
-                "DELETE FROM prompt_queue WHERE session_id=? AND id=? AND prompt=?", (sid, queue_id, prompt)
+                "DELETE FROM prompt_queue WHERE session_id=? AND id=? AND prompt=? AND draft=0", (sid, queue_id, prompt)
             ).rowcount:
                 raise ValueError("该排队消息已取消或已发送")
             conn.execute("""
@@ -323,12 +345,12 @@ class SessionStore:
                 VALUES (?,?,'starting',0,'',?,?)
             """, (sid, rid, prompt, _utc_now()))
 
-    def record_progress(self, sid: str, rid: str, phase: str, step: int, tool="", acceptance="") -> None:
+    def record_progress(self, sid: str, rid: str, phase: str, step: int, tool="", acceptance="", revision="") -> None:
         with self._connect() as conn:
             conn.execute("""
-                UPDATE run_progress SET phase=?,step=?,tool=?,acceptance=?,updated_at=?
+                UPDATE run_progress SET phase=?,step=?,tool=?,acceptance=?,revision=?,updated_at=?
                 WHERE session_id=? AND run_id=?
-            """, (phase, step, tool, acceptance, _utc_now(), sid, rid))
+            """, (phase, step, tool, acceptance, revision, _utc_now(), sid, rid))
 
     def run_progress(self, sid: str, active_id: str | None = None) -> dict | None:
         with self._connect() as conn:
@@ -625,7 +647,7 @@ class SessionStore:
                          (self._todos_at(conn, session_id, cutoff), session_id))
             if cur_msg.rowcount or cutoff == 0:
                 conn.execute("DELETE FROM run_progress WHERE session_id=?", (session_id,))
-                conn.execute("DELETE FROM prompt_queue WHERE session_id=?", (session_id,))
+                conn.execute("UPDATE prompt_queue SET draft=1 WHERE session_id=?", (session_id,))
             deleted_traces = 0
             if cutoff == 0:
                 deleted_traces = conn.execute(
@@ -747,6 +769,8 @@ class SessionStore:
                 ),
             )
             trace_id = cur.lastrowid
+            if kind in {"llm", "subagent", "tool"}:
+                self._bill_trace(conn, trace_id, "rates-v1")
         return {
             "id": trace_id,
             "session_id": session_id,
@@ -781,36 +805,84 @@ class SessionStore:
         return traces
 
     @staticmethod
-    def _summarize_calls(conn: sqlite3.Connection, session_id: str | None = None) -> dict[str, Any]:
-        # Older Forge versions only stored one aggregate per child, with no reliable model name.
-        query = """
-            SELECT t.kind,t.prompt_tokens,t.completion_tokens,t.metadata_json,s.model
-            FROM traces t JOIN sessions s ON t.session_id=s.id
-            WHERE (t.kind='llm' OR (t.kind='subagent' AND (t.prompt_tokens>0 OR t.completion_tokens>0)))
-        """
-        if session_id:
-            query += " AND t.session_id=?"
-        buckets = {}
-        legacy = 0
-        for row in conn.execute(query, (session_id,) if session_id else ()):
+    def _bill_trace(conn: sqlite3.Connection, trace_id: int, price_revision: str) -> None:
+        """Append minimal usage in the same transaction as the trace, without conversation text."""
+        row = conn.execute("""
+            SELECT t.*, s.model FROM traces t JOIN sessions s ON t.session_id=s.id WHERE t.id=?
+        """, (trace_id,)).fetchone()
+        if row and (entry := SessionStore._usage_entry(row)):
+            conn.execute("""
+                INSERT INTO usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?)
+            """, (trace_id, row["kind"], entry["model"], entry["calls"], row["prompt_tokens"],
+                  row["completion_tokens"], entry["cached_tokens"], entry["cost_usd"],
+                  price_revision, row["created_at"]))
+
+    @staticmethod
+    def _usage_entry(row: sqlite3.Row) -> dict | None:
+        legacy = row["kind"] == "subagent"
+        if legacy and not (row["prompt_tokens"] or row["completion_tokens"]):
+            return None  # aggregate parent of an already billed child call
+        try:
+            meta = json.loads(row["metadata_json"])
+        except (ValueError, TypeError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+
+        def number(key: str) -> float:
             try:
-                meta = json.loads(row["metadata_json"])
-            except json.JSONDecodeError:
-                meta = {}
-            old = row["kind"] == "subagent"
-            legacy += int(old)
-            model = "legacy-subagent" if old else meta.get("model") or row["model"] or "unknown"
-            bucket = buckets.setdefault(model, dict(model=model, calls=0, tokens=0, cached_tokens=0, cost_usd=0.0))
-            bucket["calls"] += int(meta.get("subagent_steps") or 1) if old else 1
-            bucket["tokens"] += row["prompt_tokens"] + row["completion_tokens"]
-            prefix = "subagent_" if old else ""
-            bucket["cached_tokens"] += int(meta.get(prefix + "cached_tokens") or 0)
-            bucket["cost_usd"] = round(bucket["cost_usd"] + float(meta.get(prefix + "cost_usd") or 0), 6)
-        return dict(llm_calls=sum(b["calls"] for b in buckets.values()),
-                    cached_tokens=sum(b["cached_tokens"] for b in buckets.values()),
-                    estimated_cost_usd=round(sum(b["cost_usd"] for b in buckets.values()), 6),
-                    legacy_subagent_spans=legacy,
-                    by_model=sorted(buckets.values(), key=lambda b: b["tokens"], reverse=True))
+                value = float(meta.get(key) or 0)
+                return value if math.isfinite(value) and 0 <= value < 2**63 else 0
+            except (TypeError, ValueError, OverflowError):
+                return 0
+
+        tool = row["kind"] == "tool"
+        model = "legacy-subagent" if legacy else str(meta.get("model") or row["model"] or "unknown")
+        prefix = "subagent_" if legacy else ""
+        return dict(model="" if tool else model, calls=(int(number("subagent_steps")) or 1) if legacy else 1,
+                    tokens=row["prompt_tokens"] + row["completion_tokens"],
+                    cached_tokens=0 if tool else int(number(prefix + "cached_tokens")),
+                    cost_usd=0 if tool else number(prefix + "cost_usd"))
+
+    @staticmethod
+    def _summarize_calls(conn: sqlite3.Connection, session_id: str | None = None) -> dict[str, Any]:
+        if session_id:
+            # Session stats follow visible traces, even after a global counter reset.
+            grouped = {}
+            legacy = 0
+            for row in conn.execute("""
+                SELECT t.kind,t.prompt_tokens,t.completion_tokens,t.metadata_json,s.model
+                FROM traces t JOIN sessions s ON t.session_id=s.id
+                WHERE t.session_id=? AND t.kind IN ('llm','subagent')
+            """, (session_id,)):
+                entry = SessionStore._usage_entry(row)
+                if not entry:
+                    continue
+                legacy += int(row["kind"] == "subagent")
+                bucket = grouped.setdefault(entry["model"], dict.fromkeys(entry, 0))
+                bucket["model"] = entry["model"]
+                for key in ("calls", "tokens", "cached_tokens", "cost_usd"):
+                    bucket[key] += entry[key]
+                bucket["cost_usd"] = round(bucket["cost_usd"], 6)
+            buckets = sorted(grouped.values(), key=lambda b: b["tokens"], reverse=True)
+        else:
+            rows = conn.execute("""
+                SELECT model,SUM(calls) calls,SUM(prompt_tokens+completion_tokens) tokens,
+                       SUM(cached_tokens) cached_tokens,ROUND(SUM(cost_usd),6) cost_usd,
+                       SUM(kind='subagent') legacy
+                FROM usage_ledger WHERE kind!='tool' GROUP BY model ORDER BY tokens DESC
+            """)
+            buckets = [dict(r) for r in rows]
+            legacy = sum(b.pop("legacy") for b in buckets)
+        return dict(llm_calls=sum(b["calls"] for b in buckets),
+                    cached_tokens=sum(b["cached_tokens"] for b in buckets),
+                    estimated_cost_usd=round(sum(b["cost_usd"] for b in buckets), 6),
+                    legacy_subagent_spans=legacy, by_model=buckets)
+
+    def clear_usage(self) -> int:
+        """Forget cumulative billing rows without deleting any messages."""
+        with self._connect(immediate=True) as conn:
+            return conn.execute("DELETE FROM usage_ledger").rowcount
 
     def get_session_stats(self, session_id: str) -> dict[str, Any]:
         with self._connect() as conn:
@@ -858,7 +930,7 @@ class SessionStore:
                     COALESCE(SUM(CASE WHEN kind = 'tool' THEN 1 ELSE 0 END), 0) AS tool_calls,
                     COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS completion_tokens
-                FROM traces
+                FROM usage_ledger
                 """
             ).fetchone()
             usage = self._summarize_calls(conn)

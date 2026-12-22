@@ -114,6 +114,8 @@ def run(
     auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
     headless: bool = typer.Option(False, "--headless", "--print", help="Non-interactive CI/script mode (never blocks on stdin prompt)"),
     output_format: str = typer.Option("text", "--output-format", "-f", help="text | json | stream-json"),
+    require_verification: bool = typer.Option(False, "--require-verification", help="Require passing Stop hooks"),
+    require_task: list[str] | None = typer.Option(None, "--require-task", help="Required todo ID (repeatable)"),
     bare: bool = typer.Option(False, "--bare", help="Minimal deterministic run (skip MCP configs and subagents)"),
 ) -> None:
     """Run an agent session interactively or headlessly (supports stdin piping & JSON/NDJSON output)."""
@@ -157,6 +159,8 @@ def run(
             headless or fmt in {"json", "stream-json"},
             fmt,
             provider_id,
+            require_verification,
+            require_task,
         )
     )
     if exit_code != 0:
@@ -179,6 +183,8 @@ async def _run_async(
     headless: bool = False,
     output_format: str = "text",
     provider_id: str | None = None,
+    require_verification: bool = False,
+    required_task_ids: list[str] | None = None,
 ) -> int:
     cfg = get_settings()
     llm_cfg = RuntimeLLMConfig(cfg)
@@ -359,6 +365,8 @@ async def _run_async(
             user_input=run_prompt,
             on_event=on_event,
             inline_approval_resolver=resolve_cli_approval,
+            require_verification=require_verification,
+            required_task_ids=required_task_ids,
         )
         if output_format == "json":
             print(
@@ -368,6 +376,7 @@ async def _run_async(
                         "run_id": result.run_id,
                         "status": result.status,
                         "acceptance": result.acceptance,
+                        "revision": result.revision,
                         "final_answer": result.final_answer,
                         "steps": result.steps,
                         "total_tokens": result.total_tokens,
