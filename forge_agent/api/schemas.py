@@ -132,6 +132,11 @@ class TogglePostHookRequest(BaseModel):
     enabled: bool
 
 
+class SnapshotRestoreRequest(BaseModel):
+    preview_id: str = Field(pattern=r"^[a-f0-9]{40,64}$")
+    paths: list[str] = Field(min_length=1, max_length=256)
+
+
 class WorkspaceGitCommitRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=256)
     preview_id: str = Field(pattern=r"^[0-9a-f]{64}$")

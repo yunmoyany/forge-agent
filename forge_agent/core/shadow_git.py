@@ -1,16 +1,11 @@
-"""Shadow Git Workspace Snapshots (Cline / OpenCode pattern).
-
-Maintains an isolated bare Git repository under `<workspace>/.forge/shadow_git`
-(`--git-dir=<shadow> --work-tree=<workspace>`) so ForgeAgent can snapshot and atomically
-roll back ALL workspace file modifications—including side effects created by `run_bash`
-scripts—without ever touching or polluting the project's real `.git/` history.
-"""
+"""Isolated Git snapshots with version-checked, path-scoped workspace recovery."""
 
 from __future__ import annotations
 
 import asyncio
 import re
 import shutil
+from typing import Callable
 from pathlib import Path
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -86,6 +81,7 @@ async def _run_shadow_git(
         "core.safecrlf=false",
         "-c",
         "core.quotepath=false",
+        "--literal-pathspecs",
         *args,
     ]
     proc = await asyncio.create_subprocess_exec(
@@ -152,53 +148,132 @@ async def _ensure_shadow_repo(workspace_root: Path) -> Path | None:
     return shadow_dir
 
 
+async def _git(ws: Path, *args: str) -> str:
+    rc, out, err = await _run_shadow_git(ws / ".forge" / "shadow_git", ws, *args)
+    if rc:
+        raise ValueError(err.strip() or "无法核对快照，已停止恢复")
+    return out
+
+
+async def _capture(ws: Path) -> str:
+    if await _ensure_shadow_repo(ws) is None:
+        raise ValueError("Shadow Git 不可用")
+    await _git(ws, "add", "-A")
+    return (await _git(ws, "write-tree")).strip()
+
+
 async def capture_workspace_snapshot(workspace_root: Path) -> str | None:
-    """Capture an immutable Git tree SHA of the entire non-ignored workspace state."""
     ws = workspace_root.resolve()
     async with _get_workspace_lock(ws):
-        shadow_dir = await _ensure_shadow_repo(ws)
-        if shadow_dir is None:
+        try:
+            return await _capture(ws)
+        except ValueError:
             return None
-        rc_add, _, _ = await _run_shadow_git(shadow_dir, ws, "add", "-A")
-        if rc_add != 0:
-            return None
-        rc_tree, out_tree, _ = await _run_shadow_git(shadow_dir, ws, "write-tree")
-        if rc_tree != 0:
-            return None
-        sha = out_tree.strip()
-        return sha if len(sha) >= 7 else None
+
+
+async def capture_workspace_change(root: Path, before: str) -> tuple[str | None, str]:
+    """Record the same immutable post-command tree that produced the displayed diff."""
+    ws = root.resolve()
+    if not _HEX_SHA_RE.fullmatch(before):
+        return None, ""
+    async with _get_workspace_lock(ws):
+        try:
+            after = await _capture(ws)
+            return after, await _git(ws, "diff", "--no-ext-diff", before, after)
+        except ValueError:
+            return None, ""
 
 
 async def diff_workspace_snapshot(workspace_root: Path, before_tree_sha: str) -> str:
-    """Return unified diff between a captured shadow tree SHA and current workspace state."""
-    sha = (before_tree_sha or "").strip()
-    if not sha or not _HEX_SHA_RE.match(sha):
-        return ""
+    return (await capture_workspace_change(workspace_root, before_tree_sha))[1]
+
+
+async def _entries(ws: Path, sha: str) -> dict[str, str]:
+    if not _HEX_SHA_RE.fullmatch(sha):
+        raise ValueError("Invalid snapshot SHA.")
+    data = await _git(ws, "ls-tree", "-rz", sha)
+    entries = {}
+    for row in data.split("\0"):
+        if row:
+            info, name = row.split("\t", 1)
+            if "\ufffd" in name:
+                raise ValueError("无法可靠识别快照中的文件名")
+            entries[name] = info
+    return entries
+
+
+async def _plan(ws: Path, before: str, after: str | None) -> dict:
+    current = await _capture(ws)
+    target = await _entries(ws, before)
+    existing = await _entries(ws, current)
+    expected = await _entries(ws, after) if after else {}
+    files = []
+    for name in sorted(target.keys() | existing.keys()):
+        old, now = target.get(name), existing.get(name)
+        if old == now:
+            continue
+        path = ws / name
+        reason = ""
+        if not after:
+            reason = "旧快照缺少执行后版本"
+        elif expected.get(name) != now:
+            reason = "后续改动或新增文件"
+        elif (path.resolve() != path or not path.resolve().is_relative_to(ws)
+              or (path.exists() and (not now or not path.is_file() or path.stat().st_nlink > 1))
+              or any(item and not item.startswith("100") for item in (old, now))):
+            reason = "链接、目录或未纳入快照的文件"
+        action = "删除" if not old else ("重建" if not now else "还原")
+        files.append({"path": name, "action": action, "protected": reason})
+    return {"preview_id": current, "files": files}
+
+
+async def preview_restore(workspace_root: Path, before: str, after: str | None) -> dict:
     ws = workspace_root.resolve()
     async with _get_workspace_lock(ws):
-        shadow_dir = await _ensure_shadow_repo(ws)
-        if shadow_dir is None:
-            return ""
-        await _run_shadow_git(shadow_dir, ws, "add", "-A")
-        rc, out, _ = await _run_shadow_git(shadow_dir, ws, "diff", "--cached", sha)
-        return out if rc == 0 else ""
+        return await _plan(ws, before, after)
 
 
-async def restore_workspace_snapshot(workspace_root: Path, target_tree_sha: str) -> tuple[bool, str]:
-    """Atomically restore the workspace to a captured shadow tree SHA (reverts modified, deleted, and newly created files)."""
-    sha = target_tree_sha.strip()
-    if not sha or not _HEX_SHA_RE.match(sha):
+async def apply_restore(root: Path, before: str, after: str | None, preview_id: str,
+                        paths: list[str], save_undo: Callable[[str, str], dict]) -> dict:
+    """Save the exact inverse before touching files. Leave unrelated files and Git indexes alone."""
+    ws = root.resolve()
+    async with _get_workspace_lock(ws):
+        plan = await _plan(ws, before, after)
+        if preview_id != plan["preview_id"]:
+            raise ValueError("工作区已变化，请重新预览")
+        allowed = {f["path"] for f in plan["files"] if not f["protected"]}
+        selected = sorted(set(paths))
+        if not selected or not set(selected) <= allowed:
+            raise ValueError("所选文件有后续改动或缺少版本依据，已保留当前内容")
+        # Construct the expected result in the shadow index, then restore its
+        # original state before the final comparison and working-tree update.
+        try:
+            await _git(ws, "restore", "--staged", f"--source={before}", "--", *selected)
+            projected = (await _git(ws, "write-tree")).strip()
+        finally:
+            await _git(ws, "read-tree", preview_id)
+        if await _capture(ws) != preview_id:
+            raise ValueError("工作区已变化，请重新预览")
+        undo = save_undo(preview_id, projected)
+        await _git(ws, "restore", "--worktree", f"--source={before}", "--", *selected)
+        if await _capture(ws) != projected:
+            raise ValueError("恢复期间文件发生变化，请检查差异和撤销快照")
+        return {"paths": selected, "undo_id": undo["id"], "remaining": len(allowed - set(selected))}
+
+
+async def restore_workspace_snapshot(workspace_root: Path, target_tree_sha: str, *,
+                                     expected_tree: str | None = None) -> tuple[bool, str]:
+    """Low-level restore for callers explicitly supplying the complete expected current tree."""
+    if not _HEX_SHA_RE.fullmatch(target_tree_sha):
         return False, "Invalid snapshot SHA."
-    ws = workspace_root.resolve()
-    async with _get_workspace_lock(ws):
-        shadow_dir = await _ensure_shadow_repo(ws)
-        if shadow_dir is None:
-            return False, "Git is not available for shadow snapshot restore."
-        # Stage current files first so read-tree --reset -u cleanly detects & removes newly added files too
-        await _run_shadow_git(shadow_dir, ws, "add", "-A")
-        rc_reset, _, err_reset = await _run_shadow_git(shadow_dir, ws, "read-tree", "--reset", "-u", sha)
-        if rc_reset != 0:
-            return False, f"Shadow restore failed: {err_reset.strip()}"
-        # Clean any remaining untracked files outside excluded directories (.git, .forge, .venv, *.db)
-        await _run_shadow_git(shadow_dir, ws, "clean", "-fd")
-        return True, f"Workspace restored to shadow snapshot {sha[:10]}."
+    if not expected_tree:
+        return False, "Expected an explicit post-edit snapshot."
+    try:
+        plan = await preview_restore(workspace_root, target_tree_sha, expected_tree)
+        if any(f["protected"] for f in plan["files"]):
+            raise ValueError("工作区包含后续改动")
+        await apply_restore(workspace_root, target_tree_sha, expected_tree, expected_tree,
+                            [f["path"] for f in plan["files"]], lambda old, _: {"id": old})
+        return True, f"Workspace restored to shadow snapshot {target_tree_sha[:10]}."
+    except ValueError as exc:
+        return False, str(exc)

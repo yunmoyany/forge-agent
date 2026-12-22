@@ -187,6 +187,8 @@ class SessionStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN provider_id TEXT NOT NULL DEFAULT ''")
             if "after_version" not in {r["name"] for r in conn.execute("PRAGMA table_info(file_checkpoints)")}:
                 conn.execute("ALTER TABLE file_checkpoints ADD COLUMN after_version TEXT")
+            if "after_tree" not in {r["name"] for r in conn.execute("PRAGMA table_info(workspace_snapshots)")}:
+                conn.execute("ALTER TABLE workspace_snapshots ADD COLUMN after_tree TEXT")
             msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "reasoning_content" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT NOT NULL DEFAULT ''")
@@ -970,6 +972,7 @@ class SessionStore:
         trigger_tool: str,
         label: str,
         tree_sha: str,
+        after_tree: str | None = None,
         diff_preview: str = "",
     ) -> dict[str, Any]:
         snap_id = f"snap_{uuid.uuid4().hex[:10]}"
@@ -979,8 +982,8 @@ class SessionStore:
                 """
                 INSERT INTO workspace_snapshots (
                     id, session_id, run_id, step, trigger_tool, label,
-                    tree_sha, diff_preview, restored, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    tree_sha, after_tree, diff_preview, restored, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     snap_id,
@@ -990,6 +993,7 @@ class SessionStore:
                     trigger_tool,
                     label[:200],
                     tree_sha,
+                    after_tree,
                     diff_preview[:8000],
                     now,
                 ),

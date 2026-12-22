@@ -39,6 +39,7 @@ from forge_agent.api.schemas import (
     RevertHunkRequest,
     RewindSessionRequest,
     RunRecipeRequest,
+    SnapshotRestoreRequest,
     SaveModeRequest,
     SaveRuleRequest,
     SaveSkillRequest,
@@ -87,7 +88,7 @@ from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.rules import ScopedRuleRegistry
 from forge_agent.core.runtime_config import RuntimeLLMConfig
-from forge_agent.core.shadow_git import restore_workspace_snapshot
+from forge_agent.core.shadow_git import apply_restore, preview_restore
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.eval.report import format_markdown_report
 from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
@@ -1529,17 +1530,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         files_out: list[dict[str, Any]] = []
         if session_id:
             cps = store.list_checkpoints(session_id=session_id, include_content=True)
-            # Keep earliest active before_content per path (oldest active snapshot vs current file on disk)
+            # Undo entries are recovery actions, never a new baseline for the review panel.
             oldest_by_path: dict[str, dict[str, Any]] = {}
             latest_cp_id: dict[str, str] = {}
             for cp in cps:
-                if cp["rolled_back"]:
-                    continue
                 p = str(cp["rel_path"])
-                if p not in latest_cp_id:
+                if not cp["rolled_back"] and p not in latest_cp_id:
                     latest_cp_id[p] = str(cp["id"])
-                oldest_by_path[p] = cp
+                if cp["tool_name"] != "undo_rollback":
+                    oldest_by_path[p] = cp
             for rel_p, cp in oldest_by_path.items():
+                if rel_p not in latest_cp_id:
+                    continue
                 try:
                     target = resolve_safe_path(ws, rel_p)
                 except PermissionError:
@@ -1855,19 +1857,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"snapshots": store.list_workspace_snapshots(session_id)}
 
-    @app.post("/api/sessions/{session_id}/snapshots/{snapshot_id}/restore")
-    async def restore_session_snapshot(session_id: str, snapshot_id: str) -> dict[str, Any]:
+    def snapshot_context(session_id: str, snapshot_id: str):
         session = store.get_session(session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
         snap = store.get_workspace_snapshot(snapshot_id)
-        if not snap or snap["session_id"] != session_id:
+        if not session or not snap or snap["session_id"] != session_id:
             raise HTTPException(status_code=404, detail="Workspace snapshot not found")
-        ok, msg = await restore_workspace_snapshot(Path(session["workspace"]), snap["tree_sha"])
-        if not ok:
-            raise HTTPException(status_code=400, detail=msg)
-        updated = store.mark_workspace_snapshot_restored(snapshot_id)
-        return {"status": "restored", "message": msg, "snapshot": updated}
+        if session_id in active_session_runs or snap["restored"]:
+            raise HTTPException(status_code=409, detail="任务正在运行或该快照已经恢复")
+        return Path(session["workspace"]), snap
+
+    @app.get("/api/sessions/{session_id}/snapshots/{snapshot_id}/preview")
+    async def preview_session_snapshot(session_id: str, snapshot_id: str) -> dict:
+        ws, snap = snapshot_context(session_id, snapshot_id)
+        try:
+            return await preview_restore(ws, snap["tree_sha"], snap["after_tree"])
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/snapshots/{snapshot_id}/restore")
+    async def restore_session_snapshot(session_id: str, snapshot_id: str, req: SnapshotRestoreRequest) -> dict:
+        ws, snap = snapshot_context(session_id, snapshot_id)
+
+        def save_undo(current: str, projected: str) -> dict:
+            return store.record_workspace_snapshot(
+                session_id=session_id, run_id=snap["run_id"], step=snap["step"],
+                trigger_tool="undo_restore", label=f"撤销恢复 {snapshot_id}",
+                tree_sha=current, after_tree=projected,
+            )
+
+        try:
+            result = await apply_restore(ws, snap["tree_sha"], snap["after_tree"],
+                                         req.preview_id, req.paths, save_undo)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not result["remaining"]:
+            snap = store.mark_workspace_snapshot_restored(snapshot_id)
+        return {"status": "restored", "message": f"已恢复 {len(result['paths'])} 个文件，已保存撤销快照",
+                "snapshot": snap, **result}
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
     async def rollback_session_checkpoint(

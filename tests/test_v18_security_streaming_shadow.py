@@ -231,7 +231,11 @@ async def test_reasoning_chain_and_bash_streaming_and_shadow_git_restore(tmp_pat
     assert r_list.status_code == 200
     assert len(r_list.json()["snapshots"]) == 1
 
-    r_restore = client.post(f"/api/sessions/{sid}/snapshots/{snap_id}/restore")
+    base = f"/api/sessions/{sid}/snapshots/{snap_id}"
+    plan = client.get(base + "/preview").json()
+    r_restore = client.post(base + "/restore", json={
+        "preview_id": plan["preview_id"], "paths": [f["path"] for f in plan["files"]],
+    })
     assert r_restore.status_code == 200
     assert r_restore.json()["status"] == "restored"
     assert app_file.read_text(encoding="utf-8") == "VALUE = 1\n"
@@ -254,7 +258,7 @@ async def test_shadow_git_standalone_diff_and_restore(tmp_path: Path) -> None:
     assert "+a = 2" in diff
     assert "extra.py" in diff
 
-    ok, _msg = await restore_workspace_snapshot(tmp_path, sha)
+    ok, _msg = await restore_workspace_snapshot(tmp_path, sha, expected_tree=await capture_workspace_snapshot(tmp_path))
     assert ok is True
     assert f1.read_text(encoding="utf-8") == "a = 1\n"
     assert not f2.exists()

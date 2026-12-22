@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -148,15 +149,16 @@ async def create_worktree(workspace: Path, name: str) -> WorktreeInfo:
     if target_dir.exists():
         raise ValueError(f"Worktree '{slug}' already exists at {target_dir}.")
 
-    rc, _, err = await _run_git(repo_root, "worktree", "add", "-b", branch, str(target_dir))
-    if rc != 0:
-        # If branch already exists from an older run, attach cleanly without -b
-        if "already exists" in err.lower():
-            rc2, _, err2 = await _run_git(repo_root, "worktree", "add", str(target_dir), branch)
-            if rc2 != 0:
-                raise RuntimeError(err2 or err or "git worktree add failed")
-        else:
-            raise RuntimeError(err or "git worktree add failed")
+    # Never implicitly attach a new task to an older branch of the same name.
+    rc, base, err = await _run_git(repo_root, "rev-parse", "--verify", "HEAD")
+    if rc:
+        raise ValueError(err or "The repository needs an initial commit.")
+    exists, _, _ = await _run_git(repo_root, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+    if exists == 0:
+        branch = f"{branch}-{uuid.uuid4().hex[:8]}"
+    rc, _, err = await _run_git(repo_root, "worktree", "add", "-b", branch, str(target_dir), base)
+    if rc:
+        raise RuntimeError(err or "git worktree add failed")
 
     _, head, _ = await _run_git(target_dir, "rev-parse", "--short", "HEAD")
     return WorktreeInfo(

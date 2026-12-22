@@ -25,7 +25,7 @@ from forge_agent.core.post_hooks import (
     format_stop_gate_feedback,
 )
 from forge_agent.core.rules import ScopedRuleRegistry, format_rules_block
-from forge_agent.core.shadow_git import capture_workspace_snapshot, diff_workspace_snapshot
+from forge_agent.core.shadow_git import capture_workspace_snapshot, capture_workspace_change
 from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.sandbox.base import SandboxBackend
@@ -940,8 +940,8 @@ class AgentHarness:
                     t_ms = int((time.perf_counter() - t_start) * 1000)
 
                     if pre_shadow_sha is not None:
-                        bash_diff = await diff_workspace_snapshot(workspace_root, pre_shadow_sha)
-                        if bash_diff.strip():
+                        post_tree, bash_diff = await capture_workspace_change(workspace_root, pre_shadow_sha)
+                        if post_tree and post_tree != pre_shadow_sha:
                             safe_diff = redact_text(bash_diff)[:32_000]
                             snap = self.store.record_workspace_snapshot(
                                 session_id=session_id,
@@ -950,6 +950,7 @@ class AgentHarness:
                                 trigger_tool=tc.name,
                                 label=redact_text(str(tc.arguments.get("command", "")))[:120],
                                 tree_sha=pre_shadow_sha,
+                                after_tree=post_tree,
                                 diff_preview=safe_diff,
                             )
                             exec_res.metadata["workspace_snapshot_id"] = snap["id"]

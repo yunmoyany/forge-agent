@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.47.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.48.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -142,6 +142,12 @@ flowchart TB
 
 `delegate_task` 可传入 `task_id` 关联清单。默认返回 `reported` 表示 Worker 已提交报告，主代理仍需核对变更。启用 `require_verification` 时必须已配置 Stop 检查。检查在 Worker 实际使用的工作区执行，全部通过才返回 `verified`。主代理仍负责最终验收和更新清单。建议将 Stop 检查配置为可重复运行的测试。
 
+## 恢复与工作树
+
+Shell 命令产生的 Shadow Git 快照支持预览和按文件恢复。工作台会对照执行前、执行后及当前的文件版本。后续修改、无关草稿和缺少执行后版本的旧快照默认保留。可从新生成的撤销快照恢复上一次操作。同名工作树清理后再创建时，新分支从当前 HEAD 开始，原分支保留。
+
+API 客户端先请求 `GET /api/sessions/{sid}/snapshots/{id}/preview`，再向同一路径下的 `restore` 提交 `preview_id` 和所选的 `paths`。预览过期或选择了受保护文件会得到 409。
+
 ## 本地浏览器验收与失败分诊
 
 新建两个终端，在项目根目录执行。第一个终端启动工作台。
@@ -231,8 +237,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.47.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.47.0
+docker build -t forge-agent:v0.48.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.48.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
