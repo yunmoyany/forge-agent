@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -44,7 +46,8 @@ def get_web_dir() -> Path:
 
 def get_bundled_skills_dir() -> Path:
     """Locate the built-in `skills/` directory across source and PyInstaller bundles."""
-    return get_bundle_root() / "skills"
+    packaged = get_bundle_root() / "forge_agent" / "bundled_skills"
+    return packaged if packaged.is_dir() else get_bundle_root() / "skills"
 
 
 def get_app_data_dir() -> Path:
@@ -70,6 +73,27 @@ def get_app_data_dir() -> Path:
 
 def get_default_workspace() -> str:
     """Return the sensible default workspace path for the current runtime mode."""
-    if not is_desktop_mode():
-        return "examples/buggy_calculator"
-    return str(Path.home())
+    if is_desktop_mode():
+        return str(Path.home())
+    checkout = Path("examples/buggy_calculator")
+    demo = get_bundle_root() / "forge_agent" / "bundled_demo"
+    if checkout.is_dir() or not demo.is_dir():
+        return checkout.as_posix()
+
+    # The installed package can be read-only. Never replace an existing user copy.
+    target = Path.cwd() / ".forge" / checkout
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as stage:
+            copy = Path(stage) / "demo"
+            copy.mkdir()
+            for name in ("calculator.py", "test_calculator.py"):
+                shutil.copyfile(demo / name, copy / name)
+            try:
+                copy.rename(target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+    if not target.is_dir():
+        raise NotADirectoryError(target)
+    return str(target)

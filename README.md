@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.49.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.50.0--beta.1-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,12 @@
 [系统架构文档](docs/ARCHITECTURE.md) · [评测基准报告](docs/BENCHMARK_REPORT.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.50 Beta 试用
+
+[安装、升级与回退指南](docs/BETA.md) · [开发分支 CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml?query=branch%3Afeat%2Fforge-reliability)
+
+当前版本在开发分支试用。wheel 包含 3 项内置技能和计算器示例。首次从空目录运行时会创建示例的可写副本。
 
 ## 交付验收与会话恢复
 
@@ -245,8 +251,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.49.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.49.0
+docker build -t forge-agent:v0.50.0-beta.1 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.50.0-beta.1
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。

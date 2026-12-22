@@ -88,6 +88,9 @@ def test_release_versions_match_project_metadata() -> None:
     expected = project["version"]
     assert forge_agent.__version__ == expected
 
+    # PEP 440 beta releases have an equivalent SemVer prerelease identifier.
+    import re
+    expected = re.sub(r"b([0-9]+)$", r"-beta.\1", expected)
     desktop = root / "desktop"
     tauri = desktop / "src-tauri"
     cargo = tomllib.loads((tauri / "Cargo.toml").read_text(encoding="utf-8"))

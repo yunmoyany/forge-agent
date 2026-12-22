@@ -62,8 +62,10 @@ class RuntimeLLMConfig:
         self.fallback_base_url: str = (settings.forge_fallback_base_url or "").strip()
         self.fallback_model: str = (settings.forge_fallback_model or "").strip()
         self.fallback_api_key: str = (settings.forge_fallback_api_key or "").strip()
-        self.default_workspace: str = get_default_workspace()
+        self.default_workspace = ""
         self._load_override()
+        if not self.default_workspace:
+            self.default_workspace = get_default_workspace()
 
     def _load_override(self) -> None:
         if not self.config_path.exists():

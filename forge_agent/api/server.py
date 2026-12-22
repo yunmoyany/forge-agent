@@ -641,7 +641,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/doctor")
-    async def doctor_status(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+    async def doctor_status(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         skills = _build_skill_registry(str(ws))
         all_skills = skills.list_skills(include_disabled=True)
@@ -1055,7 +1055,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/sessions")
     async def create_session(req: CreateSessionRequest) -> dict[str, Any]:
-        ws = Path(req.workspace)
+        ws = Path(req.workspace or llm_config.default_workspace)
         if not ws.is_absolute():
             ws = (Path.cwd() / ws).resolve()
         ws.mkdir(parents=True, exist_ok=True)
@@ -1179,7 +1179,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"session_id": session_id, "status": "deleted"}
 
     def _resolve_workspace_dir(raw_ws: str) -> Path:
-        ws = Path(raw_ws or "examples/buggy_calculator")
+        ws = Path(raw_ws or llm_config.default_workspace)
         if not ws.is_absolute():
             ws = (Path.cwd() / ws).resolve()
         else:
@@ -1203,7 +1203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return files
 
     @app.get("/api/commands")
-    async def list_slash_commands(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+    async def list_slash_commands(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         reg = SlashCommandRegistry(ws)
         cmds = [c.to_dict() for c in reg.list_commands()]
@@ -1227,7 +1227,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/modes")
-    async def list_agent_modes(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+    async def list_agent_modes(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         reg = ModeRegistry(ws)
         return {
@@ -1257,7 +1257,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/modes/{mode_id}")
     async def delete_agent_mode(
-        mode_id: str, workspace: str = "examples/buggy_calculator"
+        mode_id: str, workspace: str = ""
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         ok = ModeRegistry(ws).delete_custom_mode(mode_id)
@@ -1266,7 +1266,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"id": mode_id, "status": "deleted"}
 
     @app.get("/api/workspace/rules")
-    async def list_workspace_rules(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+    async def list_workspace_rules(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         reg = ScopedRuleRegistry(ws)
         return {
@@ -1294,7 +1294,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/workspace/rules/{name}")
     async def delete_workspace_rule(
-        name: str, workspace: str = "examples/buggy_calculator"
+        name: str, workspace: str = ""
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         ok = ScopedRuleRegistry(ws).delete_rule(name)
@@ -1304,7 +1304,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/workspace/diagnostics")
     async def get_workspace_diagnostics(
-        workspace: str = "examples/buggy_calculator",
+        workspace: str = "",
         path: str = "",
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
@@ -1316,7 +1316,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/recipes")
-    async def list_workspace_recipes(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+    async def list_workspace_recipes(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         reg = RecipeRegistry(ws)
         return {
@@ -1395,7 +1395,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/commands/{name}")
     async def delete_slash_command(
-        name: str, workspace: str = "examples/buggy_calculator"
+        name: str, workspace: str = ""
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         reg = SlashCommandRegistry(ws)
@@ -1413,14 +1413,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"cleared": store.clear_usage()}
 
     @app.get("/api/workspace/files")
-    async def list_workspace_files_direct(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+    async def list_workspace_files_direct(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         files = await asyncio.to_thread(_list_safe_workspace_files, ws)
         return {"workspace": str(ws), "files": files}
 
     @app.get("/api/workspace/file")
     async def read_workspace_file_direct(
-        workspace: str = "examples/buggy_calculator", path: str = ""
+        workspace: str = "", path: str = ""
     ) -> dict[str, Any]:
         if not path.strip():
             raise HTTPException(status_code=400, detail="File path is required.")
@@ -1451,7 +1451,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/workspace/memory")
-    async def get_workspace_memory(workspace: str = "examples/buggy_calculator") -> dict[str, Any]:
+    async def get_workspace_memory(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         for fname in ("FORGE.md", "AGENTS.md"):
             f = ws / fname
@@ -1484,7 +1484,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/workspace/search")
     async def search_workspace_code(
-        workspace: str = "examples/buggy_calculator",
+        workspace: str = "",
         q: str = "",
         limit: int = 40,
     ) -> dict[str, Any]:
@@ -1528,7 +1528,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/workspace/diff")
     async def get_workspace_diff(
-        workspace: str = "examples/buggy_calculator",
+        workspace: str = "",
         session_id: str | None = None,
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
@@ -2344,7 +2344,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/workspace/repomap")
     async def get_workspace_repomap(
-        workspace: str = "examples/buggy_calculator",
+        workspace: str = "",
         query: str = "",
         max_files: int = 24,
         max_chars: int = 3600,

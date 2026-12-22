@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/forge-reliability]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -38,16 +38,39 @@ jobs:
 
       - name: Static syntax & Ruff critical lint check
         run: |
-          uv run python -m compileall -q forge_agent tests
+          uv run --locked --extra dev python -m compileall -q forge_agent tests
           uvx ruff check --select E9,F63,F7,F82 forge_agent tests
 
       - name: Run deterministic component & grader tests
         id: offline
-        run: uv run pytest -v -m "not live" --junitxml=.forge/offline.xml
+        run: uv run --locked --extra dev pytest -v -m "not live" --junitxml=.forge/offline.xml
 
       - name: Summarize failed tests from JUnit XML
         if: failure() && steps.offline.outcome == 'failure'
-        run: uv run forge verify junit .forge/offline.xml
+        run: uv run --locked --extra dev forge verify junit .forge/offline.xml
+
+  installed-and-browser:
+    name: Installed wheel and Chromium
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - name: Install browser dependencies
+        run: |
+          uv sync --locked --python 3.12 --extra dev --extra browser
+          .venv/bin/playwright install --with-deps chromium
+      - name: Exercise browser checks and the workbench
+        env:
+          FORGE_TEST_BROWSER: chromium
+        run: .venv/bin/python -m pytest -v tests/test_v47_evidence.py tests/test_v50_install.py
+      - name: Check wheel outside the checkout
+        run: |
+          uv build --wheel
+          uv export --locked --no-dev --no-emit-project --no-hashes -o "$RUNNER_TEMP/constraints.txt"
+          uv venv --python 3.12 "$RUNNER_TEMP/installed"
+          py="$RUNNER_TEMP/installed/bin/python"
+          uv pip install --python "$py" -c "$RUNNER_TEMP/constraints.txt" dist/*.whl
+          "$py" -I scripts/smoke_package.py
 
   live-api-e2e:
     name: Live API End-to-End Tests (Real LLM)
@@ -80,4 +103,4 @@ jobs:
             echo "OPENAI_API_KEY repository secret is not configured; skipping live-api-e2e in CI."
             exit 0
           fi
-          uv run pytest -v -m live
+          uv run --locked --extra dev pytest -v -m live

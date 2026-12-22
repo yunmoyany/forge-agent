@@ -11,7 +11,7 @@ from forge_agent.core.providers import DEFAULT_COMPLETIONS_PATH
 
 class CreateSessionRequest(BaseModel):
     title: str | None = None
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
     sandbox_mode: str | None = None
     provider: str | None = None
     provider_id: str | None = None
@@ -56,7 +56,7 @@ class StartRunRequest(BaseModel):
 
 
 class SaveModeRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
     id: str = Field(min_length=1, max_length=32)
     label: str = Field(default="", max_length=32)
     description: str = Field(default="", max_length=240)
@@ -68,7 +68,7 @@ class SaveModeRequest(BaseModel):
 
 
 class SaveRuleRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
     name: str = Field(min_length=1, max_length=48)
     description: str = Field(default="", max_length=240)
     body: str = Field(min_length=1, max_length=12000)
@@ -79,7 +79,7 @@ class SaveRuleRequest(BaseModel):
 
 class RunRecipeRequest(BaseModel):
     recipe: str = Field(min_length=1, max_length=200)
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
     params: dict[str, str] = Field(default_factory=dict)
     provider_id: str | None = None
     model: str | None = None
@@ -99,7 +99,7 @@ class GetMCPPromptRequest(BaseModel):
 
 
 class RevertHunkRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
     path: str = Field(min_length=1)
     diff: str = Field(min_length=1)
     hunk_index: int = Field(ge=0)
@@ -141,12 +141,12 @@ class SnapshotRestoreRequest(BaseModel):
 class WorkspaceGitCommitRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=256)
     preview_id: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
     message: str = Field(min_length=1, max_length=300)
 
 
 class WorkspaceGitDiscardRequest(BaseModel):
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
     path: str = Field(min_length=1, max_length=400)
 
 
@@ -257,7 +257,7 @@ class SaveSlashCommandRequest(BaseModel):
     name: str = Field(min_length=1, max_length=48)
     description: str = Field(default="", max_length=200)
     template: str = Field(min_length=1)
-    workspace: str = Field(default="examples/buggy_calculator")
+    workspace: str = Field(default="")
 
 
 class ToggleSkillRequest(BaseModel):

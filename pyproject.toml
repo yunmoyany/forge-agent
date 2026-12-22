@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "forge-agent"
-version = "0.49.0"
+version = "0.50.0b1"
 description = "Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -37,6 +37,11 @@ forge = "forge_agent.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["forge_agent"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "forge_agent/bundled_skills"
+"examples/buggy_calculator/calculator.py" = "forge_agent/bundled_demo/calculator.py"
+"examples/buggy_calculator/test_calculator.py" = "forge_agent/bundled_demo/test_calculator.py"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

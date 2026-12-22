@@ -27,6 +27,7 @@ from forge_agent.core.factory import assemble_harness
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
+from forge_agent.paths import get_default_workspace
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
@@ -100,7 +101,7 @@ def serve(
 @app.command()
 def run(
     prompt: str | None = typer.Argument(None, help="Task instruction (reads stdin automatically when piped)"),
-    workspace: str = typer.Option("examples/buggy_calculator", "--workspace", "-w"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
     provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
     provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID from SQLite provider store"),
     model: str | None = typer.Option(None, "--model", "-m"),
@@ -213,7 +214,7 @@ async def _run_async(
         chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
         chosen_model = model or llm_cfg.effective_default_model()
         chosen_sandbox = sandbox_mode or cfg.forge_sandbox_mode
-        ws_path = Path(workspace).resolve()
+        ws_path = Path(workspace or llm_cfg.default_workspace).resolve()
         if worktree_name:
             wt = await create_worktree(ws_path, worktree_name)
             ws_path = Path(wt.path)
@@ -458,12 +459,12 @@ def skills(
 
 @app.command("map")
 def repo_map_cmd(
-    workspace: str = typer.Argument("examples/buggy_calculator", help="Workspace directory to inspect"),
+    workspace: str = typer.Argument("", help="Workspace directory to inspect"),
     query: str = typer.Option("", "--query", "-q", help="Optional symbol or filename focus query"),
     max_files: int = typer.Option(24, "--max-files", help="Max ranked files to show"),
 ) -> None:
     """Print the Aider-inspired AST Repo Map for a workspace."""
-    ws = Path(workspace).resolve()
+    ws = Path(workspace or get_default_workspace()).resolve()
     res = build_repo_map(ws, query=query, max_files=max_files, max_chars=4000)
     header = f"AST Repo Map · {ws.name} ({res.symbols_count} symbols · {res.files_shown}/{res.files_indexed} files)"
     console.print(Panel(res.text or "(no code symbols indexed)", title=header, border_style="cyan"))
@@ -471,14 +472,14 @@ def repo_map_cmd(
 
 @app.command()
 def doctor(
-    workspace: str = typer.Option("examples/buggy_calculator", "--workspace", "-w"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
 ) -> None:
     """Run a quick environment & Harness configuration health check (offline)."""
     cfg = get_settings()
     llm_cfg = RuntimeLLMConfig(cfg)
     db_path = cfg.resolved_db_path()
     store = SessionStore(db_path)
-    ws = Path(workspace).resolve()
+    ws = Path(workspace or get_default_workspace()).resolve()
     disabled = load_disabled_skills(db_path.parent / "disabled_skills.json")
     reg = SkillRegistry(
         default_skill_dirs(workspace_root=ws, extra_dirs=cfg.parsed_skills_dirs(), user_skills_dir=db_path.parent / "skills"),
@@ -924,7 +925,7 @@ async def _chat_repl_async(
 @recipe_app.command("list")
 def recipe_list(workspace: str = typer.Option(".", "--workspace", "-w")) -> None:
     """List built-in and workspace `.forge/recipes/*.yaml` workflow recipes."""
-    ws = Path(workspace).resolve()
+    ws = Path(workspace or get_default_workspace()).resolve()
     reg = RecipeRegistry(ws)
     table = Table(title=f"ForgeAgent Recipes ({ws.name})")
     table.add_column("Name", style="cyan")
@@ -949,7 +950,7 @@ def recipe_run(
     auto_approve: bool = typer.Option(True, "--auto-approve/--no-auto-approve"),
 ) -> None:
     """Execute a parameterized multi-stage YAML recipe workflow."""
-    ws = Path(workspace).resolve()
+    ws = Path(workspace or get_default_workspace()).resolve()
     spec = RecipeRegistry(ws).get(recipe, allow_arbitrary_path=True)
     if spec is None:
         console.print(f"[red]Recipe '{recipe}' not found.[/red]")
