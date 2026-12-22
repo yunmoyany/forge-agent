@@ -112,6 +112,7 @@ class TaskRunOutcome:
     estimated_cost_usd: float = 0.0
     failure_reason: str = ""
     trial: int = 1
+    available_tools: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -215,6 +216,7 @@ class EvalRunner:
             compact_threshold_tokens=strategy.compact_threshold_tokens,
             doom_loop_threshold=strategy.doom_loop_threshold,
             max_steps=strategy.max_steps,
+            use_personal_context=False,
             use_user_permissions=False,
             use_user_post_hooks=False,
         )
@@ -346,6 +348,7 @@ class EvalRunner:
                 cache_hit_rate=cache_hit_rate,
                 estimated_cost_usd=run_res.estimated_cost_usd,
                 failure_reason=failure_reason,
+                available_tools=harness.tools.list_names(),
             )
 
     @staticmethod

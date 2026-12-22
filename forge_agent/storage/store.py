@@ -778,16 +778,50 @@ class SessionStore:
             traces.append(item)
         return traces
 
+    @staticmethod
+    def _summarize_calls(conn: sqlite3.Connection, session_id: str | None = None) -> dict[str, Any]:
+        # Older Forge versions only stored one aggregate per child, with no reliable model name.
+        query = """
+            SELECT t.kind,t.prompt_tokens,t.completion_tokens,t.metadata_json,s.model
+            FROM traces t JOIN sessions s ON t.session_id=s.id
+            WHERE (t.kind='llm' OR (t.kind='subagent' AND (t.prompt_tokens>0 OR t.completion_tokens>0)))
+        """
+        if session_id:
+            query += " AND t.session_id=?"
+        buckets = {}
+        legacy = 0
+        for row in conn.execute(query, (session_id,) if session_id else ()):
+            try:
+                meta = json.loads(row["metadata_json"])
+            except json.JSONDecodeError:
+                meta = {}
+            old = row["kind"] == "subagent"
+            legacy += int(old)
+            model = "legacy-subagent" if old else meta.get("model") or row["model"] or "unknown"
+            bucket = buckets.setdefault(model, dict(model=model, calls=0, tokens=0, cached_tokens=0, cost_usd=0.0))
+            bucket["calls"] += int(meta.get("subagent_steps") or 1) if old else 1
+            bucket["tokens"] += row["prompt_tokens"] + row["completion_tokens"]
+            prefix = "subagent_" if old else ""
+            bucket["cached_tokens"] += int(meta.get(prefix + "cached_tokens") or 0)
+            bucket["cost_usd"] = round(bucket["cost_usd"] + float(meta.get(prefix + "cost_usd") or 0), 6)
+        return dict(llm_calls=sum(b["calls"] for b in buckets.values()),
+                    cached_tokens=sum(b["cached_tokens"] for b in buckets.values()),
+                    estimated_cost_usd=round(sum(b["cost_usd"] for b in buckets.values()), 6),
+                    legacy_subagent_spans=legacy,
+                    by_model=sorted(buckets.values(), key=lambda b: b["tokens"], reverse=True))
+
     def get_session_stats(self, session_id: str) -> dict[str, Any]:
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT
                     COUNT(*) AS total_spans,
-                    COALESCE(SUM(CASE WHEN kind = 'llm' THEN 1 ELSE 0 END), 0) AS llm_calls,
                     COALESCE(SUM(CASE WHEN kind = 'tool' THEN 1 ELSE 0 END), 0) AS tool_calls,
                     COALESCE(SUM(CASE WHEN kind = 'compaction' THEN 1 ELSE 0 END), 0) AS compactions,
-                    COALESCE(SUM(latency_ms), 0) AS total_latency_ms,
+                    COALESCE(SUM(CASE
+                        WHEN kind='llm' AND json_valid(metadata_json)
+                             AND json_extract(metadata_json, '$.subagent_id') IS NOT NULL THEN 0
+                        ELSE latency_ms END), 0) AS total_latency_ms,
                     COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS completion_tokens
                 FROM traces
@@ -795,10 +829,7 @@ class SessionStore:
                 """,
                 (session_id,),
             ).fetchone()
-            meta_rows = conn.execute(
-                "SELECT metadata_json FROM traces WHERE session_id = ? AND kind = 'llm'",
-                (session_id,),
-            ).fetchall()
+            usage = self._summarize_calls(conn, session_id)
             cp_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM file_checkpoints WHERE session_id = ? AND rolled_back = 0",
                 (session_id,),
@@ -808,20 +839,8 @@ class SessionStore:
         completion_tokens = int(stats.get("completion_tokens", 0))
         stats["total_tokens"] = prompt_tokens + completion_tokens
 
-        cached_tokens = 0
-        total_cost_usd = 0.0
-        for mr in meta_rows:
-            try:
-                md = json.loads(mr["metadata_json"] or "{}")
-            except json.JSONDecodeError:
-                md = {}
-            cached_tokens += int(md.get("cached_tokens", 0) or 0)
-            total_cost_usd += float(md.get("cost_usd", 0.0) or 0.0)
-        stats["cached_tokens"] = cached_tokens
-        stats["cache_hit_rate"] = (
-            round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens > 0 else 0.0
-        )
-        stats["estimated_cost_usd"] = round(total_cost_usd, 6)
+        stats.update(usage)
+        stats["cache_hit_rate"] = round(100 * usage["cached_tokens"] / prompt_tokens, 1) if prompt_tokens else 0.0
         stats["checkpoints_count"] = int(cp_row["cnt"]) if cp_row else 0
         return stats
 
@@ -834,60 +853,25 @@ class SessionStore:
             agg_row = conn.execute(
                 """
                 SELECT
-                    COALESCE(SUM(CASE WHEN kind = 'llm' THEN 1 ELSE 0 END), 0) AS llm_calls,
                     COALESCE(SUM(CASE WHEN kind = 'tool' THEN 1 ELSE 0 END), 0) AS tool_calls,
                     COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS completion_tokens
                 FROM traces
                 """
             ).fetchone()
-            llm_rows = conn.execute(
-                """
-                SELECT t.prompt_tokens, t.completion_tokens, t.metadata_json, s.model AS session_model
-                FROM traces t
-                LEFT JOIN sessions s ON s.id = t.session_id
-                WHERE t.kind = 'llm'
-                """
-            ).fetchall()
+            usage = self._summarize_calls(conn)
 
         prompt_tokens = int(agg_row["prompt_tokens"]) if agg_row else 0
         completion_tokens = int(agg_row["completion_tokens"]) if agg_row else 0
-        cached_tokens = 0
-        total_cost_usd = 0.0
-        by_model: dict[str, dict[str, Any]] = {}
-        for r in llm_rows:
-            try:
-                md = json.loads(r["metadata_json"] or "{}")
-            except json.JSONDecodeError:
-                md = {}
-            c_tok = int(md.get("cached_tokens", 0) or 0)
-            c_usd = float(md.get("cost_usd", 0.0) or 0.0)
-            p_tok = int(r["prompt_tokens"] or 0)
-            o_tok = int(r["completion_tokens"] or 0)
-            cached_tokens += c_tok
-            total_cost_usd += c_usd
-            model_name = str(md.get("model") or r["session_model"] or "unknown")
-            bucket = by_model.setdefault(
-                model_name,
-                {"model": model_name, "calls": 0, "tokens": 0, "cached_tokens": 0, "cost_usd": 0.0},
-            )
-            bucket["calls"] += 1
-            bucket["tokens"] += p_tok + o_tok
-            bucket["cached_tokens"] += c_tok
-            bucket["cost_usd"] = round(bucket["cost_usd"] + c_usd, 6)
-
-        model_list = sorted(by_model.values(), key=lambda x: x["tokens"], reverse=True)
+        cached_tokens = usage["cached_tokens"]
         return {
             "total_sessions": int(sess_row["total_sessions"]) if sess_row else 0,
-            "llm_calls": int(agg_row["llm_calls"]) if agg_row else 0,
+            **usage,
             "tool_calls": int(agg_row["tool_calls"]) if agg_row else 0,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
-            "cached_tokens": cached_tokens,
             "cache_hit_rate": round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens > 0 else 0.0,
-            "estimated_cost_usd": round(total_cost_usd, 6),
-            "by_model": model_list[:8],
         }
 
     # ==================== v0.7: TRANSACTIONAL FILE CHECKPOINTS ====================

@@ -50,8 +50,8 @@ async def test_subagent_tokens_and_cost_roll_into_parent_run(tmp_path: Path) -> 
                     content="Explorer found target_fn in mod.py.",
                     prompt_tokens=2000,
                     completion_tokens=500,
-                    cached_tokens=0,
-                    model=self.model,
+                    cached_tokens=800,
+                    model="gpt-4o",
                 )
             self.parent_calls += 1
             if self.parent_calls == 1:
@@ -96,6 +96,12 @@ async def test_subagent_tokens_and_cost_roll_into_parent_run(tmp_path: Path) -> 
     assert res.completion_tokens == 700
     assert res.total_tokens == 4900
     assert res.estimated_cost_usd > 0.0015
+    for stats in [store.get_session_stats(sess["id"]), store.get_global_usage_summary()]:
+        assert stats["total_tokens"] == res.total_tokens
+        assert stats["estimated_cost_usd"] == res.estimated_cost_usd
+        assert stats["cached_tokens"] == res.cached_tokens == 800
+        assert stats["llm_calls"] == 3
+        assert {m["model"]: m["tokens"] for m in stats["by_model"]} == {"gpt-4o": 2500, "deepseek-chat": 2400}
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.45.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.46.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -208,13 +208,19 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.45.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.45.0
+docker build -t forge-agent:v0.46.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.46.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
 
 ---
+
+## 用量核算与评测隔离
+
+从 v0.46 起，每次成功收到的模型响应单独记账。Explorer、Worker 的用量按响应中的模型归类，子代理汇总行不重复累加。历史记录缺少模型明细时归入 `legacy-subagent`，调用次数按历史步数估算。费用使用内置参考价，实际金额以供应商账单为准。达到预算后停止发起后续调用，已在途的请求仍可能超出预算。
+
+评测默认跳过个人记忆、个人技能目录和个人技能开关，并移除写入记忆的工具。结果 JSON 中的 `available_tools` 记录每道题实际提供的工具，调用次数另行统计。
 
 ## 重复评测与自适应策略对照
 

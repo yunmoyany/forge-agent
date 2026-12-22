@@ -119,6 +119,7 @@ class ContextManager:
         prune_tool_min_chars: int = 900,
         plan_only: bool = False,
         mode_prompt: str = "",
+        use_personal_context: bool = True,
     ) -> None:
         self.tool_output_max_chars = tool_output_max_chars
         self.compact_threshold_tokens = compact_threshold_tokens
@@ -128,6 +129,7 @@ class ContextManager:
         self.prune_tool_min_chars = prune_tool_min_chars
         self.plan_only = plan_only
         self.mode_prompt = mode_prompt.strip()
+        self.use_personal_context = use_personal_context
         # Cache initial workspace file listing, FORGE.md memory, always-on rules & AST Repo Map per resolved workspace root
         # so mid-run writes never mutate the system prefix and invalidate the provider's LLM KV Cache!
         self._frozen_file_previews: dict[str, str] = {}
@@ -144,7 +146,7 @@ class ContextManager:
     def _get_stable_project_memory(self, workspace_root: Path) -> str:
         key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
         if key not in self._frozen_project_memory:
-            self._frozen_project_memory[key] = _load_project_memory(workspace_root)
+            self._frozen_project_memory[key] = _load_project_memory(workspace_root) if self.use_personal_context else ""
         return self._frozen_project_memory[key]
 
     def _get_stable_always_rules(self, workspace_root: Path) -> str:

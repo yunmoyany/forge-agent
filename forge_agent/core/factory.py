@@ -52,6 +52,7 @@ def assemble_harness(
     post_hook_store: PostHookStore | None = None,
     use_user_permissions: bool = True,
     use_user_post_hooks: bool = True,
+    use_personal_context: bool = True,
 ) -> tuple[AgentHarness, SkillRegistry]:
     """Build a fully configured AgentHarness with Skills, MCP, Explorer/Worker Subagents, and Adaptive Gating.
 
@@ -72,12 +73,17 @@ def assemble_harness(
     )
 
     # 1. Progressive Disclosure Skills (built-in + user-created under .forge/skills + extra + workspace)
-    user_skills_dir = cfg.resolved_db_path().parent / "skills"
-    disabled_skills = load_disabled_skills(cfg.resolved_db_path().parent / "disabled_skills.json")
+    if not use_personal_context:
+        registry.unregister("memory_write")
+    user_skills_dir = cfg.resolved_db_path().parent / "skills" if use_personal_context else None
+    disabled_skills = (
+        load_disabled_skills(cfg.resolved_db_path().parent / "disabled_skills.json")
+        if use_personal_context else set()
+    )
     skill_registry = SkillRegistry(
         default_skill_dirs(
             workspace_root=workspace_root,
-            extra_dirs=cfg.parsed_skills_dirs(),
+            extra_dirs=cfg.parsed_skills_dirs() if use_personal_context else [],
             user_skills_dir=user_skills_dir,
         ),
         disabled_skills=disabled_skills,
@@ -153,6 +159,7 @@ def assemble_harness(
         skills_catalog=skills_catalog,
         plan_only=effective_plan_only,
         mode_prompt=active_mode.system_prompt,
+        use_personal_context=use_personal_context,
     )
     harness = AgentHarness(
         llm=llm,

@@ -20,6 +20,8 @@ class ToolContext:
     tool_call_id: str = ""
     emit_event: Callable[[Any], Awaitable[None]] | None = None
     file_fingerprints: dict[str, tuple[int, str]] = field(default_factory=dict)
+    record_usage: Callable[[dict[str, Any]], None] | None = None
+    budget_exhausted: Callable[[], bool] | None = None
 
 
 @dataclass(slots=True)
@@ -59,6 +61,9 @@ class ToolRegistry:
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
+
+    def unregister(self, name: str) -> None:
+        self._tools.pop(name, None)
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)

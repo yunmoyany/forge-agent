@@ -207,6 +207,25 @@ class AgentHarness:
             })
             return result
 
+        def budget_exhausted() -> bool:
+            return total_tokens >= self.max_token_budget or (
+                self.max_cost_usd > 0 and total_cost_usd >= self.max_cost_usd
+            )
+
+        def record_child_usage(call: dict[str, Any]) -> None:
+            nonlocal total_tokens, total_prompt_tokens, total_completion_tokens, total_cached_tokens, total_cost_usd
+            self._record_trace(
+                session_id=session_id, run_id=run_id, step=current_step, kind="llm",
+                name=call["model"], status="ok", latency_ms=call["latency_ms"],
+                prompt_tokens=call["prompt_tokens"], completion_tokens=call["completion_tokens"],
+                metadata=call,
+            )
+            total_prompt_tokens += call["prompt_tokens"]
+            total_completion_tokens += call["completion_tokens"]
+            total_tokens += call["prompt_tokens"] + call["completion_tokens"]
+            total_cached_tokens += call["cached_tokens"]
+            total_cost_usd = round(total_cost_usd + call["cost_usd"], 6)
+
         async def check_budget() -> RunResult | None:
             if total_tokens >= self.max_token_budget:
                 reason = f"Stopped: token budget exceeded ({total_tokens} >= {self.max_token_budget})."
@@ -380,6 +399,7 @@ class AgentHarness:
                         "tool_call_count": len(llm_resp.tool_calls),
                         "cached_tokens": llm_resp.cached_tokens,
                         "cache_hit_rate": step_cache_rate,
+                        "model": llm_resp.model or self.llm.model,
                         "cost_usd": step_cost,
                         **(
                             {"reasoning_content": llm_resp.reasoning_content[:8000]}
@@ -489,6 +509,8 @@ class AgentHarness:
                     run_id=run_id,
                     step=step,
                     emit_event=on_event,
+                    record_usage=record_child_usage,
+                    budget_exhausted=budget_exhausted,
                     file_fingerprints=run_file_fingerprints,
                 )
                 read_only_set = self.tools.read_only_names()
@@ -527,24 +549,7 @@ class AgentHarness:
                         else "mcp" if tc_item.name.startswith("mcp__")
                         else "tool"
                     )
-                    nonlocal total_tokens, total_prompt_tokens, total_completion_tokens, total_cached_tokens, total_cost_usd
-                    span_prompt_tokens = 0
-                    span_completion_tokens = 0
-                    if span_kind == "subagent":
-                        sub_pt = int(exec_res.metadata.get("subagent_prompt_tokens", 0) or 0)
-                        sub_ct = int(exec_res.metadata.get("subagent_completion_tokens", 0) or 0)
-                        sub_ca = int(exec_res.metadata.get("subagent_cached_tokens", 0) or 0)
-                        sub_tot = int(exec_res.metadata.get("subagent_tokens", 0) or 0)
-                        sub_cost = float(exec_res.metadata.get("subagent_cost_usd", 0.0) or 0.0)
-                        if sub_pt == 0 and sub_ct == 0 and sub_tot > 0:
-                            sub_pt = sub_tot
-                        span_prompt_tokens = sub_pt
-                        span_completion_tokens = sub_ct
-                        total_prompt_tokens += sub_pt
-                        total_completion_tokens += sub_ct
-                        total_cached_tokens += sub_ca
-                        total_tokens += sub_pt + sub_ct
-                        total_cost_usd = round(total_cost_usd + sub_cost, 6)
+                    # Child LLM spans carry usage. Do not bill the enclosing tool span again.
                     if span_kind == "skill" and not exec_res.is_error:
                         await emit(
                             EventType.SKILL_LOADED,
@@ -563,8 +568,6 @@ class AgentHarness:
                         name=tc_item.name,
                         status="error" if exec_res.is_error else "ok",
                         latency_ms=t_ms,
-                        prompt_tokens=span_prompt_tokens,
-                        completion_tokens=span_completion_tokens,
                         metadata=trace_meta,
                     )
                     self.store.append_message(
@@ -646,6 +649,8 @@ class AgentHarness:
                             step=step,
                             tool_call_id=tc_item.id,
                             emit_event=on_event,
+                            record_usage=record_child_usage,
+                            budget_exhausted=budget_exhausted,
                             file_fingerprints=run_file_fingerprints,
                         )
                         res_item = await self.tools.execute(tc_item.name, tc_item.arguments, per_call_ctx)
@@ -926,6 +931,8 @@ class AgentHarness:
                         step=step,
                         tool_call_id=tc.id,
                         emit_event=on_event,
+                        record_usage=record_child_usage,
+                        budget_exhausted=budget_exhausted,
                         file_fingerprints=run_file_fingerprints,
                     )
                     t_start = time.perf_counter()

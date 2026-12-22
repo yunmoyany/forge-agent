@@ -12,7 +12,7 @@ from typing import Any
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
+from forge_agent.core.llm import LLMClient, LLMResponse, estimate_llm_cost_usd
 from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.redaction import redact_text
 from forge_agent.storage.store import SessionStore
@@ -38,6 +38,27 @@ Rules:
 3. Call multiple read-only tools in parallel when inspecting several files—they execute concurrently.
 4. Locate relevant files, symbols, call paths, and root-cause clues quickly in as few steps as possible.
 5. Return a concise, high-signal report with exact file paths, line numbers, and key code observations."""
+
+
+def _record_call(parent: ToolContext | None, sub_id: str, purpose: str,
+                 client: LLMClient, response: LLMResponse) -> float:
+    """Charge the caller immediately, even if a later request fails or is cancelled."""
+    model = response.model or client.model
+    cost = estimate_llm_cost_usd(
+        model, response.prompt_tokens, response.completion_tokens,
+        response.cached_tokens, base_url=str(getattr(client, "base_url", "") or ""),
+    )
+    if parent and parent.record_usage:
+        parent.record_usage({
+            "subagent_id": sub_id, "purpose": purpose, "model": model,
+            "prompt_tokens": response.prompt_tokens, "completion_tokens": response.completion_tokens,
+            "cached_tokens": response.cached_tokens, "cost_usd": cost, "latency_ms": response.latency_ms,
+        })
+    return cost
+
+
+def _exhausted(parent: ToolContext | None, used: int, limit: int) -> bool:
+    return used >= limit or bool(parent and parent.budget_exhausted and parent.budget_exhausted())
 
 
 @dataclass(slots=True)
@@ -158,22 +179,15 @@ class ExplorerSubagent:
         )
 
         for step in range(1, self.max_steps + 1):
+            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                break
             steps_taken = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
             total_tokens += resp.prompt_tokens + resp.completion_tokens
             prompt_tokens += resp.prompt_tokens
             completion_tokens += resp.completion_tokens
             cached_tokens += resp.cached_tokens
-            cost_usd = round(
-                cost_usd
-                + estimate_llm_cost_usd(
-                    resp.model or self.llm.model,
-                    resp.prompt_tokens,
-                    resp.completion_tokens,
-                    resp.cached_tokens,
-                ),
-                6,
-            )
+            cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, resp), 6)
 
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
             if resp.tool_calls:
@@ -220,10 +234,12 @@ class ExplorerSubagent:
                     }
                 )
 
-            if total_tokens >= self.max_token_budget:
+            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
                 break
 
-        # If loop ended without a final synthesis (hit max_steps or budget), force a compact summary
+        # Never issue an extra synthesis call after the token ceiling.
+        if not final_report and _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+            final_report = "Explorer token budget reached. Inspected: " + (", ".join(files_inspected) or "none")
         if not final_report:
             messages.append(
                 {
@@ -236,16 +252,7 @@ class ExplorerSubagent:
             prompt_tokens += synth.prompt_tokens
             completion_tokens += synth.completion_tokens
             cached_tokens += synth.cached_tokens
-            cost_usd = round(
-                cost_usd
-                + estimate_llm_cost_usd(
-                    synth.model or self.llm.model,
-                    synth.prompt_tokens,
-                    synth.completion_tokens,
-                    synth.cached_tokens,
-                ),
-                6,
-            )
+            cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, synth), 6)
             final_report = synth.content or "Explorer subagent reached step budget without findings."
 
         latency_ms = int((time.perf_counter() - start) * 1000)
@@ -508,6 +515,10 @@ class WorkerSubagent:
         )
 
         for step in range(1, self.max_steps + 1):
+            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                status = "budget_exceeded"
+                final_report = "Worker budget reached."
+                break
             steps_taken = step
             child_ctx.step = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
@@ -515,18 +526,9 @@ class WorkerSubagent:
             prompt_tokens += resp.prompt_tokens
             completion_tokens += resp.completion_tokens
             cached_tokens += resp.cached_tokens
-            cost_usd = round(
-                cost_usd
-                + estimate_llm_cost_usd(
-                    resp.model or self.llm.model,
-                    resp.prompt_tokens,
-                    resp.completion_tokens,
-                    resp.cached_tokens,
-                ),
-                6,
-            )
+            cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_task", self.llm, resp), 6)
 
-            if total_tokens >= self.max_token_budget:
+            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
                 status = "budget_exceeded"
                 final_report = "Worker token budget reached."
                 break
