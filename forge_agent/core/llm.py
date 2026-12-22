@@ -133,6 +133,109 @@ def estimate_llm_cost_usd(
     return round(cost, 6)
 
 
+_OFFICIAL_TARIFF_HOSTS: dict[str, tuple[str, ...]] = {
+    "deepseek": ("api.deepseek.com",),
+    "openai": ("api.openai.com",),
+    "anthropic": ("api.anthropic.com",),
+    "gemini": ("generativelanguage.googleapis.com",),
+}
+
+
+def pricing_info(model: str, base_url: str = "") -> dict[str, Any]:
+    """Classify whether `(model, base_url)` has a local ($0), known official, or unknown tariff.
+
+    Third-party/custom gateways (e.g. Alibaba Cloud MaaS hosting DeepSeek variants) or unrecognized
+    models are marked `status='unknown'` so benchmark reports can list unknown pricing separately
+    while still exposing reference-rate estimates for relative cost comparisons.
+    """
+    from urllib.parse import urlparse
+    from forge_agent.core.providers import is_local_base_url
+
+    if base_url and is_local_base_url(base_url):
+        return {"status": "local", "reason": "local_endpoint"}
+    m = (model or "").strip().lower()
+    if ":" in m and not m.startswith(("arn:", "http")):
+        return {"status": "local", "reason": "local_model_tag"}
+
+    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+    if "deepseek" in m:
+        if not host or host in _OFFICIAL_TARIFF_HOSTS["deepseek"]:
+            if m in {"deepseek-chat", "deepseek-reasoner", "deepseek-v3", "deepseek-r1"}:
+                return {"status": "known", "reason": "official_deepseek_tariff"}
+        return {"status": "unknown", "reason": "third_party_gateway_or_custom_variant"}
+    if any(p in m for p in ("gpt-4o", "gpt-4.1", "o1-mini", "o3-mini", "o4-mini")):
+        if not host or host in _OFFICIAL_TARIFF_HOSTS["openai"]:
+            return {"status": "known", "reason": "official_openai_tariff"}
+        return {"status": "unknown", "reason": "third_party_gateway"}
+    if "claude" in m:
+        if not host or host in _OFFICIAL_TARIFF_HOSTS["anthropic"]:
+            return {"status": "known", "reason": "official_anthropic_tariff"}
+        return {"status": "unknown", "reason": "third_party_gateway"}
+    if "gemini" in m:
+        if not host or host in _OFFICIAL_TARIFF_HOSTS["gemini"]:
+            return {"status": "known", "reason": "official_gemini_tariff"}
+        return {"status": "unknown", "reason": "third_party_gateway"}
+    return {"status": "unknown", "reason": "unpublished_model_tariff"}
+
+
+_CTX_SUFFIX_RE = re.compile(r"(?:^|[-_/])(\d+)\s*([km])(?:$|[-_/])", re.IGNORECASE)
+
+
+def infer_model_context_window(model: str) -> int:
+    """Infer a model's context window (in tokens) from its identifier for dynamic compaction scaling."""
+    m = (model or "").strip().lower()
+    if not m:
+        return 128_000
+    # Honor explicit size suffixes like moonshot-v1-32k, doubao-1-5-pro-32k, qwen-1m, etc.
+    suffix = _CTX_SUFFIX_RE.search(m)
+    if suffix:
+        val = int(suffix.group(1))
+        unit = suffix.group(2).lower()
+        if unit == "m" and 1 <= val <= 10:
+            return val * 1_000_000
+        if unit == "k" and 4 <= val <= 2048:
+            return val * 1_000
+    # 1M-context long-window families
+    if (
+        "deepseek-v4" in m
+        or "deepseek-v4." in m
+        or "gpt-4.1" in m
+        or "gemini-1.5" in m
+        or "gemini-2" in m
+        or "qwen4" in m
+        or "qwen-long" in m
+        or "qwen-turbo" in m
+    ):
+        return 1_000_000
+    # 200k-context families
+    if "claude" in m or any(k in m for k in ("o1-", "o3-", "o4-")) or m in {"o1", "o3", "o4"}:
+        return 200_000
+    # Local Ollama tags without explicit window suffix (conservative 32k default)
+    if ":" in m and not m.startswith(("arn:", "http")):
+        return 32_000
+    # Modern cloud standard (DeepSeek v3/chat/reasoner, GPT-4o, Qwen3/Plus/Max, Kimi K2, GLM-4)
+    return 128_000
+
+
+def resolve_compact_threshold(
+    model: str,
+    *,
+    explicit_tokens: int = 0,
+    ratio: float = 0.60,
+    max_tokens: int = 512_000,
+    min_tokens: int = 4_000,
+) -> int:
+    """Compute proactive compaction threshold as `ratio` (default 60%) of model context window, capped at 512k.
+
+    When `explicit_tokens > 0`, returns the caller's explicit override verbatim.
+    """
+    if explicit_tokens and explicit_tokens > 0:
+        return int(explicit_tokens)
+    window = infer_model_context_window(model)
+    scaled = int(window * max(0.20, min(0.90, float(ratio))))
+    return max(min_tokens, min(max_tokens, scaled))
+
+
 DeltaCallback = Callable[[str], Awaitable[None]]
 
 

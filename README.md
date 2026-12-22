@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.52.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.53.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -10,9 +10,15 @@
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
 > 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、深浅色可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
 
-[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [评测基准报告](docs/BENCHMARK_REPORT.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
+[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.53.0 真实工单评测、独立判分与动态上下文压缩
+
+从 `yunmoyany/forge-agent` 公开历史提交抽取 **12 道独立真实工单**（覆盖单文件缺陷、多文件联动、工具调用、中断恢复 4 类各 3 题），建立 `clean-patch-v2` 独立判分（干净工作区 12/12 基线复现与参考修复通过，仅应用允许范围候选补丁并单独检查范围外改动与测试篡改），在阿里云 `deepseek-v4.1-flash-1214` 同预算下完成 **72 条真实工单 + 12 条 8/9 文件发票阈值对照 = 84 条可追溯实测**。首轮评测暴露 `adaptive_harness` 遗留静态 `16k` 压缩阈值拖垮真实大仓（仅 14/36=38.9%、缓存 77.92%、未命中 155 万）；将其修复为按模型上下文窗口动态缩放（默认 **60%、上限 512k**，`deepseek-v4.1-flash-1214` 生效为 `512,000`）并全量复测后：`adaptive_harness` 严格通过率跃升至 **23/36 (63.9%)**、未命中 Token 砍半至 **775,194（-50.1%）**、热缓存升至 **92.77%**、超时归零，其中**首轮通过率 66.7%（8/12）与三轮均通过率 58.3%（7/12）均反超 `baseline_react`（50.0% / 33.3%，总通过 24/36=66.7%）**；独立判分拦截 3 次范围外残留与 2 次超时（测试篡改 0 次）。
+
+[v0.53 真实工单评测报告](docs/EVAL_V53.md) · [84 条脱敏明细 CSV](docs/eval-v53.csv) · [复现评测脚本](scripts/eval_tickets_v53.py)
 
 ## v0.52.0 真实开发提示缓存
 

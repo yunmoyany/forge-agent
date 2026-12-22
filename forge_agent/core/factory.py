@@ -8,7 +8,7 @@ from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.context import ContextManager, count_workspace_files
 from forge_agent.core.hooks import HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import LLMClient
+from forge_agent.core.llm import LLMClient, resolve_compact_threshold
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore
@@ -165,11 +165,23 @@ def assemble_harness(
             )
         ]
     )
+    if compact_threshold_tokens is not None and compact_threshold_tokens > 0:
+        resolved_compact_threshold = int(compact_threshold_tokens)
+    elif (
+        cfg.forge_auto_compact_threshold
+        and "forge_compact_threshold_tokens" not in cfg.model_fields_set
+        and getattr(llm, "model", "")
+    ):
+        resolved_compact_threshold = resolve_compact_threshold(
+            str(getattr(llm, "model", "") or ""),
+            ratio=cfg.forge_compact_threshold_ratio,
+        )
+    else:
+        resolved_compact_threshold = cfg.forge_compact_threshold_tokens
+
     context_mgr = ContextManager(
         tool_output_max_chars=cfg.forge_tool_output_max_chars,
-        compact_threshold_tokens=(
-            cfg.forge_compact_threshold_tokens if compact_threshold_tokens is None else compact_threshold_tokens
-        ),
+        compact_threshold_tokens=resolved_compact_threshold,
         skills_catalog=skills_catalog,
         plan_only=effective_plan_only,
         mode_prompt=active_mode.system_prompt,

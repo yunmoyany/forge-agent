@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     forge_max_token_budget: int = Field(default=400000, ge=2000)
     forge_max_cost_usd: float = Field(default=0.0, ge=0.0, le=100.0)
     forge_compact_threshold_tokens: int = Field(default=64000, ge=1000)
+    forge_compact_threshold_ratio: float = Field(default=0.60, ge=0.20, le=0.90)
+    forge_auto_compact_threshold: bool = Field(default=True)
     forge_tool_output_max_chars: int = Field(default=12000, ge=500)
     forge_doom_loop_threshold: int = Field(default=3, ge=2, le=10)
 
