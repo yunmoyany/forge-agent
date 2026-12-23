@@ -281,3 +281,10 @@ class StartEvalRequest(BaseModel):
     model: str | None = None
     sandbox_mode: Literal["local", "docker"] = "local"
     max_concurrency: int = Field(default=3, ge=1, le=8)
+
+
+class WorkerHandoffAdoptRequest(BaseModel):
+    preview_id: str = Field(min_length=1, max_length=128)
+    paths: list[str] = Field(default_factory=list, max_length=256)
+    hunks: dict[str, list[int]] = Field(default_factory=dict)
+    run_verification: bool = True

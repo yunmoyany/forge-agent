@@ -56,6 +56,7 @@ from forge_agent.api.schemas import (
     UpdateLLMConfigRequest,
     UpdateProviderRequest,
     UpdateSessionRequest,
+    WorkerHandoffAdoptRequest,
     WorkspaceGitCommitRequest,
     WorkspaceGitDiscardRequest,
 )
@@ -91,6 +92,14 @@ from forge_agent.core.rules import ScopedRuleRegistry
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.core.shadow_git import apply_restore, preview_restore
 from forge_agent.core.telemetry import OTelSpanExporter
+from forge_agent.core.worker_handoff import (
+    adopt_worker_handoff,
+    enrich_handoff_current_acceptance,
+    preview_worker_handoff,
+    reject_worker_handoff,
+    reverify_worker_handoff,
+    undo_worker_handoff,
+)
 from forge_agent.eval.report import format_markdown_report
 from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
 from forge_agent.eval.tasks import BENCHMARK_TASKS
@@ -1133,6 +1142,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "todos": session.get("todos", []),
             "checkpoints": store.list_checkpoints(session_id, include_content=False),
             "snapshots": store.list_workspace_snapshots(session_id),
+            "handoffs": [
+                await enrich_handoff_current_acceptance(Path(session["workspace"]), h)
+                for h in store.list_worker_handoffs(session_id)
+            ],
             "pending_approvals": approvals.list_pending(session_id=session_id),
             "active_run_id": running_id if running_id in channels else None,
             "progress": progress,
@@ -1907,6 +1920,135 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             snap = store.mark_workspace_snapshot_restored(snapshot_id)
         return {"status": "restored", "message": f"已恢复 {len(result['paths'])} 个文件，已保存撤销快照",
                 "snapshot": snap, **result}
+
+    # ==================== v0.54: WORKER HANDOFF PREVIEW / ADOPT / REJECT / UNDO / REVERIFY ====================
+    def _handoff_context(session_id: str, handoff_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        session = store.get_session(session_id)
+        handoff = store.get_worker_handoff(handoff_id)
+        if not session or not handoff or handoff["session_id"] != session_id:
+            raise HTTPException(status_code=404, detail="Worker handoff not found")
+        return session, handoff
+
+    @app.get("/api/sessions/{session_id}/handoffs")
+    async def list_session_handoffs(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        ws = Path(session["workspace"])
+        items = [
+            await enrich_handoff_current_acceptance(ws, h)
+            for h in store.list_worker_handoffs(session_id)
+        ]
+        return {"handoffs": items}
+
+    @app.get("/api/sessions/{session_id}/handoffs/{handoff_id}/preview")
+    async def preview_session_handoff(session_id: str, handoff_id: str) -> dict[str, Any]:
+        session, handoff = _handoff_context(session_id, handoff_id)
+        try:
+            return await preview_worker_handoff(Path(session["workspace"]), handoff)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/adopt")
+    async def adopt_session_handoff(
+        session_id: str, handoff_id: str, req: WorkerHandoffAdoptRequest
+    ) -> dict[str, Any]:
+        session, _ = _handoff_context(session_id, handoff_id)
+        if session_id in active_session_runs:
+            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再采纳交接")
+        ws = Path(session["workspace"])
+        sandbox = create_sandbox(
+            mode=session["sandbox_mode"],
+            workspace_root=str(ws),
+            docker_image=cfg.forge_docker_image,
+            session_id=session_id,
+            docker_pool=docker_pool,
+        )
+        verifier = PostToolHookRunner(post_hook_store)
+        try:
+            result = await adopt_worker_handoff(
+                store=store,
+                main_workspace=ws,
+                handoff_id=handoff_id,
+                preview_id=req.preview_id,
+                selected_paths=req.paths,
+                selected_hunks=req.hunks,
+                sandbox=sandbox,
+                verifier=verifier,
+                run_verification=req.run_verification,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, PermissionError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
+        return {
+            "status": "adopted",
+            "message": f"已采纳 {len(result['adopted_paths'])} 个文件，已保存撤销快照",
+            **result,
+        }
+
+    @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/reject")
+    async def reject_session_handoff(session_id: str, handoff_id: str) -> dict[str, Any]:
+        session, _ = _handoff_context(session_id, handoff_id)
+        if session_id in active_session_runs:
+            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再操作")
+        try:
+            result = reject_worker_handoff(store=store, handoff_id=handoff_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        result["handoff"] = await enrich_handoff_current_acceptance(Path(session["workspace"]), result["handoff"])
+        return {"status": "rejected", "message": "已拒绝该 Worker 交接，主工作区未修改", **result}
+
+    @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/undo")
+    async def undo_session_handoff(session_id: str, handoff_id: str) -> dict[str, Any]:
+        session, _ = _handoff_context(session_id, handoff_id)
+        if session_id in active_session_runs:
+            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再撤销")
+        ws = Path(session["workspace"])
+        try:
+            result = await undo_worker_handoff(store=store, main_workspace=ws, handoff_id=handoff_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, PermissionError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
+        return {
+            "status": "undone",
+            "message": f"已撤销 {len(result['restored_paths'])} 个文件的交接改动",
+            **result,
+        }
+
+    @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/reverify")
+    async def reverify_session_handoff(session_id: str, handoff_id: str) -> dict[str, Any]:
+        session, _ = _handoff_context(session_id, handoff_id)
+        if session_id in active_session_runs:
+            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再复验")
+        ws = Path(session["workspace"])
+        sandbox = create_sandbox(
+            mode=session["sandbox_mode"],
+            workspace_root=str(ws),
+            docker_image=cfg.forge_docker_image,
+            session_id=session_id,
+            docker_pool=docker_pool,
+        )
+        verifier = PostToolHookRunner(post_hook_store)
+        try:
+            result = await reverify_worker_handoff(
+                store=store,
+                main_workspace=ws,
+                handoff_id=handoff_id,
+                sandbox=sandbox,
+                verifier=verifier,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
+        return result
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
     async def rollback_session_checkpoint(

@@ -23,6 +23,7 @@ class WorktreeInfo:
     head: str
     is_main: bool = False
     is_forge_managed: bool = False
+    base_commit: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +32,7 @@ class WorktreeInfo:
             "head": self.head,
             "is_main": self.is_main,
             "is_forge_managed": self.is_forge_managed,
+            "base_commit": self.base_commit,
         }
 
 
@@ -167,6 +169,7 @@ async def create_worktree(workspace: Path, name: str) -> WorktreeInfo:
         head=head[:8],
         is_main=False,
         is_forge_managed=True,
+        base_commit=base.strip(),
     )
 
 

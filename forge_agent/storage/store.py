@@ -185,6 +185,41 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_checkpoints_run
                     ON file_checkpoints(session_id, run_id, id);
+
+                CREATE TABLE IF NOT EXISTS worker_handoffs (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    subagent_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT '',
+                    task_prompt TEXT NOT NULL DEFAULT '',
+                    main_workspace TEXT NOT NULL,
+                    worktree_path TEXT NOT NULL DEFAULT '',
+                    worktree_branch TEXT NOT NULL DEFAULT '',
+                    base_commit TEXT NOT NULL DEFAULT '',
+                    changed_paths_json TEXT NOT NULL DEFAULT '[]',
+                    files_json TEXT NOT NULL DEFAULT '[]',
+                    patch_text TEXT NOT NULL DEFAULT '',
+                    worker_status TEXT NOT NULL DEFAULT 'reported',
+                    worker_verification_json TEXT NOT NULL DEFAULT '[]',
+                    worker_revision TEXT NOT NULL DEFAULT '',
+                    worker_verification_stale INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    adopted_paths_json TEXT NOT NULL DEFAULT '[]',
+                    adopted_hunks_json TEXT NOT NULL DEFAULT '{}',
+                    undo_snapshot_id TEXT NOT NULL DEFAULT '',
+                    undo_state_json TEXT NOT NULL DEFAULT '{}',
+                    acceptance_status TEXT NOT NULL DEFAULT 'stale',
+                    final_verification_json TEXT NOT NULL DEFAULT '[]',
+                    final_revision TEXT NOT NULL DEFAULT '',
+                    retry_of TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_worker_handoffs_session
+                    ON worker_handoffs(session_id, created_at);
                 """
             )
             # Safe schema migration for existing SQLite databases MUST run BEFORE creating indexes on migrated columns
@@ -1164,3 +1199,138 @@ class SessionStore:
                 (now, snapshot_id),
             )
         return self.get_workspace_snapshot(snapshot_id)
+
+    # ==================== v0.54: WORKER HANDOFF BASELINES ====================
+    @staticmethod
+    def _decode_handoff_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        for col, default in (
+            ("changed_paths_json", []),
+            ("files_json", []),
+            ("worker_verification_json", []),
+            ("adopted_paths_json", []),
+            ("adopted_hunks_json", {}),
+            ("undo_state_json", {}),
+            ("final_verification_json", []),
+        ):
+            raw = item.pop(col, "")
+            key = col.removesuffix("_json")
+            try:
+                item[key] = json.loads(raw) if raw else default
+            except json.JSONDecodeError:
+                item[key] = default
+        item["worker_verification_stale"] = bool(item.get("worker_verification_stale"))
+        return item
+
+    def record_worker_handoff(
+        self,
+        *,
+        session_id: str,
+        run_id: str,
+        subagent_id: str,
+        main_workspace: str,
+        worktree_path: str,
+        worktree_branch: str,
+        base_commit: str,
+        changed_paths: list[str],
+        files: list[dict[str, Any]],
+        patch_text: str,
+        worker_status: str,
+        worker_verification: list[dict[str, Any]] | None = None,
+        worker_revision: str = "",
+        task_id: str = "",
+        task_prompt: str = "",
+        retry_of: str = "",
+    ) -> dict[str, Any]:
+        handoff_id = f"hoff_{uuid.uuid4().hex[:10]}"
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO worker_handoffs (
+                    id, session_id, run_id, subagent_id, task_id, task_prompt,
+                    main_workspace, worktree_path, worktree_branch, base_commit,
+                    changed_paths_json, files_json, patch_text,
+                    worker_status, worker_verification_json, worker_revision,
+                    worker_verification_stale, status,
+                    adopted_paths_json, adopted_hunks_json,
+                    undo_snapshot_id, undo_state_json,
+                    acceptance_status, final_verification_json, final_revision,
+                    retry_of, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', '[]', '{}', '', '{}', 'stale', '[]', '', ?, ?, ?)
+                """,
+                (
+                    handoff_id,
+                    session_id,
+                    run_id,
+                    subagent_id,
+                    task_id,
+                    task_prompt[:2000],
+                    main_workspace,
+                    worktree_path,
+                    worktree_branch,
+                    base_commit,
+                    json.dumps(changed_paths, ensure_ascii=False),
+                    json.dumps(files, ensure_ascii=False),
+                    patch_text,
+                    worker_status,
+                    json.dumps(worker_verification or [], ensure_ascii=False),
+                    worker_revision,
+                    retry_of,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_worker_handoff(handoff_id)  # type: ignore[return-value]
+
+    def get_worker_handoff(self, handoff_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM worker_handoffs WHERE id = ?",
+                (handoff_id,),
+            ).fetchone()
+        return self._decode_handoff_row(row) if row else None
+
+    def list_worker_handoffs(self, session_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM worker_handoffs WHERE session_id = ? ORDER BY rowid DESC LIMIT ?",
+                (session_id, max(1, min(100, limit))),
+            ).fetchall()
+        return [self._decode_handoff_row(r) for r in rows]
+
+    def update_worker_handoff(self, handoff_id: str, **fields: Any) -> dict[str, Any] | None:
+        json_cols = {
+            "changed_paths": "changed_paths_json",
+            "files": "files_json",
+            "worker_verification": "worker_verification_json",
+            "adopted_paths": "adopted_paths_json",
+            "adopted_hunks": "adopted_hunks_json",
+            "undo_state": "undo_state_json",
+            "final_verification": "final_verification_json",
+        }
+        plain_cols = {
+            "status",
+            "worker_verification_stale",
+            "undo_snapshot_id",
+            "acceptance_status",
+            "final_revision",
+            "retry_of",
+        }
+        sets: list[str] = []
+        params: list[Any] = []
+        for k, v in fields.items():
+            if k in json_cols:
+                sets.append(f"{json_cols[k]} = ?")
+                params.append(json.dumps(v, ensure_ascii=False))
+            elif k in plain_cols:
+                sets.append(f"{k} = ?")
+                params.append(int(bool(v)) if k == "worker_verification_stale" else v)
+        if not sets:
+            return self.get_worker_handoff(handoff_id)
+        sets.append("updated_at = ?")
+        params.append(_utc_now())
+        params.append(handoff_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE worker_handoffs SET {', '.join(sets)} WHERE id = ?", params)
+        return self.get_worker_handoff(handoff_id)

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.53.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.54.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,15 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.54.0 Worker 交接与改动保护
+
+为独立 Git Worktree Worker 子代理建立完整的**交接基线 → 冲突预览 → 按文件/修改块选择采纳 → 采纳前快照撤销 → 最终主工作区强制复验**闭环（`forge_agent/core/worker_handoff.py` + `worker_handoffs` SQLite 表 + 6 项 REST 接口 + Web 工作台预览对话框）：
+
+- **W1 交接基线**：Worker 启动时记录 40 位 `base_commit`，结束后自动对比工作树与基线，落库改动路径、规范化 SHA-256、补丁文本及 Worktree 验证记录；返回主工作区时按当前文件与版本状态实时重检。
+- **W2 冲突预览与粒度选择**：内容绑定 `preview_id` 防止预览后漂移（工作区任意变动即返回 `409`），精确区分 `clean`（可直接接收）、`conflict`（与用户改动重叠）、`deleted`（主工作区已删除）、`renamed`（同时识别 `git mv` 与文件系统重命名）、`already_applied` 与 `blocked`，并支持按文件或按修改块（Hunk）选择性采纳。
+- **W3 快照撤销与强制复验**：采纳前自动保存 Shadow Git 快照与逐文件哈希，原子写回且**永不触碰未选文件与 Git 暂存区（`.git/index`）**；采纳立即使旧 Worktree 验收过期，并在最终主工作区重新执行约定 Stop 检查且绑定当前 `workspace_revision`；撤销前校验采纳后是否发生用户二次编辑，拒绝静默覆盖。
+- **W4 混合工作区回归**：在同时存在**暂存改动 + 未暂存改动 + 未跟踪草稿**的 Git 仓库中全链路验证采纳、拒绝、冲突拦截、过期预览、撤销、重试（`retry_of`）与复验——**静默覆盖 = 0、误提交 = 0、重复计费 = 0**，未选文件及 Git 暂存状态零破坏（见 [test_v54_worker_handoff.py](tests/test_v54_worker_handoff.py)）。
 
 ## v0.53.0 真实工单评测、独立判分与动态上下文压缩
 

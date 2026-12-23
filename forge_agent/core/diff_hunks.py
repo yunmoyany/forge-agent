@@ -137,3 +137,99 @@ def revert_single_hunk(current_text: str, hunk: DiffHunk) -> str:
     if had_trailing_nl and src_lines:
         out += eol
     return out
+
+
+def _locate_block(src_lines: list[str], target_block: list[str], expected_idx: int) -> int | None:
+    """Locate `target_block` in `src_lines` near `expected_idx`, falling back ONLY on a unique global match."""
+    block_len = len(target_block)
+    if block_len == 0:
+        return max(0, min(expected_idx, len(src_lines)))
+    expected = max(0, expected_idx)
+    candidates = [expected] + [
+        pos
+        for delta in range(1, 30)
+        for pos in (expected - delta, expected + delta)
+        if 0 <= pos <= len(src_lines) - block_len
+    ]
+    for pos in candidates:
+        if 0 <= pos <= len(src_lines) - block_len and src_lines[pos : pos + block_len] == target_block:
+            return pos
+    all_hits = [
+        pos
+        for pos in range(len(src_lines) - block_len + 1)
+        if src_lines[pos : pos + block_len] == target_block
+    ]
+    if len(all_hits) == 1:
+        return all_hits[0]
+    return None
+
+
+def classify_hunk_against_text(current_text: str, hunk: DiffHunk) -> str:
+    """Classify a forward hunk against `current_text`: 'clean', 'already_applied', or 'conflict'."""
+    src_lines = current_text.replace("\r\n", "\n").splitlines()
+    pre_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "-")]
+    post_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "+")]
+    if pre_block and _locate_block(src_lines, pre_block, hunk.old_start - 1) is not None:
+        return "clean"
+    if not pre_block:
+        # Pure insertion into a previously empty or exact offset
+        if post_block and _locate_block(src_lines, post_block, hunk.new_start - 1) is not None:
+            return "already_applied"
+        return "clean" if len(src_lines) >= max(0, hunk.old_start - 1) else "conflict"
+    if post_block and _locate_block(src_lines, post_block, hunk.new_start - 1) is not None:
+        return "already_applied"
+    return "conflict"
+
+
+def apply_selected_hunks(
+    current_text: str,
+    hunks: list[DiffHunk],
+    selected_indices: list[int],
+) -> str:
+    """Forward-apply ONLY the selected hunks to `current_text`, rejecting any conflicting/overlapping hunk."""
+    if not selected_indices:
+        return current_text
+    by_idx = {h.index: h for h in hunks}
+    chosen: list[DiffHunk] = []
+    seen: set[int] = set()
+    for idx in selected_indices:
+        if idx in seen:
+            continue
+        if idx not in by_idx:
+            raise ValueError(f"Unknown hunk index {idx}.")
+        seen.add(idx)
+        chosen.append(by_idx[idx])
+
+    had_trailing_nl = current_text.endswith("\n") or current_text == ""
+    eol = "\r\n" if "\r\n" in current_text else "\n"
+    src_lines = current_text.replace("\r\n", "\n").splitlines()
+
+    # Locate every selected hunk on the original lines first and reject overlaps before mutating.
+    placements: list[tuple[int, int, list[str], DiffHunk]] = []
+    for hunk in chosen:
+        pre_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "-")]
+        post_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "+")]
+        pos = _locate_block(src_lines, pre_block, hunk.old_start - 1)
+        if pos is None:
+            raise ValueError(
+                f"Hunk #{hunk.index} ({hunk.header}) conflicts with current workspace content."
+            )
+        placements.append((pos, pos + len(pre_block), post_block, hunk))
+
+    placements.sort(key=lambda item: (item[0], item[1]))
+    for i in range(1, len(placements)):
+        prev_start, prev_end, _, prev_h = placements[i - 1]
+        cur_start, _, _, cur_h = placements[i]
+        if cur_start < prev_end:
+            raise ValueError(
+                f"Selected hunks #{prev_h.index} and #{cur_h.index} overlap in current file."
+            )
+
+    # Apply from bottom to top so earlier line indices remain valid.
+    for start, end, post_block, _ in reversed(placements):
+        src_lines[start:end] = post_block
+
+    out = eol.join(src_lines)
+    if had_trailing_nl and src_lines:
+        out += eol
+    return out

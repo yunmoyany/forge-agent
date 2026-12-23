@@ -77,7 +77,7 @@
           </span>
           <span>设置</span>
         </span>
-        <span class="sb-nav-count" id="sbVersionTag">v0.53.0</span>
+        <span class="sb-nav-count" id="sbVersionTag">v0.54.0</span>
       </button>
     </div>
   </aside>
@@ -1198,6 +1198,7 @@
       stats: {},
       todos: [],
       snapshots: [],
+      handoffs: [],
       queuedPrompts: [],
       drafts: [],
       permissions: { allow: [], deny: [], presets: [] },
@@ -4159,6 +4160,7 @@
           state.todos = [];
           state.checkpoints = [];
           state.snapshots = [];
+          state.handoffs = [];
           state.pendingApprovals = [];
         }
         await refreshSessions();
@@ -4201,6 +4203,7 @@
       state.todos = data.todos || [];
       state.checkpoints = data.checkpoints || [];
       state.snapshots = data.snapshots || [];
+      state.handoffs = data.handoffs || [];
       state.pendingApprovals = data.pending_approvals || [];
 
       const s = data.session;
@@ -4684,10 +4687,11 @@
     function renderCheckpoints() {
       const cps = state.checkpoints || [];
       const snaps = state.snapshots || [];
+      const hoffs = state.handoffs || [];
       const sec = $('checkpointsSection');
       const box = $('checkpointsList');
       if (!sec || !box) return;
-      if (!cps.length && !snaps.length) {
+      if (!cps.length && !snaps.length && !hoffs.length) {
         sec.style.display = 'none';
         box.innerHTML = '';
         return;
@@ -4695,11 +4699,41 @@
       sec.style.display = 'block';
       const activeCps = cps.filter(c => !c.rolled_back);
       const activeSnaps = snaps.filter(s => !s.restored);
-      const activeCount = activeCps.length + activeSnaps.length;
+      const pendingHoffs = hoffs.filter(h => h.status === 'pending' || h.status === 'undone');
+      const activeCount = activeCps.length + activeSnaps.length + pendingHoffs.length;
       const latestRunId = activeCps.length ? activeCps[0].run_id : null;
       $('cpCountBadge').innerHTML = activeCps.length > 1 && latestRunId
         ? `${activeCount} 可回滚 <button type="button" class="fork-mini" style="margin-left:4px;color:var(--rose);" data-action="rollback-run" data-arg="${esc(latestRunId)}">整轮回滚</button>`
-        : `${activeCount} 可回滚`;
+        : `${activeCount} 可处理`;
+      const hoffStatusLabel = { pending: '待交接', adopted: '已采纳', undone: '已撤销', rejected: '已拒绝' };
+      const hoffAccLabel = { verified: '当前工作区已验收', failed: '复验失败', stale: '旧验收已过期', rejected: '已拒绝' };
+      const hoffHtml = hoffs.map(h => {
+        const actions = [];
+        if (h.status === 'pending' || h.status === 'undone') {
+          actions.push(`<button type="button" class="fork-mini" style="color:var(--warm);" data-action="preview-handoff" data-arg="${esc(h.id)}">预览交接</button>`);
+          actions.push(`<button type="button" class="fork-mini" data-action="reject-handoff" data-arg="${esc(h.id)}">拒绝</button>`);
+        } else if (h.status === 'adopted') {
+          actions.push(`<button type="button" class="fork-mini" style="color:var(--rose);" data-action="undo-handoff" data-arg="${esc(h.id)}">撤销采纳</button>`);
+          actions.push(`<button type="button" class="fork-mini" data-action="reverify-handoff" data-arg="${esc(h.id)}">复验</button>`);
+        }
+        const acc = h.current_acceptance || h.acceptance_status || 'stale';
+        return `
+        <div class="trace-card" style="padding:7px 9px;border-color:rgba(16,185,129,0.35);">
+          <div class="trace-top">
+            <span class="trace-name" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <span>Worker 交接 · ${esc(h.worktree_branch || h.subagent_id)}</span>
+            </span>
+            <span style="display:flex;gap:4px;align-items:center;">
+              <span class="pill" style="font-size:10px;padding:1px 6px;">${esc(hoffStatusLabel[h.status] || h.status)}</span>
+              ${actions.join('')}
+            </span>
+          </div>
+          <div class="trace-sub">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">基线 ${esc((h.base_commit || '').slice(0, 7))} · ${(h.changed_paths || []).length} 文件 · ${esc(hoffAccLabel[acc] || acc)}</span>
+            <span>${esc(h.id)}</span>
+          </div>
+        </div>`;
+      }).join('');
       const snapHtml = snaps.map(sn => `
         <div class="trace-card" style="padding:7px 9px;border-color:rgba(217,119,87,0.3);">
           <div class="trace-top">
@@ -4732,8 +4766,126 @@
           </div>
         </div>
       `).join('');
-      box.innerHTML = snapHtml + cpHtml;
+      box.innerHTML = hoffHtml + snapHtml + cpHtml;
     }
+
+    window.previewWorkerHandoffDialog = async (handoffId) => {
+      const sid = state.activeSessionId;
+      if (!sid) return;
+      const base = `/api/sessions/${sid}/handoffs/${handoffId}`;
+      try {
+        const plan = await api(base + '/preview');
+        if (state.activeSessionId !== sid) return;
+        const stTag = {
+          clean: '可直接接收',
+          conflict: '与用户改动重叠',
+          deleted: '主工作区已删除',
+          renamed: '主工作区已改名',
+          already_applied: '已存在相同内容',
+          blocked: '受限文件',
+        };
+        const panel = document.createElement('dialog');
+        panel.style.cssText = 'background:var(--bg-surface);color:var(--ink);border:1px solid var(--border);border-radius:14px;width:min(640px,94vw);padding:20px;';
+        const rowsHtml = (plan.files || []).map((f, fi) => {
+          const canFile = !!f.can_adopt_file;
+          const hunksHtml = (f.status === 'conflict' && (f.hunks || []).length)
+            ? `<div style="margin:6px 0 4px 22px;font-size:11.5px;border-left:2px solid var(--border);padding-left:8px;">
+                ${(f.hunks || []).map(h => `<label style="display:flex;align-items:center;gap:6px;padding:2px 0;">
+                  <input type="checkbox" data-hunk-file="${fi}" value="${Number(h.index)}" ${h.status === 'clean' ? '' : 'disabled'}>
+                  <span>${esc(h.header)} <small>(${esc(stTag[h.status] || h.status)})</small></span>
+                </label>`).join('')}
+              </div>`
+            : '';
+          return `<div style="padding:7px 0;border-bottom:1px solid var(--border);">
+            <label style="display:flex;align-items:center;gap:8px;overflow-wrap:anywhere;">
+              <input type="checkbox" data-whole-file="${fi}" ${canFile ? 'checked' : 'disabled'}>
+              <span><strong>${esc(stTag[f.status] || f.status)}</strong> · ${esc(f.path)}
+                ${f.reason ? `<small>（${esc(f.reason)}）</small>` : ''}</span>
+            </label>${hunksHtml}
+          </div>`;
+        }).join('') || '<p>没有待交接的文件差异。</p>';
+        panel.innerHTML = `<form method="dialog">
+          <h3>Worker 交接冲突预览</h3>
+          <p style="font-size:12px;color:var(--ink-muted);">基线 ${esc((plan.base_commit || '').slice(0, 7))} → 主工作区 ${esc((plan.main_head || '').slice(0, 7))}。采纳前自动保存撤销快照，未选文件及 Git 暂存区保持不变，采纳后自动标记旧验收过期并复验当前工作区。</p>
+          <div style="max-height:52vh;overflow:auto;margin:12px 0;">${rowsHtml}</div>
+          <div style="display:flex;justify-content:flex-end;gap:10px;">
+            <button value="cancel">取消</button>
+            <button value="adopt" class="primary">采纳所选并复验</button>
+          </div>
+        </form>`;
+        const collect = () => {
+          const paths = Array.from(panel.querySelectorAll('input[data-whole-file]:checked'), el => plan.files[Number(el.dataset.wholeFile)].path);
+          const hunks = {};
+          panel.querySelectorAll('input[data-hunk-file]:checked').forEach(el => {
+            const fp = plan.files[Number(el.dataset.hunkFile)].path;
+            (hunks[fp] = hunks[fp] || []).push(Number(el.value));
+          });
+          return { paths, hunks };
+        };
+        const syncBtn = () => {
+          const { paths, hunks } = collect();
+          const cnt = paths.length + Object.keys(hunks).length;
+          const btn = panel.querySelector('[value="adopt"]');
+          btn.disabled = cnt === 0;
+          btn.textContent = `采纳所选并复验（${cnt}）`;
+        };
+        panel.addEventListener('change', syncBtn);
+        syncBtn();
+        document.body.appendChild(panel);
+        await new Promise(resolve => { panel.addEventListener('close', resolve, { once: true }); panel.showModal(); });
+        const picked = collect();
+        panel.remove();
+        if (panel.returnValue !== 'adopt' || state.activeSessionId !== sid) return;
+        const res = await api(base + '/adopt', {
+          method: 'POST',
+          body: JSON.stringify({ preview_id: plan.preview_id, paths: picked.paths, hunks: picked.hunks, run_verification: true }),
+        });
+        showToast(res.message || '已采纳交接改动', 'ok');
+        await refreshActiveObservability();
+        await refreshWorkspaceDiff();
+        await refreshWorkspaceFiles();
+      } catch (e) {
+        showToast(`交接采纳失败: ${e.message}`, 'err');
+      }
+    };
+
+    window.rejectWorkerHandoffItem = async (handoffId) => {
+      const sid = state.activeSessionId;
+      if (!sid) return;
+      try {
+        const res = await api(`/api/sessions/${sid}/handoffs/${handoffId}/reject`, { method: 'POST' });
+        showToast(res.message || '已拒绝交接', 'ok');
+        await refreshActiveObservability();
+      } catch (e) {
+        showToast(`拒绝交接失败: ${e.message}`, 'err');
+      }
+    };
+
+    window.undoWorkerHandoffItem = async (handoffId) => {
+      const sid = state.activeSessionId;
+      if (!sid) return;
+      try {
+        const res = await api(`/api/sessions/${sid}/handoffs/${handoffId}/undo`, { method: 'POST' });
+        showToast(res.message || '已撤销采纳', 'ok');
+        await refreshActiveObservability();
+        await refreshWorkspaceDiff();
+        await refreshWorkspaceFiles();
+      } catch (e) {
+        showToast(`撤销交接失败: ${e.message}`, 'err');
+      }
+    };
+
+    window.reverifyWorkerHandoffItem = async (handoffId) => {
+      const sid = state.activeSessionId;
+      if (!sid) return;
+      try {
+        const res = await api(`/api/sessions/${sid}/handoffs/${handoffId}/reverify`, { method: 'POST' });
+        showToast(`复验结果: ${res.acceptance_status}`, res.acceptance_status === 'verified' ? 'ok' : 'err');
+        await refreshActiveObservability();
+      } catch (e) {
+        showToast(`复验失败: ${e.message}`, 'err');
+      }
+    };
 
     window.restoreWorkspaceSnapshot = async (snapId) => {
       const sid = state.activeSessionId;
@@ -5505,6 +5657,7 @@
       state.stats = data.stats || {};
       state.checkpoints = data.checkpoints || [];
       state.snapshots = data.snapshots || [];
+      state.handoffs = data.handoffs || [];
       renderTraces();
     }
 
@@ -6492,6 +6645,10 @@
           if (confirm('删除这条未发送的草稿？')) removeQueuedPrompt(Number(a1), true);
           break;
         case 'reverify': reverify(); break;
+        case 'preview-handoff': previewWorkerHandoffDialog(a1); break;
+        case 'reject-handoff': rejectWorkerHandoffItem(a1); break;
+        case 'undo-handoff': undoWorkerHandoffItem(a1); break;
+        case 'reverify-handoff': reverifyWorkerHandoffItem(a1); break;
         case 'remove-queued-prompt': removeQueuedPrompt(Number(a1)); break;
         case 'delete-post-hook': deletePostHook(a1); break;
         case 'add-post-hook-preset': quickAddPostHook(a1, a2, a3, a4 || 'PostToolUse'); break;

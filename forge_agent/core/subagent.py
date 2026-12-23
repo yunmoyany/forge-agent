@@ -16,6 +16,7 @@ from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient, LLMResponse, estimate_llm_cost_usd
 from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.worker_handoff import capture_worker_handoff
 from forge_agent.storage.store import SessionStore
 from forge_agent.storage.tasks import check_delegation
 from forge_agent.sandbox import create_sandbox
@@ -376,6 +377,8 @@ class WorkerSubagentResult:
     estimated_cost_usd: float = 0.0
     status: str = "reported"
     verification: list[dict[str, Any]] = field(default_factory=list)
+    base_commit: str = ""
+    handoff_id: str = ""
 
 
 def build_worker_registry() -> ToolRegistry:
@@ -413,11 +416,13 @@ class WorkerSubagent:
         max_steps: int = 8,
         max_token_budget: int = 24000,
         tool_output_max_chars: int = 3500,
+        store: SessionStore | None = None,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
         self.max_steps = max_steps
         self.max_token_budget = max_token_budget
+        self.store = store
         self.tools = build_worker_registry()
         self.context = ContextManager(tool_output_max_chars=tool_output_max_chars)
 
@@ -430,18 +435,21 @@ class WorkerSubagent:
         parent_ctx: ToolContext | None = None,
         verifier: PostToolHookRunner | None = None,
         task_id: str = "",
+        retry_of: str = "",
     ) -> WorkerSubagentResult:
         sub_id = f"wrk_{uuid.uuid4().hex[:8]}"
         start = time.perf_counter()
         active_sandbox = self.sandbox
         worktree_path = ""
         worktree_branch = ""
+        base_commit = ""
 
         if use_worktree:
             wt_name = branch_name.strip() or f"worker-{sub_id}"
             wt_info = await create_worktree(self.sandbox.workspace_root, wt_name)
             worktree_path = wt_info.path
             worktree_branch = wt_info.branch
+            base_commit = wt_info.base_commit
             active_sandbox = create_sandbox(
                 mode=self.sandbox.mode,
                 workspace_root=worktree_path,
@@ -610,6 +618,30 @@ class WorkerSubagent:
             details = "\n".join(check.message for check in checks) or "No active Stop checks."
             final_report += "\nParent verification:\n" + details
 
+        handoff_id = ""
+        if use_worktree and worktree_path and self.store is not None and parent_ctx is not None:
+            try:
+                handoff = await capture_worker_handoff(
+                    store=self.store,
+                    session_id=parent_ctx.session_id,
+                    run_id=parent_ctx.run_id,
+                    subagent_id=sub_id,
+                    main_workspace=self.sandbox.workspace_root,
+                    worktree_path=Path(worktree_path),
+                    worktree_branch=worktree_branch,
+                    base_commit=base_commit,
+                    worker_status=status,
+                    worker_verification=verification,
+                    task_id=task_id,
+                    task_prompt=task,
+                    retry_of=retry_of,
+                )
+                handoff_id = handoff["id"]
+                if not base_commit:
+                    base_commit = handoff.get("base_commit", "")
+            except Exception:
+                handoff_id = ""
+
         latency_ms = int((time.perf_counter() - start) * 1000)
         result = WorkerSubagentResult(
             subagent_id=sub_id,
@@ -627,6 +659,8 @@ class WorkerSubagent:
             completion_tokens=completion_tokens,
             cached_tokens=cached_tokens,
             estimated_cost_usd=cost_usd,
+            base_commit=base_commit,
+            handoff_id=handoff_id,
         )
 
         await _emit_parent(
@@ -644,6 +678,8 @@ class WorkerSubagent:
                 "files_modified": result.files_modified,
                 "worktree_path": result.worktree_path,
                 "worktree_branch": result.worktree_branch,
+                "base_commit": result.base_commit,
+                "handoff_id": result.handoff_id,
                 "isolated_messages": result.isolated_messages,
             },
         )
@@ -665,6 +701,7 @@ def build_worker_subagent_tool(
         sandbox=sandbox,
         max_steps=max_steps,
         max_token_budget=max_token_budget,
+        store=store,
     )
 
     async def _delegate_task(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -685,6 +722,7 @@ def build_worker_subagent_tool(
             return ToolExecutionResult("Verification requires a configured Stop hook.", is_error=True)
         use_worktree = bool(args.get("use_worktree", False))
         branch_name = str(args.get("branch_name") or "").strip()
+        retry_of = str(args.get("retry_of") or "").strip()
 
         res = await worker.execute_task(
             task=task,
@@ -694,11 +732,13 @@ def build_worker_subagent_tool(
             parent_ctx=ctx,
             task_id=task_id,
             verifier=post_hooks if verify else None,
+            retry_of=retry_of,
         )
         wt_str = f" | worktree={res.worktree_branch} ({res.worktree_path})" if res.worktree_branch else ""
+        hoff_str = f" | handoff={res.handoff_id}" if res.handoff_id else ""
         header = (
             f"[Worker Subagent {res.subagent_id} | status={res.status} | steps={res.steps} | tokens={res.total_tokens} | "
-            f"modified={', '.join(res.files_modified) or 'none'}{wt_str}]\n\n"
+            f"modified={', '.join(res.files_modified) or 'none'}{wt_str}{hoff_str}]\n\n"
         )
         return ToolExecutionResult(
             output=header + res.report,
@@ -719,6 +759,8 @@ def build_worker_subagent_tool(
                 "files_modified": res.files_modified,
                 "worktree_path": res.worktree_path,
                 "worktree_branch": res.worktree_branch,
+                "base_commit": res.base_commit,
+                "handoff_id": res.handoff_id,
                 "isolated_messages": res.isolated_messages,
             },
         )
@@ -756,6 +798,10 @@ def build_worker_subagent_tool(
                 "branch_name": {
                     "type": "string",
                     "description": "Optional Git branch suffix when use_worktree=true.",
+                },
+                "retry_of": {
+                    "type": "string",
+                    "description": "Optional previous worker handoff ID being retried.",
                 },
             },
             "required": ["task"],
