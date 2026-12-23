@@ -6,7 +6,10 @@ import asyncio
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from forge_agent.storage.store import SessionStore
 
 
 @dataclass(slots=True)
@@ -25,6 +28,7 @@ class ApprovalRequest:
     arguments: dict[str, Any]
     reason: str
     risk_level: str
+    tool_call_id: str = ""
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
@@ -33,6 +37,7 @@ class ApprovalRequest:
             "session_id": self.session_id,
             "run_id": self.run_id,
             "step": self.step,
+            "tool_call_id": self.tool_call_id,
             "tool_name": self.tool_name,
             "arguments": self.arguments,
             "reason": self.reason,
@@ -44,8 +49,9 @@ class ApprovalRequest:
 class ApprovalManager:
     """Coordinates pausing an async Agent run until a human approves or rejects a tool call."""
 
-    def __init__(self) -> None:
+    def __init__(self, store: SessionStore | None = None) -> None:
         self._pending: dict[str, tuple[ApprovalRequest, asyncio.Future[ApprovalResult]]] = {}
+        self._store = store
 
     def create_request(
         self,
@@ -56,6 +62,7 @@ class ApprovalManager:
         arguments: dict[str, Any],
         reason: str,
         risk_level: str = "medium",
+        tool_call_id: str = "",
     ) -> tuple[ApprovalRequest, asyncio.Future[ApprovalResult]]:
         loop = asyncio.get_running_loop()
         req = ApprovalRequest(
@@ -67,9 +74,25 @@ class ApprovalManager:
             arguments=arguments,
             reason=reason,
             risk_level=risk_level,
+            tool_call_id=tool_call_id,
         )
         fut: asyncio.Future[ApprovalResult] = loop.create_future()
         self._pending[req.id] = (req, fut)
+        if self._store is not None:
+            try:
+                self._store.record_approval_request(
+                    approval_id=req.id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    step=step,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    reason=reason,
+                    risk_level=risk_level,
+                    tool_call_id=tool_call_id,
+                )
+            except Exception:
+                pass
         return req, fut
 
     def get_request(self, approval_id: str) -> ApprovalRequest | None:
@@ -83,6 +106,15 @@ class ApprovalManager:
         _, fut = entry
         if not fut.done():
             fut.set_result(ApprovalResult(approved=approved, comment=comment))
+        if self._store is not None:
+            try:
+                self._store.update_approval_status(
+                    approval_id,
+                    "approved" if approved else "rejected",
+                    comment=comment,
+                )
+            except Exception:
+                pass
         return True
 
     def list_pending(self, session_id: str | None = None) -> list[dict[str, Any]]:
@@ -101,3 +133,8 @@ class ApprovalManager:
             _, fut = self._pending.pop(aid)
             if not fut.done():
                 fut.set_result(ApprovalResult(approved=False, comment="Run cancelled."))
+            if self._store is not None:
+                try:
+                    self._store.update_approval_status(aid, "cancelled", comment="Run cancelled.")
+                except Exception:
+                    pass

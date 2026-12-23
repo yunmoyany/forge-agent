@@ -1,0 +1,477 @@
+"""Interrupted-Run Crash Recovery Auditor & Duplicate-Execution Prevention (v0.55 R3).
+
+Audits sessions whose process exited abruptly mid-run across three critical interruption points:
+  1. `awaiting_approval` — interrupted while blocked on HITL approval (`approval_required`).
+     Old approvals are durably expired and rejected with 409 if replayed; tool never ran.
+  2. `after_file_write` — interrupted after a mutating file tool wrote to disk (with or without
+     the follow-up tool message / post-hook completing). File checkpoints are verified live on disk.
+  3. `after_test_result` — interrupted after a test command (`run_bash`) or `Stop` verification
+     hook returned results, before final answer synthesis / run completion.
+
+Produces:
+  - `completed_actions`: verified actions already finished before crash (do NOT repeat)
+  - `uncertain_actions`: in-flight / unconfirmed / expired items to inspect before acting
+  - `expired_approvals`: durable old approval records now invalidated
+  - `preserved_drafts` & `queued_prompts`: user input preserved without auto-execution
+  - `fact_aware_tool_notes`: exact per-`tool_call_id` placeholders for `sanitize_tool_call_history`
+  - `protected_writes`: map of `rel_path -> checkpoint_info` to block duplicate re-writes on recovery
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from forge_agent.core.checkpoints import file_version
+
+if TYPE_CHECKING:
+    from forge_agent.storage.store import SessionStore
+
+_FILE_WRITE_TOOLS = {"write_file", "edit_file", "multi_edit", "apply_patch"}
+_EXIT_CODE_RE = re.compile(r"\bexit_code=(-?\d+)")
+
+
+def _parse_args_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            val = json.loads(raw)
+            if isinstance(val, dict):
+                return val
+        except ValueError:
+            pass
+    return {}
+
+
+def _extract_tool_call_path(tc_name: str, tc_args: dict[str, Any]) -> str:
+    if tc_name in {"write_file", "edit_file", "multi_edit"}:
+        return str(tc_args.get("path") or "").strip().replace("\\", "/")
+    if tc_name == "run_bash":
+        return str(tc_args.get("command") or "").strip()[:120]
+    return ""
+
+
+def _parse_exit_code(text: str) -> int | None:
+    m = _EXIT_CODE_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def inspect_session_recovery(
+    store: SessionStore,
+    session_id: str,
+    workspace_root: Path,
+    active_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Audit interrupted run state, expire orphaned approvals, and classify completed vs uncertain actions."""
+    active_ids = (active_run_id,) if active_run_id else ()
+    expired_now = store.expire_orphaned_approvals(session_id=session_id, active_run_ids=active_ids)
+
+    progress = store.run_progress(session_id, active_run_id)
+    drafts = store.drafts(session_id)
+    queue = store.queued_prompts(session_id)
+
+    if not progress or not progress.get("interrupted"):
+        all_expired = [
+            a for a in store.list_approval_requests(session_id) if a.get("status") == "expired"
+        ]
+        return {
+            "interrupted": False,
+            "run_id": progress["run_id"] if progress else "",
+            "scenario": "none",
+            "scenario_label": "正常",
+            "step": int(progress["step"]) if progress else 0,
+            "phase": progress["phase"] if progress else "",
+            "tool": progress["tool"] if progress else "",
+            "prompt": progress["prompt"] if progress else "",
+            "completed_actions": [],
+            "uncertain_actions": [],
+            "expired_approvals": all_expired,
+            "newly_expired_count": len(expired_now),
+            "preserved_drafts": drafts,
+            "queued_prompts": queue,
+            "protected_writes": {},
+            "fact_aware_tool_notes": {},
+            "safe_resume_prompt": "",
+            "recovery_context_note": "",
+            "can_auto_execute": False,
+        }
+
+    rid = str(progress["run_id"])
+    ws = workspace_root.resolve()
+
+    run_traces = [t for t in store.get_traces(session_id) if t.get("run_id") == rid]
+    run_checkpoints = [
+        cp for cp in store.list_checkpoints(session_id, include_content=False) if cp.get("run_id") == rid
+    ]
+    run_snapshots = [
+        s for s in store.list_workspace_snapshots(session_id) if s.get("run_id") == rid
+    ]
+    run_approvals = store.list_approval_requests(session_id, run_id=rid)
+    expired_approvals = [a for a in run_approvals if a.get("status") == "expired"]
+
+    # Inspect messages belonging to the interrupted turn (from the latest non-compacted user message)
+    active_msgs = store.get_messages(session_id, include_compacted=False)
+    turn_start = 0
+    for idx in range(len(active_msgs) - 1, -1, -1):
+        if active_msgs[idx].get("role") == "user":
+            turn_start = idx
+            break
+    turn_msgs = active_msgs[turn_start:] if active_msgs else []
+
+    tool_msgs_by_id: dict[str, dict[str, Any]] = {}
+    assistant_tool_calls: list[dict[str, Any]] = []
+    for msg in turn_msgs:
+        role = msg.get("role")
+        if role == "tool" and msg.get("tool_call_id"):
+            tool_msgs_by_id[str(msg["tool_call_id"])] = msg
+        elif role == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or "")
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                tc_name = str(fn.get("name") or "")
+                tc_args = _parse_args_json(fn.get("arguments"))
+                if tc_id:
+                    assistant_tool_calls.append({"id": tc_id, "name": tc_name, "arguments": tc_args})
+
+    approvals_by_tc_id: dict[str, dict[str, Any]] = {
+        str(a.get("tool_call_id") or ""): a for a in run_approvals if a.get("tool_call_id")
+    }
+    traces_by_tc_id: dict[str, dict[str, Any]] = {}
+    for tr in run_traces:
+        tc_id = str((tr.get("metadata") or {}).get("tool_call_id") or "")
+        if tc_id:
+            traces_by_tc_id[tc_id] = tr
+
+    # Index checkpoints by rel_path (and verify current disk hash vs after_version)
+    checkpoints_by_path: dict[str, list[dict[str, Any]]] = {}
+    protected_writes: dict[str, dict[str, Any]] = {}
+    for cp in run_checkpoints:
+        rel_p = str(cp.get("rel_path") or "").replace("\\", "/")
+        if not rel_p:
+            continue
+        cur_ver = file_version(ws, rel_p)
+        after_ver = cp.get("after_version")
+        matches_disk = bool(after_ver and cur_ver == after_ver)
+        enriched_cp = {
+            **cp,
+            "current_version": cur_ver,
+            "on_disk_matches_checkpoint": matches_disk,
+        }
+        checkpoints_by_path.setdefault(rel_p, []).append(enriched_cp)
+        if not cp.get("rolled_back") and matches_disk:
+            protected_writes[rel_p] = {
+                "checkpoint_id": cp["id"],
+                "tool_name": cp["tool_name"],
+                "after_version": after_ver,
+                "run_id": rid,
+            }
+
+    completed_actions: list[dict[str, Any]] = []
+    uncertain_actions: list[dict[str, Any]] = []
+    fact_aware_tool_notes: dict[str, str] = {}
+    used_checkpoint_ids: set[str] = set()
+
+    for tc in assistant_tool_calls:
+        tc_id = tc["id"]
+        tc_name = tc["name"]
+        tc_args = tc["arguments"]
+        target = _extract_tool_call_path(tc_name, tc_args)
+        tool_msg = tool_msgs_by_id.get(tc_id)
+        apr = approvals_by_tc_id.get(tc_id)
+        tr = traces_by_tc_id.get(tc_id)
+
+        matched_cp: dict[str, Any] | None = None
+        if tc_name in _FILE_WRITE_TOOLS and target and checkpoints_by_path.get(target):
+            for cand_cp in checkpoints_by_path[target]:
+                if cand_cp["id"] not in used_checkpoint_ids:
+                    matched_cp = cand_cp
+                    break
+            if matched_cp is None:
+                matched_cp = checkpoints_by_path[target][-1]
+
+        if tool_msg is not None:
+            out_text = str(tool_msg.get("content") or "")
+            exit_code = _parse_exit_code(out_text) if tc_name == "run_bash" else None
+            if matched_cp is not None:
+                used_checkpoint_ids.add(matched_cp["id"])
+                disk_note = (
+                    "磁盘文件与写入版本一致"
+                    if matched_cp["on_disk_matches_checkpoint"]
+                    else "磁盘文件在中断后已发生变化"
+                )
+                completed_actions.append(
+                    {
+                        "kind": "file_write",
+                        "tool_call_id": tc_id,
+                        "tool": tc_name,
+                        "target": target,
+                        "checkpoint_id": matched_cp["id"],
+                        "on_disk_matches_checkpoint": matched_cp["on_disk_matches_checkpoint"],
+                        "summary": f"已完成文件写入 {tc_name}({target})，已生成检查点 {matched_cp['id']}（{disk_note}），切勿重复写入",
+                    }
+                )
+            elif tc_name == "run_bash":
+                code_str = f"exit_code={exit_code}" if exit_code is not None else "已返回输出"
+                first_line = next((ln.strip() for ln in out_text.splitlines() if ln.strip()), "")[:140]
+                completed_actions.append(
+                    {
+                        "kind": "command",
+                        "tool_call_id": tc_id,
+                        "tool": tc_name,
+                        "target": target,
+                        "exit_code": exit_code,
+                        "summary": f"已完成命令/测试执行 run_bash({target}) -> {code_str}"
+                        + (f"（{first_line}）" if first_line else ""),
+                    }
+                )
+            else:
+                completed_actions.append(
+                    {
+                        "kind": "tool",
+                        "tool_call_id": tc_id,
+                        "tool": tc_name,
+                        "target": target,
+                        "summary": f"已完成工具调用 {tc_name}" + (f"({target})" if target else ""),
+                    }
+                )
+            continue
+
+        # Tool call has NO recorded `role="tool"` message -> classify exact crash cause!
+        if apr is not None and apr.get("status") == "expired":
+            summary = (
+                f"等待审批时中断：{tc_name}"
+                + (f"({target})" if target else "")
+                + f" 未执行，旧审批 {apr['id']} 已失效（禁止继续使用旧审批）"
+            )
+            uncertain_actions.append(
+                {
+                    "kind": "expired_approval",
+                    "tool_call_id": tc_id,
+                    "approval_id": apr["id"],
+                    "tool": tc_name,
+                    "target": target,
+                    "executed": False,
+                    "summary": summary,
+                }
+            )
+            fact_aware_tool_notes[tc_id] = (
+                f"[Interrupted while waiting for human approval ({apr['id']}): "
+                f"tool '{tc_name}' was NOT executed and the old approval has expired. "
+                "Do not assume it ran; ask or re-verify before attempting.]"
+            )
+        elif matched_cp is not None:
+            used_checkpoint_ids.add(matched_cp["id"])
+            disk_note = (
+                "磁盘文件与检查点版本一致"
+                if matched_cp["on_disk_matches_checkpoint"]
+                else "磁盘文件在中断后已变动"
+            )
+            completed_actions.append(
+                {
+                    "kind": "file_write",
+                    "tool_call_id": tc_id,
+                    "tool": tc_name,
+                    "target": target,
+                    "checkpoint_id": matched_cp["id"],
+                    "on_disk_matches_checkpoint": matched_cp["on_disk_matches_checkpoint"],
+                    "summary": f"文件已写入磁盘 {tc_name}({target})（检查点 {matched_cp['id']}，{disk_note}），切勿重复写入",
+                }
+            )
+            uncertain_actions.append(
+                {
+                    "kind": "partial_post_write",
+                    "tool_call_id": tc_id,
+                    "tool": tc_name,
+                    "target": target,
+                    "checkpoint_id": matched_cp["id"],
+                    "summary": f"{tc_name}({target}) 已落盘，但在写入结果回传或 PostToolUse 钩子完成前进程中断，需核对结果与测试状态",
+                }
+            )
+            fact_aware_tool_notes[tc_id] = (
+                f"[Interrupted immediately after '{tc_name}' wrote '{target}' "
+                f"(checkpoint {matched_cp['id']}; disk_matches={matched_cp['on_disk_matches_checkpoint']}). "
+                "Do NOT repeat this write without reading the file first.]"
+            )
+        elif tr is not None:
+            completed_actions.append(
+                {
+                    "kind": "trace_only",
+                    "tool_call_id": tc_id,
+                    "tool": tc_name,
+                    "target": target,
+                    "summary": f"轨迹记录 {tc_name} 已结束（status={tr.get('status')}），但对话结果在写入前中断",
+                }
+            )
+            uncertain_actions.append(
+                {
+                    "kind": "missing_tool_message",
+                    "tool_call_id": tc_id,
+                    "tool": tc_name,
+                    "target": target,
+                    "summary": f"{tc_name} 结果未写入对话记录，请先核对工作区状态，避免重复执行",
+                }
+            )
+            fact_aware_tool_notes[tc_id] = (
+                f"[Interrupted after trace recorded '{tc_name}' ({tr.get('status')}) but before tool message persisted. "
+                "Inspect workspace state before repeating.]"
+            )
+        else:
+            uncertain_actions.append(
+                {
+                    "kind": "in_flight_tool",
+                    "tool_call_id": tc_id,
+                    "tool": tc_name,
+                    "target": target,
+                    "summary": f"工具 {tc_name}" + (f"({target})" if target else "") + " 在返回结果前中断，副作用不确定，请先核对文件再决定下一步",
+                }
+            )
+            fact_aware_tool_notes[tc_id] = (
+                f"[Interrupted while executing '{tc_name}' before any result was recorded; side effects are uncertain. "
+                "Inspect current workspace files before re-running.]"
+            )
+
+    # Include any file checkpoints in this run not matched to an assistant tool call (e.g., multi-file apply_patch)
+    for cp in run_checkpoints:
+        if cp["id"] in used_checkpoint_ids:
+            continue
+        rel_p = str(cp.get("rel_path") or "").replace("\\", "/")
+        cur_ver = file_version(ws, rel_p)
+        matches_disk = bool(cp.get("after_version") and cur_ver == cp.get("after_version"))
+        completed_actions.append(
+            {
+                "kind": "file_write",
+                "tool": cp["tool_name"],
+                "target": rel_p,
+                "checkpoint_id": cp["id"],
+                "on_disk_matches_checkpoint": matches_disk,
+                "summary": f"已完成文件写入 {cp['tool_name']}({rel_p})（检查点 {cp['id']}），切勿重复写入",
+            }
+        )
+
+    # Include any Stop verification hook traces that returned before crash
+    stop_hook_traces = [t for t in run_traces if t.get("kind") == "hook" and t.get("name") == "stop_gate"]
+    for st in stop_hook_traces:
+        passed = st.get("status") == "ok"
+        completed_actions.append(
+            {
+                "kind": "stop_verification",
+                "tool": "stop_gate",
+                "passed": passed,
+                "summary": f"Stop 验收命令已返回结果（{'通过' if passed else '未通过'}），但进程在最终落库前中断",
+            }
+        )
+
+    # Include any expired approvals not linked via tool_call_id (e.g., legacy or synthetic DB row)
+    recorded_apr_ids = {u.get("approval_id") for u in uncertain_actions if u.get("approval_id")}
+    for apr in expired_approvals:
+        if apr["id"] in recorded_apr_ids:
+            continue
+        uncertain_actions.append(
+            {
+                "kind": "expired_approval",
+                "approval_id": apr["id"],
+                "tool": apr["tool_name"],
+                "target": _extract_tool_call_path(apr["tool_name"], apr.get("arguments") or {}),
+                "executed": False,
+                "summary": f"等待审批时中断：{apr['tool_name']} 未执行，旧审批 {apr['id']} 已失效",
+            }
+        )
+
+    if run_snapshots and not any(a.get("kind") == "command" for a in completed_actions):
+        for snap in run_snapshots:
+            completed_actions.append(
+                {
+                    "kind": "workspace_snapshot",
+                    "tool": snap.get("trigger_tool", "run_bash"),
+                    "snapshot_id": snap["id"],
+                    "summary": f"已记录命令改动快照 {snap['id']}（{snap.get('label', '')}）",
+                }
+            )
+
+    # Always note that final run completion/delivery did not finish before crash
+    if not any(u["kind"] in {"expired_approval", "in_flight_tool", "partial_post_write"} for u in uncertain_actions):
+        uncertain_actions.append(
+            {
+                "kind": "unfinished_completion",
+                "tool": progress.get("tool") or progress.get("phase") or "",
+                "summary": "前置动作或测试已返回结果，但进程在模型最终汇总与验收落库前中断，需核对最终状态并收尾（切勿重复写入已改动文件）",
+            }
+        )
+
+    # Classify exact interruption scenario
+    phase = str(progress.get("phase") or "")
+    last_tool = str(progress.get("tool") or "")
+    if phase == "approval_required" or any(u["kind"] == "expired_approval" for u in uncertain_actions):
+        scenario = "awaiting_approval"
+        scenario_label = "等待审批时中断"
+    elif (
+        last_tool in {"run_bash", "stop_gate"}
+        or phase == "post_hook_result"
+        or (completed_actions and completed_actions[-1]["kind"] in {"command", "stop_verification"})
+    ):
+        scenario = "after_test_result"
+        scenario_label = "测试/命令返回后中断"
+    elif (
+        last_tool in _FILE_WRITE_TOOLS
+        or any(a["kind"] == "file_write" for a in completed_actions)
+    ):
+        scenario = "after_file_write"
+        scenario_label = "写入文件后中断"
+    elif any(u["kind"] == "in_flight_tool" for u in uncertain_actions):
+        scenario = "mid_tool_execution"
+        scenario_label = "工具执行中途中断"
+    else:
+        scenario = "mid_step"
+        scenario_label = "运行步骤中途中断"
+
+    completed_lines = [f"- [已完成] {a['summary']}" for a in completed_actions]
+    uncertain_lines = [f"- [待核对/未完成] {u['summary']}" for u in uncertain_actions]
+    safe_resume_lines = [
+        f"上次运行在第 {int(progress['step'])} 步中断（{scenario_label}）。请先核对以下记录再继续，切勿重复执行已完成写入或已通过的操作：",
+        *(completed_lines or ["- [已完成] 无已确认的写入或命令动作"]),
+        *uncertain_lines,
+        f"原任务：{progress.get('prompt', '')}",
+    ]
+    safe_resume_prompt = "\n".join(safe_resume_lines)
+
+    recovery_note_lines = [
+        f"[Interrupted Run Recovery Facts | previous_run={rid} | scenario={scenario}]",
+        "The previous process was interrupted before completing the turn. Old approvals have expired.",
+        "Completed actions already recorded on disk/store (DO NOT repeat or duplicate writes):",
+        *(completed_lines or ["- None"]),
+        "Uncertain / unfinished items to verify before acting:",
+        *uncertain_lines,
+    ]
+    recovery_context_note = "\n".join(recovery_note_lines)
+
+    return {
+        "interrupted": True,
+        "run_id": rid,
+        "scenario": scenario,
+        "scenario_label": scenario_label,
+        "step": int(progress["step"]),
+        "phase": phase,
+        "tool": last_tool,
+        "prompt": str(progress.get("prompt") or ""),
+        "completed_actions": completed_actions,
+        "uncertain_actions": uncertain_actions,
+        "expired_approvals": expired_approvals,
+        "newly_expired_count": len(expired_now),
+        "preserved_drafts": drafts,
+        "queued_prompts": queue,
+        "protected_writes": protected_writes,
+        "fact_aware_tool_notes": fact_aware_tool_notes,
+        "safe_resume_prompt": safe_resume_prompt,
+        "recovery_context_note": recovery_context_note,
+        "can_auto_execute": False,
+    }

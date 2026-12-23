@@ -31,7 +31,30 @@ fn kill_pid_tree(pid: u32) {
         .status();
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+fn kill_pid_tree(pid: u32) {
+    let pid_str = pid.to_string();
+    // PyInstaller --onefile spawns a bootloader parent + unpacked Python child on Linux/macOS.
+    // Terminate descendants before SIGKILL so no orphan forge-backend server survives app exit.
+    let _ = std::process::Command::new("pkill")
+        .args(["-TERM", "-P", &pid_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    std::thread::sleep(Duration::from_millis(250));
+    let _ = std::process::Command::new("pkill")
+        .args(["-KILL", "-P", &pid_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
 fn kill_pid_tree(_pid: u32) {}
 
 impl ManagedChild {

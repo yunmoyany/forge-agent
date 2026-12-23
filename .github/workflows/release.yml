@@ -79,6 +79,10 @@ jobs:
         shell: bash
         run: uv run --locked --extra desktop python scripts/smoke_package.py --sidecar desktop/src-tauri/binaries/forge-backend-*
 
+      - name: Run R4 desktop lifecycle acceptance (workspace, legacy DB upgrade, restart, rollback)
+        shell: bash
+        run: uv run --locked --extra desktop python scripts/verify_desktop_v55.py --sidecar desktop/src-tauri/binaries/forge-backend-*
+
       - name: Install Tauri CLI dependencies
         working-directory: desktop
         run: npm install

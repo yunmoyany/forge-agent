@@ -84,7 +84,12 @@ from forge_agent.core.providers import (
 )
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
+from forge_agent.core.recovery import inspect_session_recovery
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.rule_provenance import (
+    diff_rule_snapshots,
+    resolve_effective_rules,
+)
 from forge_agent.core.verification import workspace_revision
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
@@ -350,7 +355,8 @@ def _prune_completed_channels(channel_map: dict[str, Any], max_entries: int = 12
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     store = SessionStore(cfg.resolved_db_path())
-    approvals = ApprovalManager()
+    store.expire_orphaned_approvals(active_run_ids=())
+    approvals = ApprovalManager(store=store)
     mcp_manager = MCPManager()
     docker_pool = DockerSandboxPool()
     permission_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
@@ -1134,6 +1140,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 revision = progress["revision"]
                 if not revision or revision != await workspace_revision(Path(session["workspace"])):
                     progress["current_acceptance"] = "stale"
+        recovery = inspect_session_recovery(
+            store, session_id, Path(session["workspace"]), active_run_id=running_id
+        )
         return {
             "session": session,
             "messages": all_msgs,
@@ -1149,6 +1158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "pending_approvals": approvals.list_pending(session_id=session_id),
             "active_run_id": running_id if running_id in channels else None,
             "progress": progress,
+            "recovery": recovery,
             "queue": store.queued_prompts(session_id),
             "drafts": store.drafts(session_id),
         }
@@ -1286,6 +1296,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "workspace": str(ws),
             "rules_dir": str(reg.rules_dir),
             "rules": [r.to_dict() for r in reg.list_rules()],
+        }
+
+    @app.get("/api/workspace/rules/provenance")
+    async def get_workspace_rules_provenance(
+        workspace: str = "",
+        session_id: str = "",
+        prompt: str = "",
+        files: str = "",
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        file_list = [p.strip() for p in files.split(",") if p.strip()]
+        resolution = await asyncio.to_thread(
+            resolve_effective_rules,
+            ws,
+            prompt=prompt,
+            file_paths=file_list,
+        )
+        report = resolution.to_report()
+        pending_diff: dict[str, Any] = {
+            "has_previous": False,
+            "changed": False,
+            "prefix_changed": False,
+            "tail_changed": False,
+            "changes": [],
+            "summary": "",
+        }
+        last_cache_explanation = ""
+        last_rule_diff: dict[str, Any] | None = None
+        if session_id.strip():
+            _, last_req = store.prefix_state(session_id.strip())
+            if isinstance(last_req, dict):
+                pending_diff = diff_rule_snapshots(last_req.get("rules_snapshot"), report["snapshot"])
+                last_cache_explanation = str(last_req.get("last_cache_explanation") or "")
+                if isinstance(last_req.get("last_rule_diff"), dict):
+                    last_rule_diff = last_req["last_rule_diff"]
+        return {
+            "workspace": str(ws),
+            "entries": report["entries"],
+            "summary": report["summary"],
+            "prefix_rule_digest": report["prefix_rule_digest"],
+            "tail_rule_digest": report["tail_rule_digest"],
+            "pending_diff": pending_diff,
+            "last_cache_explanation": last_cache_explanation,
+            "last_rule_diff": last_rule_diff,
         }
 
     @app.post("/api/workspace/rules")
@@ -2129,6 +2183,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def dequeue_prompt(session_id: str, item_id: int) -> dict[str, bool]:
         return {"removed": store.dequeue(session_id, item_id)}
 
+    @app.post("/api/sessions/{session_id}/drafts")
+    async def create_session_draft(session_id: str, req: QueuedPrompt) -> dict[str, Any]:
+        if not store.get_session(session_id):
+            raise HTTPException(status_code=404, detail="Session not found")
+        try:
+            draft_id = store.save_draft(session_id, req.prompt)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"id": draft_id, "prompt": req.prompt.strip()}
+
+    @app.delete("/api/sessions/{session_id}/drafts/{draft_id}")
+    async def delete_session_draft(session_id: str, draft_id: int) -> dict[str, bool]:
+        return {"removed": store.dequeue(session_id, draft_id)}
+
+    @app.get("/api/sessions/{session_id}/recovery")
+    async def get_session_recovery(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        running_id = active_session_runs.get(session_id)
+        if running_id:
+            rtask = active_run_tasks.get(running_id)
+            if rtask is None or rtask.done():
+                active_session_runs.pop(session_id, None)
+                running_id = None
+        return inspect_session_recovery(
+            store, session_id, Path(session["workspace"]), active_run_id=running_id
+        )
+
     @app.post("/api/sessions/{session_id}/reverify")
     async def reverify(session_id: str) -> dict[str, Any]:
         session = store.get_session(session_id)
@@ -2279,17 +2362,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         safe_images.append({"name": str(img.get("name") or "image")[:80], "data_url": url})
 
             async def publish_progress(event: AgentEvent) -> None:
-                if not shutting_down and event.type in {
-                    EventType.STEP_STARTED, EventType.TOOL_CALL_REQUESTED, EventType.TOOL_RESULT,
-                    EventType.APPROVAL_REQUIRED, EventType.APPROVAL_RESOLVED,
-                    EventType.RUN_COMPLETED, EventType.RUN_CANCELLED, EventType.RUN_FAILED,
-                }:
+                if not shutting_down and (
+                    event.type in {
+                        EventType.STEP_STARTED, EventType.TOOL_CALL_REQUESTED, EventType.TOOL_RESULT,
+                        EventType.APPROVAL_REQUIRED, EventType.APPROVAL_RESOLVED,
+                        EventType.RUN_COMPLETED, EventType.RUN_CANCELLED, EventType.RUN_FAILED,
+                    }
+                    or (
+                        event.type == EventType.POST_HOOK_RESULT
+                        and (event.payload.get("hook_event") == "Stop" or event.payload.get("tool_name") == "stop_gate")
+                    )
+                ):
                     data = event.payload
                     phase = data.get("status", event.type.value) if event.type == EventType.RUN_COMPLETED else event.type.value
                     store.record_progress(session_id, run_id, phase, event.step,
                                           data.get("tool_name") or data.get("name") or "",
                                           data.get("acceptance", ""), data.get("revision", ""))
                 await channel.publish(event)
+
+            prev_recovery = inspect_session_recovery(
+                store, session_id, Path(session["workspace"]), active_run_id=None
+            )
 
             async def _worker() -> None:
                 try:
@@ -2301,6 +2394,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         images=safe_images or None,
                         required_task_ids=req.required_task_ids,
                         require_verification=req.require_verification,
+                        recovery_context=prev_recovery,
                     )
                     rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
                 except asyncio.CancelledError:
@@ -2409,6 +2503,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             permission_store.add_rule("allow", saved_rule)
         ok = approvals.resolve(approval_id, approved=req.approved, comment=req.comment)
         if not ok:
+            stored_apr = store.get_approval_request(approval_id)
+            if stored_apr is not None:
+                st = str(stored_apr.get("status") or "")
+                if st in {"pending", "expired"}:
+                    if st == "pending":
+                        store.update_approval_status(approval_id, "expired", comment="进程中断，旧审批已失效")
+                    raise HTTPException(
+                        status_code=409,
+                        detail="该审批请求因进程中断已失效（expired），禁止继续执行旧操作",
+                    )
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"该审批请求已处理完毕（{st}）",
+                )
             raise HTTPException(
                 status_code=404, detail="Approval request not found or already resolved"
             )

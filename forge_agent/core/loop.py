@@ -25,14 +25,24 @@ from forge_agent.core.post_hooks import (
     format_post_hook_feedback,
     format_stop_gate_feedback,
 )
+from forge_agent.core.recovery import inspect_session_recovery
+from forge_agent.core.rule_provenance import (
+    RuleResolution,
+    build_rule_snapshot,
+    combine_frozen_prefix_with_tail,
+    diff_rule_snapshots,
+    explain_cache_with_rules,
+    resolve_effective_rules,
+    verify_rules_in_messages,
+)
 from forge_agent.core.rules import ScopedRuleRegistry, format_rules_block
 from forge_agent.core.shadow_git import capture_workspace_snapshot, capture_workspace_change
 from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.telemetry import OTelSpanExporter
-from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.process_manager import get_process_manager
-from forge_agent.tools.registry import ToolContext, ToolRegistry
+from forge_agent.tools.registry import ToolContext, ToolExecutionResult, ToolRegistry
 
 EventCallback = Callable[[AgentEvent], Awaitable[None]]
 ApprovalResolver = Callable[[dict[str, Any]], Awaitable[ApprovalResult]]
@@ -138,9 +148,30 @@ class AgentHarness:
         images: list[dict[str, str]] | None = None,
         required_task_ids: list[str] | None = None,
         require_verification: bool = False,
+        recovery_context: dict[str, Any] | None = None,
     ) -> RunResult:
         run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
         workspace_root: Path = self.sandbox.workspace_root
+
+        if recovery_context is None:
+            recovery_context = inspect_session_recovery(
+                self.store, session_id, workspace_root, active_run_id=run_id
+            )
+        interrupted_tool_notes: dict[str, str] = (
+            dict(recovery_context.get("fact_aware_tool_notes") or {})
+            if recovery_context and recovery_context.get("interrupted")
+            else {}
+        )
+        recovery_note: str = (
+            str(recovery_context.get("recovery_context_note") or "")
+            if recovery_context and recovery_context.get("interrupted")
+            else ""
+        )
+        protected_writes: dict[str, dict[str, Any]] = (
+            dict(recovery_context.get("protected_writes") or {})
+            if recovery_context and recovery_context.get("interrupted")
+            else {}
+        )
 
         async def emit(event_type: EventType, step: int, payload: dict[str, Any]) -> None:
             if on_event is not None:
@@ -258,6 +289,13 @@ class AgentHarness:
             await asyncio.to_thread(self.context.bind_session, self.store, session_id, workspace_root, self.sandbox.mode)
             if attached_mentions_ctx:
                 self.context.anchor_turn_attachment(user_msg_seq, attached_mentions_ctx)
+            frozen_prefix_rules: RuleResolution = resolve_effective_rules(
+                workspace_root,
+                use_personal_context=self.context.use_personal_context,
+            )
+            ws_key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
+            self.context._frozen_project_memory[ws_key] = frozen_prefix_rules.project_memory_block
+            self.context._frozen_always_rules[ws_key] = frozen_prefix_rules.always_rules_block
             for step in range(1, self.max_steps + 1):
                 current_step = step
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
@@ -299,14 +337,18 @@ class AgentHarness:
                     if exceeded := await check_budget():
                         return exceeded
 
-                # 2. Assemble KV-cache-friendly prompt messages (preserving active task checklist & scoped rules at tail)
+                # 2. Assemble KV-cache-friendly prompt messages (preserving active task checklist & scoped/dir rules at tail)
                 stored_msgs = self.store.get_messages(session_id, include_compacted=False)
                 active_todos = self.store.get_todos(session_id)
-                matched_rules = rule_registry.match_conditional(
-                    prompt=user_input, file_paths=touched_files
+                live_tail_rules = resolve_effective_rules(
+                    workspace_root,
+                    prompt=user_input,
+                    file_paths=touched_files,
+                    use_personal_context=self.context.use_personal_context,
                 )
-                rules_tail = format_rules_block(matched_rules)
-                combined_tail_ctx = rules_tail
+                effective_rule_res = combine_frozen_prefix_with_tail(frozen_prefix_rules, live_tail_rules)
+                tail_blocks = [b for b in (effective_rule_res.tail_rules_block, recovery_note if (recovery_note and step == 1) else "") if b]
+                combined_tail_ctx = "\n\n".join(tail_blocks)
                 llm_messages = self.context.to_openai_messages(
                     stored_msgs,
                     workspace_root=workspace_root,
@@ -314,7 +356,9 @@ class AgentHarness:
                     active_todos=active_todos or None,
                     attached_context=combined_tail_ctx,
                     attached_images=images if step == 1 else None,
+                    interrupted_tool_notes=interrupted_tool_notes or None,
                 )
+                rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
 
                 # 3. Call LLM with token & reasoning-chain streaming
                 async def on_delta(chunk: str) -> None:
@@ -379,7 +423,9 @@ class AgentHarness:
                         active_todos=active_todos or None,
                         attached_context=combined_tail_ctx,
                         attached_images=images if step == 1 else None,
+                        interrupted_tool_notes=interrupted_tool_notes or None,
                     )
+                    rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
                     llm_resp = await _invoke_llm(llm_messages)
                 step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
                 total_tokens += step_tokens
@@ -403,15 +449,31 @@ class AgentHarness:
                     base_url=served_endpoint,
                 )
                 total_cost_usd = round(total_cost_usd + step_cost, 6)
+                prev_rule_snap = (
+                    self.context.previous_request.get("rules_snapshot")
+                    if isinstance(self.context.previous_request, dict)
+                    else None
+                )
+                curr_rule_snap = build_rule_snapshot(effective_rule_res)
+                rule_diff = diff_rule_snapshots(prev_rule_snap, curr_rule_snap)
                 signature, reason = diagnose(
                     self.context.previous_request, llm_messages, self.context.history_length,
                     tool_schemas, llm_resp.model or self.llm.model, served_endpoint,
                 )
+                cache_detail_reason, cache_explanation = explain_cache_with_rules(reason, rule_diff)
+                signature["rules_snapshot"] = curr_rule_snap
+                signature["last_rule_diff"] = rule_diff
+                signature["last_cache_explanation"] = cache_explanation
                 self.context.previous_request = signature
                 self.store.save_request_signature(session_id, signature)
                 cache_details = {
                     "cache_reported": llm_resp.has_cache_usage,
                     "cache_reason": reason,
+                    "cache_detail_reason": cache_detail_reason,
+                    "cache_explanation": cache_explanation,
+                    "rule_changes": rule_diff["changes"],
+                    "rules_context_verified": rule_ctx_verify["verified"],
+                    "rules_summary": effective_rule_res.to_report()["summary"],
                     "cache_warm": reason != "cold",
                     "cache_hit_rate": rate(llm_resp.cached_tokens, llm_resp.prompt_tokens) if llm_resp.has_cache_usage else None,
                     **(
@@ -576,6 +638,7 @@ class AgentHarness:
                     trace_meta: dict[str, Any] = {
                         **redact_value(exec_res.metadata),
                         **spill_meta,
+                        "tool_call_id": tc_item.id,
                         "arguments": redact_value(tc_item.arguments),
                     }
                     if redaction_count > 0:
@@ -887,6 +950,7 @@ class AgentHarness:
                             arguments=tc.arguments,
                             reason=decision.reason,
                             risk_level=decision.risk_level,
+                            tool_call_id=tc.id,
                         )
                         await emit(EventType.APPROVAL_REQUIRED, step, req.to_dict())
 
@@ -905,7 +969,7 @@ class AgentHarness:
                             name=tc.name,
                             status="approved" if res.approved else "rejected",
                             latency_ms=apr_ms,
-                            metadata={"approval_id": req.id, "comment": res.comment},
+                            metadata={"approval_id": req.id, "tool_call_id": tc.id, "comment": res.comment},
                         )
                         await emit(
                             EventType.APPROVAL_RESOLVED,
@@ -939,6 +1003,63 @@ class AgentHarness:
                                 },
                             )
                             continue
+
+                    # R3 Crash-Recovery Duplicate-Write Guard: prevent re-writing an already-persisted file
+                    # from the immediately interrupted run if the proposed write is a duplicate no-op.
+                    dup_guarded_result: ToolExecutionResult | None = None
+                    if protected_writes and tc.name in {"write_file", "edit_file"}:
+                        rel_target = str(tc.arguments.get("path", "")).strip().replace("\\", "/")
+                        pw = protected_writes.get(rel_target)
+                        if pw is not None and file_version(workspace_root, rel_target) == pw.get("after_version"):
+                            try:
+                                safe_target = resolve_safe_path(workspace_root, rel_target)
+                                disk_text = (
+                                    safe_target.read_text(encoding="utf-8", errors="replace")
+                                    if safe_target.is_file()
+                                    else None
+                                )
+                            except (OSError, PermissionError):
+                                disk_text = None
+                            if disk_text is not None:
+                                norm_disk = disk_text.replace("\r\n", "\n")
+                                if tc.name == "write_file":
+                                    proposed = str(tc.arguments.get("content", "")).replace("\r\n", "\n")
+                                    if proposed == norm_disk:
+                                        dup_guarded_result = ToolExecutionResult(
+                                            output=(
+                                                f"Skipped duplicate write: '{rel_target}' already matches the content "
+                                                f"written before interruption (checkpoint {pw['checkpoint_id']})."
+                                            ),
+                                            is_error=False,
+                                            metadata={
+                                                "path": rel_target,
+                                                "duplicate_write_prevented": True,
+                                                "checkpoint_id": pw["checkpoint_id"],
+                                            },
+                                        )
+                                elif tc.name == "edit_file":
+                                    old_s = str(tc.arguments.get("old_string", "")).replace("\r\n", "\n")
+                                    new_s = str(tc.arguments.get("new_string", "")).replace("\r\n", "\n")
+                                    if old_s and new_s and old_s not in norm_disk and new_s in norm_disk:
+                                        dup_guarded_result = ToolExecutionResult(
+                                            output=(
+                                                f"Skipped duplicate edit: '{rel_target}' already contains the target change "
+                                                f"from before interruption (checkpoint {pw['checkpoint_id']})."
+                                            ),
+                                            is_error=False,
+                                            metadata={
+                                                "path": rel_target,
+                                                "duplicate_write_prevented": True,
+                                                "checkpoint_id": pw["checkpoint_id"],
+                                            },
+                                        )
+                            if dup_guarded_result is None:
+                                # Genuinely new modification to the same file -> allow & clear guard
+                                protected_writes.pop(rel_target, None)
+
+                    if dup_guarded_result is not None:
+                        await _record_tool_execution(tc, dup_guarded_result, 0, parallel_batch_size=1)
+                        continue
 
                     # Execute sequential / mutating tool (with pre-edit checkpoint & Shadow Git snapshot capture!)
                     pre_snapshots: list[tuple[str, tuple[bool, str | None]]] = []

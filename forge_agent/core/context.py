@@ -58,13 +58,16 @@ def _load_project_memory(workspace_root: Path, max_chars: int = 4000) -> str:
     return load_layered_memory(workspace_root, max_project_chars=max_chars)
 
 
-def sanitize_tool_call_history(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def sanitize_tool_call_history(
+    turns: list[dict[str, Any]],
+    interrupted_tool_notes: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Ensure strict OpenAI / DeepSeek / Anthropic assistant(tool_calls) <-> tool(tool_call_id) pairing.
 
     Protects against API 400 errors after mid-turn session forks, run cancellations, crashes, or partial restores:
     - Drops orphan `role="tool"` messages whose `tool_call_id` does not match an active preceding assistant call.
-    - Injects a synthetic interrupted `role="tool"` placeholder for any unanswered `tool_call_id` before the next
-      non-tool turn (or end of history) so every declared `tool_call` always has a matching response.
+    - Injects a synthetic interrupted `role="tool"` placeholder (fact-aware when `interrupted_tool_notes` is provided)
+      for any unanswered `tool_call_id` before the next non-tool turn (or end of history).
     """
     sanitized: list[dict[str, Any]] = []
     # Ordered map of pending tool_call_id -> tool_name from the immediately preceding assistant tool-call turn
@@ -74,10 +77,14 @@ def sanitize_tool_call_history(turns: list[dict[str, Any]]) -> list[dict[str, An
         if not pending:
             return
         for tc_id, tc_name in list(pending.items()):
+            note = (interrupted_tool_notes or {}).get(
+                tc_id,
+                "[Tool execution was interrupted before a result was recorded.]",
+            )
             placeholder: dict[str, Any] = {
                 "role": "tool",
                 "tool_call_id": tc_id,
-                "content": "[Tool execution was interrupted before a result was recorded.]",
+                "content": note,
             }
             if tc_name:
                 placeholder["name"] = tc_name
@@ -387,6 +394,7 @@ class ContextManager:
         active_todos: list[dict[str, Any]] | None = None,
         attached_context: str = "",
         attached_images: list[dict[str, str]] | None = None,
+        interrupted_tool_notes: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Build KV-cache-friendly message list: static system prefix + active conversation turns."""
         catalog = self.skills_catalog if skills_catalog is None else skills_catalog.strip()
@@ -504,7 +512,7 @@ class ContextManager:
                     entry["name"] = m["name"]
             regular_turns.append(entry)
         msgs.extend(compaction_notes)
-        msgs.extend(sanitize_tool_call_history(regular_turns))
+        msgs.extend(sanitize_tool_call_history(regular_turns, interrupted_tool_notes=interrupted_tool_notes))
         self.history_length = len(msgs)
         todos_already_visible = bool(
             active_todos

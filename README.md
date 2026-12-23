@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.54.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.55.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -10,9 +10,18 @@
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
 > 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、深浅色可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
 
-[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
+[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.55.0 规则透明、故障恢复与桌面端验收
+
+补齐最后一层工程透明度与异常自愈闭环（[rule_provenance.py](forge_agent/core/rule_provenance.py)、[recovery.py](forge_agent/core/recovery.py)、[test_v55_rules_and_recovery.py](tests/test_v55_rules_and_recovery.py)、[DESKTOP_ACCEPTANCE_V55.md](docs/DESKTOP_ACCEPTANCE_V55.md)）：
+
+- **R1 规则来源透明**：统一解析 5 层规则（`~/.forge/FORGE.md`、项目根 `FORGE.md > AGENTS.md`、`.forge/rules/*.md` 常驻/条件规则、以及嵌套子目录 `<dir>/FORGE.md > AGENTS.md`），按精确加载顺序（`#1..#N`）展示作用域、注入位置（静态前缀 vs 动态尾部）、状态（`loaded`/`truncated`/`skipped`）、字符预算及跳过/截断原因；在工作台提供「规则来源与生效解释」视图与 `GET /api/workspace/rules/provenance` 接口。
+- **R2 规则变更核对与缓存解释**：修改、删除或切换规则（如 `AGENTS.md ↔ FORGE.md` 覆盖切换或尾部目录规则生效）后，下一轮自动核对实际发送给 LLM 的消息上下文（`rules_context_verified`），并在缓存诊断与 Trace 瀑布图中解释变化原因（`workspace_rules` 静态前缀更新 vs `tail_rules_updated` 静态前缀保持稳定仅更新尾部）。
+- **R3 三种异常中断恢复**：持久化审批请求（`approval_requests` 表）与草稿接口（`/api/sessions/{id}/drafts`）；在**等待审批、写入文件后、测试返回后**（含真实子进程硬杀 `kill`）中断重启后，自动列出已完成动作（附检查点磁盘核对）与不确定项，旧审批永久失效（重放返回 `409`），草稿与排队消息原样保留且不自动续跑，恢复运行时注入事实占位符与重复写入守卫，确保**零重复写入**。
+- **R4 桌面端实际验收**：在 Windows 11 与 Linux（Ubuntu）上记录安装包、全新安装/首次启动、选择工作区、旧库升级、退出重启、卸载与回退演练结果，并按实测明确支持范围（详见 [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md)）。
 
 ## v0.54.0 Worker 交接与改动保护
 

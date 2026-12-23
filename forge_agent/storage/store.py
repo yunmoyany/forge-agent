@@ -220,6 +220,26 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_worker_handoffs_session
                     ON worker_handoffs(session_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS approval_requests (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    tool_call_id TEXT NOT NULL DEFAULT '',
+                    tool_name TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL DEFAULT '{}',
+                    reason TEXT NOT NULL DEFAULT '',
+                    risk_level TEXT NOT NULL DEFAULT 'medium',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    comment TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_approval_requests_session
+                    ON approval_requests(session_id, created_at);
                 """
             )
             # Safe schema migration for existing SQLite databases MUST run BEFORE creating indexes on migrated columns
@@ -401,6 +421,16 @@ class SessionStore:
                 "SELECT id,prompt FROM prompt_queue WHERE session_id=? AND draft=1 ORDER BY id", (sid,)
             )]
 
+    def save_draft(self, sid: str, prompt: str) -> int:
+        clean = prompt.strip()
+        if not clean:
+            raise ValueError("草稿内容不能为空")
+        with self._connect(immediate=True) as conn:
+            return conn.execute(
+                "INSERT INTO prompt_queue(session_id,prompt,draft) VALUES (?,?,1)",
+                (sid, clean),
+            ).lastrowid
+
     def dequeue(self, sid: str, item: int) -> bool:
         with self._connect() as conn:
             return bool(conn.execute("DELETE FROM prompt_queue WHERE session_id=? AND id=?", (sid, item)).rowcount)
@@ -430,9 +460,141 @@ class SessionStore:
             return None
         data = dict(row)
         unfinished = data["phase"] in ("starting", "step_started", "tool_call_requested",
-                                       "approval_required", "approval_resolved", "tool_result")
+                                       "approval_required", "approval_resolved", "tool_result",
+                                       "post_hook_result")
         data["interrupted"] = unfinished and data["run_id"] != active_id
         return data
+
+    # ==================== APPROVAL REQUEST AUDIT (v0.55 R3) ====================
+
+    def record_approval_request(
+        self,
+        *,
+        approval_id: str,
+        session_id: str,
+        run_id: str,
+        step: int,
+        tool_name: str,
+        arguments: dict[str, Any],
+        reason: str,
+        risk_level: str = "medium",
+        tool_call_id: str = "",
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO approval_requests(
+                    id, session_id, run_id, step, tool_call_id, tool_name,
+                    arguments_json, reason, risk_level, status, comment, created_at, resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, NULL)
+                """,
+                (
+                    approval_id,
+                    session_id,
+                    run_id,
+                    step,
+                    tool_call_id,
+                    tool_name,
+                    json.dumps(arguments, ensure_ascii=False),
+                    reason,
+                    risk_level,
+                    now,
+                ),
+            )
+        return self.get_approval_request(approval_id) or {}
+
+    def update_approval_status(
+        self,
+        approval_id: str,
+        status: str,
+        comment: str = "",
+    ) -> bool:
+        now = _utc_now()
+        with self._connect(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE approval_requests
+                SET status = ?, comment = ?, resolved_at = ?
+                WHERE id = ?
+                """,
+                (status, comment, now, approval_id),
+            )
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_approval(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_args = d.pop("arguments_json", "{}")
+        try:
+            d["arguments"] = json.loads(raw_args) if raw_args else {}
+        except ValueError:
+            d["arguments"] = {}
+        return d
+
+    def get_approval_request(self, approval_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_requests WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+        return self._row_to_approval(row) if row else None
+
+    def list_approval_requests(
+        self,
+        session_id: str,
+        run_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if run_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM approval_requests WHERE session_id = ? AND run_id = ? ORDER BY created_at ASC",
+                    (session_id, run_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM approval_requests WHERE session_id = ? ORDER BY created_at ASC",
+                    (session_id,),
+                ).fetchall()
+        return [self._row_to_approval(r) for r in rows]
+
+    def expire_orphaned_approvals(
+        self,
+        *,
+        session_id: str | None = None,
+        active_run_ids: tuple[str, ...] | set[str] | list[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Mark persisted pending approvals from dead/non-active runs as `expired`."""
+        active_set = {str(r) for r in active_run_ids if r}
+        now = _utc_now()
+        expired: list[dict[str, Any]] = []
+        with self._connect(immediate=True) as conn:
+            if session_id:
+                rows = conn.execute(
+                    "SELECT * FROM approval_requests WHERE session_id = ? AND status = 'pending'",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM approval_requests WHERE status = 'pending'",
+                ).fetchall()
+            for row in rows:
+                if row["run_id"] in active_set:
+                    continue
+                conn.execute(
+                    """
+                    UPDATE approval_requests
+                    SET status = 'expired', comment = '进程中断，旧审批已失效', resolved_at = ?
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (now, row["id"]),
+                )
+                item = self._row_to_approval(row)
+                item["status"] = "expired"
+                item["comment"] = "进程中断，旧审批已失效"
+                item["resolved_at"] = now
+                expired.append(item)
+        return expired
 
     def update_session(
         self,
