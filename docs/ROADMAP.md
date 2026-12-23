@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52、v0.53 已完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)）；v0.54–v0.55 待启动。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)，开发分支为 `feat/forge-reliability`。以下版本号用于安排工作顺序，发布日期待定。
+**状态：v0.52、v0.53、v0.54 已完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)）；v0.55 待启动。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)，开发分支为 `feat/forge-reliability`。以下版本号用于安排工作顺序，发布日期待定。
 
 下一阶段先回答一个问题：在真实仓库里连续读文件、改代码、跑测试时，ForgeAgent 能否维持 **95% 的热缓存命中率**，同时减少完成一个任务所需的费用？
 
@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | v0.52 | P0（已完成） | 固定回放达标后，真实开发中还有哪些缓存损失？ | [真实开发缓存报告](CACHE_V52.md) 与 [逐轮脱敏数据](cache-v52.csv) |
 | v0.53 | P0（已完成） | 修复是否一次通过，失败和重试花了多少钱？ | [真实工单评测报告](EVAL_V53.md) 与 [84 条脱敏数据](eval-v53.csv) |
-| v0.54 | P1 | Worker 的成果接回主工作区时，如何保护用户已有改动？ | 可预览、可选择、可撤销的交接流程 |
+| v0.54 | P1（已完成） | Worker 的成果接回主工作区时，如何保护用户已有改动？ | 可预览、可选择、可撤销的交接流程（[worker_handoff.py](../forge_agent/core/worker_handoff.py)、[test_v54_worker_handoff.py](../tests/test_v54_worker_handoff.py)） |
 | v0.55 | P1 | 项目规则是否生效，意外中断后能否安全恢复？ | 规则来源视图、恢复检查和桌面验收记录 |
 
 **已有证据**　[v0.53 真实工单评测报告](EVAL_V53.md)与[84 条脱敏数据](eval-v53.csv)记录了 12 道公开历史真实工单（72 条）与 8/9 文件发票阈值对照（12 条）在 `deepseek-v4.1-flash-1214` 下的 `baseline_react` vs `adaptive_harness` 成对三轮实测，以及将遗留静态 `16k` 压缩阈值修复为按模型上下文窗口动态 `60% / 512k` 后的全量复测前后对照（`adaptive_harness` 严格通过由 14/36=38.9% 升至 **23/36=63.9%**、未命中降 **50.1%**、三轮均通过达 **7/12=58.3%** 反超 `baseline_react` 4/12=33.3%，`baseline_react` 严格通过 24/36=66.7%）。[v0.52 真实开发缓存报告](CACHE_V52.md)与[逐轮脱敏数据](cache-v52.csv)记录了冻结提交 `a4754cb` 上 4 类真实开发场景 × 3 轮的 `v0.51.0` vs `v0.52.0` 云端对照（`deepseek-v4.1-flash-1214` 连续开发热缓存由 94.378% 升至 **96.409%** 达标，`qwen4-35b-a3b` 达 100% 零客户端前缀失效且费用降 20.3%，因 256-token 服务端分页粒度停在 94.526%）。此前[本地缓存报告](CACHE.md)记录了 40 轮固定回放（热缓存 96.014%），另有一份 [14 题历史评测](BENCHMARK_REPORT.md)。各组条件不同，分开保留。
@@ -35,12 +35,12 @@
 
 ## v0.54 · Worker 交接与改动保护
 
-- [ ] **W1　保存交接基线。** 记录 Worker 起始提交、改动路径、补丁及验证结果。返回主工作区时重新比较文件状态。
-- [ ] **W2　展示冲突预览。** 区分可直接接收、与用户改动重叠、文件已删除或改名的情况，允许按文件或修改块选择。
-- [ ] **W3　支持撤销和复验。** 采纳前保存可撤销快照。采纳后标记旧验收已过期，在最终工作区重新执行约定的检查。
-- [ ] **W4　覆盖混合工作区。** 在已有暂存改动、未暂存改动和未跟踪草稿的仓库中，分别验证采纳、拒绝、冲突、撤销与重试。
+- [x] **W1　保存交接基线。** 提交 [de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f) · 在 [worktree.py](../forge_agent/sandbox/worktree.py) 记录 40 位 `base_commit`，在 [store.py](../forge_agent/storage/store.py) 新增 `worker_handoffs` 表，由 [worker_handoff.py](../forge_agent/core/worker_handoff.py) 与 [subagent.py](../forge_agent/core/subagent.py) 自动持久化 Worker 改动路径、LF 规范化 SHA-256、Unified Diff 补丁及验证结果，返回主工作区时实时重检。
+- [x] **W2　展示冲突预览。** 提交 [de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f) · 在 [worker_handoff.py](../forge_agent/core/worker_handoff.py) 与 [diff_hunks.py](../forge_agent/core/diff_hunks.py) 实现 `preview_id` 内容与 `workspace_revision` 绑定预览，区分 `clean`/`conflict`/`deleted`/`renamed`（含 `git mv` 与文件系统改名）/`already_applied`/`blocked`，支持按文件或按修改块（Hunk）选择；已在 [server.py](../forge_agent/api/server.py) 与 [index.html](../forge_agent/web/index.html) 接入 6 项 REST 接口与无内联 XSS 预览弹窗。
+- [x] **W3　支持撤销和复验。** 提交 [de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f) · 采纳前自动保存 Shadow Git 快照与受影响文件前后哈希，原子写回且零触碰未选文件与 `.git/index`；采纳后立即标记旧 Worktree 验收为 `stale`，在最终主工作区执行约定 Stop 复验并绑定最新 `workspace_revision`；撤销前校验文件未遭二次编辑，拒绝静默覆盖。
+- [x] **W4　覆盖混合工作区。** 提交 [de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f) · 在 [test_v54_worker_handoff.py](../tests/test_v54_worker_handoff.py) 中针对同时含暂存改动、未暂存改动与未跟踪草稿的 Git 仓库全链路验证采纳、拒绝、冲突 `409`、过期预览 `409`、撤销、重试（`retry_of`）与复验。
 
-**验收**　固定回归场景中，静默覆盖、误提交和重复计费均为零。未选文件及其暂存状态保持不变，最终验收对应当前工作区。
+**验收结果**　固定回归场景与全量离线测试全部通过（`268 passed, 2 skipped`，含 [test_v54_worker_handoff.py](../tests/test_v54_worker_handoff.py) 4/4 与安全/XSS 回归）：静默覆盖 = 0、误提交 = 0、重复计费 = 0；未选文件及 `.git/index` 暂存状态保持不变；最终验收严格绑定当前主工作区版本并在外部编辑后自动失效。
 
 ## v0.55 · 规则透明与故障恢复
 
