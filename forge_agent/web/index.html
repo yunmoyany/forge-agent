@@ -728,14 +728,14 @@
                   <div class="set-row-title">最大推理步数 (max_steps)</div>
                   <div class="set-row-desc">单轮任务允许的最大工具调用循环次数。</div>
                 </div>
-                <div class="set-row-ctrl"><input id="cfgMaxSteps" type="number" min="1" max="100" /></div>
+                <div class="set-row-ctrl"><input id="cfgMaxSteps" type="number" min="1" max="250" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
                   <div class="set-row-title">单次 Token 预算熔断</div>
-                  <div class="set-row-desc">累计消耗超过阈值时自动止损退出。</div>
+                  <div class="set-row-desc">累计消耗超过阈值时自动止损退出（0 表示不限累计 Token，推荐配合美元预算使用）。</div>
                 </div>
-                <div class="set-row-ctrl"><input id="cfgMaxBudget" type="number" min="2000" max="10000000" step="10000" /></div>
+                <div class="set-row-ctrl"><input id="cfgMaxBudget" type="number" min="0" max="50000000" step="100000" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
@@ -763,7 +763,7 @@
                   <div class="set-row-title">大输出落盘截断字符数</div>
                   <div class="set-row-desc">超过该字符数的工具输出自动落盘至 .forge/tool_outputs/。</div>
                 </div>
-                <div class="set-row-ctrl"><input id="cfgToolMaxChars" type="number" min="500" max="50000" step="500" /></div>
+                <div class="set-row-ctrl"><input id="cfgToolMaxChars" type="number" min="500" max="150000" step="1000" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
@@ -774,10 +774,10 @@
               </div>
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">Explorer 子代理最大步数</div>
-                  <div class="set-row-desc">单次只读子代理检索任务的最大步数上限。</div>
+                  <div class="set-row-title">子代理最大步数 (subagent_max_steps)</div>
+                  <div class="set-row-desc">Explorer 最大步数（Worker 自动 +10 步且与主代理共享总预算）。</div>
                 </div>
-                <div class="set-row-ctrl"><input id="cfgSubagentSteps" type="number" min="1" max="20" /></div>
+                <div class="set-row-ctrl"><input id="cfgSubagentSteps" type="number" min="1" max="100" /></div>
               </div>
             </div>
 
@@ -5982,8 +5982,8 @@
         setDefaultExecMode(cfg.permission_mode, true);
       }
       $('cfgDockerImage').value = cfg.docker_image || 'python:3.12-slim';
-      $('cfgMaxSteps').value = cfg.max_steps ?? 25;
-      $('cfgMaxBudget').value = cfg.max_token_budget ?? 1500000;
+      $('cfgMaxSteps').value = cfg.max_steps ?? 50;
+      $('cfgMaxBudget').value = cfg.max_token_budget ?? 5000000;
       if ($('cfgMaxCostUsd')) $('cfgMaxCostUsd').value = cfg.max_cost_usd ?? 0;
       const autoCompactOn = cfg.auto_compact_threshold !== false;
       if ($('cfgAutoCompact')) $('cfgAutoCompact').checked = autoCompactOn;
@@ -5993,12 +5993,12 @@
         const effTok = Number(cfg.effective_compact_threshold_tokens || cfg.compact_threshold_tokens || 64000);
         $('cfgCompactEffectiveHint').textContent = autoCompactOn ? `当前生效: ${effTok.toLocaleString()} tok` : '当前使用下方手动阈值';
       }
-      $('cfgToolMaxChars').value = cfg.tool_output_max_chars ?? 12000;
+      $('cfgToolMaxChars').value = cfg.tool_output_max_chars ?? 30000;
       $('cfgDoomThreshold').value = cfg.doom_loop_threshold ?? 3;
-      $('cfgSubagentSteps').value = cfg.subagent_max_steps ?? 6;
+      $('cfgSubagentSteps').value = cfg.subagent_max_steps ?? 15;
 
       $('cfgRpmLimit').value = cfg.tenant_rpm_limit ?? 30;
-      $('cfgTpmLimit').value = cfg.tenant_tpm_limit ?? 1000000;
+      $('cfgTpmLimit').value = cfg.tenant_tpm_limit ?? 2000000;
       $('cfgOtlpEndpoint').value = cfg.otlp_endpoint || '';
       $('cfgDefaultWs').value = cfg.default_workspace || 'examples/buggy_calculator';
 
@@ -6046,16 +6046,16 @@
           sandbox_mode: $('cfgSandboxMode').value,
           permission_mode: state.settingsPermissionMode || 'default',
           docker_image: $('cfgDockerImage').value.trim(),
-          max_steps: parseInt($('cfgMaxSteps').value || '25', 10),
-          max_token_budget: parseInt($('cfgMaxBudget').value || '1500000', 10),
+          max_steps: parseInt($('cfgMaxSteps').value || '50', 10),
+          max_token_budget: parseInt($('cfgMaxBudget').value === '' ? '5000000' : $('cfgMaxBudget').value, 10),
           max_cost_usd: parseFloat($('cfgMaxCostUsd')?.value || '0') || 0,
           auto_compact_threshold: $('cfgAutoCompact') ? Boolean($('cfgAutoCompact').checked) : true,
           compact_threshold_tokens: parseInt($('cfgCompactThreshold').value || '64000', 10),
-          tool_output_max_chars: parseInt($('cfgToolMaxChars').value || '12000', 10),
+          tool_output_max_chars: parseInt($('cfgToolMaxChars').value || '30000', 10),
           doom_loop_threshold: parseInt($('cfgDoomThreshold').value || '3', 10),
-          subagent_max_steps: parseInt($('cfgSubagentSteps').value || '6', 10),
+          subagent_max_steps: parseInt($('cfgSubagentSteps').value || '15', 10),
           tenant_rpm_limit: parseInt($('cfgRpmLimit').value || '30', 10),
-          tenant_tpm_limit: parseInt($('cfgTpmLimit').value || '1000000', 10),
+          tenant_tpm_limit: parseInt($('cfgTpmLimit').value || '2000000', 10),
           otlp_endpoint: $('cfgOtlpEndpoint').value.trim(),
           default_workspace: $('cfgDefaultWs').value.trim(),
         };

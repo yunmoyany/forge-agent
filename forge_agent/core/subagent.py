@@ -13,7 +13,7 @@ from forge_agent.core.cache_metrics import rate
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import LLMClient, LLMResponse, estimate_llm_cost_usd
+from forge_agent.core.llm import LLMClient, LLMResponse, estimate_llm_cost_usd, resolve_compact_threshold
 from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.stuck import StuckDetector
@@ -62,8 +62,58 @@ def _record_call(parent: ToolContext | None, sub_id: str, purpose: str,
     return cost
 
 
-def _exhausted(parent: ToolContext | None, used: int, limit: int) -> bool:
-    return used >= limit or bool(parent and parent.budget_exhausted and parent.budget_exhausted())
+def _exhausted(parent: ToolContext | None, used: int, limit: int | None) -> bool:
+    if limit is not None and used >= limit:
+        return True
+    return bool(parent and parent.budget_exhausted and parent.budget_exhausted())
+
+
+def _prune_ephemeral_messages(
+    messages: list[dict[str, Any]],
+    context: ContextManager,
+    keep_recent: int = 6,
+) -> bool:
+    """Keep long-running subagent contexts inside the model's dynamic threshold.
+
+    - Tier 1 (>=75% of threshold): condense stale tool outputs older than `keep_recent` messages.
+    - Tier 2 (>=95% of threshold): collapse older middle turns into a structured handoff summary,
+      preserving system prompts, the initial delegated task, and recent tool/assistant pairs.
+    """
+    threshold = max(4_000, int(context.compact_threshold_tokens))
+    if len(messages) <= 3 + keep_recent:
+        return False
+    est = context.estimate_tokens(messages)
+    if est < int(threshold * 0.75):
+        return False
+
+    mutated = False
+    prune_end = len(messages) - keep_recent
+    for idx in range(3, prune_end):
+        m = messages[idx]
+        if m.get("role") != "tool":
+            continue
+        raw = str(m.get("content") or "")
+        if len(raw) >= 1200 and not raw.startswith("[Pruned stale "):
+            messages[idx] = {
+                **m,
+                "content": context._condense_stale_tool_output(m.get("name") or "tool", raw),
+            }
+            mutated = True
+
+    if context.estimate_tokens(messages) < int(threshold * 0.95):
+        return mutated
+
+    # Tier 2: collapse middle history aligned so we never orphan a tool response at the split boundary
+    split_idx = len(messages) - keep_recent
+    while split_idx > 3 and messages[split_idx].get("role") == "tool":
+        split_idx -= 1
+    if split_idx <= 4:
+        return mutated
+
+    older = messages[3:split_idx]
+    summary, _, _ = context._build_rule_summary(older)
+    messages[3:split_idx] = [{"role": "user", "content": summary}]
+    return True
 
 
 @dataclass(slots=True)
@@ -101,14 +151,17 @@ class ExplorerSubagent:
         self,
         llm: LLMClient,
         sandbox: SandboxBackend,
-        max_steps: int = 6,
-        max_token_budget: int = 120_000,
-        tool_output_max_chars: int = 8000,
+        max_steps: int = 15,
+        max_token_budget: int | None = None,
+        tool_output_max_chars: int = 30_000,
+        doom_loop_threshold: int = 3,
+        compact_threshold_tokens: int | None = None,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
         self.max_steps = max_steps
         self.max_token_budget = max_token_budget
+        self.doom_loop_threshold = max(2, int(doom_loop_threshold))
         self.tools = build_readonly_explorer_registry()
         self.hooks = HookEngine(
             [
@@ -119,7 +172,19 @@ class ExplorerSubagent:
                 )
             ]
         )
-        self.context = ContextManager(tool_output_max_chars=tool_output_max_chars)
+        resolved_compact = (
+            int(compact_threshold_tokens)
+            if compact_threshold_tokens is not None and compact_threshold_tokens > 0
+            else (
+                resolve_compact_threshold(str(getattr(llm, "model", "") or ""))
+                if getattr(llm, "model", "")
+                else 64_000
+            )
+        )
+        self.context = ContextManager(
+            tool_output_max_chars=tool_output_max_chars,
+            compact_threshold_tokens=resolved_compact,
+        )
 
     async def explore(
         self,
@@ -175,6 +240,8 @@ class ExplorerSubagent:
         steps_taken = 0
         files_inspected: list[str] = []
         final_report = ""
+        stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
+        stuck_halted = False
 
         child_tool_ctx = ToolContext(
             workspace_root=workspace_root,
@@ -186,6 +253,7 @@ class ExplorerSubagent:
         for step in range(1, self.max_steps + 1):
             if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
                 break
+            _prune_ephemeral_messages(messages, self.context)
             steps_taken = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
             total_tokens += resp.prompt_tokens + resp.completion_tokens
@@ -205,18 +273,42 @@ class ExplorerSubagent:
                 final_report = resp.content
                 break
 
-            async def _run_sub_tc(tc_item: Any) -> tuple[Any, str]:
+            # Pre-check stuck loops deterministically before running read-only calls concurrently
+            pre_actions: list[tuple[Any, str | None]] = []
+            for tc_item in resp.tool_calls:
+                if isinstance(tc_item.arguments, dict) and "_parse_error" in tc_item.arguments:
+                    pre_actions.append((tc_item, None))
+                    continue
+                pre_sig = stuck_detector.check_pre_call(tc_item.name, tc_item.arguments)
+                if pre_sig is not None and pre_sig.recovery_stage == "halt":
+                    stuck_halted = True
+                    final_report = (
+                        f"Explorer halted due to stuck loop ({pre_sig.pattern}): {pre_sig.message}\n"
+                        f"Files inspected: {', '.join(files_inspected) or 'none'}"
+                    )
+                    break
+                if pre_sig is not None and pre_sig.recovery_stage == "nudge":
+                    pre_actions.append((tc_item, f"[Stuck Guard] {pre_sig.message}"))
+                else:
+                    pre_actions.append((tc_item, None))
+            if stuck_halted:
+                break
+
+            async def _run_sub_tc(tc_item: Any, override_out: str | None) -> tuple[Any, str, bool]:
+                if override_out is not None:
+                    return tc_item, override_out, False
                 if isinstance(tc_item.arguments, dict) and "_parse_error" in tc_item.arguments:
                     raw_snip = str(tc_item.arguments.get("_parse_error", ""))[:200]
                     return (
                         tc_item,
                         f"Error: Malformed JSON arguments for tool '{tc_item.name}' ({raw_snip!r}). "
                         "Please emit strictly valid JSON matching its schema.",
+                        True,
                     )
                 # Enforce security hook (strictly blocks .env / private keys even in read-only mode)
                 decision = self.hooks.evaluate_pre_tool(tc_item.name, tc_item.arguments)
                 if decision.action != HookAction.ALLOW:
-                    return tc_item, f"Blocked in read-only explorer subagent: {decision.reason}"
+                    return tc_item, f"Blocked in read-only explorer subagent: {decision.reason}", True
                 if tc_item.name == "read_file" and tc_item.arguments.get("path"):
                     p = str(tc_item.arguments["path"])
                     if p not in files_inspected:
@@ -225,11 +317,24 @@ class ExplorerSubagent:
                 out_str, _ = self.context.truncate_or_spill(
                     redact_text(exec_res.output), workspace_root=workspace_root, tool_call_id=tc_item.id
                 )
-                return tc_item, out_str
+                return tc_item, out_str, exec_res.is_error
 
             # Execute read-only tool calls in parallel via asyncio.gather while preserving result order
-            batch_out = await asyncio.gather(*(_run_sub_tc(tc) for tc in resp.tool_calls))
-            for tc, out in batch_out:
+            batch_out = await asyncio.gather(*(_run_sub_tc(tc, ov) for tc, ov in pre_actions))
+            for tc, out, is_err in batch_out:
+                if not (isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments):
+                    post_sig = stuck_detector.record_observation(
+                        tc.name, tc.arguments, is_error=is_err, output=out
+                    )
+                    if post_sig is not None and post_sig.recovery_stage == "halt":
+                        stuck_halted = True
+                        final_report = (
+                            f"Explorer halted due to repeated errors ({post_sig.pattern}): {post_sig.message}\n"
+                            f"Files inspected: {', '.join(files_inspected) or 'none'}"
+                        )
+                        break
+                    if post_sig is not None and post_sig.recovery_stage == "nudge":
+                        out = f"{out}\n\n[Stuck Guard] {post_sig.message}"
                 messages.append(
                     {
                         "role": "tool",
@@ -238,6 +343,8 @@ class ExplorerSubagent:
                         "content": out,
                     }
                 )
+            if stuck_halted:
+                break
 
             if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
                 break
@@ -294,9 +401,11 @@ class ExplorerSubagent:
 def build_explorer_subagent_tool(
     llm: LLMClient,
     sandbox: SandboxBackend,
-    max_steps: int = 6,
-    max_token_budget: int = 120_000,
-    tool_output_max_chars: int = 8000,
+    max_steps: int = 15,
+    max_token_budget: int | None = None,
+    tool_output_max_chars: int = 30_000,
+    doom_loop_threshold: int = 3,
+    compact_threshold_tokens: int | None = None,
 ) -> Tool:
     """Expose `delegate_explore` as a read-only tool in the parent AgentHarness."""
 
@@ -306,6 +415,8 @@ def build_explorer_subagent_tool(
         max_steps=max_steps,
         max_token_budget=max_token_budget,
         tool_output_max_chars=tool_output_max_chars,
+        doom_loop_threshold=doom_loop_threshold,
+        compact_threshold_tokens=compact_threshold_tokens,
     )
 
     async def _delegate_explore(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -416,10 +527,11 @@ class WorkerSubagent:
         self,
         llm: LLMClient,
         sandbox: SandboxBackend,
-        max_steps: int = 8,
-        max_token_budget: int = 240_000,
-        tool_output_max_chars: int = 8000,
+        max_steps: int = 25,
+        max_token_budget: int | None = None,
+        tool_output_max_chars: int = 30_000,
         doom_loop_threshold: int = 3,
+        compact_threshold_tokens: int | None = None,
         store: SessionStore | None = None,
     ) -> None:
         self.llm = llm
@@ -429,7 +541,19 @@ class WorkerSubagent:
         self.doom_loop_threshold = max(2, int(doom_loop_threshold))
         self.store = store
         self.tools = build_worker_registry()
-        self.context = ContextManager(tool_output_max_chars=tool_output_max_chars)
+        resolved_compact = (
+            int(compact_threshold_tokens)
+            if compact_threshold_tokens is not None and compact_threshold_tokens > 0
+            else (
+                resolve_compact_threshold(str(getattr(llm, "model", "") or ""))
+                if getattr(llm, "model", "")
+                else 64_000
+            )
+        )
+        self.context = ContextManager(
+            tool_output_max_chars=tool_output_max_chars,
+            compact_threshold_tokens=resolved_compact,
+        )
 
     async def execute_task(
         self,
@@ -537,6 +661,7 @@ class WorkerSubagent:
                 status = "budget_exceeded"
                 final_report = "Worker budget reached."
                 break
+            _prune_ephemeral_messages(messages, self.context)
             steps_taken = step
             child_ctx.step = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
@@ -717,10 +842,11 @@ class WorkerSubagent:
 def build_worker_subagent_tool(
     llm: LLMClient,
     sandbox: SandboxBackend,
-    max_steps: int = 8,
-    max_token_budget: int = 240_000,
-    tool_output_max_chars: int = 8000,
+    max_steps: int = 25,
+    max_token_budget: int | None = None,
+    tool_output_max_chars: int = 30_000,
     doom_loop_threshold: int = 3,
+    compact_threshold_tokens: int | None = None,
     store: SessionStore | None = None,
     post_hooks: PostToolHookRunner | None = None,
 ) -> Tool:
@@ -733,6 +859,7 @@ def build_worker_subagent_tool(
         max_token_budget=max_token_budget,
         tool_output_max_chars=tool_output_max_chars,
         doom_loop_threshold=doom_loop_threshold,
+        compact_threshold_tokens=compact_threshold_tokens,
         store=store,
     )
 

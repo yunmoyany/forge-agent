@@ -24,7 +24,8 @@ from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeSpec, RecipeStep, run_recipe
 from forge_agent.core.repomap import _PARSE_CACHE, _parse_file_cached
 from forge_agent.core.runtime_config import RuntimeLLMConfig
-from forge_agent.core.subagent import ExplorerSubagent, WorkerSubagent
+from forge_agent.core.subagent import ExplorerSubagent, WorkerSubagent, _prune_ephemeral_messages
+from forge_agent.tools.registry import ToolContext
 from forge_agent.eval.runner import EvalRunner
 from forge_agent.sandbox.local import LocalSandbox
 from forge_agent.storage.store import SessionStore
@@ -134,19 +135,28 @@ async def test_a1_dynamic_compaction_persists_across_settings_reload_and_full_st
         # light=1 must include SYSTEM_PROMPT / observed LLM prompt_tokens and never collapse to ~10 tokens
         assert light_detail["stats"]["context_tokens_est"] >= 12_000
 
-        # Raised manual caps: 800k compact threshold & 3M max_token_budget accepted without clamping to 500k/1M
+        # Raised caps: 800k compact threshold, 0 (unlimited) or 3M max_token_budget, 200 max_steps, 120k tool chars, 60 subagent steps
         upd = client.post(
             "/api/config/settings",
             json={
                 "auto_compact_threshold": False,
                 "compact_threshold_tokens": 800_000,
                 "max_token_budget": 3_000_000,
+                "max_steps": 200,
+                "tool_output_max_chars": 120_000,
+                "subagent_max_steps": 60,
             },
         )
         assert upd.status_code == 200
         assert upd.json()["compact_threshold_tokens"] == 800_000
         assert upd.json()["max_token_budget"] == 3_000_000
+        assert upd.json()["max_steps"] == 200
+        assert upd.json()["tool_output_max_chars"] == 120_000
+        assert upd.json()["subagent_max_steps"] == 60
         assert upd.json()["auto_compact_threshold"] is False
+        upd_unlim = client.post("/api/config/settings", json={"max_token_budget": 0})
+        assert upd_unlim.status_code == 200
+        assert upd_unlim.json()["max_token_budget"] == 0
 
     # CLI /context defaults dynamically when compact_threshold is not overridden
     repl_state = _ReplState(session_id=sid, mode="code", workspace=tmp_path)
@@ -164,19 +174,54 @@ async def test_a1_dynamic_compaction_persists_across_settings_reload_and_full_st
 @pytest.mark.asyncio
 async def test_a2_subagent_defaults_budget_scaling_and_worker_stuck_detector(tmp_path: Path):
     cfg = Settings(_env_file=None, forge_db_path=str(tmp_path / "forge.db"))
-    assert cfg.forge_max_token_budget == 1_500_000
-    assert cfg.forge_tenant_tpm_limit == 1_000_000
+    assert cfg.forge_max_steps == 50
+    assert cfg.forge_max_token_budget == 5_000_000
+    assert cfg.forge_tool_output_max_chars == 30_000
+    assert cfg.forge_subagent_max_steps == 15
+    assert cfg.forge_tenant_tpm_limit == 2_000_000
 
     sandbox = LocalSandbox(tmp_path)
     exp = ExplorerSubagent(_MockLLM("deepseek-v4"), sandbox)
     wrk = WorkerSubagent(_MockLLM("deepseek-v4"), sandbox)
-    assert exp.max_token_budget == 120_000
-    assert exp.context.tool_output_max_chars == 8000
-    assert wrk.max_token_budget == 240_000
-    assert wrk.context.tool_output_max_chars == 8000
+    assert exp.max_steps == 15
+    assert exp.max_token_budget is None
+    assert exp.context.tool_output_max_chars == 30_000
+    assert exp.context.compact_threshold_tokens == 512_000
+    assert wrk.max_steps == 25
+    assert wrk.max_token_budget is None
+    assert wrk.context.tool_output_max_chars == 30_000
+    assert wrk.context.compact_threshold_tokens == 512_000
 
-    # WorkerSubagent catches repeated identical tool calls via StuckDetector and halts before max_steps
+    # Subagents do NOT artificially stop at 240k+ cumulative tokens when max_token_budget=None,
+    # and DO respect parent.budget_exhausted() when parent budget runs out.
     (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    heavy_step = LLMResponse(
+        content="",
+        tool_calls=[ToolCall(id="tc_big", name="read_file", arguments={"path": "a.txt"})],
+        prompt_tokens=300_000,
+        completion_tokens=1_000,
+        model="deepseek-v4",
+    )
+    done_step = LLMResponse(content="finished after 600k cumulative", prompt_tokens=300_000, completion_tokens=500, model="deepseek-v4")
+    exp_high = ExplorerSubagent(_MockLLM("deepseek-v4", responses=[heavy_step, done_step]), sandbox)
+    res_high = await exp_high.explore("inspect heavy repo")
+    assert res_high.total_tokens == 601_500
+    assert "finished after 600k" in res_high.report
+
+    parent_hit = {"exhausted": False}
+    pctx = ToolContext(
+        workspace_root=tmp_path,
+        sandbox=sandbox,
+        session_id="s1",
+        run_id="r1",
+        budget_exhausted=lambda: parent_hit["exhausted"],
+    )
+    parent_hit["exhausted"] = True
+    exp_parent_stop = ExplorerSubagent(_MockLLM("deepseek-v4", responses=[done_step]), sandbox)
+    res_pstop = await exp_parent_stop.explore("blocked by parent", parent_ctx=pctx)
+    assert res_pstop.steps == 0 and "budget" in res_pstop.report.lower()
+
+    # ExplorerSubagent catches repeated identical read calls via StuckDetector and halts before max_steps
     repeat_call = LLMResponse(
         content="",
         tool_calls=[ToolCall(id="tc1", name="read_file", arguments={"path": "a.txt"})],
@@ -184,12 +229,47 @@ async def test_a2_subagent_defaults_budget_scaling_and_worker_stuck_detector(tmp
         completion_tokens=40,
         model="deepseek-v4",
     )
+    exp_loop = ExplorerSubagent(_MockLLM("deepseek-v4", responses=[repeat_call] * 12), sandbox, max_steps=10, doom_loop_threshold=2)
+    exp_res = await exp_loop.explore("Inspect a.txt repeatedly")
+    assert exp_res.steps < 10
+    assert "stuck" in exp_res.report.lower()
+
+    # WorkerSubagent catches repeated identical tool calls via StuckDetector and halts before max_steps
     looping_llm = _MockLLM("deepseek-v4", responses=[repeat_call] * 12)
     worker = WorkerSubagent(looping_llm, sandbox, max_steps=10, doom_loop_threshold=2)
     res = await worker.execute_task("Inspect a.txt repeatedly")
     assert res.status == "stuck_halted"
     assert res.steps < 10
     assert "stuck" in res.report.lower()
+
+    # Subagent ephemeral context pruning condenses stale tool outputs and collapses middle turns above threshold
+    cm_small = ContextManager(compact_threshold_tokens=4_000)
+    ephem: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "system", "content": "ws"},
+        {"role": "user", "content": "task"},
+    ]
+    for i in range(6):
+        ephem.append({"role": "assistant", "content": f"step {i}", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
+        ephem.append({"role": "tool", "tool_call_id": f"c{i}", "name": "read_file", "content": ("line\n" * 600)})
+    before_tok = cm_small.estimate_tokens(ephem)
+    assert _prune_ephemeral_messages(ephem, cm_small, keep_recent=4) is True
+    assert cm_small.estimate_tokens(ephem) < before_tok
+
+    # AgentHarness max_token_budget=0 means unlimited cumulative tokens
+    store = SessionStore(tmp_path / "unlim.db")
+    sid = store.create_session(workspace=str(tmp_path), title="unlim", sandbox_mode="local", model="deepseek-v4")["id"]
+    unlim_cfg = Settings(_env_file=None, forge_db_path=str(tmp_path / "unlim.db"), forge_max_token_budget=0)
+    h_unlim, _ = assemble_harness(
+        cfg=unlim_cfg,
+        llm=_MockLLM("deepseek-v4", responses=[LLMResponse(content="done", prompt_tokens=10_000_000, completion_tokens=500, model="deepseek-v4")]),
+        sandbox=sandbox,
+        store=store,
+        approvals=ApprovalManager(),
+    )
+    run_res = await h_unlim.run(sid, "huge prompt")
+    assert run_res.status == "completed"
+    assert run_res.total_tokens == 10_000_500
 
 
 @pytest.mark.asyncio

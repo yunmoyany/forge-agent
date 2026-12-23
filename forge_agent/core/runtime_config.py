@@ -359,12 +359,12 @@ class RuntimeLLMConfig:
 
         prev_compact_threshold = s.forge_compact_threshold_tokens
         bounds = {
-            "max_steps": ("forge_max_steps", 1, 100),
-            "max_token_budget": ("forge_max_token_budget", 2000, 10_000_000),
+            "max_steps": ("forge_max_steps", 1, 250),
+            "max_token_budget": ("forge_max_token_budget", 0, 50_000_000),
             "compact_threshold_tokens": ("forge_compact_threshold_tokens", 1000, 1_000_000),
-            "tool_output_max_chars": ("forge_tool_output_max_chars", 500, 50_000),
+            "tool_output_max_chars": ("forge_tool_output_max_chars", 500, 150_000),
             "doom_loop_threshold": ("forge_doom_loop_threshold", 2, 10),
-            "subagent_max_steps": ("forge_subagent_max_steps", 1, 20),
+            "subagent_max_steps": ("forge_subagent_max_steps", 1, 100),
             "tenant_rpm_limit": ("forge_tenant_rpm_limit", 1, 10_000),
             "tenant_tpm_limit": ("forge_tenant_tpm_limit", 1000, 50_000_000),
         }

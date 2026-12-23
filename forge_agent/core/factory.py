@@ -114,21 +114,39 @@ def assemble_harness(
     )
     post_hooks = PostToolHookRunner(hook_store=effective_post_hook_store)
 
+    resolved_compact_threshold = resolve_session_compact_threshold(
+        cfg,
+        str(getattr(llm, "model", "") or ""),
+        explicit_tokens=compact_threshold_tokens,
+    )
+    dynamic_auto_compact = bool(
+        (compact_threshold_tokens is None or compact_threshold_tokens <= 0)
+        and cfg.forge_auto_compact_threshold
+        and not (
+            "forge_compact_threshold_tokens" in cfg.model_fields_set
+            and "forge_auto_compact_threshold" not in cfg.model_fields_set
+        )
+    )
+    effective_doom_threshold = (
+        cfg.forge_doom_loop_threshold if doom_loop_threshold is None else doom_loop_threshold
+    )
+
     # 2. Isolated Read-Only Explorer Subagent & General-Purpose Worker Subagent (optional Git Worktree)
+    # Subagents share the parent's global token/USD budget (`max_token_budget=None`), inherit the full
+    # tool output truncation limit and dynamic compaction threshold, and guard against loops via StuckDetector.
     use_explorer = (
         cfg.forge_enable_explorer_subagent if enable_explorer is None else enable_explorer
     ) and is_complex_repo
     if use_explorer:
-        explorer_budget = max(32_000, min(250_000, int(cfg.forge_max_token_budget * 0.25)))
-        worker_budget = max(64_000, min(500_000, int(cfg.forge_max_token_budget * 0.40)))
-        sub_tool_chars = max(4000, min(16000, int(cfg.forge_tool_output_max_chars)))
         registry.register(
             build_explorer_subagent_tool(
                 llm=llm,
                 sandbox=sandbox,
                 max_steps=cfg.forge_subagent_max_steps,
-                max_token_budget=explorer_budget,
-                tool_output_max_chars=sub_tool_chars,
+                max_token_budget=None,
+                tool_output_max_chars=cfg.forge_tool_output_max_chars,
+                doom_loop_threshold=effective_doom_threshold,
+                compact_threshold_tokens=resolved_compact_threshold,
             )
         )
         if enable_worker_subagent:
@@ -136,12 +154,11 @@ def assemble_harness(
                 build_worker_subagent_tool(
                     llm=llm,
                     sandbox=sandbox,
-                    max_steps=max(6, cfg.forge_subagent_max_steps + 2),
-                    max_token_budget=worker_budget,
-                    tool_output_max_chars=sub_tool_chars,
-                    doom_loop_threshold=(
-                        cfg.forge_doom_loop_threshold if doom_loop_threshold is None else doom_loop_threshold
-                    ),
+                    max_steps=max(25, cfg.forge_subagent_max_steps + 10),
+                    max_token_budget=None,
+                    tool_output_max_chars=cfg.forge_tool_output_max_chars,
+                    doom_loop_threshold=effective_doom_threshold,
+                    compact_threshold_tokens=resolved_compact_threshold,
                     store=store if include_todo_tool else None,
                     post_hooks=post_hooks,
                 )
@@ -175,20 +192,6 @@ def assemble_harness(
             )
         ]
     )
-    resolved_compact_threshold = resolve_session_compact_threshold(
-        cfg,
-        str(getattr(llm, "model", "") or ""),
-        explicit_tokens=compact_threshold_tokens,
-    )
-    dynamic_auto_compact = bool(
-        (compact_threshold_tokens is None or compact_threshold_tokens <= 0)
-        and cfg.forge_auto_compact_threshold
-        and not (
-            "forge_compact_threshold_tokens" in cfg.model_fields_set
-            and "forge_auto_compact_threshold" not in cfg.model_fields_set
-        )
-    )
-
     context_mgr = ContextManager(
         tool_output_max_chars=cfg.forge_tool_output_max_chars,
         compact_threshold_tokens=resolved_compact_threshold,
@@ -213,8 +216,6 @@ def assemble_harness(
         max_steps=cfg.forge_max_steps if max_steps is None else max_steps,
         max_token_budget=cfg.forge_max_token_budget,
         max_cost_usd=cfg.forge_max_cost_usd,
-        doom_loop_threshold=(
-            cfg.forge_doom_loop_threshold if doom_loop_threshold is None else doom_loop_threshold
-        ),
+        doom_loop_threshold=effective_doom_threshold,
     )
     return harness, skill_registry

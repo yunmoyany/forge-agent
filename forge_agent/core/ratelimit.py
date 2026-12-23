@@ -36,7 +36,7 @@ class _Bucket:
 class TenantRateLimiter:
     """Per-tenant RPM (runs/min) and TPM (tokens/min) Token Bucket governance limiter."""
 
-    def __init__(self, rpm_limit: int = 30, tpm_limit: int = 1_000_000, max_tenants: int = 1000) -> None:
+    def __init__(self, rpm_limit: int = 30, tpm_limit: int = 2_000_000, max_tenants: int = 1000) -> None:
         self.rpm_limit = max(1, rpm_limit)
         self.tpm_limit = max(1000, tpm_limit)
         self.max_tenants = max(16, int(max_tenants))

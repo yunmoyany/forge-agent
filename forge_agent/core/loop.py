@@ -84,8 +84,8 @@ class AgentHarness:
         context_manager: ContextManager | None = None,
         approval_manager: ApprovalManager | None = None,
         telemetry_exporter: OTelSpanExporter | None = None,
-        max_steps: int = 20,
-        max_token_budget: int = 64000,
+        max_steps: int = 50,
+        max_token_budget: int = 5_000_000,
         max_cost_usd: float = 0.0,
         doom_loop_threshold: int = 3,
     ) -> None:
@@ -250,7 +250,7 @@ class AgentHarness:
             return result
 
         def budget_exhausted() -> bool:
-            return total_tokens >= self.max_token_budget or (
+            return (self.max_token_budget > 0 and total_tokens >= self.max_token_budget) or (
                 self.max_cost_usd > 0 and total_cost_usd >= self.max_cost_usd
             )
 
@@ -272,7 +272,7 @@ class AgentHarness:
             total_cost_usd = round(total_cost_usd + call["cost_usd"], 6)
 
         async def check_budget() -> RunResult | None:
-            if total_tokens >= self.max_token_budget:
+            if self.max_token_budget > 0 and total_tokens >= self.max_token_budget:
                 reason = f"Stopped: token budget exceeded ({total_tokens} >= {self.max_token_budget})."
             elif self.max_cost_usd > 0 and total_cost_usd >= self.max_cost_usd:
                 reason = f"Stopped: cost budget exceeded (${total_cost_usd:.4f} >= ${self.max_cost_usd:.4f})."
