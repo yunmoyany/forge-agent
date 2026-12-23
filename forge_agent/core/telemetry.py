@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import redact_text, redact_value
 
 
 def _trace_id_from_run(run_id: str) -> str:
@@ -77,7 +77,8 @@ class OTelSpanExporter:
                 attrs["gen_ai.usage.input_tokens"] = prompt_tokens
 
         if metadata:
-            for k, v in metadata.items():
+            safe_meta = redact_value(metadata)
+            for k, v in safe_meta.items():
                 if isinstance(v, str):
                     attrs[f"forge.meta.{k}"] = redact_text(v)
                 elif isinstance(v, (int, float, bool)):
@@ -164,6 +165,11 @@ class OTelSpanExporter:
         }
 
     async def _push_otlp(self, span: dict[str, Any]) -> None:
+        from forge_agent.core.providers import validate_provider_url_async
+
+        ok_url, _ = await validate_provider_url_async(self.otlp_endpoint)
+        if not ok_url:
+            return
         otlp_payload = self._build_otlp_payload(span)
         try:
             if self._http_client is None or self._http_client.is_closed:

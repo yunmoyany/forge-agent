@@ -25,6 +25,7 @@ from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
+from forge_agent.core.llm import resolve_compact_threshold, resolve_session_compact_threshold
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
@@ -669,9 +670,14 @@ async def handle_repl_command(
     provider: str,
     model: str,
     sandbox_mode: str,
-    compact_threshold: int = 24000,
+    compact_threshold: int = 0,
 ) -> tuple[bool, str]:
     """Handle built-in `forge chat` REPL slash commands. Returns (should_exit, output_text)."""
+    effective_compact_threshold = (
+        compact_threshold
+        if compact_threshold and compact_threshold > 0
+        else (resolve_compact_threshold(model) if (model or "").strip() else 64000)
+    )
     parts = raw_line.strip().split(None, 1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -702,7 +708,7 @@ async def handle_repl_command(
         return False, f"Switched mode to '{chosen.id}' ({chosen.label}; read_only={chosen.read_only})."
 
     if cmd == "/context":
-        ctx_mgr = ContextManager(compact_threshold_tokens=compact_threshold)
+        ctx_mgr = ContextManager(compact_threshold_tokens=effective_compact_threshold)
         msgs = store.get_messages(state.session_id, include_compacted=True)
         todos = store.get_todos(state.session_id)
         bd = ctx_mgr.inspect_context_breakdown(msgs, state.workspace, sandbox_mode, active_todos=todos or None)
@@ -735,7 +741,7 @@ async def handle_repl_command(
             return False, f"git diff unavailable: {exc}"
 
     if cmd == "/compact":
-        ctx_mgr = ContextManager(compact_threshold_tokens=compact_threshold)
+        ctx_mgr = ContextManager(compact_threshold_tokens=effective_compact_threshold)
         info = ctx_mgr.maybe_compact(
             store=store,
             session_id=state.session_id,
@@ -865,7 +871,7 @@ async def _chat_repl_async(
                     provider=chosen_provider,
                     model=chosen_model,
                     sandbox_mode=chosen_sandbox,
-                    compact_threshold=cfg.forge_compact_threshold_tokens,
+                    compact_threshold=resolve_session_compact_threshold(cfg, chosen_model),
                 )
                 if msg:
                     console.print(msg)

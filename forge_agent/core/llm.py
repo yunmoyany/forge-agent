@@ -236,6 +236,36 @@ def resolve_compact_threshold(
     return max(min_tokens, min(max_tokens, scaled))
 
 
+def resolve_session_compact_threshold(
+    cfg: Any,
+    model: str = "",
+    *,
+    explicit_tokens: int | None = None,
+) -> int:
+    """Resolve effective compaction threshold consistently across Harness, API pressure bars, and CLI.
+
+    Priority:
+    1. Caller's explicit `explicit_tokens > 0`.
+    2. Dynamic model-window scaling (`ratio` of inferred context window, capped at 512k)
+       when `cfg.forge_auto_compact_threshold` is enabled and `forge_compact_threshold_tokens`
+       was not manually pinned via env/Settings override, and `model` is non-empty.
+    3. Fallback to `cfg.forge_compact_threshold_tokens`.
+    """
+    if explicit_tokens is not None and explicit_tokens > 0:
+        return int(explicit_tokens)
+    auto = bool(getattr(cfg, "forge_auto_compact_threshold", True))
+    fields_set = getattr(cfg, "model_fields_set", set()) or set()
+    manual_override = (
+        "forge_compact_threshold_tokens" in fields_set
+        and "forge_auto_compact_threshold" not in fields_set
+    )
+    clean_model = (model or "").strip()
+    if auto and not manual_override and clean_model:
+        ratio = float(getattr(cfg, "forge_compact_threshold_ratio", 0.60) or 0.60)
+        return resolve_compact_threshold(clean_model, ratio=ratio)
+    return max(1000, int(getattr(cfg, "forge_compact_threshold_tokens", 64000) or 64000))
+
+
 DeltaCallback = Callable[[str], Awaitable[None]]
 
 

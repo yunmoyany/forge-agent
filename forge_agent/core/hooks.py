@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol
 
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.tools.web_fetch import validate_public_url
+
+_WIN_ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%|![A-Za-z_][A-Za-z0-9_]*!")
+_SHELL_GLOB_RE = re.compile(r"[*?\[\]]")
 
 
 @dataclass(slots=True)
@@ -18,16 +22,21 @@ class ParsedShellCommand:
     has_substitution: bool
 
 
-def parse_shell_command(cmd: str) -> ParsedShellCommand:
+def parse_shell_command(cmd: str, *, is_windows: bool | None = None) -> ParsedShellCommand:
     """Quote-aware shell splitter separating unquoted `&&`, `||`, `;`, `|`, newlines,
-    while detecting unquoted output redirection (`>`, `>>`) and command substitution (`$(...)`, backticks)."""
+    while detecting unquoted output redirection (`>`, `>>`) and command substitution (`$(...)`, backticks).
+
+    On Windows (`cmd.exe`), single quotes `'` and backslashes `\\` do NOT quote or escape shell
+    metacharacters (`&`, `|`, `>`, `<`), while `^` and `%VAR%` can obfuscate or expand commands.
+    """
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
     clauses: list[str] = []
     buf: list[str] = []
     in_single = False
     in_double = False
     escape = False
     has_redir = False
-    has_subst = False
+    has_subst = bool(win and _WIN_ENV_VAR_RE.search(cmd))
     n = len(cmd)
     i = 0
 
@@ -44,12 +53,12 @@ def parse_shell_command(cmd: str) -> ParsedShellCommand:
             escape = False
             i += 1
             continue
-        if ch == "\\" and not in_single:
+        if not win and ch == "\\" and not in_single:
             buf.append(ch)
             escape = True
             i += 1
             continue
-        if ch == "'" and not in_double:
+        if not win and ch == "'" and not in_double:
             in_single = not in_single
             buf.append(ch)
             i += 1
@@ -61,6 +70,9 @@ def parse_shell_command(cmd: str) -> ParsedShellCommand:
             continue
         if not in_single:
             if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+                has_subst = True
+            if win and not in_double and ch == "^":
+                # cmd.exe caret escape can smuggle `&`, `|`, `>`, or split secret filenames
                 has_subst = True
         if not in_single and not in_double:
             if ch in (";", "\n", "\r"):
@@ -83,7 +95,7 @@ def parse_shell_command(cmd: str) -> ParsedShellCommand:
                 _flush()
                 i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
                 continue
-            if ch == ">":
+            if ch in (">", "<"):
                 has_redir = True
         buf.append(ch)
         i += 1
@@ -93,6 +105,37 @@ def parse_shell_command(cmd: str) -> ParsedShellCommand:
         has_redirection=has_redir,
         has_substitution=has_subst,
     )
+
+
+def _extract_shell_secret_candidates(cmd: str) -> list[str]:
+    """Extract raw, de-quoted/de-escaped, and trailing-dot-stripped tokens for secret-file screening.
+
+    Catches obfuscations like `cat .e''nv`, `cat .e""nv`, `cat .e\\nv`, `cat .e^nv`,
+    and Windows trailing-dot bypasses like `cat .forge/.secret.key.`.
+    """
+    candidates: list[str] = []
+    # 1. Word-level split preserving intra-word quotes so `.e''nv` collapses to `.env`
+    for word in re.split(r"[\s;|&<>(),=]+", cmd):
+        if not word:
+            continue
+        candidates.append(word)
+        candidates.append(word.rstrip(". "))
+        unquoted = re.sub(r"[\"'^]", "", word)
+        if unquoted:
+            candidates.append(unquoted)
+            candidates.append(unquoted.rstrip(". "))
+        # Also collapse POSIX backslash escapes inside a word (e.g. `.e\nv` -> `.env`)
+        # without mangling Windows directory separators like `.forge\.secret.key`
+        if "\\" in unquoted:
+            bs_collapsed = re.sub(r"\\([A-Za-z0-9._-])", r"\1", unquoted)
+            candidates.append(bs_collapsed)
+            candidates.append(bs_collapsed.rstrip(". "))
+    # 2. Classic separator split (for quoted arguments like open('.env'))
+    for tok in re.split(r"[\s;|&<>\"'=(),]+", cmd):
+        if tok:
+            candidates.append(tok)
+            candidates.append(tok.rstrip(". "))
+    return candidates
 
 
 class HookAction(str, Enum):
@@ -259,12 +302,25 @@ class SecurityPolicyHook:
             if tool_name == "git_inspect":
                 raw_ref = str(arguments.get("ref", "")).strip()
                 if ":" in raw_ref:
-                    ref_target = raw_ref.split(":", 1)[1].strip().rstrip(". ")
-                    for pat in self.DENY_PATH_PATTERNS:
-                        if pat.search(ref_target):
+                    ref_parts = [p.strip().rstrip(". ") for p in raw_ref.split(":") if p.strip()]
+                    ref_parts.append(raw_ref.rsplit(":", 1)[1].strip().rstrip(". "))
+                    for ref_target in ref_parts:
+                        for pat in self.DENY_PATH_PATTERNS:
+                            if pat.search(ref_target):
+                                return HookDecision(
+                                    action=HookAction.DENY,
+                                    reason=f"Blocked git_inspect ref targeting sensitive secret path '{raw_ref}'.",
+                                    risk_level="high",
+                                )
+            if tool_name == "grep_search":
+                raw_glob = str(arguments.get("glob", "") or "").strip()
+                if raw_glob:
+                    glob_check = raw_glob.lstrip("!*").rstrip(". *")
+                    for cand in (raw_glob, glob_check):
+                        if any(pat.search(cand) for pat in self.DENY_PATH_PATTERNS) or ".forge" in cand.lower():
                             return HookDecision(
                                 action=HookAction.DENY,
-                                reason=f"Blocked git_inspect ref targeting sensitive secret path '{raw_ref}'.",
+                                reason=f"Blocked grep_search glob targeting sensitive secret pattern '{raw_glob}'.",
                                 risk_level="high",
                             )
         if tool_name == "apply_patch":
@@ -284,7 +340,8 @@ class SecurityPolicyHook:
                             )
 
         # 2. Read-only inspection, progressive skill loading, isolated explorer subagent,
-        #    and any explicitly registered read-only tools (after passing secret-path checks above).
+        #    and any explicitly registered read-only tools (excluding `web_fetch`, which has its own
+        #    SSRF + domain allowlist + HITL approval gate in section 3b).
         if (
             tool_name in {
                 "read_file", "grep_search", "glob_files", "repo_map",
@@ -292,7 +349,11 @@ class SecurityPolicyHook:
                 "todo_write", "load_skill", "delegate_explore",
                 "process_output", "process_list",
             }
-            or (not tool_name.startswith("mcp__") and tool_name in self.read_only_tools)
+            or (
+                tool_name != "web_fetch"
+                and not tool_name.startswith("mcp__")
+                and tool_name in self.read_only_tools
+            )
         ):
             user_rule = self._check_user_permission_rules(tool_name, arguments)
             if user_rule is not None and user_rule.action == HookAction.DENY:
@@ -385,9 +446,8 @@ class SecurityPolicyHook:
                         risk_level="high",
                     )
 
-            # Block shell commands that reference sensitive secret files (e.g. `cat .env`, `open('.env')`, `cp id_rsa`)
-            cmd_tokens = [tok for tok in re.split(r"[\s;|&<>\"'=(),]+", cmd) if tok]
-            for tok in cmd_tokens:
+            # Block shell commands that reference sensitive secret files (including quote/dot/escape obfuscations)
+            for tok in _extract_shell_secret_candidates(cmd):
                 for pat in self.DENY_PATH_PATTERNS:
                     if pat.search(tok):
                         return HookDecision(
@@ -400,10 +460,19 @@ class SecurityPolicyHook:
             clauses = parsed.clauses
 
             def _is_safe_clause(c: str) -> bool:
-                return any(
+                matched = any(
                     c == prefix or c.startswith(prefix + " ") or (prefix.endswith(" ") and c.startswith(prefix))
                     for prefix in self.SAFE_BASH_PREFIXES
                 )
+                if not matched:
+                    return False
+                # Never auto-allow shell file-readers with wildcard globs or `.forge` targets (e.g. `cat .en*`)
+                low_c = c.lower()
+                if low_c.startswith(("cat ", "head ", "tail ")):
+                    rest = c.split(None, 1)[1] if " " in c else ""
+                    if _SHELL_GLOB_RE.search(rest) or ".forge" in low_c:
+                        return False
+                return True
 
             # Evaluate user DENY rules against both full command and every individual clause first
             full_user_rule = self._check_user_permission_rules(tool_name, arguments)

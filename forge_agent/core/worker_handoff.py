@@ -64,13 +64,35 @@ def _sha256_canonical(raw: bytes | None, text: str | None, is_binary: bool) -> s
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
+def _strip_dot_slash(rel: str) -> str:
+    norm = rel.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _is_secret_rel(rel: str) -> bool:
+    from forge_agent.core.hooks import SecurityPolicyHook
+
+    norm = _strip_dot_slash(rel)
+    if not norm:
+        return False
+    stripped = norm.rstrip(". ")
+    return any(
+        pat.search(norm) or pat.search(stripped)
+        for pat in SecurityPolicyHook.DENY_PATH_PATTERNS
+    )
+
+
 def _is_ignored_rel(rel: str) -> bool:
-    norm = rel.replace("\\", "/").lstrip("./")
+    norm = _strip_dot_slash(rel)
     if not norm:
         return True
     if any(norm.startswith(pref) or f"/{pref}" in f"/{norm}" for pref in _IGNORED_PREFIXES):
         return True
     if norm.endswith((".pyc", ".pyo")):
+        return True
+    if _is_secret_rel(norm):
         return True
     return False
 
@@ -714,6 +736,8 @@ async def adopt_worker_handoff(
         written_rels: list[str] = []
         try:
             for rel, new_text in planned_writes.items():
+                if _is_secret_rel(rel):
+                    raise ValueError(f"禁止通过 Worker 交接写入敏感凭据路径: {rel}")
                 target = resolve_safe_path(main_ws, rel)
                 _atomic_write_file(target, new_text)
                 written_rels.append(rel)

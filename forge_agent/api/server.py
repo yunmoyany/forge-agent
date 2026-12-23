@@ -64,13 +64,14 @@ from forge_agent.config import Settings, get_settings
 from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.checkpoints import rollback_batch, rollback_checkpoint, rollback_run_checkpoints
 from forge_agent.core.commands import SlashCommandRegistry
-from forge_agent.core.context import ContextManager
+from forge_agent.core.context import SYSTEM_PROMPT, ContextManager
 from forge_agent.core.diagnostics import detect_available_providers, run_diagnostics
 from forge_agent.core.diff_hunks import parse_diff_hunks, revert_single_hunk
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import SecurityPolicyHook
 from forge_agent.core.ignore import iter_workspace_files
+from forge_agent.core.llm import resolve_session_compact_threshold
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
@@ -790,15 +791,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/config/llm")
     async def update_llm_config(req: UpdateLLMConfigRequest) -> dict[str, Any]:
-        return llm_config.update(
-            provider=req.provider,
-            provider_id=req.provider_id,
-            base_url=req.base_url,
-            model=req.model,
-            api_key=req.api_key,
-            clear_api_key=req.clear_api_key,
-            temperature=req.temperature,
-        )
+        try:
+            return llm_config.update(
+                provider=req.provider,
+                provider_id=req.provider_id,
+                base_url=req.base_url,
+                model=req.model,
+                api_key=req.api_key,
+                clear_api_key=req.clear_api_key,
+                temperature=req.temperature,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/config/llm/test")
     async def test_llm_config(req: TestLLMConfigRequest) -> dict[str, Any]:
@@ -815,10 +819,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/config/settings")
     async def update_global_settings(req: UpdateGlobalSettingsRequest) -> dict[str, Any]:
-        updated = llm_config.update_full_settings(req.model_dump(exclude_none=True))
+        try:
+            updated = llm_config.update_full_settings(req.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         # Live-apply governance & telemetry limits without restarting the server
-        rate_limiter.rpm_limit = cfg.forge_tenant_rpm_limit
-        rate_limiter.tpm_limit = cfg.forge_tenant_tpm_limit
+        rate_limiter.update_limits(
+            rpm_limit=cfg.forge_tenant_rpm_limit,
+            tpm_limit=cfg.forge_tenant_tpm_limit,
+        )
         telemetry.otlp_endpoint = cfg.forge_otlp_endpoint
         return updated
 
@@ -1088,6 +1097,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"session": session}
 
+    def _session_compact_threshold(session: dict[str, Any]) -> int:
+        sess_model = str(session.get("model") or "").strip() or llm_config.effective_default_model()
+        return resolve_session_compact_threshold(cfg, sess_model)
+
     @app.get("/api/sessions/{session_id}")
     async def get_session_detail(session_id: str, light: bool = False) -> dict[str, Any]:
         session = store.get_session(session_id)
@@ -1095,14 +1108,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Session not found")
         all_msgs = store.get_messages(session_id, include_compacted=True)
         active_msgs = [m for m in all_msgs if not m.get("is_compacted")]
+        traces = store.get_traces(session_id)
         stats = store.get_session_stats(session_id)
+        eff_compact_threshold = _session_compact_threshold(session)
         if active_msgs and not light:
             def _compute_ctx_pressure() -> dict[str, Any]:
                 ws_dir = Path(session["workspace"]).resolve()
                 skills = _build_skill_registry(str(ws_dir))
                 cm = ContextManager(
                     tool_output_max_chars=cfg.forge_tool_output_max_chars,
-                    compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+                    compact_threshold_tokens=eff_compact_threshold,
                     skills_catalog=skills.format_catalog(),
                 )
                 return cm.inspect_context_breakdown(
@@ -1117,15 +1132,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stats["compact_threshold_tokens"] = bd["compact_threshold_tokens"]
             stats["context_pressure_pct"] = bd["pressure_pct"]
         elif active_msgs:
-            # Fast O(N) character estimate for live polling without synchronous RepoMap / SKILL.md disk scans
-            est = sum(len(str(m.get("content") or "")) // 4 + 12 for m in active_msgs)
-            thresh = max(1, cfg.forge_compact_threshold_tokens)
+            # Fast O(N) CJK-aware estimate including static system prompt + latest post-compaction LLM trace
+            est = ContextManager.estimate_text_tokens(SYSTEM_PROMPT) + sum(
+                ContextManager.estimate_text_tokens(m.get("content") or "")
+                + (
+                    ContextManager.estimate_text_tokens(
+                        json.dumps(m.get("tool_calls") or [], ensure_ascii=False)
+                    )
+                    if m.get("tool_calls")
+                    else 0
+                )
+                + 12
+                for m in active_msgs
+            )
+            latest_llm_prompt = 0
+            for tr in reversed(traces):
+                kind = tr.get("kind")
+                if kind == "compaction":
+                    break
+                if kind == "llm" and int(tr.get("prompt_tokens") or 0) > 0:
+                    latest_llm_prompt = int(tr["prompt_tokens"])
+                    break
+            est = max(est, latest_llm_prompt)
+            thresh = max(1, eff_compact_threshold)
             stats["context_tokens_est"] = est
             stats["compact_threshold_tokens"] = thresh
-            stats["context_pressure_pct"] = min(100, int(est * 100 / thresh))
+            stats["context_pressure_pct"] = min(100, round(est * 100 / thresh))
         else:
             stats["context_tokens_est"] = 0
-            stats["compact_threshold_tokens"] = cfg.forge_compact_threshold_tokens
+            stats["compact_threshold_tokens"] = eff_compact_threshold
             stats["context_pressure_pct"] = 0
         running_id = active_session_runs.get(session_id)
         if running_id:
@@ -1146,7 +1181,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "session": session,
             "messages": all_msgs,
-            "traces": store.get_traces(session_id),
+            "traces": traces,
             "stats": stats,
             "todos": session.get("todos", []),
             "checkpoints": store.list_checkpoints(session_id, include_content=False),
@@ -1699,11 +1734,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/workspace/git/discard")
     async def discard_workspace_git_file(req: WorkspaceGitDiscardRequest) -> dict[str, Any]:
         ws = _resolve_workspace_dir(req.workspace)
+        raw_p = (req.path or "").strip()
+        if not raw_p or raw_p in {".", "./", ".\\"}:
+            raise HTTPException(status_code=400, detail="必须指定具体文件路径，禁止批量丢弃整个工作区改动。")
         try:
-            target = resolve_safe_path(ws, req.path)
+            target = resolve_safe_path(ws, raw_p)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         rel = target.relative_to(ws.resolve()).as_posix()
+        if not rel or rel == "." or target.is_dir():
+            raise HTTPException(status_code=400, detail="仅支持丢弃单个文件的改动，不允许指定目录。")
+        # Reject symlinks (leaf or intermediate) and sensitive secret paths
+        probe = ws.resolve()
+        for part in Path(rel).parts:
+            probe = probe / part
+            if probe.is_symlink():
+                raise HTTPException(status_code=403, detail="禁止对符号链接执行 git discard。")
+        if _is_denied_secret_path(raw_p, target):
+            raise HTTPException(status_code=403, detail="禁止对敏感凭据文件执行 git discard。")
         rc, _, err = await _run_git_cmd(ws, "checkout", "--", rel, timeout=8.0)
         if rc != 0:
             raise HTTPException(status_code=400, detail=err.strip() or "git checkout failed")
@@ -1754,13 +1802,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         all_msgs = store.get_messages(session_id, include_compacted=True)
+        eff_compact_threshold = _session_compact_threshold(session)
 
         def _inspect() -> dict[str, Any]:
             ws = Path(session["workspace"]).resolve()
             skills = _build_skill_registry(str(ws))
             cm = ContextManager(
                 tool_output_max_chars=cfg.forge_tool_output_max_chars,
-                compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+                compact_threshold_tokens=eff_compact_threshold,
                 skills_catalog=skills.format_catalog(),
             )
             return cm.inspect_context_breakdown(
@@ -1782,7 +1831,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Session not found")
         cm = ContextManager(
             tool_output_max_chars=cfg.forge_tool_output_max_chars,
-            compact_threshold_tokens=cfg.forge_compact_threshold_tokens,
+            compact_threshold_tokens=_session_compact_threshold(session),
         )
         focus = (req.focus if req else "").strip()
         condense_llm = None
@@ -2399,24 +2448,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
                 except asyncio.CancelledError:
                     if not channel.done:
-                        await channel.publish(
+                        await publish_progress(
                             AgentEvent(
                                 type=EventType.RUN_CANCELLED,
                                 session_id=session_id,
                                 run_id=run_id,
                                 step=0,
-                                data={"reason": "Run cancelled."},
+                                payload={"reason": "Run cancelled."},
                             )
                         )
                 except Exception as exc:
                     if not channel.done:
-                        await channel.publish(
+                        await publish_progress(
                             AgentEvent(
                                 type=EventType.RUN_FAILED,
                                 session_id=session_id,
                                 run_id=run_id,
                                 step=0,
-                                data={"error": redact_text(f"{type(exc).__name__}: {exc}")},
+                                payload={"error": redact_text(f"{type(exc).__name__}: {exc}")},
                             )
                         )
                 finally:
@@ -2670,8 +2719,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except asyncio.CancelledError:
                 await ch.publish("eval_cancelled", {"eval_id": eval_id, "reason": "Evaluation cancelled by user."})
             except Exception as exc:
-                await ch.publish("eval_failed", {"eval_id": eval_id, "error": f"{type(exc).__name__}: {exc}"})
+                await ch.publish("eval_failed", {"eval_id": eval_id, "error": redact_text(f"{type(exc).__name__}: {exc}")})
             finally:
+                if not ch.done:
+                    ch.close()
                 active_eval_tasks.pop(eval_id, None)
 
         active_eval_tasks[eval_id] = asyncio.create_task(_eval_worker())

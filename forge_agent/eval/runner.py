@@ -434,15 +434,21 @@ class EvalRunner:
                     inline_approval_resolver=_eval_auto_approve,
                 )
                 if task_timeout_sec and task_timeout_sec > 0:
+                    run_start = time.perf_counter()
                     try:
                         run_res = await asyncio.wait_for(coro, timeout=task_timeout_sec)
                     except asyncio.TimeoutError:
                         run_timed_out = True
                     else:
-                        if run_res is not None and run_res.status == "cancelled" and (time.perf_counter() - start) >= task_timeout_sec:
-                            run_timed_out = True
+                        if run_res is not None and run_res.status == "cancelled":
+                            if (time.perf_counter() - run_start) >= task_timeout_sec * 0.95:
+                                run_timed_out = True
+                            else:
+                                raise asyncio.CancelledError("Evaluation run cancelled")
                 else:
                     run_res = await coro
+                    if run_res is not None and run_res.status == "cancelled":
+                        raise asyncio.CancelledError("Evaluation run cancelled")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -629,15 +635,21 @@ class EvalRunner:
                     inline_approval_resolver=_eval_auto_approve,
                 )
                 if task_timeout_sec and task_timeout_sec > 0:
+                    run_start = time.perf_counter()
                     try:
                         run_res = await asyncio.wait_for(coro, timeout=task_timeout_sec)
                     except asyncio.TimeoutError:
                         run_timed_out = True
                     else:
-                        if run_res is not None and run_res.status == "cancelled" and (time.perf_counter() - start) >= task_timeout_sec:
-                            run_timed_out = True
+                        if run_res is not None and run_res.status == "cancelled":
+                            if (time.perf_counter() - run_start) >= task_timeout_sec * 0.95:
+                                run_timed_out = True
+                            else:
+                                raise asyncio.CancelledError("Evaluation run cancelled")
                 else:
                     run_res = await coro
+                    if run_res is not None and run_res.status == "cancelled":
+                        raise asyncio.CancelledError("Evaluation run cancelled")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

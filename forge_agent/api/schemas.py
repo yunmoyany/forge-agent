@@ -238,6 +238,8 @@ class UpdateGlobalSettingsRequest(BaseModel):
     max_token_budget: int | None = None
     max_cost_usd: float | None = Field(default=None, ge=0.0, le=100.0)
     compact_threshold_tokens: int | None = None
+    auto_compact_threshold: bool | None = None
+    compact_threshold_ratio: float | None = Field(default=None, ge=0.20, le=0.90)
     tool_output_max_chars: int | None = None
     doom_loop_threshold: int | None = None
     subagent_max_steps: int | None = None

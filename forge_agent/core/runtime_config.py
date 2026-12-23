@@ -9,7 +9,7 @@ from typing import Any
 
 from forge_agent.config import Settings
 from forge_agent.core.crypto import is_encrypted_secret, mask_api_key
-from forge_agent.core.llm import LLMClient, OpenAICompatibleClient
+from forge_agent.core.llm import LLMClient, OpenAICompatibleClient, resolve_session_compact_threshold
 from forge_agent.core.providers import (
     DEFAULT_COMPLETIONS_PATH,
     PROVIDER_PRESETS,
@@ -17,6 +17,7 @@ from forge_agent.core.providers import (
     is_local_base_url,
     probe_provider_connection,
     same_origin,
+    validate_provider_url,
 )
 from forge_agent.core.router import ModelRouterClient
 from forge_agent.paths import get_default_workspace
@@ -126,6 +127,16 @@ class RuntimeLLMConfig:
             ):
                 if isinstance(data.get(key), int):
                     setattr(s, attr, data[key])
+            if isinstance(data.get("compact_threshold_ratio"), (int, float)):
+                s.forge_compact_threshold_ratio = max(0.20, min(0.90, float(data["compact_threshold_ratio"])))
+            if isinstance(data.get("auto_compact_threshold"), bool):
+                s.forge_auto_compact_threshold = data["auto_compact_threshold"]
+            elif isinstance(data.get("compact_threshold_tokens"), int):
+                # Legacy llm_config.json without `auto_compact_threshold`:
+                # default 64000 preserves dynamic 60%/512k scaling; custom values stay manual.
+                s.forge_auto_compact_threshold = data["compact_threshold_tokens"] == 64000
+            if s.forge_auto_compact_threshold:
+                s.model_fields_set.discard("forge_compact_threshold_tokens")
             if isinstance(data.get("max_cost_usd"), (int, float)):
                 s.forge_max_cost_usd = max(0.0, min(100.0, float(data["max_cost_usd"])))
             if isinstance(data.get("otlp_endpoint"), str):
@@ -155,6 +166,8 @@ class RuntimeLLMConfig:
             "max_token_budget": s.forge_max_token_budget,
             "max_cost_usd": s.forge_max_cost_usd,
             "compact_threshold_tokens": s.forge_compact_threshold_tokens,
+            "auto_compact_threshold": s.forge_auto_compact_threshold,
+            "compact_threshold_ratio": s.forge_compact_threshold_ratio,
             "tool_output_max_chars": s.forge_tool_output_max_chars,
             "doom_loop_threshold": s.forge_doom_loop_threshold,
             "subagent_max_steps": s.forge_subagent_max_steps,
@@ -281,6 +294,11 @@ class RuntimeLLMConfig:
             "max_token_budget": s.forge_max_token_budget,
             "max_cost_usd": s.forge_max_cost_usd,
             "compact_threshold_tokens": s.forge_compact_threshold_tokens,
+            "auto_compact_threshold": s.forge_auto_compact_threshold,
+            "compact_threshold_ratio": s.forge_compact_threshold_ratio,
+            "effective_compact_threshold_tokens": resolve_session_compact_threshold(
+                s, self.effective_default_model()
+            ),
             "tool_output_max_chars": s.forge_tool_output_max_chars,
             "doom_loop_threshold": s.forge_doom_loop_threshold,
             "subagent_max_steps": s.forge_subagent_max_steps,
@@ -293,25 +311,42 @@ class RuntimeLLMConfig:
         s = self._settings
         if updates.get("provider") == "openai":
             self.provider = "openai"
+        old_base_url = self.base_url
         if isinstance(updates.get("base_url"), str):
-            self.base_url = updates["base_url"].strip()
+            new_base = updates["base_url"].strip()
+            if new_base:
+                ok_u, u_err = validate_provider_url(new_base)
+                if not ok_u:
+                    raise ValueError(u_err)
+            self.base_url = new_base
         if isinstance(updates.get("model"), str) and updates["model"].strip():
             self.model = updates["model"].strip()
         if updates.get("clear_api_key"):
             self.api_key = ""
         elif isinstance(updates.get("api_key"), str) and updates["api_key"].strip():
             self.api_key = updates["api_key"].strip()
+        elif old_base_url and self.base_url and not same_origin(old_base_url, self.base_url):
+            # Never carry a previously stored API key across to a different origin
+            self.api_key = ""
         if isinstance(updates.get("temperature"), (int, float)):
             self.temperature = max(0.0, min(2.0, float(updates["temperature"])))
 
+        old_fb_url = self.fallback_base_url
         if isinstance(updates.get("fallback_base_url"), str):
-            self.fallback_base_url = updates["fallback_base_url"].strip()
+            new_fb = updates["fallback_base_url"].strip()
+            if new_fb:
+                ok_fb, fb_err = validate_provider_url(new_fb)
+                if not ok_fb:
+                    raise ValueError(fb_err)
+            self.fallback_base_url = new_fb
         if isinstance(updates.get("fallback_model"), str):
             self.fallback_model = updates["fallback_model"].strip()
         if updates.get("clear_fallback_api_key"):
             self.fallback_api_key = ""
         elif isinstance(updates.get("fallback_api_key"), str) and updates["fallback_api_key"].strip():
             self.fallback_api_key = updates["fallback_api_key"].strip()
+        elif old_fb_url and self.fallback_base_url and not same_origin(old_fb_url, self.fallback_base_url):
+            self.fallback_api_key = ""
 
         if isinstance(updates.get("default_workspace"), str) and updates["default_workspace"].strip():
             self.default_workspace = updates["default_workspace"].strip()
@@ -322,25 +357,45 @@ class RuntimeLLMConfig:
         if isinstance(updates.get("docker_image"), str) and updates["docker_image"].strip():
             s.forge_docker_image = updates["docker_image"].strip()
 
+        prev_compact_threshold = s.forge_compact_threshold_tokens
         bounds = {
             "max_steps": ("forge_max_steps", 1, 100),
-            "max_token_budget": ("forge_max_token_budget", 2000, 1_000_000),
-            "compact_threshold_tokens": ("forge_compact_threshold_tokens", 1000, 500_000),
+            "max_token_budget": ("forge_max_token_budget", 2000, 10_000_000),
+            "compact_threshold_tokens": ("forge_compact_threshold_tokens", 1000, 1_000_000),
             "tool_output_max_chars": ("forge_tool_output_max_chars", 500, 50_000),
             "doom_loop_threshold": ("forge_doom_loop_threshold", 2, 10),
             "subagent_max_steps": ("forge_subagent_max_steps", 1, 20),
             "tenant_rpm_limit": ("forge_tenant_rpm_limit", 1, 10_000),
-            "tenant_tpm_limit": ("forge_tenant_tpm_limit", 1000, 10_000_000),
+            "tenant_tpm_limit": ("forge_tenant_tpm_limit", 1000, 50_000_000),
         }
         for key, (attr, lo, hi) in bounds.items():
             val = updates.get(key)
             if isinstance(val, int):
                 setattr(s, attr, max(lo, min(hi, val)))
 
+        if isinstance(updates.get("compact_threshold_ratio"), (int, float)):
+            s.forge_compact_threshold_ratio = round(
+                max(0.20, min(0.90, float(updates["compact_threshold_ratio"]))), 2
+            )
+        if isinstance(updates.get("auto_compact_threshold"), bool):
+            s.forge_auto_compact_threshold = updates["auto_compact_threshold"]
+        elif (
+            isinstance(updates.get("compact_threshold_tokens"), int)
+            and s.forge_compact_threshold_tokens != prev_compact_threshold
+        ):
+            s.forge_auto_compact_threshold = False
+        if s.forge_auto_compact_threshold:
+            s.model_fields_set.discard("forge_compact_threshold_tokens")
+
         if isinstance(updates.get("max_cost_usd"), (int, float)):
             s.forge_max_cost_usd = round(max(0.0, min(100.0, float(updates["max_cost_usd"]))), 4)
         if isinstance(updates.get("otlp_endpoint"), str):
-            s.forge_otlp_endpoint = updates["otlp_endpoint"].strip()
+            otlp_url = updates["otlp_endpoint"].strip()
+            if otlp_url:
+                ok_o, o_err = validate_provider_url(otlp_url)
+                if not ok_o:
+                    raise ValueError(o_err)
+            s.forge_otlp_endpoint = otlp_url
 
         self._save()
         return self.to_full_settings_dict()
@@ -366,14 +421,22 @@ class RuntimeLLMConfig:
                 )
         if provider == "openai":
             self.provider = "openai"
+        old_base_url = self.base_url
         if base_url is not None:
-            self.base_url = base_url.strip()
+            new_base = base_url.strip()
+            if new_base:
+                ok_u, u_err = validate_provider_url(new_base)
+                if not ok_u:
+                    raise ValueError(u_err)
+            self.base_url = new_base
         if model is not None and model.strip():
             self.model = model.strip()
         if clear_api_key:
             self.api_key = ""
         elif api_key is not None and api_key.strip():
             self.api_key = api_key.strip()
+        elif old_base_url and self.base_url and not same_origin(old_base_url, self.base_url):
+            self.api_key = ""
         if temperature is not None:
             self.temperature = max(0.0, min(2.0, float(temperature)))
         self._save()

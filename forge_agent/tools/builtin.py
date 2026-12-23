@@ -731,24 +731,6 @@ async def _rg_grep(
         "--no-require-git",
         "--max-count",
         str(max_results),
-        "--glob",
-        "!.git",
-        "--glob",
-        "!.forge/**",
-        "--glob",
-        "!.venv/**",
-        "--glob",
-        "!node_modules/**",
-        "--glob",
-        "!.env*",
-        "--glob",
-        "!*.pem",
-        "--glob",
-        "!*.key",
-        "--glob",
-        "!*id_rsa*",
-        "--glob",
-        "!*id_ed25519*",
     ]
     if files_only:
         args.append("--files-with-matches")
@@ -762,6 +744,24 @@ async def _rg_grep(
         args.append("--fixed-strings")
     if glob_filter:
         args.extend(["--glob", glob_filter])
+    # Security exclusions MUST come AFTER user `glob_filter` because ripgrep honors later `--glob` overrides.
+    for sec_glob in (
+        "!.git",
+        "!.forge/**",
+        "!.venv/**",
+        "!node_modules/**",
+        "!.env*",
+        "!*.pem",
+        "!*.key",
+        "!*id_rsa*",
+        "!*id_ed25519*",
+        "!*id_ecdsa*",
+        "!*id_dsa*",
+        "!.npmrc",
+        "!.netrc",
+        "!.pypirc",
+    ):
+        args.extend(["--glob", sec_glob])
     gitignore = ws / ".gitignore"
     if gitignore.is_file():
         args.extend(["--ignore-file", str(gitignore)])
@@ -808,8 +808,11 @@ async def _rg_grep(
             continue
         if files_only:
             fp = Path(raw_line.strip())
+            resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
+            if _check_resolved_secret_path(resolved_fp, raw_line.strip()):
+                continue
             try:
-                rel = (fp if fp.is_absolute() else (ws / fp)).resolve().relative_to(ws).as_posix()
+                rel = resolved_fp.relative_to(ws).as_posix()
             except Exception:
                 rel = raw_line.strip().replace("\\", "/")
             matches.append(rel)
@@ -829,8 +832,11 @@ async def _rg_grep(
             if not m:
                 continue
             fp = Path(m.group("fp"))
+            resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
+            if _check_resolved_secret_path(resolved_fp, m.group("fp")):
+                continue
             try:
-                rel = (fp if fp.is_absolute() else (ws / fp)).resolve().relative_to(ws).as_posix()
+                rel = resolved_fp.relative_to(ws).as_posix()
             except Exception:
                 rel = m.group("fp").replace("\\", "/")
             sep = ":" if m.group("sep") == ":" else "-"
@@ -865,6 +871,17 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         return ToolExecutionResult(output="Error: 'pattern' is required.", is_error=True)
 
     base = resolve_safe_path(ctx.workspace_root, subpath)
+    if err := _check_resolved_secret_path(base, subpath):
+        return ToolExecutionResult(output=err, is_error=True)
+    if glob_filter:
+        from forge_agent.core.hooks import SecurityPolicyHook
+
+        g_clean = glob_filter.lstrip("!*").rstrip(". *")
+        if any(pat.search(glob_filter) or pat.search(g_clean) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS) or ".forge" in g_clean.lower():
+            return ToolExecutionResult(
+                output=f"Error: grep_search glob '{glob_filter}' targeting sensitive secret path is blocked.",
+                is_error=True,
+            )
 
     # Prefer native ripgrep (`rg`) when installed for multi-threaded C/Rust speed, with seamless Python fallback
     rg_bin = shutil.which("rg")
@@ -975,6 +992,8 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     max_results = min(200, max(1, int(args.get("max_results", 80))))
 
     base = resolve_safe_path(ctx.workspace_root, subpath)
+    if err := _check_resolved_secret_path(base, subpath):
+        return ToolExecutionResult(output=err, is_error=True)
     if not base.exists():
         return ToolExecutionResult(output=f"Error: path '{subpath}' does not exist.", is_error=True)
 
@@ -1299,20 +1318,24 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
                 is_error=True,
             )
         if ":" in ref:
-            ref_path = ref.split(":", 1)[1].strip()
             from forge_agent.core.hooks import SecurityPolicyHook
 
-            if any(pat.search(ref_path.rstrip(". ")) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
-                return ToolExecutionResult(
-                    output=f"Error: git_inspect ref '{ref}' targeting sensitive secret path is blocked.",
-                    is_error=True,
-                )
+            ref_parts = [p.strip().rstrip(". ") for p in ref.split(":") if p.strip()]
+            ref_parts.append(ref.rsplit(":", 1)[1].strip().rstrip(". "))
+            for ref_path in ref_parts:
+                if any(pat.search(ref_path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+                    return ToolExecutionResult(
+                        output=f"Error: git_inspect ref '{ref}' targeting sensitive secret path is blocked.",
+                        is_error=True,
+                    )
 
     rel_path = str(args.get("path", "")).strip()
     safe_rel = ""
     if rel_path and rel_path != ".":
         try:
             target = resolve_safe_path(ctx.workspace_root, rel_path)
+            if err := _check_resolved_secret_path(target, rel_path):
+                return ToolExecutionResult(output=err, is_error=True)
             safe_rel = str(target.relative_to(ctx.workspace_root.resolve())).replace("\\", "/")
         except (PermissionError, ValueError) as exc:
             return ToolExecutionResult(output=f"Error: invalid path '{rel_path}': {exc}", is_error=True)

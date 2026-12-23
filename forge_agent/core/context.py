@@ -126,6 +126,8 @@ class ContextManager:
         self,
         tool_output_max_chars: int = 4000,
         compact_threshold_tokens: int = 24000,
+        auto_compact_threshold: bool = False,
+        compact_threshold_ratio: float = 0.60,
         keep_recent_messages: int = 6,
         skills_catalog: str = "",
         prune_tool_age_messages: int = 6,
@@ -137,6 +139,8 @@ class ContextManager:
     ) -> None:
         self.tool_output_max_chars = tool_output_max_chars
         self.compact_threshold_tokens = compact_threshold_tokens
+        self.auto_compact_threshold = auto_compact_threshold
+        self.compact_threshold_ratio = compact_threshold_ratio
         self.keep_recent_messages = keep_recent_messages
         self.skills_catalog = skills_catalog.strip()
         self.prune_tool_age_messages = prune_tool_age_messages
@@ -348,9 +352,19 @@ class ContextManager:
         return "\n".join(summary_parts)
 
     @staticmethod
+    def estimate_text_tokens(text: Any) -> int:
+        """CJK-aware token estimate: ASCII ~4 chars/token, non-ASCII (CJK/Unicode) ~1 char/token."""
+        s = str(text or "")
+        if not s:
+            return 0
+        non_ascii = sum(1 for ch in s if ord(ch) > 127)
+        ascii_chars = len(s) - non_ascii
+        return max(0, (ascii_chars // 4) + non_ascii)
+
+    @staticmethod
     def estimate_tokens(messages: list[dict[str, Any]]) -> int:
         raw = json.dumps(messages, ensure_ascii=False)
-        return max(1, len(raw) // 4)
+        return max(1, ContextManager.estimate_text_tokens(raw))
 
     def truncate_or_spill(
         self,
@@ -436,7 +450,7 @@ class ContextManager:
         # output per step, preserving immutable KV-cache prefixes across subsequent turns.
         pressure_limit = int(self.compact_threshold_tokens * 0.75)
         pruned_wm = self._pruned_through_seq
-        effective_chars = 0
+        effective_tokens = 0
         for m in active_raw:
             raw_c = str(m.get("content") or "")
             seq_val = m.get("seq")
@@ -448,13 +462,15 @@ class ContextManager:
                 and len(raw_c) >= self.prune_tool_min_chars
                 and not raw_c.startswith("[Pruned stale ")
             ):
-                effective_chars += len(self._condense_stale_tool_output(m.get("name") or "tool", raw_c))
+                effective_tokens += self.estimate_text_tokens(
+                    self._condense_stale_tool_output(m.get("name") or "tool", raw_c)
+                )
             else:
-                effective_chars += len(raw_c)
+                effective_tokens += self.estimate_text_tokens(raw_c)
         fallback_stateless_prune = False
         if (
             self.prune_tool_age_messages > 0
-            and (effective_chars // 4) >= pressure_limit
+            and effective_tokens >= pressure_limit
             and total_active > self.prune_tool_age_messages
         ):
             cutoff_msg = active_raw[total_active - 1 - self.prune_tool_age_messages]
@@ -560,12 +576,13 @@ class ContextManager:
         active_todos: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """White-box `/context` token breakdown by component (Claude Code style)."""
-        est = lambda s: max(0, len(str(s or "")) // 4)
+        est = self.estimate_text_tokens
         sys_tok = est(SYSTEM_PROMPT if not self.skills_catalog else f"{SYSTEM_PROMPT}\n\n{self.skills_catalog}")
         file_preview = self._get_stable_file_preview(workspace_root)
         repo_map_text = self._get_stable_repo_map(workspace_root)
         project_memory = self._get_stable_project_memory(workspace_root)
-        ws_tok = est(file_preview) + est(repo_map_text) + est(project_memory) + 25
+        always_rules = self._get_stable_always_rules(workspace_root)
+        ws_tok = est(file_preview) + est(repo_map_text) + est(project_memory) + est(always_rules) + 25
 
         active_raw = [m for m in stored_messages if not m.get("is_compacted")]
         compacted_count = sum(1 for m in stored_messages if m.get("is_compacted"))
@@ -695,9 +712,12 @@ class ContextManager:
                 continue
             excerpt = text if len(text) <= 800 else text[:400] + " … " + text[-390:]
             lines.append(f'#{m["seq"]} [{m["role"]} {m.get("name") or ""}] {excerpt}')
-        prefix = "\n".join([*prior[-1:], snapshot, *lines[:1]]) + "\n"
+        prefix = "\n".join(p for p in [*prior[-1:], snapshot, *lines[:1]] if p) + "\n"
         tail = "\n".join(lines[1:])
-        return prefix + tail[-(12000 - len(prefix)):]
+        if len(prefix) >= 12000:
+            return prefix[:12000]
+        budget = 12000 - len(prefix)
+        return prefix + (tail[-budget:] if tail else "")
 
     def _plan_compaction_split(
         self,
@@ -850,7 +870,7 @@ class ContextManager:
                 {"role": "user", "content": f"Conversation history to condense:\n\n{transcript}"},
             ]
             try:
-                resp = await asyncio.wait_for(llm.complete(messages=condense_msgs, tools=[]), timeout=25.0)
+                resp = await asyncio.wait_for(llm.complete(messages=condense_msgs, tools=[]), timeout=60.0)
                 from forge_agent.core.llm import estimate_llm_cost_usd
 
                 model = resp.model or llm.model

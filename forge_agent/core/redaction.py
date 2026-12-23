@@ -41,12 +41,12 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "api_key",
-        re.compile(r"\bsk-(?:proj-|ant-api\d+-|sp-|ws-|live-|test-)?[A-Za-z0-9._-]{20,}\b"),
+        re.compile(r"\bsk-(?:proj-|ant-api\d+-|sp-|ws-|live-|test-)?[A-Za-z0-9._-]{20,}(?![A-Za-z0-9._-])"),
         "[REDACTED:api_key]",
     ),
     (
         "bearer_token",
-        re.compile(r"(\bBearer\s+)(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}\b", re.IGNORECASE),
+        re.compile(r"(\bBearer\s+)(?!\[REDACTED:)[A-Za-z0-9._~+/=-]{16,}(?![A-Za-z0-9._~+/=-])", re.IGNORECASE),
         r"\1[REDACTED:bearer_token]",
     ),
     (
@@ -57,11 +57,17 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "env_secret",
         re.compile(
-            r"(\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|CLIENT_SECRET)\b\s*[:=]\s*['\"]?)(?!\[REDACTED:)([^'\"\s\r\n]{8,})(['\"]?)",
+            r"(['\"]?\b[A-Z0-9_-]*(?:API_?KEY|SECRET_?KEY|ACCESS_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|REFRESH_?TOKEN|PRIVATE_?KEY|PASSWORD|PASSWD|CLIENT_?SECRET)\b['\"]?\s*[:=]\s*['\"]?)(?!\[REDACTED:)([^'\"\s\r\n,}\]]{8,})(['\"]?)",
             re.IGNORECASE,
         ),
         r"\1[REDACTED:env_secret]\3",
     ),
+)
+
+_SENSITIVE_DICT_KEY_RE = re.compile(
+    r"(?:^|[_-])(?:api_?key|secret|secret_?key|access_?key|auth_?token|access_?token|refresh_?token|"
+    r"bearer|private_?key|password|passwd|client_?secret|authorization|cookie|credential|x-api-key)$",
+    re.IGNORECASE,
 )
 
 
@@ -91,7 +97,13 @@ def redact_value(value: Any) -> Any:
     if isinstance(value, str):
         return redact_text(value)
     if isinstance(value, dict):
-        return {k: redact_value(v) for k, v in value.items()}
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _SENSITIVE_DICT_KEY_RE.search(k.strip()) and isinstance(v, str) and v.strip():
+                out[k] = "[REDACTED:secret_field]" if not v.startswith("[REDACTED:") else v
+            else:
+                out[k] = redact_value(v)
+        return out
     if isinstance(value, list):
         return [redact_value(v) for v in value]
     if isinstance(value, tuple):

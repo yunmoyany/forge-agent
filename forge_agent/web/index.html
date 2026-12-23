@@ -735,7 +735,7 @@
                   <div class="set-row-title">单次 Token 预算熔断</div>
                   <div class="set-row-desc">累计消耗超过阈值时自动止损退出。</div>
                 </div>
-                <div class="set-row-ctrl"><input id="cfgMaxBudget" type="number" min="2000" max="1000000" step="1000" /></div>
+                <div class="set-row-ctrl"><input id="cfgMaxBudget" type="number" min="2000" max="10000000" step="10000" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
@@ -746,10 +746,17 @@
               </div>
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">上下文压缩阈值 (compact_threshold)</div>
-                  <div class="set-row-desc">估算 Token 达到该阈值触发结构化摘要压缩。</div>
+                  <div class="set-row-title">自动按模型窗口动态压缩 (60% / 上限 512k)</div>
+                  <div class="set-row-desc">开启后按模型上下文窗口自动计算阈值（1M 模型→512k，128k→76.8k），避免提前破坏 KV-Cache。<span id="cfgCompactEffectiveHint" style="color:var(--ink-2);margin-left:4px;"></span></div>
                 </div>
-                <div class="set-row-ctrl"><input id="cfgCompactThreshold" type="number" min="1000" max="500000" step="1000" /></div>
+                <div class="set-row-ctrl" style="display:flex;justify-content:flex-end;align-items:center;"><input id="cfgAutoCompact" type="checkbox" style="width:18px;height:18px;cursor:pointer;" /></div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info">
+                  <div class="set-row-title">手动上下文压缩阈值 (compact_threshold)</div>
+                  <div class="set-row-desc">关闭自动动态缩放时，估算 Token 达到该阈值触发结构化摘要压缩。</div>
+                </div>
+                <div class="set-row-ctrl"><input id="cfgCompactThreshold" type="number" min="1000" max="1000000" step="1000" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
@@ -836,7 +843,7 @@
                   <div class="set-row-title">TPM 限额（每分钟 Token 数）</div>
                   <div class="set-row-desc">控制单租户每分钟累计 Token 吞吐上限。</div>
                 </div>
-                <div class="set-row-ctrl"><input id="cfgTpmLimit" type="number" min="1000" max="10000000" step="10000" /></div>
+                <div class="set-row-ctrl"><input id="cfgTpmLimit" type="number" min="1000" max="50000000" step="10000" /></div>
               </div>
               <div class="set-row" style="flex-direction:column;align-items:flex-start;gap:6px;">
                 <div class="set-row-title">实时租户剩余配额快照</div>
@@ -5975,16 +5982,23 @@
         setDefaultExecMode(cfg.permission_mode, true);
       }
       $('cfgDockerImage').value = cfg.docker_image || 'python:3.12-slim';
-      $('cfgMaxSteps').value = cfg.max_steps ?? 20;
-      $('cfgMaxBudget').value = cfg.max_token_budget ?? 64000;
+      $('cfgMaxSteps').value = cfg.max_steps ?? 25;
+      $('cfgMaxBudget').value = cfg.max_token_budget ?? 1500000;
       if ($('cfgMaxCostUsd')) $('cfgMaxCostUsd').value = cfg.max_cost_usd ?? 0;
-      $('cfgCompactThreshold').value = cfg.compact_threshold_tokens ?? 24000;
-      $('cfgToolMaxChars').value = cfg.tool_output_max_chars ?? 4000;
+      const autoCompactOn = cfg.auto_compact_threshold !== false;
+      if ($('cfgAutoCompact')) $('cfgAutoCompact').checked = autoCompactOn;
+      $('cfgCompactThreshold').value = cfg.compact_threshold_tokens ?? 64000;
+      $('cfgCompactThreshold').disabled = autoCompactOn;
+      if ($('cfgCompactEffectiveHint')) {
+        const effTok = Number(cfg.effective_compact_threshold_tokens || cfg.compact_threshold_tokens || 64000);
+        $('cfgCompactEffectiveHint').textContent = autoCompactOn ? `当前生效: ${effTok.toLocaleString()} tok` : '当前使用下方手动阈值';
+      }
+      $('cfgToolMaxChars').value = cfg.tool_output_max_chars ?? 12000;
       $('cfgDoomThreshold').value = cfg.doom_loop_threshold ?? 3;
       $('cfgSubagentSteps').value = cfg.subagent_max_steps ?? 6;
 
       $('cfgRpmLimit').value = cfg.tenant_rpm_limit ?? 30;
-      $('cfgTpmLimit').value = cfg.tenant_tpm_limit ?? 200000;
+      $('cfgTpmLimit').value = cfg.tenant_tpm_limit ?? 1000000;
       $('cfgOtlpEndpoint').value = cfg.otlp_endpoint || '';
       $('cfgDefaultWs').value = cfg.default_workspace || 'examples/buggy_calculator';
 
@@ -6032,15 +6046,16 @@
           sandbox_mode: $('cfgSandboxMode').value,
           permission_mode: state.settingsPermissionMode || 'default',
           docker_image: $('cfgDockerImage').value.trim(),
-          max_steps: parseInt($('cfgMaxSteps').value || '20', 10),
-          max_token_budget: parseInt($('cfgMaxBudget').value || '64000', 10),
+          max_steps: parseInt($('cfgMaxSteps').value || '25', 10),
+          max_token_budget: parseInt($('cfgMaxBudget').value || '1500000', 10),
           max_cost_usd: parseFloat($('cfgMaxCostUsd')?.value || '0') || 0,
-          compact_threshold_tokens: parseInt($('cfgCompactThreshold').value || '24000', 10),
-          tool_output_max_chars: parseInt($('cfgToolMaxChars').value || '4000', 10),
+          auto_compact_threshold: $('cfgAutoCompact') ? Boolean($('cfgAutoCompact').checked) : true,
+          compact_threshold_tokens: parseInt($('cfgCompactThreshold').value || '64000', 10),
+          tool_output_max_chars: parseInt($('cfgToolMaxChars').value || '12000', 10),
           doom_loop_threshold: parseInt($('cfgDoomThreshold').value || '3', 10),
           subagent_max_steps: parseInt($('cfgSubagentSteps').value || '6', 10),
           tenant_rpm_limit: parseInt($('cfgRpmLimit').value || '30', 10),
-          tenant_tpm_limit: parseInt($('cfgTpmLimit').value || '200000', 10),
+          tenant_tpm_limit: parseInt($('cfgTpmLimit').value || '1000000', 10),
           otlp_endpoint: $('cfgOtlpEndpoint').value.trim(),
           default_workspace: $('cfgDefaultWs').value.trim(),
         };
@@ -6087,6 +6102,13 @@
 
     /* Event Bindings */
     $('openNewSessionBtn').onclick = () => startNewDraftChat();
+    $('cfgAutoCompact')?.addEventListener('change', (e) => {
+      const checked = Boolean(e.target.checked);
+      if ($('cfgCompactThreshold')) $('cfgCompactThreshold').disabled = checked;
+      if ($('cfgCompactEffectiveHint')) {
+        $('cfgCompactEffectiveHint').textContent = checked ? '保存后按当前模型上下文自动计算' : '当前使用下方手动阈值';
+      }
+    });
     $('openSkillsModalBtn').onclick = () => openSkillsModal(false);
     $('openMcpModalBtn').onclick = () => openMcpModal('installed');
     $('addProviderMainBtn').onclick = () => openProviderWizard();

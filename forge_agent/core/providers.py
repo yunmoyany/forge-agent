@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
+import socket
 import sqlite3
 import time
 import uuid
@@ -284,8 +286,24 @@ _BLOCKED_METADATA_HOSTS = {
     "instance-data",
     "169.254.169.254",
     "169.254.170.2",
+    "100.100.100.200",
     "fd00:ec2::254",
 }
+_SHORTHAND_IPV4_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$", re.IGNORECASE)
+_ALIBABA_METADATA_IP = ipaddress.ip_address("100.100.100.200")
+_AWS_IMDSV6_IP = ipaddress.ip_address("fd00:ec2::254")
+
+
+def _is_blocked_provider_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip == _ALIBABA_METADATA_IP
+        or ip == _AWS_IMDSV6_IP
+    )
 
 
 def url_origin(url: str) -> tuple[str, str, int] | None:
@@ -329,12 +347,43 @@ def validate_provider_url(url: str) -> tuple[bool, str]:
         return False, f"已拦截云元数据或内部受限地址 '{host}'（SSRF 防护）。"
     try:
         ip = ipaddress.ip_address(host)
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            return False, f"已拦截链路本地或保留 IP 地址 '{host}'（SSRF 防护）。"
+        if _is_blocked_provider_ip(ip):
+            return False, f"已拦截链路本地、云元数据或保留 IP 地址 '{host}'（SSRF 防护）。"
+    except ValueError:
+        # Reject obfuscated decimal / hex / octal / shorthand IPv4 literals (e.g. 2852039166, 0xa9fea9fe)
+        if _SHORTHAND_IPV4_RE.match(host):
+            return False, f"已拦截非标准数值/进制 IP 地址 '{host}'（SSRF 防护）。"
+    return True, ""
+
+
+async def validate_provider_url_async(url: str) -> tuple[bool, str]:
+    """Validate provider URL including async DNS resolution against cloud metadata / link-local SSRF."""
+    ok, err = validate_provider_url(url)
+    if not ok:
+        return False, err
+    origin = url_origin(url)
+    assert origin is not None
+    _scheme, host, port = origin
+    try:
+        ipaddress.ip_address(host)
+        return True, ""
     except ValueError:
         pass
+    if host == "localhost" or host.endswith(".localhost"):
+        return True, ""
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        # Let caller's HTTP client handle DNS/network errors cleanly; no metadata IP resolved
+        return True, ""
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_blocked_provider_ip(ip):
+            return False, f"域名 '{host}' 解析到受限云元数据/链路本地地址 '{addr}'（SSRF 防护）。"
     return True, ""
 
 
@@ -357,7 +406,7 @@ async def _safe_provider_request(
     current_url = url
     req_headers = dict(headers)
     for hop in range(_MAX_PROVIDER_REDIRECTS + 1):
-        ok, err_msg = validate_provider_url(current_url)
+        ok, err_msg = await validate_provider_url_async(current_url)
         if not ok:
             raise ValueError(err_msg)
         kwargs: dict[str, Any] = {"headers": req_headers}
@@ -1017,13 +1066,22 @@ class ProviderStore:
                 else normalize_completions_path(completions_path)
             )
 
-            # Critical security/UX rule: blank apiKey during edit preserves existing encrypted key
+            # Critical security rule: preserve existing encrypted key ONLY when editing within the SAME origin.
+            # Changing baseUrl to a different origin without supplying a new apiKey (or explicitly clearing)
+            # could exfiltrate the stored decrypted key to an attacker-controlled host.
+            old_url = str(row["base_url"] or "")
+            existing_enc = str(row["api_key_encrypted"] or "")
+            origin_changed = bool(base_url is not None and old_url and not same_origin(old_url, new_url))
             if clear_api_key:
                 new_enc_key = ""
             elif api_key is not None and api_key.strip():
                 new_enc_key = self.cipher.encrypt(api_key.strip())
+            elif origin_changed and existing_enc:
+                raise ValueError(
+                    "更换供应商 Base URL 域名/端口时必须重新填写 API Key 或显式清空旧密钥，以防止已存密钥外泄。"
+                )
             else:
-                new_enc_key = str(row["api_key_encrypted"] or "")
+                new_enc_key = existing_enc
 
             existing_models = json.loads(row["models_json"] or "[]")
             target_models = existing_models if models is None else models

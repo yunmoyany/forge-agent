@@ -7,6 +7,7 @@ gates (`verify_cmd`) between stages.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from dataclasses import dataclass, field
@@ -399,6 +400,8 @@ async def run_recipe(
                 required_task_ids=step_spec.required_task_ids,
                 require_verification=step_spec.require_verification and not step_spec.verify_cmd,
             )
+            if res.status == "cancelled":
+                raise asyncio.CancelledError("Recipe execution cancelled")
             acceptance, revision = res.acceptance, res.revision
             step_tokens += res.total_tokens
             step_cost = round(step_cost + res.estimated_cost_usd, 6)

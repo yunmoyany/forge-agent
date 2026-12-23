@@ -164,8 +164,9 @@ def resolve_at_mentions(
             continue
         seen_keys.add(dedup_key)
 
-        # Security invariant: NEVER expand secret files (.env, .pem, .key, id_rsa)
-        if any(pat.search(raw_path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+        # Security invariant: NEVER expand secret files (.env, .pem, .key, id_rsa) — check raw AND resolved target
+        norm_raw = raw_path.rstrip(". ")
+        if any(pat.search(raw_path) or pat.search(norm_raw) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
             result.skipped.append(f"{raw_path} (blocked secret path)")
             continue
 
@@ -173,6 +174,15 @@ def resolve_at_mentions(
             target = resolve_safe_path(ws, raw_path)
         except PermissionError:
             result.skipped.append(f"{raw_path} (outside workspace)")
+            continue
+
+        resolved_posix = target.resolve().as_posix()
+        rel_resolved = target.resolve().relative_to(ws).as_posix()
+        if any(
+            pat.search(resolved_posix) or pat.search(rel_resolved)
+            for pat in SecurityPolicyHook.DENY_PATH_PATTERNS
+        ):
+            result.skipped.append(f"{raw_path} (blocked secret symlink target)")
             continue
 
         if not target.exists() or not target.is_file():

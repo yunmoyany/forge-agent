@@ -16,6 +16,7 @@ from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient, LLMResponse, estimate_llm_cost_usd
 from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.worker_handoff import capture_worker_handoff
 from forge_agent.storage.store import SessionStore
 from forge_agent.storage.tasks import check_delegation
@@ -101,8 +102,8 @@ class ExplorerSubagent:
         llm: LLMClient,
         sandbox: SandboxBackend,
         max_steps: int = 6,
-        max_token_budget: int = 16000,
-        tool_output_max_chars: int = 3000,
+        max_token_budget: int = 120_000,
+        tool_output_max_chars: int = 8000,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
@@ -294,7 +295,8 @@ def build_explorer_subagent_tool(
     llm: LLMClient,
     sandbox: SandboxBackend,
     max_steps: int = 6,
-    max_token_budget: int = 16000,
+    max_token_budget: int = 120_000,
+    tool_output_max_chars: int = 8000,
 ) -> Tool:
     """Expose `delegate_explore` as a read-only tool in the parent AgentHarness."""
 
@@ -303,6 +305,7 @@ def build_explorer_subagent_tool(
         sandbox=sandbox,
         max_steps=max_steps,
         max_token_budget=max_token_budget,
+        tool_output_max_chars=tool_output_max_chars,
     )
 
     async def _delegate_explore(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -414,14 +417,16 @@ class WorkerSubagent:
         llm: LLMClient,
         sandbox: SandboxBackend,
         max_steps: int = 8,
-        max_token_budget: int = 24000,
-        tool_output_max_chars: int = 3500,
+        max_token_budget: int = 240_000,
+        tool_output_max_chars: int = 8000,
+        doom_loop_threshold: int = 3,
         store: SessionStore | None = None,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
         self.max_steps = max_steps
         self.max_token_budget = max_token_budget
+        self.doom_loop_threshold = max(2, int(doom_loop_threshold))
         self.store = store
         self.tools = build_worker_registry()
         self.context = ContextManager(tool_output_max_chars=tool_output_max_chars)
@@ -516,6 +521,8 @@ class WorkerSubagent:
         final_report = ""
         status = "reported"
         worker_fingerprints: dict[str, tuple[int, str]] = {}
+        stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
+        stuck_halted = False
 
         child_ctx = ToolContext(
             workspace_root=workspace_root,
@@ -580,20 +587,39 @@ class WorkerSubagent:
                 if decision.action != HookAction.ALLOW:
                     out_text = f"Blocked by worker safety policy ({decision.action.value}): {decision.reason}"
                 else:
-                    child_ctx.tool_call_id = tc.id
-                    res = await self.tools.execute(tc.name, tc.arguments, child_ctx)
-                    out_text, _ = self.context.truncate_or_spill(
-                        redact_text(res.output), workspace_root=workspace_root, tool_call_id=tc.id
-                    )
-                    if not res.is_error:
-                        if tc.name in {"write_file", "edit_file", "multi_edit"}:
-                            p = str(tc.arguments.get("path") or "").strip()
-                            if p and p not in files_modified:
-                                files_modified.append(p)
-                        elif tc.name == "apply_patch":
-                            for p in res.metadata.get("paths") or []:
+                    pre_sig = stuck_detector.check_pre_call(tc.name, tc.arguments)
+                    if pre_sig is not None and pre_sig.recovery_stage == "halt":
+                        status = "stuck_halted"
+                        final_report = f"Worker halted due to stuck loop ({pre_sig.pattern}): {pre_sig.message}"
+                        stuck_halted = True
+                        break
+                    if pre_sig is not None and pre_sig.recovery_stage == "nudge":
+                        out_text = f"[Stuck Guard] {pre_sig.message}"
+                    else:
+                        child_ctx.tool_call_id = tc.id
+                        res = await self.tools.execute(tc.name, tc.arguments, child_ctx)
+                        out_text, _ = self.context.truncate_or_spill(
+                            redact_text(res.output), workspace_root=workspace_root, tool_call_id=tc.id
+                        )
+                        if not res.is_error:
+                            if tc.name in {"write_file", "edit_file", "multi_edit"}:
+                                p = str(tc.arguments.get("path") or "").strip()
                                 if p and p not in files_modified:
-                                    files_modified.append(str(p))
+                                    files_modified.append(p)
+                            elif tc.name == "apply_patch":
+                                for p in res.metadata.get("paths") or []:
+                                    if p and p not in files_modified:
+                                        files_modified.append(str(p))
+                        post_sig = stuck_detector.record_observation(
+                            tc.name, tc.arguments, is_error=res.is_error, output=out_text
+                        )
+                        if post_sig is not None and post_sig.recovery_stage == "halt":
+                            status = "stuck_halted"
+                            final_report = f"Worker halted due to repeated errors ({post_sig.pattern}): {post_sig.message}"
+                            stuck_halted = True
+                            break
+                        if post_sig is not None and post_sig.recovery_stage == "nudge":
+                            out_text = f"{out_text}\n\n[Stuck Guard] {post_sig.message}"
 
                 messages.append(
                     {
@@ -603,6 +629,8 @@ class WorkerSubagent:
                         "content": out_text,
                     }
                 )
+            if stuck_halted:
+                break
 
         if not final_report:
             status = "max_steps_exceeded"
@@ -690,7 +718,9 @@ def build_worker_subagent_tool(
     llm: LLMClient,
     sandbox: SandboxBackend,
     max_steps: int = 8,
-    max_token_budget: int = 24000,
+    max_token_budget: int = 240_000,
+    tool_output_max_chars: int = 8000,
+    doom_loop_threshold: int = 3,
     store: SessionStore | None = None,
     post_hooks: PostToolHookRunner | None = None,
 ) -> Tool:
@@ -701,6 +731,8 @@ def build_worker_subagent_tool(
         sandbox=sandbox,
         max_steps=max_steps,
         max_token_budget=max_token_budget,
+        tool_output_max_chars=tool_output_max_chars,
+        doom_loop_threshold=doom_loop_threshold,
         store=store,
     )
 

@@ -17,7 +17,12 @@ from forge_agent.core.checkpoints import capture_pre_edit_snapshot, file_version
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
-from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd, is_context_overflow_error
+from forge_agent.core.llm import (
+    LLMClient,
+    estimate_llm_cost_usd,
+    is_context_overflow_error,
+    resolve_compact_threshold,
+)
 from forge_agent.core.mentions import resolve_at_mentions
 from forge_agent.core.redaction import redact_secrets, redact_text, redact_value
 from forge_agent.core.post_hooks import (
@@ -441,8 +446,16 @@ class AgentHarness:
                     or getattr(self.llm, "base_url", "")
                     or ""
                 )
+                served_model = (llm_resp.model or self.llm.model or "").strip()
+                if self.context.auto_compact_threshold and served_model:
+                    expected_thresh = resolve_compact_threshold(
+                        served_model,
+                        ratio=self.context.compact_threshold_ratio,
+                    )
+                    if expected_thresh != self.context.compact_threshold_tokens:
+                        self.context.compact_threshold_tokens = expected_thresh
                 step_cost = estimate_llm_cost_usd(
-                    llm_resp.model or self.llm.model,
+                    served_model,
                     llm_resp.prompt_tokens,
                     llm_resp.completion_tokens,
                     llm_resp.cached_tokens,
@@ -1245,12 +1258,13 @@ class AgentHarness:
             )
         except Exception as exc:
             self.approvals.cancel_for_run(run_id)
-            await emit(EventType.RUN_FAILED, current_step, {"error": f"{type(exc).__name__}: {exc}"})
+            safe_err = redact_text(f"{type(exc).__name__}: {exc}")
+            await emit(EventType.RUN_FAILED, current_step, {"error": safe_err})
             return RunResult(
                 run_id=run_id,
                 session_id=session_id,
                 status="failed",
-                final_answer=f"Run failed: {exc}",
+                final_answer=f"Run failed: {redact_text(str(exc))}",
                 steps=current_step,
                 total_tokens=total_tokens,
                 prompt_tokens=total_prompt_tokens,

@@ -8,7 +8,7 @@ from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.context import ContextManager, count_workspace_files
 from forge_agent.core.hooks import HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import LLMClient, resolve_compact_threshold
+from forge_agent.core.llm import LLMClient, resolve_session_compact_threshold
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore
@@ -119,11 +119,16 @@ def assemble_harness(
         cfg.forge_enable_explorer_subagent if enable_explorer is None else enable_explorer
     ) and is_complex_repo
     if use_explorer:
+        explorer_budget = max(32_000, min(250_000, int(cfg.forge_max_token_budget * 0.25)))
+        worker_budget = max(64_000, min(500_000, int(cfg.forge_max_token_budget * 0.40)))
+        sub_tool_chars = max(4000, min(16000, int(cfg.forge_tool_output_max_chars)))
         registry.register(
             build_explorer_subagent_tool(
                 llm=llm,
                 sandbox=sandbox,
                 max_steps=cfg.forge_subagent_max_steps,
+                max_token_budget=explorer_budget,
+                tool_output_max_chars=sub_tool_chars,
             )
         )
         if enable_worker_subagent:
@@ -132,6 +137,11 @@ def assemble_harness(
                     llm=llm,
                     sandbox=sandbox,
                     max_steps=max(6, cfg.forge_subagent_max_steps + 2),
+                    max_token_budget=worker_budget,
+                    tool_output_max_chars=sub_tool_chars,
+                    doom_loop_threshold=(
+                        cfg.forge_doom_loop_threshold if doom_loop_threshold is None else doom_loop_threshold
+                    ),
                     store=store if include_todo_tool else None,
                     post_hooks=post_hooks,
                 )
@@ -165,23 +175,25 @@ def assemble_harness(
             )
         ]
     )
-    if compact_threshold_tokens is not None and compact_threshold_tokens > 0:
-        resolved_compact_threshold = int(compact_threshold_tokens)
-    elif (
-        cfg.forge_auto_compact_threshold
-        and "forge_compact_threshold_tokens" not in cfg.model_fields_set
-        and getattr(llm, "model", "")
-    ):
-        resolved_compact_threshold = resolve_compact_threshold(
-            str(getattr(llm, "model", "") or ""),
-            ratio=cfg.forge_compact_threshold_ratio,
+    resolved_compact_threshold = resolve_session_compact_threshold(
+        cfg,
+        str(getattr(llm, "model", "") or ""),
+        explicit_tokens=compact_threshold_tokens,
+    )
+    dynamic_auto_compact = bool(
+        (compact_threshold_tokens is None or compact_threshold_tokens <= 0)
+        and cfg.forge_auto_compact_threshold
+        and not (
+            "forge_compact_threshold_tokens" in cfg.model_fields_set
+            and "forge_auto_compact_threshold" not in cfg.model_fields_set
         )
-    else:
-        resolved_compact_threshold = cfg.forge_compact_threshold_tokens
+    )
 
     context_mgr = ContextManager(
         tool_output_max_chars=cfg.forge_tool_output_max_chars,
         compact_threshold_tokens=resolved_compact_threshold,
+        auto_compact_threshold=dynamic_auto_compact,
+        compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
         skills_catalog=skills_catalog,
         plan_only=effective_plan_only,
         mode_prompt=active_mode.system_prompt,

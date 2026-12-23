@@ -16,10 +16,44 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
+import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+_FILE_PATH_TOOLS = {"read_file", "write_file", "edit_file", "multi_edit"}
+_INTERPRETER_BINARIES = {
+    "python", "python3", "py", "node", "sh", "bash", "zsh", "dash",
+    "pwsh", "powershell", "cmd", "cmd.exe", "ruby", "perl", "php",
+}
+
+
+def _normalize_rel_path(raw: str) -> str:
+    """Normalize a workspace-relative path so `./config/a.yml` and `src/../config/a.yml` cannot bypass rules."""
+    cleaned = raw.replace("\\", "/").strip()
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return "" if norm == "." else norm
+
+
+def _extract_patch_paths(patch_text: str) -> list[str]:
+    paths: list[str] = []
+    for line in str(patch_text or "").splitlines():
+        if line.startswith(("--- ", "+++ ")):
+            cand = line[4:].strip().split("\t", 1)[0].strip()
+            if not cand or cand in {"/dev/null", "dev/null"}:
+                continue
+            if cand.startswith(("a/", "b/")):
+                cand = cand[2:]
+            norm = _normalize_rel_path(cand)
+            if norm and norm not in paths:
+                paths.append(norm)
+    return paths
 
 
 @dataclass(slots=True)
@@ -35,11 +69,11 @@ def canonical_target_for_tool(tool_name: str, arguments: dict[str, Any]) -> str:
     """Return the normalized target string matched against the `<pattern>` side of `tool:pattern`."""
     if tool_name == "run_bash":
         return str(arguments.get("command", "")).strip()
-    if tool_name in {"read_file", "write_file", "edit_file", "multi_edit"}:
-        return str(arguments.get("path", "")).replace("\\", "/").strip()
+    if tool_name in _FILE_PATH_TOOLS:
+        return _normalize_rel_path(str(arguments.get("path", "")))
     if tool_name == "web_fetch":
         parsed = urlparse(str(arguments.get("url", "")).strip())
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         path = parsed.path or "/"
         return f"{host}{path}" if host else str(arguments.get("url", "")).strip()
     return "*"
@@ -49,33 +83,53 @@ def derive_permission_rule(tool_name: str, arguments: dict[str, Any]) -> str:
     """Derive a sensible, safe wildcard rule when the user clicks 'Always Allow' on an approval card."""
     if tool_name == "web_fetch":
         parsed = urlparse(str(arguments.get("url", "")).strip())
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         return f"web_fetch:{host}*" if host else "web_fetch:*"
     if tool_name == "run_bash":
         cmd = str(arguments.get("command", "")).strip()
         if not cmd:
             return "run_bash:*"
         tokens = cmd.split()
+        first_low = Path(tokens[0]).name.lower()
         # Preserve up to first 2-3 tokens for common multi-word runners (e.g., `python -m pytest`, `npm run test`)
         if len(tokens) >= 3 and tokens[1] in {"-m", "run", "exec"}:
             prefix = " ".join(tokens[:3])
-        elif len(tokens) >= 2 and tokens[0] in {"git", "npm", "pnpm", "yarn", "uv", "cargo", "go", "docker", "pip", "pytest"}:
+        elif len(tokens) >= 2 and (
+            tokens[0] in {"git", "npm", "pnpm", "yarn", "uv", "cargo", "go", "docker", "pip", "pytest"}
+            or first_low in _INTERPRETER_BINARIES
+        ):
+            # Never collapse interpreters (`python scripts/check.py`) to `python*`, which would allow `python -c ...`
             prefix = " ".join(tokens[:2])
         else:
             prefix = tokens[0]
         return f"run_bash:{prefix}*"
 
     if tool_name in {"write_file", "edit_file", "multi_edit"}:
-        rel = str(arguments.get("path", "")).replace("\\", "/").strip()
+        rel = _normalize_rel_path(str(arguments.get("path", "")))
         if "/" in rel:
             top_dir = rel.split("/", 1)[0]
             return f"{tool_name}:{top_dir}/*"
+        if rel:
+            return f"{tool_name}:{rel}"
         return f"{tool_name}:*"
 
     return f"{tool_name}:*"
 
 
-def rule_matches(rule: str, tool_name: str, arguments: dict[str, Any]) -> bool:
+def _match_path_pattern(target: str, pat: str) -> bool:
+    norm_pat = _normalize_rel_path(pat) if pat != "*" else "*"
+    if os.name == "nt":
+        return fnmatch.fnmatchcase(target.lower(), norm_pat.lower())
+    return fnmatch.fnmatchcase(target, norm_pat)
+
+
+def rule_matches(
+    rule: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    mode: str = "allow",
+) -> bool:
     """Return True if a permission rule (`tool:glob` or `tool_glob`) matches the tool invocation."""
     clean = rule.strip()
     if not clean:
@@ -84,18 +138,32 @@ def rule_matches(rule: str, tool_name: str, arguments: dict[str, Any]) -> bool:
         rule_tool, rule_pat = clean.split(":", 1)
         if not fnmatch.fnmatchcase(tool_name, rule_tool.strip()):
             return False
-        target = canonical_target_for_tool(tool_name, arguments)
         pat = rule_pat.strip()
+        # Support multi-file `apply_patch`: DENY matches if ANY target matches; ALLOW requires ALL targets to match.
+        if tool_name == "apply_patch":
+            if pat == "*":
+                return True
+            patch_paths = _extract_patch_paths(str(arguments.get("patch", "")))
+            if not patch_paths:
+                return False
+            if mode == "deny":
+                return any(_match_path_pattern(p, pat) for p in patch_paths)
+            return all(_match_path_pattern(p, pat) for p in patch_paths)
+        target = canonical_target_for_tool(tool_name, arguments)
+        if tool_name in _FILE_PATH_TOOLS:
+            return _match_path_pattern(target, pat)
         # Enforce strict hostname boundary for web_fetch rules so `web_fetch:docs.python.org*`
-        # never matches lookalike domains like `docs.python.org.evil.com/pwn`.
+        # never matches lookalike domains like `docs.python.org.evil.com/pwn` or trailing-dot FQDNs.
         if tool_name == "web_fetch" and pat != "*":
             t_host, _, t_path = target.partition("/")
+            t_host = t_host.rstrip(".")
             if "/" in pat:
                 p_host, _, p_path = pat.partition("/")
+                p_host = p_host.lower().rstrip(".")
                 return fnmatch.fnmatchcase(t_host, p_host) and fnmatch.fnmatchcase(t_path, p_path)
             if pat.endswith("*") and "*" not in pat[:-1] and "?" not in pat[:-1]:
-                return t_host == pat[:-1]
-            return fnmatch.fnmatchcase(t_host, pat)
+                return t_host == pat[:-1].lower().rstrip(".")
+            return fnmatch.fnmatchcase(t_host, pat.lower().rstrip("."))
         # Match both exact prefix without trailing args (e.g. `pytest*` matches `pytest` and `pytest -q`)
         return fnmatch.fnmatchcase(target, pat)
     return fnmatch.fnmatchcase(tool_name, clean)
@@ -159,9 +227,9 @@ class PermissionRuleStore:
         """Return ('deny'|'allow'|None, matched_rule). DENY always overrides ALLOW."""
         rules = self.load()
         for r in rules.deny:
-            if rule_matches(r, tool_name, arguments):
+            if rule_matches(r, tool_name, arguments, mode="deny"):
                 return "deny", r
         for r in rules.allow:
-            if rule_matches(r, tool_name, arguments):
+            if rule_matches(r, tool_name, arguments, mode="allow"):
                 return "allow", r
         return None, ""

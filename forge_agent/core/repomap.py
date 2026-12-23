@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,8 +45,9 @@ CODE_EXTENSIONS = {
     ".vue",
 }
 
-# In-memory cache keyed by (resolved_path_str, mtime_ns, st_size) -> (symbols, imports_and_refs)
-_PARSE_CACHE: dict[tuple[str, int, int], tuple[list[dict[str, Any]], set[str]]] = {}
+# Bounded LRU cache keyed by (resolved_path_str, mtime_ns, st_size) -> (symbols, imports_and_refs)
+_PARSE_CACHE_MAX = 2048
+_PARSE_CACHE: OrderedDict[tuple[str, int, int], tuple[list[dict[str, Any]], set[str]]] = OrderedDict()
 
 
 @dataclass(slots=True)
@@ -200,6 +202,7 @@ def _parse_file_cached(path: Path) -> tuple[list[dict[str, Any]], set[str]]:
     key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
     cached = _PARSE_CACHE.get(key)
     if cached is not None:
+        _PARSE_CACHE.move_to_end(key)
         return cached
 
     try:
@@ -213,10 +216,10 @@ def _parse_file_cached(path: Path) -> tuple[list[dict[str, Any]], set[str]]:
     else:
         parsed = _extract_regex_lang(text, ext)
 
-    # Keep cache bounded
-    if len(_PARSE_CACHE) > 2048:
-        _PARSE_CACHE.clear()
+    # Evict least-recently-used entries instead of cold-wiping the entire cache
     _PARSE_CACHE[key] = parsed
+    while len(_PARSE_CACHE) > _PARSE_CACHE_MAX:
+        _PARSE_CACHE.popitem(last=False)
     return parsed
 
 

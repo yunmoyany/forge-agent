@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.crypto import SecretCipher, is_encrypted_secret
 from forge_agent.mcp.client import (
     MCPClient,
     MCPPromptDef,
@@ -38,8 +39,36 @@ class MCPManager:
         self._failed: dict[str, str] = {}
 
     @staticmethod
+    def _decrypt_map(raw_map: Any, cipher: SecretCipher) -> dict[str, str]:
+        if not isinstance(raw_map, dict):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in raw_map.items():
+            s = str(v)
+            if is_encrypted_secret(s):
+                try:
+                    out[str(k)] = cipher.decrypt(s)
+                except ValueError:
+                    out[str(k)] = ""
+            else:
+                out[str(k)] = s
+        return out
+
+    @staticmethod
+    def _encrypt_map(raw_map: dict[str, str], cipher: SecretCipher) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for k, v in raw_map.items():
+            if not v:
+                out[k] = ""
+            elif is_encrypted_secret(v):
+                out[k] = v
+            else:
+                out[k] = cipher.encrypt(v)
+        return out
+
+    @staticmethod
     def load_configs_from_file(config_path: Path) -> list[MCPServerConfig]:
-        """Parse standard `{"mcpServers": { ... }}` JSON configuration."""
+        """Parse standard `{"mcpServers": { ... }}` JSON configuration (decrypting enc:v1 secrets)."""
         if not config_path.exists():
             return []
         raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -47,6 +76,7 @@ class MCPManager:
         if not isinstance(servers_map, dict):
             return []
 
+        cipher = SecretCipher(config_path.parent)
         configs: list[MCPServerConfig] = []
         for name, spec in servers_map.items():
             if not isinstance(spec, dict):
@@ -62,10 +92,10 @@ class MCPManager:
                     transport="http" if transport in {"http", "streamable_http", "sse"} else "stdio",
                     command=str(spec.get("command") or ""),
                     args=[str(a) for a in (spec.get("args") or [])],
-                    env={str(k): str(v) for k, v in (spec.get("env") or {}).items()},
+                    env=MCPManager._decrypt_map(spec.get("env"), cipher),
                     cwd=str(spec["cwd"]) if spec.get("cwd") else None,
                     url=str(spec.get("url") or ""),
-                    headers={str(k): str(v) for k, v in (spec.get("headers") or {}).items()},
+                    headers=MCPManager._decrypt_map(spec.get("headers"), cipher),
                     timeout=float(spec.get("timeout", 30.0)),
                     enabled=True,
                 )
@@ -138,6 +168,7 @@ class MCPManager:
             if failed_name in existing_map:
                 servers_map[failed_name] = existing_map[failed_name]
 
+        cipher = SecretCipher(config_path.parent)
         for name, entry in self._servers.items():
             c = entry.config
             if c.transport == "http":
@@ -148,7 +179,7 @@ class MCPManager:
                     "enabled": True,
                 }
                 if c.headers:
-                    item["headers"] = c.headers
+                    item["headers"] = self._encrypt_map(c.headers, cipher)
             else:
                 item = {
                     "transport": "stdio",
@@ -158,7 +189,7 @@ class MCPManager:
                     "enabled": True,
                 }
                 if c.env:
-                    item["env"] = c.env
+                    item["env"] = self._encrypt_map(c.env, cipher)
                 if c.cwd:
                     item["cwd"] = c.cwd
             servers_map[name] = item

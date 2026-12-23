@@ -32,7 +32,7 @@ class Settings(BaseSettings):
 
     # Harness guardrails & context engineering (tuned from real 90+ file multi-language repo runs)
     forge_max_steps: int = Field(default=25, ge=1, le=100)
-    forge_max_token_budget: int = Field(default=400000, ge=2000)
+    forge_max_token_budget: int = Field(default=1_500_000, ge=2000)
     forge_max_cost_usd: float = Field(default=0.0, ge=0.0, le=100.0)
     forge_compact_threshold_tokens: int = Field(default=64000, ge=1000)
     forge_compact_threshold_ratio: float = Field(default=0.60, ge=0.20, le=0.90)
@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     forge_fallback_base_url: str = Field(default="")
     forge_fallback_model: str = Field(default="")
     forge_tenant_rpm_limit: int = Field(default=30, ge=1, le=10000)
-    forge_tenant_tpm_limit: int = Field(default=200_000, ge=1000)
+    forge_tenant_tpm_limit: int = Field(default=1_000_000, ge=1000)
     forge_otlp_endpoint: str = Field(default="")
     forge_api_token: str = Field(default="", repr=False)
     forge_allowed_hosts: str = Field(default="")

@@ -514,9 +514,9 @@ class StreamableHttpMCPClient:
     async def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.config.url:
             raise ValueError(f"MCP HTTP server '{self.config.name}' requires 'url'.")
-        from forge_agent.core.providers import validate_provider_url
+        from forge_agent.core.providers import validate_provider_url_async
 
-        ok_url, url_err = validate_provider_url(self.config.url)
+        ok_url, url_err = await validate_provider_url_async(self.config.url)
         if not ok_url:
             raise ValueError(url_err)
 

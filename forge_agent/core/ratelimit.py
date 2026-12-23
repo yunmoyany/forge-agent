@@ -36,12 +36,40 @@ class _Bucket:
 class TenantRateLimiter:
     """Per-tenant RPM (runs/min) and TPM (tokens/min) Token Bucket governance limiter."""
 
-    def __init__(self, rpm_limit: int = 30, tpm_limit: int = 200_000, max_tenants: int = 1000) -> None:
+    def __init__(self, rpm_limit: int = 30, tpm_limit: int = 1_000_000, max_tenants: int = 1000) -> None:
         self.rpm_limit = max(1, rpm_limit)
         self.tpm_limit = max(1000, tpm_limit)
         self.max_tenants = max(16, int(max_tenants))
         self._rpm_buckets: dict[str, _Bucket] = {}
         self._tpm_buckets: dict[str, _Bucket] = {}
+
+    def update_limits(self, *, rpm_limit: int | None = None, tpm_limit: int | None = None) -> None:
+        """Live-update RPM/TPM limits and immediately re-scale all active tenant buckets."""
+        now = time.monotonic()
+        if rpm_limit is not None:
+            new_rpm = max(1, int(rpm_limit))
+            self.rpm_limit = new_rpm
+            for b in self._rpm_buckets.values():
+                b.refill(now)
+                old_cap = b.capacity
+                b.capacity = float(new_rpm)
+                b.refill_per_sec = new_rpm / 60.0
+                if b.capacity > old_cap:
+                    b.tokens = min(b.capacity, b.tokens + (b.capacity - old_cap))
+                else:
+                    b.tokens = min(b.capacity, b.tokens)
+        if tpm_limit is not None:
+            new_tpm = max(1000, int(tpm_limit))
+            self.tpm_limit = new_tpm
+            for b in self._tpm_buckets.values():
+                b.refill(now)
+                old_cap = b.capacity
+                b.capacity = float(new_tpm)
+                b.refill_per_sec = new_tpm / 60.0
+                if b.capacity > old_cap:
+                    b.tokens = min(b.capacity, b.tokens + (b.capacity - old_cap))
+                else:
+                    b.tokens = min(b.capacity, b.tokens)
 
     def _evict_oldest_if_full(self) -> None:
         if len(self._rpm_buckets) < self.max_tenants:
