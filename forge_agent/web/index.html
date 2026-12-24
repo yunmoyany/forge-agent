@@ -1248,6 +1248,9 @@
       attachedImages: [],
       permissionMode: 'default',
       settingsPermissionMode: 'default',
+      sessionComposerPrefs: {},
+      _settingsInitialDefaultPair: '',
+      _settingsInitialSandboxMode: '',
     };
 
     const $ = (id) => document.getElementById(id);
@@ -2245,6 +2248,7 @@
       state.pendingApprovals = [];
       setRunState(false);
       setThinkingIndicator(null);
+      applySessionComposerPrefs(null);
       renderWorkspaceBar();
       renderModelTrigger();
       renderSessions();
@@ -4227,6 +4231,7 @@
     window.removeSession = async (id) => {
       try {
         await api(`/api/sessions/${id}`, { method: 'DELETE' });
+        if (state.sessionComposerPrefs) delete state.sessionComposerPrefs[id];
         if (state.activeSessionId === id) {
           if (state.eventSource) {
             state.eventSource.close();
@@ -4273,6 +4278,7 @@
       setRunState(false);
       state.activeRunId = null;
       state.activeSessionId = id;
+      applySessionComposerPrefs(id);
       state.queuedPrompts = []; state.drafts = [];
       renderQueueStrip();
       const data = await api(`/api/sessions/${id}`);
@@ -4293,6 +4299,7 @@
       const s = data.session;
       state.draftWorkspace = s.workspace;
       state.draftSandbox = s.sandbox_mode;
+      applySessionComposerPrefs(id);
       renderWorkspaceBar();
       renderModelTrigger();
       renderSessions();
@@ -5782,6 +5789,7 @@
       });
       state.activeSessionId = data.session.id;
       state.activeSession = data.session;
+      saveActiveSessionComposerPrefs(state.activeSessionId);
       await refreshSessions();
       renderWorkspaceBar();
       return state.activeSessionId;
@@ -5978,6 +5986,8 @@
       $('cfgFbKeyHint').textContent = cfg.fallback_api_key_masked ? `(已保存: ${cfg.fallback_api_key_masked})` : '(可选)';
 
       $('cfgSandboxMode').value = cfg.sandbox_mode || 'local';
+      state._settingsInitialDefaultPair = ($('cfgAgentDefaultModelSelect')?.value || '').trim();
+      state._settingsInitialSandboxMode = $('cfgSandboxMode')?.value || 'local';
       if (cfg.permission_mode) {
         setDefaultExecMode(cfg.permission_mode, true);
       }
@@ -6027,9 +6037,11 @@
       btn.disabled = true;
       try {
         const chosenPair = ($('cfgAgentDefaultModelSelect')?.value || '').trim();
+        const initialPair = String(state._settingsInitialDefaultPair ?? '').trim();
+        const defaultPairChanged = Boolean(chosenPair && chosenPair.includes('::') && chosenPair !== initialPair);
         let chosenProviderId = '';
         let chosenModel = '';
-        if (chosenPair && chosenPair.includes('::')) {
+        if (defaultPairChanged) {
           const sepIdx = chosenPair.indexOf('::');
           chosenProviderId = chosenPair.slice(0, sepIdx);
           chosenModel = chosenPair.slice(sepIdx + 2);
@@ -6061,16 +6073,25 @@
         };
         await api('/api/config/settings', { method: 'POST', body: JSON.stringify(payload) });
 
+        const initialSandbox = String(state._settingsInitialSandboxMode ?? '');
+        const sandboxChanged = Boolean(initialSandbox && payload.sandbox_mode !== initialSandbox);
         if (state.activeSessionId) {
-          const patchBody = { sandbox_mode: payload.sandbox_mode };
-          if (chosenProviderId) patchBody.provider_id = chosenProviderId;
-          if (chosenModel) patchBody.model = chosenModel;
-          await api(`/api/sessions/${state.activeSessionId}`, {
-            method: 'PATCH',
-            body: JSON.stringify(patchBody),
-          });
-          await selectSession(state.activeSessionId);
+          const patchBody = {};
+          if (sandboxChanged) patchBody.sandbox_mode = payload.sandbox_mode;
+          if (defaultPairChanged) {
+            patchBody.provider_id = chosenProviderId;
+            patchBody.model = chosenModel;
+          }
+          if (Object.keys(patchBody).length > 0) {
+            await api(`/api/sessions/${state.activeSessionId}`, {
+              method: 'PATCH',
+              body: JSON.stringify(patchBody),
+            });
+            await selectSession(state.activeSessionId);
+          }
         }
+        state._settingsInitialDefaultPair = chosenPair;
+        state._settingsInitialSandboxMode = payload.sandbox_mode;
         await Promise.all([refreshProviders(), refreshLLMConfig(), refreshSessions()]);
         closeModal('settingsModal');
         showToast('全部设置已保存并立即生效', 'ok');
@@ -6434,10 +6455,41 @@
       if (opt && opt.dataset && opt.dataset.readOnly === '1') return true;
       return sel.value === 'plan' || sel.value === 'ask';
     }
+    function saveActiveSessionComposerPrefs(sessionId = state.activeSessionId) {
+      if (!sessionId) return;
+      state.sessionComposerPrefs = state.sessionComposerPrefs || {};
+      const sel = $('agentModeSelect');
+      const exp = $('explorerCheckbox');
+      state.sessionComposerPrefs[sessionId] = {
+        agent_mode: (sel && sel.value) ? sel.value : 'code',
+        enable_explorer: exp ? Boolean(exp.checked) : true,
+      };
+    }
+    function applySessionComposerPrefs(sessionId) {
+      state.sessionComposerPrefs = state.sessionComposerPrefs || {};
+      const saved = sessionId ? state.sessionComposerPrefs[sessionId] : null;
+      const defaultExplorerRaw = localStorage.getItem('forge_default_explorer');
+      const fallbackExplorer = defaultExplorerRaw === null ? true : defaultExplorerRaw === '1';
+      const targetMode = (saved && typeof saved.agent_mode === 'string' && saved.agent_mode) ? saved.agent_mode : 'code';
+      const targetExplorer = (saved && typeof saved.enable_explorer === 'boolean') ? saved.enable_explorer : fallbackExplorer;
+
+      const sel = $('agentModeSelect');
+      if (sel) {
+        const hasOption = Array.from(sel.options || []).some(o => o.value === targetMode);
+        sel.value = hasOption ? targetMode : 'code';
+      }
+      const exp = $('explorerCheckbox');
+      if (exp) {
+        exp.checked = targetExplorer;
+        $('explorerPill')?.classList.toggle('on', targetExplorer);
+      }
+      syncAgentModeUi();
+    }
     function renderAgentModeSelect(modes) {
       const sel = $('agentModeSelect');
       if (!sel || !Array.isArray(modes) || !modes.length) return;
-      const prev = sel.value || 'code';
+      const savedMode = (state.activeSessionId && state.sessionComposerPrefs && state.sessionComposerPrefs[state.activeSessionId]?.agent_mode) || '';
+      const prev = savedMode || sel.value || 'code';
       sel.innerHTML = modes.map(m => {
         const id = String(m.id || 'code');
         const label = BUILTIN_MODE_LABELS[id] || (m.source === 'workspace' ? `${m.label || id} · 自定义` : (m.label || id));
@@ -6458,8 +6510,11 @@
         await openSettingsModal('governance');
       } catch (e) { showToast(e.message, 'err'); }
     };
-    $('explorerCheckbox').onchange = () => $('explorerPill').classList.toggle('on', $('explorerCheckbox').checked);
-    const syncAgentModeUi = () => {
+    $('explorerCheckbox').onchange = () => {
+      $('explorerPill').classList.toggle('on', $('explorerCheckbox').checked);
+      saveActiveSessionComposerPrefs();
+    };
+    function syncAgentModeUi() {
       const sel = $('agentModeSelect');
       const cb = $('planModeCheckbox');
       if (!sel || !cb) return;
@@ -6471,12 +6526,16 @@
       if (matched && matched.description) {
         $('planModePill').title = `${matched.label || mode}：${matched.description}`;
       }
-    };
-    $('agentModeSelect')?.addEventListener('change', syncAgentModeUi);
+    }
+    $('agentModeSelect')?.addEventListener('change', () => {
+      syncAgentModeUi();
+      saveActiveSessionComposerPrefs();
+    });
     $('planModeCheckbox').onchange = () => {
       const sel = $('agentModeSelect');
       if (sel) sel.value = $('planModeCheckbox').checked ? 'plan' : 'code';
       syncAgentModeUi();
+      saveActiveSessionComposerPrefs();
     };
     $('wsSearchInput').addEventListener('input', () => {
       renderWorkspaceFilesList();

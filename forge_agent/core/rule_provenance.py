@@ -1146,15 +1146,26 @@ def verify_rules_in_messages(
 ) -> dict[str, Any]:
     """Verify that active rules actually appear in the sent OpenAI messages and skipped rules do not."""
     ws_msg = str(llm_messages[1].get("content") or "") if len(llm_messages) > 1 else ""
-    tail_content = ""
-    if llm_messages:
-        raw_last = llm_messages[-1].get("content")
-        if isinstance(raw_last, str):
-            tail_content = raw_last
-        elif isinstance(raw_last, list):
-            tail_content = "\n".join(
-                str(part.get("text") or "") for part in raw_last if isinstance(part, dict)
-            )
+
+    def _msg_text(msg: dict[str, Any]) -> str:
+        raw_content = msg.get("content")
+        if isinstance(raw_content, str):
+            return raw_content
+        if isinstance(raw_content, list):
+            return "\n".join(str(part.get("text") or "") for part in raw_content if isinstance(part, dict))
+        return ""
+
+    post_prefix = llm_messages[2:]
+    tail_content = "\n\n".join(_msg_text(m) for m in post_prefix)
+    # Current turn slice (from the latest regular user message onward) so previously anchored
+    # conditional/directory rules from earlier turns aren't falsely flagged as newly injected on later turns.
+    curr_turn_start = 0
+    for idx in range(len(post_prefix) - 1, -1, -1):
+        m = post_prefix[idx]
+        if m.get("role") == "user" and not _msg_text(m).startswith(("[Scoped Rules Activated]", "[Active Task Checklist]", "[Stuck Guard]")):
+            curr_turn_start = idx
+            break
+    current_turn_content = "\n\n".join(_msg_text(m) for m in post_prefix[curr_turn_start:])
 
     missing_active: list[str] = []
     unexpected_skipped: list[str] = []
@@ -1181,7 +1192,7 @@ def verify_rules_in_messages(
                 missing_active.append(entry.id)
         elif entry.status == "skipped":
             checked_skipped += 1
-            if marker in ws_msg or marker in tail_content:
+            if marker in ws_msg or marker in current_turn_content:
                 unexpected_skipped.append(entry.id)
 
     return {

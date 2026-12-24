@@ -417,7 +417,7 @@ def _attach_ephemeral_cache(msg: dict[str, Any]) -> dict[str, Any]:
     if isinstance(content, list) and content:
         blocks = [dict(b) if isinstance(b, dict) else b for b in content]
         for idx in range(len(blocks) - 1, -1, -1):
-            if isinstance(blocks[idx], dict) and blocks[idx].get("type") == "text":
+            if isinstance(blocks[idx], dict):
                 blocks[idx] = {**blocks[idx], "cache_control": {"type": "ephemeral"}}
                 return {**msg, "content": blocks}
     return dict(msg)
@@ -437,8 +437,12 @@ def inject_anthropic_cache_control(messages: list[dict[str, Any]]) -> list[dict[
         elif msg.get("role") != "system":
             break
     # 2. Mark the latest historical user/tool turn so multi-step loops hit cache across steps
+    # Skip ephemeral checklist messages that shift position between steps.
     for idx in range(len(out) - 1, -1, -1):
-        if out[idx].get("role") in {"user", "tool"}:
+        role = out[idx].get("role")
+        if role == "user" and isinstance(out[idx].get("content"), str) and out[idx]["content"].startswith("[Active Task Checklist]\n"):
+            continue
+        if role in {"user", "tool"}:
             out[idx] = _attach_ephemeral_cache(out[idx])
             break
     return out

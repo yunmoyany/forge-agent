@@ -200,6 +200,32 @@ class AgentHarness:
         initial_tasks = {t["id"]: t for t in self.store.get_todos(session_id)}
         acceptance = "not_verified"
         revision = ""
+        # K10: Persist fact-aware crash-recovery `role="tool"` placeholders ONCE before the new user turn
+        # so Run 2 and Run 3 share byte-identical persisted history (zero Run 3 cache bust).
+        if interrupted_tool_notes:
+            pre_active = self.store.get_messages(session_id, include_compacted=False)
+            answered_ids = {
+                str(m.get("tool_call_id") or "")
+                for m in pre_active
+                if m.get("role") == "tool" and m.get("tool_call_id")
+            }
+            for m in reversed(pre_active):
+                if m.get("role") == "assistant" and m.get("tool_calls"):
+                    for tc in m["tool_calls"]:
+                        if not isinstance(tc, dict):
+                            continue
+                        tc_id = str(tc.get("id") or "")
+                        if tc_id and tc_id in interrupted_tool_notes and tc_id not in answered_ids:
+                            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="tool",
+                                content=interrupted_tool_notes[tc_id],
+                                tool_call_id=tc_id,
+                                name=str(fn.get("name") or ""),
+                            )
+                            answered_ids.add(tc_id)
+                    break
         # Persist user message
         saved_user_msg = self.store.append_message(session_id=session_id, role="user", content=user_input)
         user_msg_seq = int(saved_user_msg["seq"])
@@ -294,6 +320,10 @@ class AgentHarness:
             await asyncio.to_thread(self.context.bind_session, self.store, session_id, workspace_root, self.sandbox.mode)
             if attached_mentions_ctx:
                 self.context.anchor_turn_attachment(user_msg_seq, attached_mentions_ctx)
+            if self.context._mode_transition_note:
+                self.context.anchor_turn_attachment(user_msg_seq, self.context._mode_transition_note)
+            if recovery_note:
+                self.context.anchor_turn_attachment(user_msg_seq, recovery_note)
             frozen_prefix_rules: RuleResolution = resolve_effective_rules(
                 workspace_root,
                 use_personal_context=self.context.use_personal_context,
@@ -301,6 +331,45 @@ class AgentHarness:
             ws_key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
             self.context._frozen_project_memory[ws_key] = frozen_prefix_rules.project_memory_block
             self.context._frozen_always_rules[ws_key] = frozen_prefix_rules.always_rules_block
+            initial_tail_rules = resolve_effective_rules(
+                workspace_root,
+                prompt=user_input,
+                file_paths=touched_files,
+                use_personal_context=self.context.use_personal_context,
+            )
+            delivered_tail_rule_keys: set[tuple[str, str]] = {
+                (e.id, e.content_sha256)
+                for e in initial_tail_rules.entries
+                if e.injection_target == "turn_tail" and e.status in {"loaded", "truncated"}
+            }
+            if initial_tail_rules.tail_rules_block:
+                self.context.anchor_turn_attachment(user_msg_seq, initial_tail_rules.tail_rules_block)
+            # K2: Snapshot initial external/post-compaction checklist once per run so Step 1..N keep
+            # `U_current` byte-identical even if `todo_write` runs on Step 1.
+            run_initial_checklist_text: str | None = None
+            init_todos = self.store.get_todos(session_id)
+            if init_todos:
+                init_active = self.store.get_messages(session_id, include_compacted=False)
+                expected_todo = self.context._format_todo_tool_output(init_todos)
+                latest_todo_msg = None
+                for m in init_active:
+                    if m.get("role") == "tool" and m.get("name") == "todo_write":
+                        c = str(m.get("content") or "")
+                        if not c.startswith("Error:"):
+                            latest_todo_msg = c
+                if not (
+                    latest_todo_msg is not None
+                    and (latest_todo_msg == expected_todo or latest_todo_msg.startswith(expected_todo + "\n"))
+                ):
+                    labels = {"pending": "?", "in_progress": "~", "completed": "="}
+                    cl = "\n".join(
+                        f"{t.get('id', '')}{labels.get(t.get('status'), '?')}{t['content']}"
+                        + (f" (depends on {', '.join(t['depends_on'])})" if t.get("depends_on") else "")
+                        for t in init_todos
+                        if t.get("content")
+                    )
+                    if cl:
+                        run_initial_checklist_text = cl
             for step in range(1, self.max_steps + 1):
                 current_step = step
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
@@ -342,26 +411,64 @@ class AgentHarness:
                     if exceeded := await check_budget():
                         return exceeded
 
-                # 2. Assemble KV-cache-friendly prompt messages (preserving active task checklist & scoped/dir rules at tail)
-                stored_msgs = self.store.get_messages(session_id, include_compacted=False)
+                # 2. Assemble KV-cache-friendly prompt messages (zero floating trailing role="system")
                 active_todos = self.store.get_todos(session_id)
-                live_tail_rules = resolve_effective_rules(
-                    workspace_root,
-                    prompt=user_input,
-                    file_paths=touched_files,
-                    use_personal_context=self.context.use_personal_context,
-                )
+                if step == 1:
+                    live_tail_rules = initial_tail_rules
+                else:
+                    live_tail_rules = resolve_effective_rules(
+                        workspace_root,
+                        prompt=user_input,
+                        file_paths=touched_files,
+                        use_personal_context=self.context.use_personal_context,
+                    )
+                    # Deliver any newly matched conditional/directory rules append-only (never floating system)
+                    new_tail_blocks: list[str] = []
+                    rules_by_name: dict[str, Any] | None = None
+                    for entry in live_tail_rules.entries:
+                        if entry.injection_target != "turn_tail" or entry.status not in {"loaded", "truncated"}:
+                            continue
+                        rk = (entry.id, entry.content_sha256)
+                        if rk in delivered_tail_rule_keys:
+                            continue
+                        delivered_tail_rule_keys.add(rk)
+                        if entry.layer == "conditional_rule":
+                            if rules_by_name is None:
+                                rules_by_name = {r.name: r for r in rule_registry.list_rules()}
+                            body = ""
+                            r_obj = rules_by_name.get(entry.title)
+                            if r_obj is not None:
+                                body = r_obj.body[: entry.included_chars] if entry.included_chars else r_obj.body
+                            new_tail_blocks.append(f"### Rule: {entry.title}\n{body}".strip())
+                        elif entry.layer == "directory_memory":
+                            try:
+                                p_rule = resolve_safe_path(workspace_root, entry.source_path)
+                                body = p_rule.read_text(encoding="utf-8", errors="replace").strip()
+                                if entry.included_chars:
+                                    body = body[: entry.included_chars]
+                                new_tail_blocks.append(f"### Directory Rule: {entry.source_path}\n{body}".strip())
+                            except (OSError, PermissionError):
+                                pass
+                    if new_tail_blocks:
+                        self.store.append_message(
+                            session_id=session_id,
+                            role="user",
+                            content="[Scoped Rules Activated]\n\n" + "\n\n".join(new_tail_blocks),
+                            name="scoped_rules",
+                        )
+                stored_msgs = self.store.get_messages(session_id, include_compacted=False)
                 effective_rule_res = combine_frozen_prefix_with_tail(frozen_prefix_rules, live_tail_rules)
-                tail_blocks = [b for b in (effective_rule_res.tail_rules_block, recovery_note if (recovery_note and step == 1) else "") if b]
-                combined_tail_ctx = "\n\n".join(tail_blocks)
                 llm_messages = self.context.to_openai_messages(
                     stored_msgs,
                     workspace_root=workspace_root,
                     sandbox_mode=self.sandbox.mode,
                     active_todos=active_todos or None,
-                    attached_context=combined_tail_ctx,
-                    attached_images=images if step == 1 else None,
+                    attached_context="",
+                    attached_images=images or None,
                     interrupted_tool_notes=interrupted_tool_notes or None,
+                    turn_checklist_seq=user_msg_seq,
+                    turn_checklist_text=run_initial_checklist_text,
+                    attached_images_seq=user_msg_seq,
                 )
                 rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
 
@@ -426,9 +533,11 @@ class AgentHarness:
                         workspace_root=workspace_root,
                         sandbox_mode=self.sandbox.mode,
                         active_todos=active_todos or None,
-                        attached_context=combined_tail_ctx,
-                        attached_images=images if step == 1 else None,
+                        attached_context="",
+                        attached_images=images or None,
                         interrupted_tool_notes=interrupted_tool_notes or None,
+                        turn_checklist_seq=user_msg_seq,
+                        attached_images_seq=user_msg_seq,
                     )
                     rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
                     llm_resp = await _invoke_llm(llm_messages)
@@ -736,12 +845,9 @@ class AgentHarness:
                         if err_sig.recovery_stage == "halt":
                             stuck_halt_reason["message"] = err_sig.message
                         else:
-                            self.store.append_message(
-                                session_id=session_id,
-                                role="system",
-                                content=f"[Stuck Guard] {err_sig.message}",
-                                name="stuck_guard",
-                            )
+                            # K4: Queue nudge until the entire tool batch finishes so sibling tool_call_ids
+                            # are never orphaned by a mid-batch non-tool message, and never emit mid-chat system role.
+                            pending_stuck_nudges.append(f"[Stuck Guard] {err_sig.message}")
 
                 async def _flush_readonly_wave(wave: list[Any]) -> None:
                     if not wave:
@@ -780,6 +886,7 @@ class AgentHarness:
 
                 pending_readonly_wave: list[Any] = []
                 stuck_halt_reason: dict[str, str] = {}
+                pending_stuck_nudges: list[str] = []
 
                 for tc in llm_resp.tool_calls:
                     # Structured self-correction feedback when LLM emitted unrecoverable malformed JSON arguments
@@ -1215,6 +1322,14 @@ class AgentHarness:
                 if pending_readonly_wave:
                     await _flush_readonly_wave(pending_readonly_wave)
                     pending_readonly_wave.clear()
+
+                if pending_stuck_nudges and not stuck_halt_reason.get("message"):
+                    self.store.append_message(
+                        session_id=session_id,
+                        role="user",
+                        content="\n\n".join(pending_stuck_nudges),
+                        name="stuck_guard",
+                    )
 
                 if exceeded := await check_budget():
                     return exceeded

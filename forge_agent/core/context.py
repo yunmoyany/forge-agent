@@ -136,6 +136,7 @@ class ContextManager:
         mode_prompt: str = "",
         use_personal_context: bool = True,
         complex_repo: bool | None = None,
+        pinned_explorer: bool | None = None,
     ) -> None:
         self.tool_output_max_chars = tool_output_max_chars
         self.compact_threshold_tokens = compact_threshold_tokens
@@ -149,6 +150,7 @@ class ContextManager:
         self.mode_prompt = mode_prompt.strip()
         self.use_personal_context = use_personal_context
         self.complex_repo = complex_repo
+        self.pinned_explorer = pinned_explorer
         # Cache initial workspace file listing, FORGE.md memory, always-on rules & AST Repo Map per resolved workspace root
         # so mid-run writes never mutate the system prefix and invalidate the provider's LLM KV Cache!
         self._frozen_file_previews: dict[str, str] = {}
@@ -159,11 +161,25 @@ class ContextManager:
         self._index_updates: dict[str, str] = {}
         self._turn_attachments: dict[str, str] = {}
         self._pruned_through_seq: int | None = None
+        self._pinned_mode_block: str | None = None
+        self._mode_transition_note: str = ""
+        self._last_pruned_tokens_saved: int = 0
         self._bound_store: SessionStore | None = None
         self._bound_sid: str = ""
         self._prefix_state: dict[str, Any] = {}
         self.previous_request: dict = {}
         self.history_length = 0
+
+    def _desired_mode_block(self) -> str:
+        if self.mode_prompt:
+            return self.mode_prompt
+        if self.plan_only:
+            return (
+                "[Execution Mode: PLAN ONLY (Read-Only)]\n"
+                "File editing and mutating shell commands are disabled. Inspect the codebase, diagnose root causes, "
+                "and present a concise, actionable step-by-step implementation plan without attempting edits."
+            )
+        return ""
 
     @staticmethod
     def _format_todo_tool_output(todos: list[dict[str, Any]]) -> str:
@@ -216,30 +232,54 @@ class ContextManager:
         return changes
 
     def anchor_turn_attachment(self, seq: int, block: str) -> None:
-        """Anchor per-turn `@file` excerpts onto the triggering user turn so multi-step runs stay cached."""
+        """Anchor per-turn context (`@file`, recovery facts, initial rules, mode transitions) onto a user turn."""
         clean = block.strip()
         if not clean:
             return
         key = str(seq)
-        if self._turn_attachments.get(key) == clean:
-            return
-        self._turn_attachments[key] = clean
+        existing = self._turn_attachments.get(key, "")
+        if existing:
+            if clean == existing or clean in existing:
+                return
+            combined = f"{existing}\n\n{clean}"
+        else:
+            combined = clean
+        self._turn_attachments[key] = combined
         if self._bound_store is not None and self._bound_sid and self._prefix_state:
             self._prefix_state["turn_attachments"] = dict(self._turn_attachments)
             self._bound_store.save_prefix(self._bound_sid, self._prefix_state)
 
-    def bind_session(self, store: SessionStore, sid: str, root: Path, sandbox: str) -> None:
+    def bind_session(
+        self,
+        store: SessionStore,
+        sid: str,
+        root: Path,
+        sandbox: str,
+        *,
+        preserve_frozen_rules: bool = False,
+    ) -> None:
         """Pin an index per conversation and anchor small changes to the turn that saw them."""
         key = str(root.resolve())
         self._bound_store = store
         self._bound_sid = sid
-        # Refresh policy and project memory on every new run, including CLI / Recipe reuse.
-        for cache in (self._frozen_project_memory, self._frozen_always_rules, self._frozen_repo_maps,
-                      self._frozen_file_previews):
+        # Refresh workspace index caches; keep frozen project_memory/always_rules intact during mid-run compaction.
+        caches_to_clear = (
+            (self._frozen_repo_maps, self._frozen_file_previews)
+            if preserve_frozen_rules
+            else (
+                self._frozen_project_memory,
+                self._frozen_always_rules,
+                self._frozen_repo_maps,
+                self._frozen_file_previews,
+            )
+        )
+        for cache in caches_to_clear:
             cache.clear()
         self._index_updates = {}
         self._turn_attachments = {}
         self._pruned_through_seq = None
+        self._pinned_mode_block = None
+        self._mode_transition_note = ""
         old, self.previous_request = store.prefix_state(sid)
         policy = []
         for name in (".gitignore", ".forgeignore"):
@@ -254,52 +294,85 @@ class ContextManager:
         current = {"files": files, "map": redact_text(self._get_stable_repo_map(root))}
         active = store.get_messages(sid, include_compacted=False)
         active_seqs = {str(m["seq"]) for m in active if m.get("seq") is not None}
+        active_int_seqs = [int(m["seq"]) for m in active if m.get("seq") is not None]
         anchor = next((str(m["seq"]) for m in reversed(active) if m["role"] == "user"), "")
         summary = next((m["seq"] for m in active if m.get("name") == "context_compaction"), None)
+        old_scope = old.get("scope") if isinstance(old.get("scope"), list) else []
+        same_workspace = bool(old_scope and old_scope[0] == key)
+        same_workspace_and_sandbox = bool(
+            len(old_scope) >= 2 and old_scope[0] == key and old_scope[1] == sandbox
+        )
         pinned_complex = (
             old["complex_repo"]
-            if old.get("scope") == scope and isinstance(old.get("complex_repo"), bool)
+            if same_workspace and isinstance(old.get("complex_repo"), bool)
             else self.complex_repo
         )
+        pinned_explorer = (
+            old["pinned_explorer"]
+            if same_workspace and isinstance(old.get("pinned_explorer"), bool)
+            else self.pinned_explorer
+        )
+        desired_mode_block = self._desired_mode_block()
+        if same_workspace_and_sandbox and isinstance(old.get("initial_mode_block"), str):
+            pinned_mode_block = old["initial_mode_block"]
+        else:
+            pinned_mode_block = desired_mode_block
+        if desired_mode_block != pinned_mode_block:
+            self._mode_transition_note = (
+                f"[Execution Mode Update]\n{desired_mode_block}"
+                if desired_mode_block
+                else "[Execution Mode Update]\nSwitched to standard read-write code mode."
+            )
         state: dict[str, Any] = {
             "scope": scope,
             "base": current,
             "last": current,
             "updates": {},
             "summary": summary,
+            "initial_mode_block": pinned_mode_block,
         }
         if isinstance(pinned_complex, bool):
             state["complex_repo"] = pinned_complex
-        if old.get("scope") == scope and anchor:
+        if isinstance(pinned_explorer, bool):
+            state["pinned_explorer"] = pinned_explorer
+        # Preserve anchored turn attachments independently of .gitignore/.forgeignore hash edits
+        if same_workspace and isinstance(old.get("turn_attachments"), dict):
+            kept_att = {
+                k: v for k, v in old["turn_attachments"].items() if k in active_seqs and isinstance(v, str)
+            }
+            if kept_att:
+                state["turn_attachments"] = kept_att
+        if old.get("scope") == scope:
             same_summary = old.get("summary") == summary
-            if same_summary and isinstance(old.get("pruned_through_seq"), int):
-                state["pruned_through_seq"] = old["pruned_through_seq"]
-            raw_att = old.get("turn_attachments")
-            if isinstance(raw_att, dict):
-                kept_att = {k: v for k, v in raw_att.items() if k in active_seqs and isinstance(v, str)}
-                if kept_att:
-                    state["turn_attachments"] = kept_att
+            old_wm = old.get("pruned_through_seq")
+            if isinstance(old_wm, int):
+                # Keep watermark across compaction whenever any retained active message still predates it
+                if same_summary or any(s <= old_wm for s in active_int_seqs):
+                    state["pruned_through_seq"] = old_wm
             updates = {
                 k: v for k, v in dict(old.get("updates") or {}).items() if k in active_seqs
             }
-            if same_summary:
-                previous = old["last"]
-                if current != previous:
-                    changes = self._diff_workspace_index(previous, current)
-                    if changes:
-                        updates[anchor] = "Index update\n" + "\n".join(changes)
-            else:
-                # Preserve messages[1] workspace base across compaction so tools + system + workspace stay cached.
-                if current != old["base"]:
-                    changes = self._diff_workspace_index(old["base"], current)
-                    if changes:
-                        updates[anchor] = "Index update\n" + "\n".join(changes)
+            if anchor:
+                if same_summary:
+                    previous = old["last"]
+                    if current != previous:
+                        changes = self._diff_workspace_index(previous, current)
+                        if changes:
+                            updates[anchor] = "Index update\n" + "\n".join(changes)
+                else:
+                    # Preserve messages[1] workspace base across compaction so tools + system + workspace stay cached.
+                    if current != old["base"]:
+                        changes = self._diff_workspace_index(old["base"], current)
+                        if changes:
+                            updates[anchor] = "Index update\n" + "\n".join(changes)
             # Rebase only on very large drift so routine multi-file edits never wipe warm conversation caches.
-            if sum(map(len, updates.values())) <= 4800 and len(updates) <= 24:
+            # Even when anchor == "" (e.g., compaction left no user row), keep old["base"] intact!
+            if sum(map(len, updates.values())) <= 16_000 and len(updates) <= 64:
                 state.update(base=old["base"], updates=updates)
         self._index_updates = state["updates"]
         self._turn_attachments = dict(state.get("turn_attachments") or {})
         self._pruned_through_seq = state.get("pruned_through_seq")
+        self._pinned_mode_block = pinned_mode_block
         self._prefix_state = state
         initial = state["base"]["files"]
         self._frozen_file_previews[key] = "[" + ", ".join(initial) + (", ..." if len(initial) >= 40 else "") + "]"
@@ -409,6 +482,10 @@ class ContextManager:
         attached_context: str = "",
         attached_images: list[dict[str, str]] | None = None,
         interrupted_tool_notes: dict[str, str] | None = None,
+        *,
+        turn_checklist_seq: int | None = None,
+        turn_checklist_text: str | None = None,
+        attached_images_seq: int | None = None,
     ) -> list[dict[str, Any]]:
         """Build KV-cache-friendly message list: static system prefix + active conversation turns."""
         catalog = self.skills_catalog if skills_catalog is None else skills_catalog.strip()
@@ -432,28 +509,42 @@ class ContextManager:
             ws_ctx = f"{ws_ctx}\n\n{project_memory}"
         if always_rules:
             ws_ctx = f"{ws_ctx}\n\n{always_rules}"
-        if self.mode_prompt:
-            ws_ctx = f"{ws_ctx}\n\n{self.mode_prompt}"
-        elif self.plan_only:
-            ws_ctx = (
-                f"{ws_ctx}\n\n[Execution Mode: PLAN ONLY (Read-Only)]\n"
-                "File editing and mutating shell commands are disabled. Inspect the codebase, diagnose root causes, "
-                "and present a concise, actionable step-by-step implementation plan without attempting edits."
-            )
+        prefix_mode_block = (
+            self._pinned_mode_block if self._pinned_mode_block is not None else self._desired_mode_block()
+        )
+        if prefix_mode_block:
+            ws_ctx = f"{ws_ctx}\n\n{prefix_mode_block}"
         msgs.append({"role": "system", "content": ws_ctx})
         compaction_notes: list[dict[str, Any]] = []
         regular_turns: list[dict[str, Any]] = []
+        regular_turn_seqs: list[int | None] = []
         active_raw = [m for m in stored_messages if not m.get("is_compacted")]
         total_active = len(active_raw)
-        # Watermark-pinned batch Tier-1 pruning: advance the pruning frontier only in discrete batches
-        # under real pressure (>=75% of compact threshold) instead of mutating one historical tool
-        # output per step, preserving immutable KV-cache prefixes across subsequent turns.
+        last_user_idx = -1
+        for idx in range(total_active - 1, -1, -1):
+            if active_raw[idx].get("role") == "user":
+                last_user_idx = idx
+                break
+        # Watermark-pinned batch Tier-1 pruning with hysteresis: advance the pruning frontier only
+        # in discrete batches that reclaim meaningful headroom instead of mutating one tool output
+        # per step in the [75%, 100%) pressure band.
+        self._last_pruned_tokens_saved = 0
         pressure_limit = int(self.compact_threshold_tokens * 0.75)
         pruned_wm = self._pruned_through_seq
-        effective_tokens = 0
-        for m in active_raw:
+        effective_tokens = (
+            self.estimate_text_tokens(system_content) + self.estimate_text_tokens(ws_ctx)
+            if self.compact_threshold_tokens >= 4000
+            else 0
+        )
+        for idx, m in enumerate(active_raw):
             raw_c = str(m.get("content") or "")
             seq_val = m.get("seq")
+            seq_k = str(seq_val) if seq_val is not None else ""
+            if m.get("role") == "user" and seq_k:
+                if upd := self._index_updates.get(seq_k):
+                    effective_tokens += self.estimate_text_tokens(upd)
+                if att := self._turn_attachments.get(seq_k):
+                    effective_tokens += self.estimate_text_tokens(att)
             if (
                 pruned_wm is not None
                 and seq_val is not None
@@ -467,6 +558,12 @@ class ContextManager:
                 )
             else:
                 effective_tokens += self.estimate_text_tokens(raw_c)
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                effective_tokens += self.estimate_text_tokens(
+                    json.dumps(m["tool_calls"], ensure_ascii=False)
+                )
+                if idx > last_user_idx and m.get("reasoning_content"):
+                    effective_tokens += self.estimate_text_tokens(m["reasoning_content"])
         fallback_stateless_prune = False
         if (
             self.prune_tool_age_messages > 0
@@ -477,11 +574,37 @@ class ContextManager:
             if cutoff_msg.get("seq") is not None:
                 new_wm = int(cutoff_msg["seq"])
                 if pruned_wm is None or new_wm > pruned_wm:
-                    pruned_wm = new_wm
-                    self._pruned_through_seq = new_wm
-                    if self._bound_store is not None and self._bound_sid and self._prefix_state:
-                        self._prefix_state["pruned_through_seq"] = new_wm
-                        self._bound_store.save_prefix(self._bound_sid, self._prefix_state)
+                    # Estimate net savings across newly covered tool messages (batch hysteresis)
+                    newly_prunable_savings = 0
+                    newly_prunable_count = 0
+                    for m in active_raw:
+                        ms = m.get("seq")
+                        if ms is None:
+                            continue
+                        ms_int = int(ms)
+                        if (pruned_wm is None or ms_int > pruned_wm) and ms_int <= new_wm:
+                            raw_c = str(m.get("content") or "")
+                            if (
+                                m.get("role") == "tool"
+                                and len(raw_c) >= self.prune_tool_min_chars
+                                and not raw_c.startswith("[Pruned stale ")
+                            ):
+                                condensed = self._condense_stale_tool_output(m.get("name") or "tool", raw_c)
+                                saved = max(0, self.estimate_text_tokens(raw_c) - self.estimate_text_tokens(condensed))
+                                if saved > 0:
+                                    newly_prunable_savings += saved
+                                    newly_prunable_count += 1
+                    min_batch_savings = max(150, int(self.compact_threshold_tokens * 0.10))
+                    if newly_prunable_count > 0 and (
+                        newly_prunable_savings >= min_batch_savings
+                        or effective_tokens >= int(self.compact_threshold_tokens * 0.90)
+                    ):
+                        pruned_wm = new_wm
+                        self._pruned_through_seq = new_wm
+                        self._last_pruned_tokens_saved = newly_prunable_savings
+                        if self._bound_store is not None and self._bound_sid and self._prefix_state:
+                            self._prefix_state["pruned_through_seq"] = new_wm
+                            self._bound_store.save_prefix(self._bound_sid, self._prefix_state)
             else:
                 fallback_stateless_prune = True
 
@@ -489,7 +612,8 @@ class ContextManager:
         for idx, m in enumerate(active_raw):
             role = m["role"]
             content = m.get("content", "")
-            seq_key = str(m.get("seq")) if m.get("seq") is not None else ""
+            seq_val = m.get("seq")
+            seq_key = str(seq_val) if seq_val is not None else ""
             if role == "user" and seq_key:
                 if update := self._index_updates.get(seq_key):
                     content = f"{update}\n\n{content}"
@@ -503,14 +627,14 @@ class ContextManager:
                 and len(content) >= self.prune_tool_min_chars
                 and not content.startswith("[Pruned stale ")
             ):
-                if pruned_wm is not None and m.get("seq") is not None:
-                    should_prune = int(m["seq"]) <= pruned_wm
+                if pruned_wm is not None and seq_val is not None:
+                    should_prune = int(seq_val) <= pruned_wm
                 elif fallback_stateless_prune:
                     should_prune = age >= self.prune_tool_age_messages
             if should_prune:
                 content = self._condense_stale_tool_output(m.get("name") or "tool", content)
 
-            if role == "tool" and m.get("name") == "todo_write":
+            if role == "tool" and m.get("name") == "todo_write" and not str(content).startswith("Error:"):
                 latest_todo_tool_content = content
 
             entry: dict[str, Any] = {"role": role, "content": content}
@@ -520,24 +644,53 @@ class ContextManager:
                 continue
             if role == "assistant" and m.get("tool_calls"):
                 entry["tool_calls"] = m["tool_calls"]
-                if m.get("reasoning_content"):
+                # Keep reasoning_content strictly inside the active user turn; completed prior turns drop it.
+                if idx > last_user_idx and m.get("reasoning_content"):
                     entry["reasoning_content"] = str(m["reasoning_content"])
             elif role == "tool":
                 entry["tool_call_id"] = m.get("tool_call_id") or ""
                 if m.get("name"):
                     entry["name"] = m["name"]
+            if seq_val is not None:
+                entry["_forge_seq"] = int(seq_val)
             regular_turns.append(entry)
         msgs.extend(compaction_notes)
-        msgs.extend(sanitize_tool_call_history(regular_turns, interrupted_tool_notes=interrupted_tool_notes))
+        sanitized_turns = sanitize_tool_call_history(
+            regular_turns, interrupted_tool_notes=interrupted_tool_notes
+        )
+        seq_to_msg_idx: dict[int, int] = {}
+        for turn in sanitized_turns:
+            t_seq = turn.pop("_forge_seq", None)
+            if t_seq is not None:
+                seq_to_msg_idx[int(t_seq)] = len(msgs)
+            msgs.append(turn)
         self.history_length = len(msgs)
+        expected_todo_out = self._format_todo_tool_output(active_todos) if active_todos else ""
         todos_already_visible = bool(
             active_todos
             and latest_todo_tool_content is not None
-            and latest_todo_tool_content == self._format_todo_tool_output(active_todos)
+            and (
+                latest_todo_tool_content == expected_todo_out
+                or latest_todo_tool_content.startswith(expected_todo_out + "\n")
+            )
         )
-        if active_todos and not todos_already_visible:
-            # Only inject ephemeral checklist when external/post-compaction todos are not already
-            # verbatim in the active `todo_write` tool output — avoiding per-step prefix churn.
+        if turn_checklist_seq is not None and turn_checklist_text:
+            target_idx = seq_to_msg_idx.get(int(turn_checklist_seq))
+            if (
+                target_idx is not None
+                and msgs[target_idx].get("role") == "user"
+                and isinstance(msgs[target_idx].get("content"), str)
+            ):
+                msgs[target_idx] = {
+                    **msgs[target_idx],
+                    "content": msgs[target_idx]["content"] + "\n" + turn_checklist_text,
+                }
+                if target_idx == len(msgs) - 1:
+                    self.history_length -= 1
+        elif active_todos and not todos_already_visible:
+            # Only inject checklist when external/post-compaction todos are not already verbatim
+            # in the active `todo_write` tool output — anchor onto `turn_checklist_seq` so multi-step
+            # turns keep `U_current` byte-identical instead of reverting on Step 2 and shifting a tail msg.
             labels = {"pending": "?", "in_progress": "~", "completed": "="}
             checklist = "\n".join(
                 f"{t.get('id', '')}{labels.get(t.get('status'), '?')}{t['content']}"
@@ -545,27 +698,53 @@ class ContextManager:
                 for t in active_todos if t.get("content")
             )
             if checklist:
-                if msgs[-1]["role"] == "user" and isinstance(msgs[-1]["content"], str):
+                target_idx = (
+                    seq_to_msg_idx.get(int(turn_checklist_seq))
+                    if turn_checklist_seq is not None
+                    else None
+                )
+                if (
+                    target_idx is not None
+                    and msgs[target_idx].get("role") == "user"
+                    and isinstance(msgs[target_idx].get("content"), str)
+                ):
+                    msgs[target_idx] = {
+                        **msgs[target_idx],
+                        "content": msgs[target_idx]["content"] + "\n" + checklist,
+                    }
+                    if target_idx == len(msgs) - 1:
+                        self.history_length -= 1
+                elif msgs[-1]["role"] == "user" and isinstance(msgs[-1]["content"], str):
                     msgs[-1] = {**msgs[-1], "content": msgs[-1]["content"] + "\n" + checklist}
                     self.history_length -= 1
                 else:
                     msgs.append({"role": "user", "content": "[Active Task Checklist]\n" + checklist})
         if attached_images:
-            # Attach multimodal image blocks onto the latest user message (OpenAI Vision / Claude / Qwen-VL schema)
-            for idx in range(len(msgs) - 1, -1, -1):
-                if msgs[idx].get("role") == "user":
-                    text_part = str(msgs[idx].get("content") or "")
-                    content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text_part}]
-                    for img in attached_images[:4]:
-                        url = str(img.get("data_url") or "").strip()
-                        if url.startswith("data:image/"):
-                            content_blocks.append({"type": "image_url", "image_url": {"url": url}})
-                    if len(content_blocks) > 1:
-                        msgs[idx] = {**msgs[idx], "content": content_blocks}
-                    break
+            # Anchor multimodal image blocks onto the exact triggering user turn across Steps 1..N
+            img_idx: int | None = (
+                seq_to_msg_idx.get(int(attached_images_seq))
+                if attached_images_seq is not None
+                else None
+            )
+            if img_idx is None:
+                for idx in range(len(msgs) - 1, -1, -1):
+                    if msgs[idx].get("role") == "user" and not str(msgs[idx].get("content") or "").startswith(
+                        "[Active Task Checklist]\n"
+                    ):
+                        img_idx = idx
+                        break
+            if img_idx is not None and msgs[img_idx].get("role") == "user":
+                text_part = str(msgs[img_idx].get("content") or "")
+                content_blocks: list[dict[str, Any]] = [{"type": "text", "text": text_part}]
+                for img in attached_images[:4]:
+                    url = str(img.get("data_url") or "").strip()
+                    if url.startswith("data:image/"):
+                        content_blocks.append({"type": "image_url", "image_url": {"url": url}})
+                if len(content_blocks) > 1:
+                    msgs[img_idx] = {**msgs[img_idx], "content": content_blocks}
         if attached_context.strip():
-            # Append @file referenced excerpts right after turns so the frozen prefix stays 100% KV-cacheable
-            msgs.append({"role": "system", "content": attached_context.strip()})
+            # Fallback for direct callers passing attached_context explicitly (prefer anchor_turn_attachment)
+            msgs.append({"role": "user", "content": attached_context.strip()})
         return msgs
 
     def inspect_context_breakdown(
@@ -730,8 +909,10 @@ class ContextManager:
     ) -> tuple[list[dict[str, Any]], int] | None:
         active = store.get_messages(session_id, include_compacted=False)
         openai_msgs = self.to_openai_messages(active, workspace_root, sandbox_mode)
+        pruned_delta = self._last_pruned_tokens_saved
         est_tokens = self.estimate_tokens(openai_msgs)
-        before_tokens = max(est_tokens, int(observed_prompt_tokens or 0))
+        adj_observed = max(0, int(observed_prompt_tokens or 0) - pruned_delta)
+        before_tokens = max(est_tokens, adj_observed)
         if not force and before_tokens < self.compact_threshold_tokens:
             return None
         # A prior summary has a late SQLite sequence but logically precedes retained turns.
@@ -808,7 +989,7 @@ class ContextManager:
         summary_text, files_read, files_edited = self._build_rule_summary(older, focus=focus)
         summary_text = summary_text.rstrip() + "\n" + snapshot
         store.commit_compaction(session_id, older, summary_text)
-        self.bind_session(store, session_id, workspace_root, sandbox_mode)
+        self.bind_session(store, session_id, workspace_root, sandbox_mode, preserve_frozen_rules=True)
         refreshed = store.get_messages(session_id, include_compacted=False)
         after_tokens = self.estimate_tokens(
             self.to_openai_messages(refreshed, workspace_root, sandbox_mode)
@@ -899,7 +1080,9 @@ class ContextManager:
 
         summary_text = summary_text.rstrip() + "\n" + snapshot
         store.commit_compaction(session_id, older, summary_text)
-        await asyncio.to_thread(self.bind_session, store, session_id, workspace_root, sandbox_mode)
+        await asyncio.to_thread(
+            self.bind_session, store, session_id, workspace_root, sandbox_mode, preserve_frozen_rules=True
+        )
         refreshed = store.get_messages(session_id, include_compacted=False)
         after_tokens = self.estimate_tokens(
             self.to_openai_messages(refreshed, workspace_root, sandbox_mode)

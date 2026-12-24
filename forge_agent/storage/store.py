@@ -359,8 +359,13 @@ class SessionStore:
 
     def save_request_signature(self, sid: str, signature: dict) -> None:
         with self._connect() as conn:
-            conn.execute("UPDATE session_prefix SET request_json=? WHERE session_id=?",
-                         (json.dumps(signature), sid))
+            conn.execute(
+                """
+                INSERT INTO session_prefix(session_id, state_json, request_json) VALUES (?, '{}', ?)
+                ON CONFLICT(session_id) DO UPDATE SET request_json=excluded.request_json
+                """,
+                (sid, json.dumps(signature, ensure_ascii=False)),
+            )
 
     def get_todos(self, session_id: str) -> list[dict[str, Any]]:
         session = self.get_session(session_id)
@@ -832,9 +837,9 @@ class SessionStore:
             conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
 
     @staticmethod
-    def _restore_before_summary(conn: sqlite3.Connection, session_id: str) -> None:
+    def _restore_before_summary(conn: sqlite3.Connection, session_id: str) -> bool:
         """A historical cut may discard the only live summary. Restore original turns then."""
-        conn.execute(
+        cur = conn.execute(
             """UPDATE messages SET is_compacted = 0
                WHERE session_id = ? AND is_compacted = 1
                AND NOT (role = 'system' AND COALESCE(name, '') = 'context_compaction')
@@ -842,6 +847,111 @@ class SessionStore:
                    SELECT 1 FROM messages WHERE session_id = ? AND is_compacted = 0
                    AND role = 'system' AND name = 'context_compaction'
                )""", (session_id, session_id),
+        )
+        return cur.rowcount > 0
+
+    @staticmethod
+    def _slice_prefix_state(
+        conn: sqlite3.Connection,
+        src_sid: str,
+        dst_sid: str,
+        cutoff: int,
+        *,
+        restored_compacted: bool = False,
+        preserve_request: bool = False,
+    ) -> None:
+        """Preserve immutable KV-cache prefix metadata across rewind/fork while pruning post-cutoff state."""
+        if cutoff == 0:
+            conn.execute("DELETE FROM session_prefix WHERE session_id = ?", (dst_sid,))
+            return
+        row = conn.execute(
+            "SELECT state_json, request_json FROM session_prefix WHERE session_id = ?",
+            (src_sid,),
+        ).fetchone()
+        if not row:
+            return
+        try:
+            raw_state = json.loads(row["state_json"]) if row["state_json"] else {}
+        except (TypeError, json.JSONDecodeError):
+            raw_state = {}
+
+        next_request_json = "{}"
+        if preserve_request and isinstance(row["request_json"], str) and row["request_json"].strip():
+            try:
+                parsed_req = json.loads(row["request_json"])
+                if isinstance(parsed_req, dict):
+                    next_request_json = row["request_json"]
+            except (TypeError, json.JSONDecodeError):
+                next_request_json = "{}"
+
+        if not isinstance(raw_state, dict) or not raw_state:
+            if preserve_request and next_request_json != "{}":
+                conn.execute(
+                    """
+                    INSERT INTO session_prefix(session_id, state_json, request_json)
+                    VALUES (?, '{}', ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        state_json = excluded.state_json,
+                        request_json = excluded.request_json
+                    """,
+                    (dst_sid, next_request_json),
+                )
+            elif dst_sid == src_sid:
+                conn.execute("DELETE FROM session_prefix WHERE session_id = ?", (dst_sid,))
+            return
+
+        active_rows = conn.execute(
+            "SELECT seq, role, name FROM messages WHERE session_id = ? AND is_compacted = 0 ORDER BY seq ASC",
+            (dst_sid,),
+        ).fetchall()
+        active_seq_ints = [int(r["seq"]) for r in active_rows]
+        active_seqs = {str(seq) for seq in active_seq_ints}
+
+        sliced_state: dict[str, Any] = dict(raw_state)
+
+        if "updates" in sliced_state:
+            raw_updates = sliced_state.get("updates")
+            if isinstance(raw_updates, dict):
+                sliced_state["updates"] = {
+                    str(k): v for k, v in raw_updates.items() if str(k) in active_seqs
+                }
+            else:
+                sliced_state["updates"] = {}
+
+        if "turn_attachments" in sliced_state:
+            raw_attachments = sliced_state.get("turn_attachments")
+            if isinstance(raw_attachments, dict):
+                sliced_state["turn_attachments"] = {
+                    str(k): v for k, v in raw_attachments.items() if str(k) in active_seqs
+                }
+            else:
+                sliced_state["turn_attachments"] = {}
+
+        sliced_state["summary"] = next(
+            (int(r["seq"]) for r in active_rows if r["role"] == "system" and r["name"] == "context_compaction"),
+            None,
+        )
+
+        if "pruned_through_seq" in sliced_state:
+            raw_pruned = sliced_state.get("pruned_through_seq")
+            if restored_compacted or isinstance(raw_pruned, bool) or not isinstance(raw_pruned, int):
+                sliced_state.pop("pruned_through_seq", None)
+            elif raw_pruned > cutoff:
+                clamped = max((seq for seq in active_seq_ints if seq <= cutoff), default=None)
+                if clamped is None:
+                    sliced_state.pop("pruned_through_seq", None)
+                else:
+                    sliced_state["pruned_through_seq"] = clamped
+
+        conn.execute(
+            """
+            INSERT INTO session_prefix(session_id, state_json, request_json)
+            VALUES (?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                state_json = excluded.state_json,
+                request_json = excluded.request_json
+            """,
+            (dst_sid, json.dumps(sliced_state, ensure_ascii=False), next_request_json),
         )
 
     def mark_messages_compacted(self, session_id: str, seqs: list[int]) -> None:
@@ -859,12 +969,14 @@ class SessionStore:
 
     def rewind_session(self, session_id: str, up_to_seq: int) -> dict[str, Any]:
         """Truncate session history back to `up_to_seq` (0 clears all messages) for edit-resend / regenerate."""
-        existing = self.get_session(session_id)
-        if not existing:
-            raise KeyError(f"Session '{session_id}' not found.")
         cutoff = max(0, int(up_to_seq))
         now = _utc_now()
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if not existing:
+                raise KeyError(f"Session '{session_id}' not found.")
             first_removed = conn.execute(
                 "SELECT created_at FROM messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT 1",
                 (session_id, cutoff),
@@ -874,12 +986,20 @@ class SessionStore:
                 "DELETE FROM messages WHERE session_id = ? AND seq > ?",
                 (session_id, cutoff),
             )
-            self._restore_before_summary(conn, session_id)
+            restored_compacted = self._restore_before_summary(conn, session_id)
             conn.execute("DELETE FROM todo_history WHERE session_id=? AND seq>?", (session_id, cutoff))
             conn.execute("UPDATE sessions SET todos_json=? WHERE id=?",
                          (self._todos_at(conn, session_id, cutoff), session_id))
+            if cur_msg.rowcount or cutoff == 0 or restored_compacted:
+                self._slice_prefix_state(
+                    conn,
+                    session_id,
+                    session_id,
+                    cutoff,
+                    restored_compacted=restored_compacted,
+                    preserve_request=False,
+                )
             if cur_msg.rowcount or cutoff == 0:
-                conn.execute("DELETE FROM session_prefix WHERE session_id=?", (session_id,))
                 conn.execute("DELETE FROM run_progress WHERE session_id=?", (session_id,))
                 conn.execute("UPDATE prompt_queue SET draft=1 WHERE session_id=?", (session_id,))
             deleted_traces = 0
@@ -907,7 +1027,7 @@ class SessionStore:
     def fork_session(
         self,
         source_session_id: str,
-        up_to_seq: int,
+        up_to_seq: int | None = None,
         title: str | None = None,
     ) -> dict[str, Any]:
         """Branch a session atomically from a specific message sequence number (time-travel debugging)."""
@@ -920,7 +1040,13 @@ class SessionStore:
             if not src_row:
                 raise KeyError(f"Session '{source_session_id}' not found.")
             source = dict(src_row)
-            new_title = title or f"{source['title']} (fork@{up_to_seq})"
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM messages WHERE session_id = ?",
+                (source_session_id,),
+            ).fetchone()
+            source_max_seq = int(max_row["max_seq"]) if max_row else 0
+            cutoff = source_max_seq if up_to_seq is None else max(0, int(up_to_seq))
+            new_title = title or f"{source['title']} (fork@{cutoff})"
             conn.execute(
                 """
                 INSERT INTO sessions (
@@ -937,8 +1063,8 @@ class SessionStore:
                     source.get("provider_id") or "",
                     source["model"],
                     source_session_id,
-                    up_to_seq,
-                    self._todos_at(conn, source_session_id, up_to_seq),
+                    cutoff,
+                    self._todos_at(conn, source_session_id, cutoff),
                     now,
                     now,
                 ),
@@ -956,13 +1082,22 @@ class SessionStore:
                 WHERE session_id = ? AND seq <= ?
                 ORDER BY seq ASC
                 """,
-                (new_id, source_session_id, up_to_seq),
+                (new_id, source_session_id, cutoff),
             )
             conn.execute("""
                 INSERT INTO todo_history SELECT ?,seq,todos_json FROM todo_history
                 WHERE session_id=? AND seq<=?
-            """, (new_id, source_session_id, up_to_seq))
-            self._restore_before_summary(conn, new_id)
+            """, (new_id, source_session_id, cutoff))
+            restored_compacted = self._restore_before_summary(conn, new_id)
+            full_history_fork = (up_to_seq is None or cutoff >= source_max_seq) and not restored_compacted
+            self._slice_prefix_state(
+                conn,
+                source_session_id,
+                new_id,
+                cutoff,
+                restored_compacted=restored_compacted,
+                preserve_request=full_history_fork,
+            )
         return self.get_session(new_id)  # type: ignore[return-value]
 
     def add_trace(

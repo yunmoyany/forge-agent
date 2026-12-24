@@ -9,7 +9,9 @@ def rate(hits: int, total: int) -> float | None:
 
 
 def digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    ).hexdigest()
 
 
 def diagnose(previous, messages, history_length, tools, model, endpoint):

@@ -266,6 +266,7 @@ async def _run_async(
             mcp_manager=mcp_manager,
             enable_explorer=enable_explorer,
             permission_store=perm_store,
+            session_id=session["id"],
         )
         if not quiet_chrome:
             mode_tag = " | [yellow]PLAN-ONLY[/yellow]" if plan_only else ""
@@ -671,6 +672,7 @@ async def handle_repl_command(
     model: str,
     sandbox_mode: str,
     compact_threshold: int = 0,
+    provider_id: str = "",
 ) -> tuple[bool, str]:
     """Handle built-in `forge chat` REPL slash commands. Returns (should_exit, output_text)."""
     effective_compact_threshold = (
@@ -755,11 +757,17 @@ async def handle_repl_command(
         return False, f"Compacted {info['compacted_messages']} older messages (focus={arg or 'default'})."
 
     if cmd == "/clear":
+        resolved_provider_id = provider_id
+        if not resolved_provider_id and state.session_id:
+            prev_sess = store.get_session(state.session_id)
+            if prev_sess:
+                resolved_provider_id = str(prev_sess.get("provider_id") or "")
         new_sess = store.create_session(
             workspace=str(state.workspace),
             title=f"REPL: {state.workspace.name}",
             sandbox_mode=sandbox_mode,
             provider=provider,
+            provider_id=resolved_provider_id,
             model=model,
         )
         state.session_id = new_sess["id"]
@@ -872,6 +880,7 @@ async def _chat_repl_async(
                     model=chosen_model,
                     sandbox_mode=chosen_sandbox,
                     compact_threshold=resolve_session_compact_threshold(cfg, chosen_model),
+                    provider_id=chosen_provider_id,
                 )
                 if msg:
                     console.print(msg)
@@ -894,6 +903,7 @@ async def _chat_repl_async(
                 require_approval_for_edits=not auto_approve,
                 agent_mode=repl_state.mode,
                 permission_store=perm_store,
+                session_id=repl_state.session_id,
             )
 
             async def _on_event(ev: AgentEvent) -> None:

@@ -70,16 +70,15 @@ def assemble_harness(
         else adaptive_file_threshold
     )
     pinned_complex: bool | None = None
+    pinned_explorer: bool | None = None
     if session_id:
         old_prefix, _ = store.prefix_state(session_id)
         old_scope = old_prefix.get("scope")
-        if (
-            isinstance(old_scope, list)
-            and old_scope
-            and old_scope[0] == str(workspace_root.resolve())
-            and isinstance(old_prefix.get("complex_repo"), bool)
-        ):
-            pinned_complex = old_prefix["complex_repo"]
+        if isinstance(old_scope, list) and old_scope and old_scope[0] == str(workspace_root.resolve()):
+            if isinstance(old_prefix.get("complex_repo"), bool):
+                pinned_complex = old_prefix["complex_repo"]
+            if isinstance(old_prefix.get("pinned_explorer"), bool):
+                pinned_explorer = old_prefix["pinned_explorer"]
     is_complex_repo = (
         pinned_complex
         if pinned_complex is not None
@@ -134,9 +133,12 @@ def assemble_harness(
     # 2. Isolated Read-Only Explorer Subagent & General-Purpose Worker Subagent (optional Git Worktree)
     # Subagents share the parent's global token/USD budget (`max_token_budget=None`), inherit the full
     # tool output truncation limit and dynamic compaction threshold, and guard against loops via StuckDetector.
-    use_explorer = (
+    # Pin subagent tool registration per session so toggling `enable_explorer` mid-session gates via hook
+    # instead of mutating `tools` schemas and busting KV-Cache.
+    want_explorer = (
         cfg.forge_enable_explorer_subagent if enable_explorer is None else enable_explorer
     ) and is_complex_repo
+    use_explorer = pinned_explorer if pinned_explorer is not None else want_explorer
     if use_explorer:
         registry.register(
             build_explorer_subagent_tool(
@@ -179,6 +181,12 @@ def assemble_harness(
         if use_user_permissions
         else None
     )
+    effective_denied_tools = list(active_mode.denied_tools)
+    if use_explorer and not want_explorer:
+        for sub_t in ("delegate_explore", "delegate_task"):
+            if sub_t not in effective_denied_tools:
+                effective_denied_tools.append(sub_t)
+
     hooks = HookEngine(
         [
             SecurityPolicyHook(
@@ -187,7 +195,7 @@ def assemble_harness(
                 plan_only=effective_plan_only,
                 permission_store=effective_perm_store,
                 permission_mode=effective_permission_mode,
-                denied_tools=active_mode.denied_tools,
+                denied_tools=effective_denied_tools,
                 allowed_tools=active_mode.allowed_tools,
             )
         ]
@@ -202,6 +210,7 @@ def assemble_harness(
         mode_prompt=active_mode.system_prompt,
         use_personal_context=use_personal_context,
         complex_repo=is_complex_repo,
+        pinned_explorer=use_explorer,
     )
     harness = AgentHarness(
         llm=llm,

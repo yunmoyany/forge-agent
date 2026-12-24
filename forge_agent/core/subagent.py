@@ -68,51 +68,305 @@ def _exhausted(parent: ToolContext | None, used: int, limit: int | None) -> bool
     return bool(parent and parent.budget_exhausted and parent.budget_exhausted())
 
 
+_SUBAGENT_DIGEST_PREFIX = "[Subagent Compaction Digest]"
+_SUBAGENT_CONTINUE_PROMPT = (
+    "Continue the delegated task from the digest and recent observations above."
+)
+_PRIOR_SUMMARY_MARKERS = (
+    _SUBAGENT_DIGEST_PREFIX,
+    "[Context Compaction Summary",
+    "[Subagent Context Summary",
+)
+_MAX_CARRIED_DIGEST_CHARS = 2400
+
+
+def _is_prior_summary_message(message: dict[str, Any]) -> bool:
+    content = str(message.get("content") or "").strip()
+    return any(content.startswith(marker) for marker in _PRIOR_SUMMARY_MARKERS)
+
+
+def _extract_prior_digest(
+    prior_digests: list[str],
+    max_chars: int = _MAX_CARRIED_DIGEST_CHARS,
+) -> str:
+    """Extract and deduplicate structured facts and key bullets from prior digests within `max_chars`."""
+    files_inspected: list[str] = []
+    files_modified: list[str] = []
+    errors: list[str] = []
+    spilled: list[str] = []
+    other_lines: list[str] = []
+    timeline_lines: list[str] = []
+    seen_other: set[str] = set()
+    seen_timeline: set[str] = set()
+
+    for digest in prior_digests:
+        section = ""
+        for raw_line in digest.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if any(line.startswith(marker) for marker in _PRIOR_SUMMARY_MARKERS):
+                if "]" in line:
+                    remainder = line.split("]", 1)[1].strip(" :-—")
+                    if remainder:
+                        line = remainder
+                    else:
+                        section = ""
+                        continue
+                else:
+                    section = ""
+                    continue
+            if line in {
+                "Prior summary (carried forward):",
+                "Latest compacted turns:",
+                "Condensed timeline:",
+            }:
+                section = ""
+                continue
+            if line.startswith("Files inspected:"):
+                section = ""
+                for item in line.split(":", 1)[1].split(","):
+                    p = item.strip()
+                    if p and p not in files_inspected:
+                        files_inspected.append(p)
+                continue
+            if line.startswith("Files modified:"):
+                section = ""
+                for item in line.split(":", 1)[1].split(","):
+                    p = item.strip()
+                    if p and p not in files_modified:
+                        files_modified.append(p)
+                continue
+            if line == "Observed errors/failures:":
+                section = "errors"
+                continue
+            if line == "Spilled full outputs:":
+                section = "spilled"
+                continue
+            if line.startswith("* ") and section == "errors":
+                item = line[2:].strip()
+                if item and item not in errors:
+                    errors.append(item)
+                continue
+            if line.startswith("* ") and section == "spilled":
+                item = line[2:].strip()
+                if item and item not in spilled:
+                    spilled.append(item)
+                continue
+            section = ""
+            if line.startswith("- "):
+                if line not in seen_timeline:
+                    seen_timeline.add(line)
+                    timeline_lines.append(line)
+            else:
+                formatted = f"  {line}" if line.startswith("* ") else line
+                if formatted not in seen_other:
+                    seen_other.add(formatted)
+                    other_lines.append(formatted)
+
+    header_lines: list[str] = []
+    if files_inspected:
+        header_lines.append(f"Files inspected: {', '.join(files_inspected[:30])}")
+    if files_modified:
+        header_lines.append(f"Files modified: {', '.join(files_modified[:30])}")
+    if errors:
+        header_lines.append("Observed errors/failures:")
+        header_lines.extend(f"  * {e}" for e in errors[:8])
+    if spilled:
+        header_lines.append("Spilled full outputs:")
+        header_lines.extend(f"  * {s}" for s in spilled[:6])
+    header_lines.extend(other_lines)
+
+    base = "\n".join(header_lines)
+    if len(base) >= max_chars:
+        return base[:max_chars]
+
+    kept_timeline: list[str] = []
+    budget = max_chars - len(base) - (1 if base else 0)
+    for tl in reversed(timeline_lines):
+        cost = len(tl) + (1 if kept_timeline else 0)
+        if cost > budget:
+            break
+        kept_timeline.append(tl)
+        budget -= cost
+    kept_timeline.reverse()
+
+    parts = [p for p in (base, "\n".join(kept_timeline)) if p]
+    return "\n".join(parts)[:max_chars]
+
+
 def _prune_ephemeral_messages(
     messages: list[dict[str, Any]],
     context: ContextManager,
     keep_recent: int = 6,
+    *,
+    state: dict[str, Any] | None = None,
+    observed_prompt_tokens: int | None = None,
 ) -> bool:
     """Keep long-running subagent contexts inside the model's dynamic threshold.
 
-    - Tier 1 (>=75% of threshold): condense stale tool outputs older than `keep_recent` messages.
-    - Tier 2 (>=95% of threshold): collapse older middle turns into a structured handoff summary,
-      preserving system prompts, the initial delegated task, and recent tool/assistant pairs.
+    - Tier 1 (>=75% of threshold): watermark-pinned batch condensation of stale tool outputs
+      older than `keep_recent` messages, avoiding per-step KV-cache prefix invalidation.
+    - Tier 2 (>=95% of threshold): adaptive anti-thrashing collapse of older middle turns into
+      a strict-alternation assistant digest + user continuation pair, carrying forward prior
+      digests while preserving system prompts, the initial delegated task, and recent turns.
     """
     threshold = max(4_000, int(context.compact_threshold_tokens))
-    if len(messages) <= 3 + keep_recent:
+    min_keep = min(max(1, keep_recent), 2)
+    if len(messages) <= 3 + min_keep:
         return False
+
+    obs_raw = max(0, int(observed_prompt_tokens or 0))
+    if state is not None:
+        state.setdefault("pruned_until", 3)
+        state.setdefault("pruned_delta", 0)
+        if "_last_observed_tokens" in state and state["_last_observed_tokens"] != obs_raw:
+            state["pruned_delta"] = 0
+        state["_last_observed_tokens"] = obs_raw
+        pruned_delta = max(0, int(state.get("pruned_delta") or 0))
+    else:
+        pruned_delta = 0
+
+    def _effective_tokens(current_est: int) -> int:
+        if obs_raw <= 0:
+            return current_est
+        return max(current_est, max(0, obs_raw - pruned_delta))
+
     est = context.estimate_tokens(messages)
-    if est < int(threshold * 0.75):
+    effective = _effective_tokens(est)
+    if effective < int(threshold * 0.75):
         return False
 
     mutated = False
     prune_end = len(messages) - keep_recent
-    for idx in range(3, prune_end):
-        m = messages[idx]
-        if m.get("role") != "tool":
-            continue
-        raw = str(m.get("content") or "")
-        if len(raw) >= 1200 and not raw.startswith("[Pruned stale "):
-            messages[idx] = {
-                **m,
-                "content": context._condense_stale_tool_output(m.get("name") or "tool", raw),
-            }
-            mutated = True
+    watermark = max(3, min(int(state["pruned_until"]), len(messages))) if state is not None else 3
 
-    if context.estimate_tokens(messages) < int(threshold * 0.95):
+    if prune_end > watermark:
+        eligible_indices: list[int] = []
+        for idx in range(watermark, prune_end):
+            m = messages[idx]
+            if m.get("role") != "tool":
+                continue
+            raw = str(m.get("content") or "")
+            if len(raw) >= 1200 and not raw.startswith("[Pruned stale "):
+                eligible_indices.append(idx)
+
+        should_tier1 = (
+            bool(eligible_indices)
+            if state is None
+            else (
+                bool(eligible_indices)
+                and (len(eligible_indices) >= 2 or effective >= int(threshold * 0.90))
+            )
+        )
+        if should_tier1:
+            for idx in eligible_indices:
+                m = messages[idx]
+                raw = str(m.get("content") or "")
+                messages[idx] = {
+                    **m,
+                    "content": context._condense_stale_tool_output(m.get("name") or "tool", raw),
+                }
+            mutated = True
+            est_after_t1 = context.estimate_tokens(messages)
+            pruned_delta += max(0, est - est_after_t1)
+            est = est_after_t1
+            if state is not None:
+                state["pruned_until"] = prune_end
+                state["pruned_delta"] = pruned_delta
+
+    effective = _effective_tokens(est)
+    if effective < int(threshold * 0.95):
         return mutated
 
-    # Tier 2: collapse middle history aligned so we never orphan a tool response at the split boundary
-    split_idx = len(messages) - keep_recent
-    while split_idx > 3 and messages[split_idx].get("role") == "tool":
-        split_idx -= 1
-    if split_idx <= 4:
+    # Tier 2: adaptive anti-thrashing collapse aligned so we never orphan a tool response.
+    has_prior_digest_pair = (
+        len(messages) > 4
+        and _is_prior_summary_message(messages[3])
+        and messages[4].get("role") == "user"
+        and str(messages[4].get("content") or "").strip() == _SUBAGENT_CONTINUE_PROMPT
+    )
+    min_split = 6 if has_prior_digest_pair else 5
+
+    def _align_split(keep: int) -> int:
+        idx = len(messages) - keep
+        if idx < 3:
+            return 3
+        while idx > 3 and messages[idx].get("role") == "tool":
+            idx -= 1
+        return idx
+
+    effective_keep = max(min_keep, keep_recent)
+    overhead = max(0, effective - est)
+    prefix_est = context.estimate_tokens(messages[:3])
+    summary_est = 650 if has_prior_digest_pair else 450
+    target_tokens = int(threshold * 0.65)
+
+    split_idx = _align_split(effective_keep)
+    while effective_keep > min_keep:
+        cand_idx = _align_split(effective_keep)
+        if cand_idx >= min_split:
+            recent_est = context.estimate_tokens(messages[cand_idx:])
+            split_idx = cand_idx
+            if overhead + prefix_est + summary_est + recent_est <= target_tokens:
+                break
+        effective_keep -= 1
+        split_idx = _align_split(effective_keep)
+
+    if split_idx < min_split or split_idx >= len(messages):
         return mutated
 
     older = messages[3:split_idx]
-    summary, _, _ = context._build_rule_summary(older)
-    messages[3:split_idx] = [{"role": "user", "content": summary}]
+    prior_digests: list[str] = []
+    fresh_older: list[dict[str, Any]] = []
+    for m in older:
+        c = str(m.get("content") or "").strip()
+        if any(c.startswith(marker) for marker in _PRIOR_SUMMARY_MARKERS):
+            prior_digests.append(c)
+        elif m.get("role") == "user" and c == _SUBAGENT_CONTINUE_PROMPT:
+            continue
+        else:
+            fresh_older.append(m)
+
+    if not fresh_older:
+        return mutated
+
+    new_summary, _, _ = context._build_rule_summary(fresh_older)
+    carried = _extract_prior_digest(prior_digests) if prior_digests else ""
+    if carried:
+        merged_summary = (
+            f"Prior summary (carried forward):\n{carried}\n\n"
+            f"Latest compacted turns:\n{new_summary}"
+        )
+    else:
+        merged_summary = new_summary
+
+    digest_msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": f"{_SUBAGENT_DIGEST_PREFIX}\n{merged_summary}",
+    }
+    if messages[split_idx].get("role") == "user":
+        replacement = [digest_msg]
+    else:
+        replacement = [
+            digest_msg,
+            {"role": "user", "content": _SUBAGENT_CONTINUE_PROMPT},
+        ]
+
+    est_after_t2 = context.estimate_tokens(messages[:3] + replacement + messages[split_idx:])
+    reclaimed_t2 = est - est_after_t2
+    if reclaimed_t2 <= 0:
+        return mutated
+
+    min_reclaim = max(350, int(threshold * 0.10))
+    if reclaimed_t2 < min_reclaim and effective < int(threshold * 1.15):
+        return mutated
+
+    messages[3:split_idx] = replacement
+    pruned_delta += reclaimed_t2
+    if state is not None:
+        state["pruned_until"] = 3 + len(replacement)
+        state["pruned_delta"] = pruned_delta
     return True
 
 
@@ -242,6 +496,8 @@ class ExplorerSubagent:
         final_report = ""
         stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
         stuck_halted = False
+        prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
+        last_prompt_tokens: int | None = None
 
         child_tool_ctx = ToolContext(
             workspace_root=workspace_root,
@@ -253,13 +509,22 @@ class ExplorerSubagent:
         for step in range(1, self.max_steps + 1):
             if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
                 break
-            _prune_ephemeral_messages(messages, self.context)
+            _prune_ephemeral_messages(
+                messages,
+                self.context,
+                state=prune_state,
+                observed_prompt_tokens=last_prompt_tokens,
+            )
             steps_taken = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
             total_tokens += resp.prompt_tokens + resp.completion_tokens
             prompt_tokens += resp.prompt_tokens
             completion_tokens += resp.completion_tokens
             cached_tokens += resp.cached_tokens
+            if resp.prompt_tokens > 0:
+                last_prompt_tokens = resp.prompt_tokens
+                prune_state["pruned_delta"] = 0
+                prune_state["_last_observed_tokens"] = resp.prompt_tokens
             cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, resp), 6)
 
             assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
@@ -353,19 +618,39 @@ class ExplorerSubagent:
         if not final_report and _exhausted(parent_ctx, total_tokens, self.max_token_budget):
             final_report = "Explorer token budget reached. Inspected: " + (", ".join(files_inspected) or "none")
         if not final_report:
+            _prune_ephemeral_messages(
+                messages,
+                self.context,
+                state=prune_state,
+                observed_prompt_tokens=last_prompt_tokens,
+            )
             messages.append(
                 {
                     "role": "user",
-                    "content": "Exploration budget reached. Summarize your concrete findings concisely now.",
+                    "content": (
+                        "Exploration step budget reached. Do NOT call any more tools; "
+                        "summarize your concrete findings concisely now."
+                    ),
                 }
             )
-            synth = await self.llm.complete(messages=messages, tools=[])
+            synth = await self.llm.complete(messages=messages, tools=tool_schemas)
             total_tokens += synth.prompt_tokens + synth.completion_tokens
             prompt_tokens += synth.prompt_tokens
             completion_tokens += synth.completion_tokens
             cached_tokens += synth.cached_tokens
+            if synth.prompt_tokens > 0:
+                last_prompt_tokens = synth.prompt_tokens
+                prune_state["pruned_delta"] = 0
+                prune_state["_last_observed_tokens"] = synth.prompt_tokens
             cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, synth), 6)
-            final_report = synth.content or "Explorer subagent reached step budget without findings."
+            synth_text = (synth.content or "").strip()
+            if synth_text:
+                final_report = synth.content
+            else:
+                final_report = (
+                    "Explorer subagent reached step budget. Inspected: "
+                    + (", ".join(files_inspected) or "none")
+                )
 
         latency_ms = int((time.perf_counter() - start) * 1000)
         result = SubagentResult(
@@ -647,6 +932,8 @@ class WorkerSubagent:
         worker_fingerprints: dict[str, tuple[int, str]] = {}
         stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
         stuck_halted = False
+        prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
+        last_prompt_tokens: int | None = None
 
         child_ctx = ToolContext(
             workspace_root=workspace_root,
@@ -661,7 +948,12 @@ class WorkerSubagent:
                 status = "budget_exceeded"
                 final_report = "Worker budget reached."
                 break
-            _prune_ephemeral_messages(messages, self.context)
+            _prune_ephemeral_messages(
+                messages,
+                self.context,
+                state=prune_state,
+                observed_prompt_tokens=last_prompt_tokens,
+            )
             steps_taken = step
             child_ctx.step = step
             resp = await self.llm.complete(messages=messages, tools=tool_schemas)
@@ -669,6 +961,10 @@ class WorkerSubagent:
             prompt_tokens += resp.prompt_tokens
             completion_tokens += resp.completion_tokens
             cached_tokens += resp.cached_tokens
+            if resp.prompt_tokens > 0:
+                last_prompt_tokens = resp.prompt_tokens
+                prune_state["pruned_delta"] = 0
+                prune_state["_last_observed_tokens"] = resp.prompt_tokens
             cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_task", self.llm, resp), 6)
 
             if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
