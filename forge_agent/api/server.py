@@ -128,6 +128,14 @@ from forge_agent.tools.process_manager import get_process_manager
 _SSE_MAX_HISTORY = 4096
 _SSE_SUBSCRIBER_MAXSIZE = 2048
 _PREVIEW_MAX_BYTES = 256 * 1024
+_MAX_MCP_PROMPT_CHARS = 32_768
+
+
+def _bound_mcp_prompt(text: str) -> str:
+    """Bound expanded remote MCP prompts so they cannot blow out user message context."""
+    if len(text) > _MAX_MCP_PROMPT_CHARS:
+        return text[:_MAX_MCP_PROMPT_CHARS] + "\n... [MCP prompt truncated at 32,768 chars]"
+    return text
 
 
 def _enqueue_sse_nonblocking(q: asyncio.Queue[Any], item: Any) -> None:
@@ -1160,7 +1168,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"server": req.server, "name": req.name, "prompt": text}
+        return {"server": req.server, "name": req.name, "prompt": _bound_mcp_prompt(text)}
 
     @app.get("/api/sessions")
     async def list_sessions(include_archived: bool = False) -> dict[str, Any]:
@@ -2556,8 +2564,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             if first_arg:
                                 arg_map[first_arg] = cmd_args.strip()
                         try:
-                            effective_prompt = await mcp_manager.get_prompt(
-                                matched_mcp.server_name, matched_mcp.name, arg_map or None
+                            effective_prompt = _bound_mcp_prompt(
+                                await mcp_manager.get_prompt(
+                                    matched_mcp.server_name, matched_mcp.name, arg_map or None
+                                )
                             )
                         except Exception:
                             pass

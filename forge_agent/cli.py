@@ -539,12 +539,18 @@ def eval_list() -> None:
     s_table.add_column("Explorer")
     s_table.add_column("Compact Threshold", justify="right")
     for s in EVAL_STRATEGIES.values():
+        if s.compact_threshold_tokens == 0:
+            compact_disp = "dynamic (60% / max 512k)"
+        elif s.compact_threshold_tokens < 0:
+            compact_disp = "disabled (overflow only)"
+        else:
+            compact_disp = f"{s.compact_threshold_tokens:,}"
         s_table.add_row(
             s.id,
             s.label,
             "ON" if s.enable_skills else "OFF",
             "ON" if s.enable_explorer else "OFF",
-            str(s.compact_threshold_tokens),
+            compact_disp,
         )
     console.print(s_table)
 

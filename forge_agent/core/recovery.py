@@ -31,6 +31,75 @@ if TYPE_CHECKING:
 
 _FILE_WRITE_TOOLS = {"write_file", "edit_file", "multi_edit", "apply_patch"}
 _EXIT_CODE_RE = re.compile(r"\bexit_code=(-?\d+)")
+_APPLY_PATCH_HEADER_RE = re.compile(
+    r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$"
+)
+_SYNTHETIC_USER_NAMES = frozenset(
+    {
+        "scoped_rules",
+        "stuck_guard",
+        "mode_switch",
+        "stop_gate",
+        "continuation",
+        "context_compaction",
+    }
+)
+_SYNTHETIC_USER_PREFIXES = (
+    "[Scoped Rules Activated]",
+    "[Scoped Rules Applied]",
+    "[Stuck Guard]",
+    "[Mode Switch]",
+    "[Execution Mode Update]",
+    "[Active Task Checklist]",
+    "[Stop Completion Gate Blocked",
+    "Output limit reached. Continue exactly where you stopped",
+)
+
+
+def _is_synthetic_user_message(msg: dict[str, Any]) -> bool:
+    """Identify harness-injected synthetic `role="user"` messages so recovery anchors on the real user turn."""
+    if msg.get("role") != "user":
+        return False
+    name = str(msg.get("name") or "").strip()
+    if name in _SYNTHETIC_USER_NAMES:
+        return True
+    content = str(msg.get("content") or "").lstrip()
+    return any(content.startswith(prefix) for prefix in _SYNTHETIC_USER_PREFIXES)
+
+
+def _clean_patch_path(raw: str) -> str:
+    cleaned = raw.strip().split("\t", 1)[0].strip().strip('"').strip("'")
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.replace("\\", "/").lstrip("./")
+    if cleaned in {"", "/dev/null", "dev/null"}:
+        return ""
+    return cleaned
+
+
+def _extract_apply_patch_paths(tc_args: dict[str, Any]) -> list[str]:
+    patch_text = str(tc_args.get("patch") or tc_args.get("diff") or "")
+    if not patch_text:
+        return []
+    paths: list[str] = []
+    seen: set[str] = set()
+    lines = patch_text.replace("\r\n", "\n").splitlines()
+    for idx, line in enumerate(lines):
+        m = _APPLY_PATCH_HEADER_RE.match(line)
+        if m:
+            p = _clean_patch_path(m.group(1))
+            if p and p not in seen:
+                seen.add(p)
+                paths.append(p)
+            continue
+        if line.startswith("+++ "):
+            p = _clean_patch_path(line[4:])
+            if not p and idx > 0 and lines[idx - 1].startswith("--- "):
+                p = _clean_patch_path(lines[idx - 1][4:])
+            if p and p not in seen:
+                seen.add(p)
+                paths.append(p)
+    return paths
 
 
 def _parse_args_json(raw: Any) -> dict[str, Any]:
@@ -49,6 +118,9 @@ def _parse_args_json(raw: Any) -> dict[str, Any]:
 def _extract_tool_call_path(tc_name: str, tc_args: dict[str, Any]) -> str:
     if tc_name in {"write_file", "edit_file", "multi_edit"}:
         return str(tc_args.get("path") or "").strip().replace("\\", "/")
+    if tc_name == "apply_patch":
+        paths = _extract_apply_patch_paths(tc_args)
+        return paths[0] if paths else ""
     if tc_name == "run_bash":
         return str(tc_args.get("command") or "").strip()[:120]
     return ""
@@ -117,11 +189,11 @@ def inspect_session_recovery(
     run_approvals = store.list_approval_requests(session_id, run_id=rid)
     expired_approvals = [a for a in run_approvals if a.get("status") == "expired"]
 
-    # Inspect messages belonging to the interrupted turn (from the latest non-compacted user message)
+    # Inspect messages belonging to the interrupted turn (from the latest non-compacted real user message)
     active_msgs = store.get_messages(session_id, include_compacted=False)
     turn_start = 0
     for idx in range(len(active_msgs) - 1, -1, -1):
-        if active_msgs[idx].get("role") == "user":
+        if active_msgs[idx].get("role") == "user" and not _is_synthetic_user_message(active_msgs[idx]):
             turn_start = idx
             break
     turn_msgs = active_msgs[turn_start:] if active_msgs else []
@@ -191,13 +263,23 @@ def inspect_session_recovery(
         tr = traces_by_tc_id.get(tc_id)
 
         matched_cp: dict[str, Any] | None = None
-        if tc_name in _FILE_WRITE_TOOLS and target and checkpoints_by_path.get(target):
-            for cand_cp in checkpoints_by_path[target]:
-                if cand_cp["id"] not in used_checkpoint_ids:
-                    matched_cp = cand_cp
+        if tc_name in _FILE_WRITE_TOOLS:
+            candidate_targets = (
+                _extract_apply_patch_paths(tc_args)
+                if tc_name == "apply_patch"
+                else ([target] if target else [])
+            )
+            for cand_target in candidate_targets:
+                if checkpoints_by_path.get(cand_target):
+                    for cand_cp in checkpoints_by_path[cand_target]:
+                        if cand_cp["id"] not in used_checkpoint_ids:
+                            matched_cp = cand_cp
+                            break
+                    if matched_cp is None:
+                        matched_cp = checkpoints_by_path[cand_target][-1]
+                    if not target:
+                        target = cand_target
                     break
-            if matched_cp is None:
-                matched_cp = checkpoints_by_path[target][-1]
 
         if tool_msg is not None:
             out_text = str(tool_msg.get("content") or "")

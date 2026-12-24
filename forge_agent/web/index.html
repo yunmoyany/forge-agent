@@ -746,10 +746,17 @@
               </div>
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">自动按模型窗口动态压缩 (60% / 上限 512k)</div>
-                  <div class="set-row-desc">开启后按模型上下文窗口自动计算阈值（1M 模型→512k，128k→76.8k），避免提前破坏 KV-Cache。<span id="cfgCompactEffectiveHint" style="color:var(--ink-2);margin-left:4px;"></span></div>
+                  <div class="set-row-title">自动按模型窗口动态压缩 (<span id="cfgCompactRatioTitlePct">60%</span> / 上限 512k)</div>
+                  <div class="set-row-desc">开启后按模型上下文窗口比例自动计算阈值（如 128k→<span id="cfgCompactRatioExample">76.8k</span>，上限 512k），避免提前破坏 KV-Cache。<span id="cfgCompactEffectiveHint" style="color:var(--ink-2);margin-left:4px;"></span></div>
                 </div>
                 <div class="set-row-ctrl" style="display:flex;justify-content:flex-end;align-items:center;"><input id="cfgAutoCompact" type="checkbox" style="width:18px;height:18px;cursor:pointer;" /></div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info">
+                  <div class="set-row-title">动态压缩触发比例 (compact_threshold_ratio)</div>
+                  <div class="set-row-desc">开启自动动态压缩时，按模型上下文窗口的该比例触发摘要压缩（范围 0.20–0.90，默认 0.60）。</div>
+                </div>
+                <div class="set-row-ctrl"><input id="cfgCompactThresholdRatio" type="number" min="0.20" max="0.90" step="0.05" value="0.60" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
@@ -5998,12 +6005,13 @@
       if ($('cfgMaxCostUsd')) $('cfgMaxCostUsd').value = cfg.max_cost_usd ?? 0;
       const autoCompactOn = cfg.auto_compact_threshold !== false;
       if ($('cfgAutoCompact')) $('cfgAutoCompact').checked = autoCompactOn;
+      const compactRatio = normalizeCompactRatio(
+        cfg.compact_threshold_ratio ?? cfg.forge_compact_threshold_ratio ?? 0.60
+      );
+      if ($('cfgCompactThresholdRatio')) $('cfgCompactThresholdRatio').value = compactRatio.toFixed(2);
       $('cfgCompactThreshold').value = cfg.compact_threshold_tokens ?? 64000;
-      $('cfgCompactThreshold').disabled = autoCompactOn;
-      if ($('cfgCompactEffectiveHint')) {
-        const effTok = Number(cfg.effective_compact_threshold_tokens || cfg.compact_threshold_tokens || 64000);
-        $('cfgCompactEffectiveHint').textContent = autoCompactOn ? `当前生效: ${effTok.toLocaleString()} tok` : '当前使用下方手动阈值';
-      }
+      const effTok = Number(cfg.effective_compact_threshold_tokens || cfg.compact_threshold_tokens || 64000);
+      syncCompactThresholdUi(effTok);
       $('cfgToolMaxChars').value = cfg.tool_output_max_chars ?? 30000;
       $('cfgDoomThreshold').value = cfg.doom_loop_threshold ?? 3;
       $('cfgSubagentSteps').value = cfg.subagent_max_steps ?? 15;
@@ -6030,6 +6038,34 @@
       setSettingsTab(tab);
       $('settingsModal').classList.add('open');
     };
+
+    function normalizeCompactRatio(raw) {
+      const num = parseFloat(raw);
+      if (!Number.isFinite(num)) return 0.60;
+      return Math.min(0.90, Math.max(0.20, Math.round(num * 100) / 100));
+    }
+
+    function syncCompactThresholdUi(effectiveTok = null) {
+      const autoOn = $('cfgAutoCompact') ? Boolean($('cfgAutoCompact').checked) : true;
+      const ratio = normalizeCompactRatio($('cfgCompactThresholdRatio')?.value ?? '0.60');
+      const pct = Math.round(ratio * 100);
+      if ($('cfgCompactThreshold')) $('cfgCompactThreshold').disabled = autoOn;
+      if ($('cfgCompactThresholdRatio')) $('cfgCompactThresholdRatio').disabled = !autoOn;
+      if ($('cfgCompactRatioTitlePct')) $('cfgCompactRatioTitlePct').textContent = `${pct}%`;
+      if ($('cfgCompactRatioExample')) {
+        const sampleK = ((128000 * ratio) / 1000).toFixed(1).replace(/\.0$/, '');
+        $('cfgCompactRatioExample').textContent = `${sampleK}k`;
+      }
+      if ($('cfgCompactEffectiveHint')) {
+        if (!autoOn) {
+          $('cfgCompactEffectiveHint').textContent = '当前使用下方手动阈值';
+        } else if (effectiveTok !== null && Number.isFinite(Number(effectiveTok)) && Number(effectiveTok) > 0) {
+          $('cfgCompactEffectiveHint').textContent = `当前生效 (${pct}%): ${Number(effectiveTok).toLocaleString()} tok`;
+        } else {
+          $('cfgCompactEffectiveHint').textContent = `保存后按当前模型上下文的 ${pct}% 自动计算`;
+        }
+      }
+    }
 
     window.openModelModal = () => openProvidersView(false);
 
@@ -6063,6 +6099,7 @@
           max_token_budget: parseInt($('cfgMaxBudget').value === '' ? '5000000' : $('cfgMaxBudget').value, 10),
           max_cost_usd: parseFloat($('cfgMaxCostUsd')?.value || '0') || 0,
           auto_compact_threshold: $('cfgAutoCompact') ? Boolean($('cfgAutoCompact').checked) : true,
+          compact_threshold_ratio: normalizeCompactRatio($('cfgCompactThresholdRatio')?.value ?? '0.60'),
           compact_threshold_tokens: parseInt($('cfgCompactThreshold').value || '64000', 10),
           tool_output_max_chars: parseInt($('cfgToolMaxChars').value || '30000', 10),
           doom_loop_threshold: parseInt($('cfgDoomThreshold').value || '3', 10),
@@ -6124,12 +6161,16 @@
 
     /* Event Bindings */
     $('openNewSessionBtn').onclick = () => startNewDraftChat();
-    $('cfgAutoCompact')?.addEventListener('change', (e) => {
-      const checked = Boolean(e.target.checked);
-      if ($('cfgCompactThreshold')) $('cfgCompactThreshold').disabled = checked;
-      if ($('cfgCompactEffectiveHint')) {
-        $('cfgCompactEffectiveHint').textContent = checked ? '保存后按当前模型上下文自动计算' : '当前使用下方手动阈值';
-      }
+    $('cfgAutoCompact')?.addEventListener('change', () => {
+      syncCompactThresholdUi(null);
+    });
+    $('cfgCompactThresholdRatio')?.addEventListener('input', () => {
+      syncCompactThresholdUi(null);
+    });
+    $('cfgCompactThresholdRatio')?.addEventListener('change', () => {
+      const r = normalizeCompactRatio($('cfgCompactThresholdRatio').value);
+      $('cfgCompactThresholdRatio').value = r.toFixed(2);
+      syncCompactThresholdUi(null);
     });
     $('openSkillsModalBtn').onclick = () => openSkillsModal(false);
     $('openMcpModalBtn').onclick = () => openMcpModal('installed');

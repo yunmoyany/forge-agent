@@ -329,7 +329,7 @@ def render_report_markdown(
         f"- **ForgeAgent 版本**: `v{__version__}`",
         f"- **测试模型 / 网关**: `{model}` @ `{host}`（价格状态：`{p_status}`）",
         f"- **判分协议**: `clean-patch-v2`（干净基线工作区、仅应用允许范围候选补丁、独立检查范围外改动与测试篡改、隐藏测试客观判题）",
-        f"- **冻结预算与超时**: 真实工单 `max_steps={meta.get('ticket_max_steps', 16)}` / `max_token_budget={meta.get('ticket_max_token_budget', 160000):,}` / `max_cost_usd=${meta.get('ticket_max_cost_usd', 0.25)}` / `timeout={meta.get('ticket_timeout_sec', 180)}s`；8/9 文件发票对 `max_steps={meta.get('invoice_max_steps', 12)}` / `max_token_budget={meta.get('invoice_max_token_budget', 80000):,}` / `timeout={meta.get('invoice_timeout_sec', 120)}s`",
+        f"- **冻结预算与超时**: 真实工单 `max_steps={meta.get('ticket_max_steps', 18)}` / `max_token_budget={meta.get('ticket_max_token_budget', 400000):,}` / `max_cost_usd=${meta.get('ticket_max_cost_usd', 0.25)}` / `timeout={meta.get('ticket_timeout_sec', 300)}s`；8/9 文件发票对 `max_steps={meta.get('invoice_max_steps', 12)}` / `max_token_budget={meta.get('invoice_max_token_budget', 400000):,}` / `timeout={meta.get('invoice_timeout_sec', 120)}s`",
         f"- **可追溯原始数据**: [eval-v53.csv](eval-v53.csv)（共 `{len(rows)}` 条：真实工单 `{len(suite_a)}` 条 + 8/9 文件发票对照 `{len(suite_b)}` 条，已校验零凭据与零源码泄露）",
         "",
         "## 一、E1 十二道真实历史工单与 E2 独立判分预检",
@@ -756,7 +756,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ticket-max-cost", type=float, default=0.25)
     p.add_argument("--ticket-timeout", type=float, default=300.0)
     p.add_argument("--invoice-max-steps", type=int, default=12)
-    p.add_argument("--invoice-max-tokens", type=int, default=80000)
+    p.add_argument("--invoice-max-tokens", type=int, default=400000)
     p.add_argument("--invoice-max-cost", type=float, default=0.15)
     p.add_argument("--invoice-timeout", type=float, default=120.0)
     p.add_argument("--checkpoint", default=".forge/eval_v53_runs.jsonl")

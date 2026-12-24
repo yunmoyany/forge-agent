@@ -18,7 +18,7 @@ from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.cache_metrics import rate
 from forge_agent.core.factory import assemble_harness
-from forge_agent.core.llm import LLMClient, pricing_info, resolve_compact_threshold
+from forge_agent.core.llm import LLMClient, pricing_info
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.eval.grader import (
@@ -49,7 +49,7 @@ class EvalStrategyConfig:
     enable_explorer: bool
     compact_threshold_tokens: int
     doom_loop_threshold: int
-    max_steps: int = 12
+    max_steps: int = 25
     adaptive_file_threshold: int = 0  # >0: auto-enable skills/explorer only when workspace files > threshold
 
     def to_dict(self) -> dict[str, Any]:
@@ -63,9 +63,9 @@ EVAL_STRATEGIES: dict[str, EvalStrategyConfig] = {
         description="Plain ReAct loop without Progressive Skills, Explorer Subagent, or proactive compaction.",
         enable_skills=False,
         enable_explorer=False,
-        compact_threshold_tokens=120000,
+        compact_threshold_tokens=-1,  # -1 = proactive compaction disabled (overflow recovery only)
         doom_loop_threshold=6,
-        max_steps=12,
+        max_steps=25,
     ),
     "compact_guided": EvalStrategyConfig(
         id="compact_guided",
@@ -75,7 +75,7 @@ EVAL_STRATEGIES: dict[str, EvalStrategyConfig] = {
         enable_explorer=False,
         compact_threshold_tokens=0,  # 0 = dynamic 60% of model context window (up to 512k)
         doom_loop_threshold=3,
-        max_steps=12,
+        max_steps=25,
     ),
     "full_harness": EvalStrategyConfig(
         id="full_harness",
@@ -85,7 +85,7 @@ EVAL_STRATEGIES: dict[str, EvalStrategyConfig] = {
         enable_explorer=True,
         compact_threshold_tokens=0,  # 0 = dynamic 60% of model context window (up to 512k)
         doom_loop_threshold=3,
-        max_steps=12,
+        max_steps=25,
     ),
     "adaptive_harness": EvalStrategyConfig(
         id="adaptive_harness",
@@ -95,7 +95,7 @@ EVAL_STRATEGIES: dict[str, EvalStrategyConfig] = {
         enable_explorer=True,
         compact_threshold_tokens=0,  # 0 = dynamic 60% of model context window (up to 512k)
         doom_loop_threshold=3,
-        max_steps=12,
+        max_steps=25,
         adaptive_file_threshold=8,
     ),
 }
@@ -324,16 +324,22 @@ class EvalRunner:
         )
         # Share the exact production `assemble_harness` single source of truth so benchmarked
         # strategies never silently diverge from what users run in Web/CLI.
-        resolved_compact = (
-            strategy.compact_threshold_tokens
-            if strategy.compact_threshold_tokens > 0
-            else resolve_compact_threshold(
-                str(getattr(llm, "model", "") or ""),
-                ratio=self.settings.forge_compact_threshold_ratio,
-            )
-        )
+        # - 0: dynamic model-window scaling (pass None and isolate from any user .env static
+        #   threshold override so `dynamic_auto_compact` stays True for failover window sync)
+        # - < 0 (e.g. -1): proactive compaction disabled (overflow recovery only)
+        # - > 0: explicit positive threshold
+        eval_cfg = self.settings
+        if strategy.compact_threshold_tokens == 0:
+            compact_override: int | None = None
+            eval_cfg = self.settings.model_copy(update={"forge_auto_compact_threshold": True})
+            eval_cfg.model_fields_set.discard("forge_compact_threshold_tokens")
+            eval_cfg.model_fields_set.add("forge_auto_compact_threshold")
+        elif strategy.compact_threshold_tokens < 0:
+            compact_override = 10_000_000
+        else:
+            compact_override = strategy.compact_threshold_tokens
         harness, _ = assemble_harness(
-            cfg=self.settings,
+            cfg=eval_cfg,
             llm=llm,
             sandbox=sandbox,
             store=store,
@@ -344,14 +350,14 @@ class EvalRunner:
             enable_worker_subagent=False,
             include_todo_tool=False,
             adaptive_file_threshold=strategy.adaptive_file_threshold,
-            compact_threshold_tokens=resolved_compact,
+            compact_threshold_tokens=compact_override,
             doom_loop_threshold=strategy.doom_loop_threshold,
             max_steps=max_steps_override if max_steps_override is not None else strategy.max_steps,
             use_personal_context=False,
             use_user_permissions=False,
             use_user_post_hooks=False,
         )
-        if max_token_budget is not None and max_token_budget > 0:
+        if max_token_budget is not None and max_token_budget >= 0:
             harness.max_token_budget = int(max_token_budget)
         if max_cost_usd is not None and max_cost_usd >= 0:
             harness.max_cost_usd = float(max_cost_usd)
@@ -1036,8 +1042,8 @@ class EvalRunner:
         eval_id: str | None = None,
         trials: int = 3,
         repo_root: Path | None = None,
-        max_steps_override: int | None = 18,
-        max_token_budget: int | None = 400000,
+        max_steps_override: int | None = 25,
+        max_token_budget: int | None = 1_500_000,
         max_cost_usd: float | None = 0.25,
         task_timeout_sec: float = 300.0,
         grader_timeout_sec: int = 45,

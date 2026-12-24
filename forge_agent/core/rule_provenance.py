@@ -156,22 +156,27 @@ def _match_scoped_rule_reasons(
     return reasons
 
 
-def _format_rule_section(rule: ScopedRule) -> str:
+def _format_rule_header(rule: ScopedRule) -> str:
     meta: list[str] = []
     if rule.globs:
         meta.append("globs=" + ",".join(rule.globs))
     if rule.keywords:
         meta.append("keywords=" + ",".join(rule.keywords))
     tag = f" ({'; '.join(meta)})" if meta else ""
-    return f"### Rule: {rule.name}{tag}\n{rule.body}"
+    return f"### Rule: {rule.name}{tag}\n"
 
 
-def _discover_subdirectory_instruction_files(workspace_root: Path) -> list[tuple[str, str, Path]]:
+def _format_rule_section(rule: ScopedRule) -> str:
+    return f"{_format_rule_header(rule)}{rule.body}"
+
+
+def discover_subdir_instruction_files(workspace_root: Path) -> list[tuple[str, str, Path]]:
     """Return sorted `(rel_dir, filename, full_path)` for nested `<dir>/FORGE.md` & `<dir>/AGENTS.md`."""
-    if not workspace_root.exists():
+    ws = workspace_root.resolve() if workspace_root.exists() else workspace_root
+    if not ws.exists():
         return []
     found: list[tuple[str, str, Path]] = []
-    for rel, full_path in iter_workspace_files(workspace_root):
+    for rel, full_path in iter_workspace_files(ws):
         if "/" not in rel:
             continue
         name = full_path.name
@@ -182,6 +187,9 @@ def _discover_subdirectory_instruction_files(workspace_root: Path) -> list[tuple
     # Shallowest directory first, then alphabetical; within the same directory FORGE.md before AGENTS.md
     found.sort(key=lambda item: (item[0].count("/"), item[0], 0 if item[1] == "FORGE.md" else 1))
     return found
+
+
+_discover_subdirectory_instruction_files = discover_subdir_instruction_files
 
 
 def resolve_effective_rules(
@@ -196,6 +204,7 @@ def resolve_effective_rules(
     max_always_chars: int = 3000,
     max_conditional_chars: int = 3000,
     max_directory_chars: int = 3000,
+    discovered_subdir_files: list[tuple[str, str, Path]] | None = None,
 ) -> RuleResolution:
     """Resolve all 5 rule/instruction layers in exact loading order with full provenance."""
     ws = workspace_root.resolve() if workspace_root.exists() else workspace_root
@@ -444,7 +453,9 @@ def resolve_effective_rules(
     always_total = len(always_parts[0]) if always_parts else 0
     always_exhausted = False
     for rule in always_candidates:
-        section = _format_rule_section(rule)
+        header = _format_rule_header(rule)
+        section = f"{header}{rule.body}"
+        sep_len = 2 if always_parts else 0
         rel_path = f".forge/rules/{rule.name}.md"
         if always_exhausted:
             entries.append(
@@ -460,7 +471,7 @@ def resolve_effective_rules(
                     status="skipped",
                     reason=f"常驻规则总预算（{max_always_chars} 字符）已耗尽，该规则被跳过",
                     matched_by=["alwaysApply"],
-                    raw_chars=len(section),
+                    raw_chars=len(rule.body),
                     included_chars=0,
                     budget_chars=max_always_chars,
                     content_sha256=_sha256_text(rule.body),
@@ -468,13 +479,15 @@ def resolve_effective_rules(
                 )
             )
             continue
-        if always_total + len(section) > max_always_chars:
-            remaining = max(0, max_always_chars - always_total - 24)
+        if always_total + sep_len + len(section) > max_always_chars:
+            remaining = max(0, max_always_chars - always_total - sep_len - 24)
+            body_remaining = remaining - len(header)
             always_exhausted = True
-            if remaining > 60:
-                clipped_sec = section[:remaining] + "\n... [truncated]"
+            if remaining > 60 and body_remaining > 20:
+                clipped_body = rule.body[:body_remaining]
+                clipped_sec = f"{header}{clipped_body}\n... [truncated]"
                 always_parts.append(clipped_sec)
-                always_total += len(clipped_sec)
+                always_total += sep_len + len(clipped_sec)
                 entries.append(
                     RuleSourceEntry(
                         order=_next_order(),
@@ -488,8 +501,8 @@ def resolve_effective_rules(
                         status="truncated",
                         reason=f"配置了 alwaysApply=true，但超出 {max_always_chars} 字符常驻规则总预算，已截断尾部后注入静态前缀",
                         matched_by=["alwaysApply"],
-                        raw_chars=len(section),
-                        included_chars=remaining,
+                        raw_chars=len(rule.body),
+                        included_chars=len(clipped_body),
                         budget_chars=max_always_chars,
                         content_sha256=_sha256_text(rule.body),
                         description=rule.description,
@@ -507,9 +520,9 @@ def resolve_effective_rules(
                         scope="常驻 (alwaysApply=true)",
                         injection_target="none",
                         status="skipped",
-                        reason=f"超出 {max_always_chars} 字符常驻规则总预算（剩余空间不足 60 字符），已跳过",
+                        reason=f"超出 {max_always_chars} 字符常驻规则总预算（剩余正文空间不足），已跳过",
                         matched_by=["alwaysApply"],
-                        raw_chars=len(section),
+                        raw_chars=len(rule.body),
                         included_chars=0,
                         budget_chars=max_always_chars,
                         content_sha256=_sha256_text(rule.body),
@@ -518,7 +531,7 @@ def resolve_effective_rules(
                 )
         else:
             always_parts.append(section)
-            always_total += len(section)
+            always_total += sep_len + len(section)
             entries.append(
                 RuleSourceEntry(
                     order=_next_order(),
@@ -532,8 +545,8 @@ def resolve_effective_rules(
                     status="loaded",
                     reason="配置了 alwaysApply=true，常驻注入会话静态前缀",
                     matched_by=["alwaysApply"],
-                    raw_chars=len(section),
-                    included_chars=len(section),
+                    raw_chars=len(rule.body),
+                    included_chars=len(rule.body),
                     budget_chars=max_always_chars,
                     content_sha256=_sha256_text(rule.body),
                     description=rule.description,
@@ -571,7 +584,7 @@ def resolve_effective_rules(
                     injection_target="none",
                     status="skipped",
                     reason="未设置 alwaysApply=true，也未配置 globs 或 keywords，不会自动触发",
-                    raw_chars=len(_format_rule_section(rule)),
+                    raw_chars=len(rule.body),
                     included_chars=0,
                     budget_chars=max_conditional_chars,
                     content_sha256=_sha256_text(rule.body),
@@ -581,7 +594,9 @@ def resolve_effective_rules(
             continue
 
         triggers = _match_scoped_rule_reasons(rule, prompt=prompt, file_paths=effective_paths)
-        section = _format_rule_section(rule)
+        header = _format_rule_header(rule)
+        section = f"{header}{rule.body}"
+        sep_len = 2 if cond_parts else 0
         if not triggers:
             entries.append(
                 RuleSourceEntry(
@@ -595,7 +610,7 @@ def resolve_effective_rules(
                     injection_target="none",
                     status="skipped",
                     reason="当前对话关键词与涉及文件均未命中该规则条件，已跳过以保持前缀精简",
-                    raw_chars=len(section),
+                    raw_chars=len(rule.body),
                     included_chars=0,
                     budget_chars=max_conditional_chars,
                     content_sha256=_sha256_text(rule.body),
@@ -619,7 +634,7 @@ def resolve_effective_rules(
                     status="skipped",
                     reason=f"虽命中条件（{', '.join(triggers[:3])}），但条件规则总预算（{max_conditional_chars} 字符）已耗尽，已跳过",
                     matched_by=triggers,
-                    raw_chars=len(section),
+                    raw_chars=len(rule.body),
                     included_chars=0,
                     budget_chars=max_conditional_chars,
                     content_sha256=_sha256_text(rule.body),
@@ -627,13 +642,15 @@ def resolve_effective_rules(
                 )
             )
             continue
-        if cond_total + len(section) > max_conditional_chars:
-            remaining = max(0, max_conditional_chars - cond_total - 24)
+        if cond_total + sep_len + len(section) > max_conditional_chars:
+            remaining = max(0, max_conditional_chars - cond_total - sep_len - 24)
+            body_remaining = remaining - len(header)
             cond_exhausted = True
-            if remaining > 60:
-                clipped_sec = section[:remaining] + "\n... [truncated]"
+            if remaining > 60 and body_remaining > 20:
+                clipped_body = rule.body[:body_remaining]
+                clipped_sec = f"{header}{clipped_body}\n... [truncated]"
                 cond_parts.append(clipped_sec)
-                cond_total += len(clipped_sec)
+                cond_total += sep_len + len(clipped_sec)
                 entries.append(
                     RuleSourceEntry(
                         order=_next_order(),
@@ -647,8 +664,8 @@ def resolve_effective_rules(
                         status="truncated",
                         reason=f"命中条件（{', '.join(triggers[:3])}），但超出 {max_conditional_chars} 字符动态规则总预算，已截断尾部注入本轮尾部",
                         matched_by=triggers,
-                        raw_chars=len(section),
-                        included_chars=remaining,
+                        raw_chars=len(rule.body),
+                        included_chars=len(clipped_body),
                         budget_chars=max_conditional_chars,
                         content_sha256=_sha256_text(rule.body),
                         description=rule.description,
@@ -666,9 +683,9 @@ def resolve_effective_rules(
                         scope=scope_desc,
                         injection_target="none",
                         status="skipped",
-                        reason=f"命中条件（{', '.join(triggers[:3])}），但超出 {max_conditional_chars} 字符动态规则总预算（剩余空间不足 60 字符），已跳过",
+                        reason=f"命中条件（{', '.join(triggers[:3])}），但超出 {max_conditional_chars} 字符动态规则总预算（剩余正文空间不足），已跳过",
                         matched_by=triggers,
-                        raw_chars=len(section),
+                        raw_chars=len(rule.body),
                         included_chars=0,
                         budget_chars=max_conditional_chars,
                         content_sha256=_sha256_text(rule.body),
@@ -677,7 +694,7 @@ def resolve_effective_rules(
                 )
         else:
             cond_parts.append(section)
-            cond_total += len(section)
+            cond_total += sep_len + len(section)
             entries.append(
                 RuleSourceEntry(
                     order=_next_order(),
@@ -691,8 +708,8 @@ def resolve_effective_rules(
                     status="loaded",
                     reason=f"命中条件（{', '.join(triggers[:3])}），按需注入本轮动态尾部（不破坏静态缓存前缀）",
                     matched_by=triggers,
-                    raw_chars=len(section),
-                    included_chars=len(section),
+                    raw_chars=len(rule.body),
+                    included_chars=len(rule.body),
                     budget_chars=max_conditional_chars,
                     content_sha256=_sha256_text(rule.body),
                     description=rule.description,
@@ -719,13 +736,19 @@ def resolve_effective_rules(
     conditional_rules_block = "\n\n".join(cond_parts) if len(cond_parts) > 1 else ""
 
     # ---------- Layer 5: Subdirectory FORGE.md / AGENTS.md rules ----------
-    dir_files = _discover_subdirectory_instruction_files(ws)
+    dir_files = (
+        list(discovered_subdir_files)
+        if discovered_subdir_files is not None
+        else discover_subdir_instruction_files(ws)
+    )
     dir_winners: dict[str, str] = {}
     dir_parts: list[str] = ["[Directory Rules]"]
     dir_total = len(dir_parts[0])
     dir_exhausted = False
 
     for rel_dir, fname, full_path in dir_files:
+        if discovered_subdir_files is not None and not full_path.is_file():
+            continue
         rel_path = f"{rel_dir}/{fname}"
         matched_paths = sorted(
             fp for fp in effective_paths if fp == rel_dir or fp.startswith(rel_dir + "/")
@@ -809,7 +832,9 @@ def resolve_effective_rules(
 
         dir_winners[rel_dir] = fname
         triggers = [f"dir:{rel_dir} -> {p}" for p in matched_paths[:3]]
-        section = f"### Directory Rule: {rel_path} (scope={rel_dir}/**)\n{raw}"
+        dir_header = f"### Directory Rule: {rel_path} (scope={rel_dir}/**)\n"
+        section = f"{dir_header}{raw}"
+        sep_len = 2 if dir_parts else 0
         if dir_exhausted:
             entries.append(
                 RuleSourceEntry(
@@ -831,13 +856,15 @@ def resolve_effective_rules(
                 )
             )
             continue
-        if dir_total + len(section) > max_directory_chars:
-            remaining = max(0, max_directory_chars - dir_total - 24)
+        if dir_total + sep_len + len(section) > max_directory_chars:
+            remaining = max(0, max_directory_chars - dir_total - sep_len - 24)
+            body_remaining = remaining - len(dir_header)
             dir_exhausted = True
-            if remaining > 60:
-                clipped_sec = section[:remaining] + "\n... [truncated]"
+            if remaining > 60 and body_remaining > 20:
+                clipped_body = raw[:body_remaining]
+                clipped_sec = f"{dir_header}{clipped_body}\n... [truncated]"
                 dir_parts.append(clipped_sec)
-                dir_total += len(clipped_sec)
+                dir_total += sep_len + len(clipped_sec)
                 entries.append(
                     RuleSourceEntry(
                         order=_next_order(),
@@ -852,7 +879,7 @@ def resolve_effective_rules(
                         reason=f"命中目录 {rel_dir}/（{matched_paths[0]}），因超出 {max_directory_chars} 字符子目录总预算已截断尾部",
                         matched_by=triggers,
                         raw_chars=len(raw),
-                        included_chars=remaining,
+                        included_chars=len(clipped_body),
                         budget_chars=max_directory_chars,
                         content_sha256=_sha256_text(raw),
                     )
@@ -869,7 +896,7 @@ def resolve_effective_rules(
                         scope=f"目录: {rel_dir}/**",
                         injection_target="none",
                         status="skipped",
-                        reason=f"命中目录 {rel_dir}/，但剩余子目录规则预算不足 60 字符，已跳过",
+                        reason=f"命中目录 {rel_dir}/，但剩余子目录规则正文预算不足，已跳过",
                         matched_by=triggers,
                         raw_chars=len(raw),
                         included_chars=0,
@@ -879,7 +906,7 @@ def resolve_effective_rules(
                 )
         else:
             dir_parts.append(section)
-            dir_total += len(section)
+            dir_total += sep_len + len(section)
             entries.append(
                 RuleSourceEntry(
                     order=_next_order(),
@@ -1162,7 +1189,18 @@ def verify_rules_in_messages(
     curr_turn_start = 0
     for idx in range(len(post_prefix) - 1, -1, -1):
         m = post_prefix[idx]
-        if m.get("role") == "user" and not _msg_text(m).startswith(("[Scoped Rules Activated]", "[Active Task Checklist]", "[Stuck Guard]")):
+        if m.get("role") == "user" and not _msg_text(m).lstrip().startswith(
+            (
+                "[Scoped Rules Activated]",
+                "[Scoped Rules Applied]",
+                "[Active Task Checklist]",
+                "[Stuck Guard]",
+                "[Mode Switch]",
+                "[Execution Mode Update]",
+                "[Stop Completion Gate Blocked",
+                "Output limit reached. Continue exactly where you stopped",
+            )
+        ):
             curr_turn_start = idx
             break
     current_turn_content = "\n\n".join(_msg_text(m) for m in post_prefix[curr_turn_start:])

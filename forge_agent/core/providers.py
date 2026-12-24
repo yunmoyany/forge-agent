@@ -388,10 +388,10 @@ async def validate_provider_url_async(url: str) -> tuple[bool, str]:
 
 
 def is_reasoning_only_temp_model(model: str) -> bool:
-    """Return True for OpenAI o-series / reasoning models that reject custom `temperature` values."""
+    """Return True for OpenAI o-series / GPT-5 reasoning models that reject custom `temperature` values."""
     m = (model or "").strip().lower()
     base = m.split("/")[-1]
-    return bool(re.match(r"^(?:o1|o3|o4)(?:$|[-_])", base))
+    return bool(re.match(r"^(?:o1|o3|o4|gpt-5)(?:$|[-_.:])", base))
 
 
 async def _safe_provider_request(
@@ -477,15 +477,21 @@ def normalize_models_list(models: list[str] | None, default_model: str = "") -> 
     return cleaned, chosen_default
 
 
+_VERSIONED_BASE_PATH_RE = re.compile(r"/v\d+(?:alpha|beta)?(?:/openai)?$", re.IGNORECASE)
+
+
 def resolve_completions_url(base_url: str, completions_path: str | None = DEFAULT_COMPLETIONS_PATH) -> str:
-    """Safely join `baseUrl` and `completionsPath` without duplicating `/v1` or `/chat/completions`."""
+    """Safely join `baseUrl` and `completionsPath` without duplicating versioned prefixes or `/chat/completions`."""
     base = (base_url or "").strip().rstrip("/")
     if not base:
         return ""
     if base.endswith("/chat/completions"):
         return base
     path = normalize_completions_path(completions_path)
-    if path.startswith("/v1/") and re.search(r"/v1$", base, re.IGNORECASE):
+    base_path = urlparse(base).path.rstrip("/")
+    if path.startswith("/v1/") and re.search(r"/v1$", base_path, re.IGNORECASE):
+        return f"{base}{path[3:]}"
+    if path == DEFAULT_COMPLETIONS_PATH and _VERSIONED_BASE_PATH_RE.search(base_path):
         return f"{base}{path[3:]}"
     return f"{base}{path}"
 
@@ -954,13 +960,19 @@ class ProviderStore:
         if not target:
             return self.get_default_provider(include_secret=include_secret)
         enabled = self.list_providers(include_disabled=False, include_secret=include_secret)
-        for p in enabled:
-            if p["isDefault"] and (p["defaultModel"] == target or target in p["models"]):
+        matching = [p for p in enabled if p["defaultModel"] == target or target in p["models"]]
+        if not matching:
+            return None
+        for p in matching:
+            if p["isDefault"] and p["isReady"]:
                 return p
-        for p in enabled:
-            if p["defaultModel"] == target or target in p["models"]:
+        for p in matching:
+            if p["isReady"]:
                 return p
-        return None
+        for p in matching:
+            if p["isDefault"]:
+                return p
+        return matching[0]
 
     def has_available_provider(self) -> bool:
         enabled = self.list_providers(include_disabled=False)

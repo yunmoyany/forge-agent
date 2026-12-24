@@ -90,7 +90,7 @@ class RuntimeLLMConfig:
                         self.api_key = ""
                 else:
                     self.api_key = raw_k
-            if isinstance(data.get("temperature"), (int, float)):
+            if isinstance(data.get("temperature"), (int, float)) and not isinstance(data.get("temperature"), bool):
                 self.temperature = float(data["temperature"])
             if isinstance(data.get("fallback_base_url"), str):
                 self.fallback_base_url = data["fallback_base_url"].strip()
@@ -125,19 +125,24 @@ class RuntimeLLMConfig:
                 ("tenant_rpm_limit", "forge_tenant_rpm_limit"),
                 ("tenant_tpm_limit", "forge_tenant_tpm_limit"),
             ):
-                if isinstance(data.get(key), int):
-                    setattr(s, attr, data[key])
-            if isinstance(data.get("compact_threshold_ratio"), (int, float)):
+                val = data.get(key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    setattr(s, attr, val)
+            if isinstance(data.get("compact_threshold_ratio"), (int, float)) and not isinstance(
+                data.get("compact_threshold_ratio"), bool
+            ):
                 s.forge_compact_threshold_ratio = max(0.20, min(0.90, float(data["compact_threshold_ratio"])))
             if isinstance(data.get("auto_compact_threshold"), bool):
                 s.forge_auto_compact_threshold = data["auto_compact_threshold"]
-            elif isinstance(data.get("compact_threshold_tokens"), int):
+            elif isinstance(data.get("compact_threshold_tokens"), int) and not isinstance(
+                data.get("compact_threshold_tokens"), bool
+            ):
                 # Legacy llm_config.json without `auto_compact_threshold`:
                 # default 64000 preserves dynamic 60%/512k scaling; custom values stay manual.
                 s.forge_auto_compact_threshold = data["compact_threshold_tokens"] == 64000
             if s.forge_auto_compact_threshold:
                 s.model_fields_set.discard("forge_compact_threshold_tokens")
-            if isinstance(data.get("max_cost_usd"), (int, float)):
+            if isinstance(data.get("max_cost_usd"), (int, float)) and not isinstance(data.get("max_cost_usd"), bool):
                 s.forge_max_cost_usd = max(0.0, min(100.0, float(data["max_cost_usd"])))
             if isinstance(data.get("otlp_endpoint"), str):
                 s.forge_otlp_endpoint = data["otlp_endpoint"].strip()
@@ -237,14 +242,39 @@ class RuntimeLLMConfig:
         chosen_model = (model or "").strip()
 
         prov: dict[str, Any] | None = None
+        unready_fallback_prov: dict[str, Any] | None = None
+
         if chosen_pid:
             cand = self.providers.get_provider(chosen_pid, include_secret=True)
             if cand and cand.get("enabled"):
-                prov = cand
+                if cand.get("isReady"):
+                    prov = cand
+                else:
+                    unready_fallback_prov = cand
         if prov is None and chosen_model:
-            prov = self.providers.find_provider_for_model(chosen_model, include_secret=True)
+            cand = self.providers.find_provider_for_model(chosen_model, include_secret=True)
+            if cand:
+                if cand.get("isReady"):
+                    prov = cand
+                elif unready_fallback_prov is None:
+                    unready_fallback_prov = cand
         if prov is None:
-            prov = self.providers.get_default_provider(include_secret=True)
+            cand = self.providers.get_default_provider(include_secret=True)
+            if cand:
+                if cand.get("isReady"):
+                    prov = cand
+                elif unready_fallback_prov is None:
+                    unready_fallback_prov = cand
+
+        fallback_url = self.base_url
+        fallback_model = chosen_model or self.model
+        fallback_key = self.api_key or ("ollama-local" if is_local_base_url(fallback_url) else "")
+        env_ready = bool(fallback_url and fallback_key and fallback_model)
+
+        # If no DB provider is ready (e.g. enabled DB provider has an empty key), fall through to
+        # working .env / legacy credentials instead of returning an unusable empty-key DB provider.
+        if prov is None and not env_ready:
+            prov = unready_fallback_prov
 
         if prov is not None:
             p_url = str(prov.get("baseUrl") or "").strip()
@@ -266,9 +296,6 @@ class RuntimeLLMConfig:
             }
 
         # Fallback to explicit env / legacy single-config override
-        fallback_url = self.base_url
-        fallback_model = chosen_model or self.model
-        fallback_key = self.api_key or ("ollama-local" if is_local_base_url(fallback_url) else "")
         return {
             "provider_id": "",
             "provider_type": "custom",
@@ -328,7 +355,7 @@ class RuntimeLLMConfig:
         elif old_base_url and self.base_url and not same_origin(old_base_url, self.base_url):
             # Never carry a previously stored API key across to a different origin
             self.api_key = ""
-        if isinstance(updates.get("temperature"), (int, float)):
+        if isinstance(updates.get("temperature"), (int, float)) and not isinstance(updates.get("temperature"), bool):
             self.temperature = max(0.0, min(2.0, float(updates["temperature"])))
 
         old_fb_url = self.fallback_base_url
@@ -370,10 +397,12 @@ class RuntimeLLMConfig:
         }
         for key, (attr, lo, hi) in bounds.items():
             val = updates.get(key)
-            if isinstance(val, int):
+            if isinstance(val, int) and not isinstance(val, bool):
                 setattr(s, attr, max(lo, min(hi, val)))
 
-        if isinstance(updates.get("compact_threshold_ratio"), (int, float)):
+        if isinstance(updates.get("compact_threshold_ratio"), (int, float)) and not isinstance(
+            updates.get("compact_threshold_ratio"), bool
+        ):
             s.forge_compact_threshold_ratio = round(
                 max(0.20, min(0.90, float(updates["compact_threshold_ratio"]))), 2
             )
@@ -381,13 +410,14 @@ class RuntimeLLMConfig:
             s.forge_auto_compact_threshold = updates["auto_compact_threshold"]
         elif (
             isinstance(updates.get("compact_threshold_tokens"), int)
+            and not isinstance(updates.get("compact_threshold_tokens"), bool)
             and s.forge_compact_threshold_tokens != prev_compact_threshold
         ):
             s.forge_auto_compact_threshold = False
         if s.forge_auto_compact_threshold:
             s.model_fields_set.discard("forge_compact_threshold_tokens")
 
-        if isinstance(updates.get("max_cost_usd"), (int, float)):
+        if isinstance(updates.get("max_cost_usd"), (int, float)) and not isinstance(updates.get("max_cost_usd"), bool):
             s.forge_max_cost_usd = round(max(0.0, min(100.0, float(updates["max_cost_usd"]))), 4)
         if isinstance(updates.get("otlp_endpoint"), str):
             otlp_url = updates["otlp_endpoint"].strip()
@@ -477,25 +507,30 @@ class RuntimeLLMConfig:
             model=creds["model"],
             temperature=self.temperature,
             completions_path=creds["completions_path"],
+            max_tokens=self._settings.forge_max_output_tokens,
         )
         fallbacks: list[LLMClient] = []
         if self.fallback_base_url and self.fallback_model:
+            is_same_origin = same_origin(self.fallback_base_url, creds["base_url"])
             if self.fallback_api_key:
                 fb_key = self.fallback_api_key
             elif is_local_base_url(self.fallback_base_url):
                 fb_key = "ollama-local"
-            elif same_origin(self.fallback_base_url, creds["base_url"]):
+            elif is_same_origin:
                 # Only reuse primary credential when fallback targets the exact same origin
                 fb_key = creds["api_key"]
             else:
                 fb_key = ""
             if fb_key:
+                fb_completions_path = creds["completions_path"] if is_same_origin else None
                 fallbacks.append(
                     OpenAICompatibleClient(
                         api_key=fb_key,
                         base_url=self.fallback_base_url,
                         model=self.fallback_model,
                         temperature=self.temperature,
+                        completions_path=fb_completions_path,
+                        max_tokens=self._settings.forge_max_output_tokens,
                     )
                 )
         return ModelRouterClient(primary=primary, fallbacks=fallbacks, max_retries_per_provider=1)

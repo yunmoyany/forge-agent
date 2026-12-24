@@ -36,6 +36,7 @@ from forge_agent.core.rule_provenance import (
     build_rule_snapshot,
     combine_frozen_prefix_with_tail,
     diff_rule_snapshots,
+    discover_subdir_instruction_files,
     explain_cache_with_rules,
     resolve_effective_rules,
     verify_rules_in_messages,
@@ -51,6 +52,15 @@ from forge_agent.tools.registry import ToolContext, ToolExecutionResult, ToolReg
 
 EventCallback = Callable[[AgentEvent], Awaitable[None]]
 ApprovalResolver = Callable[[dict[str, Any]], Awaitable[ApprovalResult]]
+
+_MAX_TRACE_DIFF_CHARS = 32_768
+
+
+def _is_instruction_file_path(rel_path: str) -> bool:
+    cleaned = str(rel_path or "").strip().replace("\\", "/")
+    if not cleaned:
+        return False
+    return Path(cleaned).name in {"FORGE.md", "AGENTS.md"}
 
 
 @dataclass(slots=True)
@@ -324,9 +334,13 @@ class AgentHarness:
                 self.context.anchor_turn_attachment(user_msg_seq, self.context._mode_transition_note)
             if recovery_note:
                 self.context.anchor_turn_attachment(user_msg_seq, recovery_note)
+            discovered_subdir_files: list[tuple[str, str, Path]] | None = await asyncio.to_thread(
+                discover_subdir_instruction_files, workspace_root
+            )
             frozen_prefix_rules: RuleResolution = resolve_effective_rules(
                 workspace_root,
                 use_personal_context=self.context.use_personal_context,
+                discovered_subdir_files=discovered_subdir_files,
             )
             ws_key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
             self.context._frozen_project_memory[ws_key] = frozen_prefix_rules.project_memory_block
@@ -336,6 +350,7 @@ class AgentHarness:
                 prompt=user_input,
                 file_paths=touched_files,
                 use_personal_context=self.context.use_personal_context,
+                discovered_subdir_files=discovered_subdir_files,
             )
             delivered_tail_rule_keys: set[tuple[str, str]] = {
                 (e.id, e.content_sha256)
@@ -416,11 +431,16 @@ class AgentHarness:
                 if step == 1:
                     live_tail_rules = initial_tail_rules
                 else:
+                    if discovered_subdir_files is None:
+                        discovered_subdir_files = await asyncio.to_thread(
+                            discover_subdir_instruction_files, workspace_root
+                        )
                     live_tail_rules = resolve_effective_rules(
                         workspace_root,
                         prompt=user_input,
                         file_paths=touched_files,
                         use_personal_context=self.context.use_personal_context,
+                        discovered_subdir_files=discovered_subdir_files,
                     )
                     # Deliver any newly matched conditional/directory rules append-only (never floating system)
                     new_tail_blocks: list[str] = []
@@ -439,6 +459,8 @@ class AgentHarness:
                             r_obj = rules_by_name.get(entry.title)
                             if r_obj is not None:
                                 body = r_obj.body[: entry.included_chars] if entry.included_chars else r_obj.body
+                                if entry.status == "truncated":
+                                    body = body + "\n... [truncated]"
                             new_tail_blocks.append(f"### Rule: {entry.title}\n{body}".strip())
                         elif entry.layer == "directory_memory":
                             try:
@@ -446,6 +468,8 @@ class AgentHarness:
                                 body = p_rule.read_text(encoding="utf-8", errors="replace").strip()
                                 if entry.included_chars:
                                     body = body[: entry.included_chars]
+                                if entry.status == "truncated":
+                                    body = body + "\n... [truncated]"
                                 new_tail_blocks.append(f"### Directory Rule: {entry.source_path}\n{body}".strip())
                             except (OSError, PermissionError):
                                 pass
@@ -755,6 +779,7 @@ class AgentHarness:
                     t_ms: int,
                     parallel_batch_size: int = 1,
                 ) -> None:
+                    nonlocal discovered_subdir_files
                     safe_output, redaction_count = redact_secrets(exec_res.output)
                     clipped_output, spill_meta = self.context.truncate_or_spill(
                         safe_output, workspace_root=workspace_root, tool_call_id=tc_item.id
@@ -763,12 +788,34 @@ class AgentHarness:
                         rel_p = str(tc_item.arguments.get("path") or "").strip()
                         if rel_p and rel_p != ".":
                             touched_files.add(rel_p.replace("\\", "/"))
+                        if (
+                            not exec_res.is_error
+                            and tc_item.name in {"write_file", "edit_file", "multi_edit"}
+                            and _is_instruction_file_path(rel_p)
+                        ):
+                            discovered_subdir_files = None
                     elif tc_item.name == "apply_patch":
                         for rp in exec_res.metadata.get("paths") or []:
                             if rp:
-                                touched_files.add(str(rp).replace("\\", "/"))
+                                rp_str = str(rp).replace("\\", "/")
+                                touched_files.add(rp_str)
+                                if not exec_res.is_error and _is_instruction_file_path(rp_str):
+                                    discovered_subdir_files = None
+                    elif tc_item.name == "run_bash" and not exec_res.is_error:
+                        cmd_str = str(tc_item.arguments.get("command") or "")
+                        if "FORGE.md" in cmd_str or "AGENTS.md" in cmd_str:
+                            discovered_subdir_files = None
+                    raw_meta = dict(exec_res.metadata) if isinstance(exec_res.metadata, dict) else {}
+                    raw_diff = raw_meta.get("diff")
+                    if isinstance(raw_diff, str) and len(raw_diff) > _MAX_TRACE_DIFF_CHARS:
+                        redacted_head = redact_text(raw_diff[: _MAX_TRACE_DIFF_CHARS + 256])
+                        raw_meta["diff"] = (
+                            redacted_head[:_MAX_TRACE_DIFF_CHARS]
+                            + "\n... [diff truncated for trace/UI]"
+                        )
+                        raw_meta["diff_truncated"] = True
                     trace_meta: dict[str, Any] = {
-                        **redact_value(exec_res.metadata),
+                        **redact_value(raw_meta),
                         **spill_meta,
                         "tool_call_id": tc_item.id,
                         "arguments": redact_value(tc_item.arguments),
@@ -1168,8 +1215,12 @@ class AgentHarness:
                                             },
                                         )
                                 elif tc.name == "edit_file":
-                                    old_s = str(tc.arguments.get("old_string", "")).replace("\r\n", "\n")
-                                    new_s = str(tc.arguments.get("new_string", "")).replace("\r\n", "\n")
+                                    old_s = str(
+                                        tc.arguments.get("old_text") or tc.arguments.get("old_string") or ""
+                                    ).replace("\r\n", "\n")
+                                    new_s = str(
+                                        tc.arguments.get("new_text") or tc.arguments.get("new_string") or ""
+                                    ).replace("\r\n", "\n")
                                     if old_s and new_s and old_s not in norm_disk and new_s in norm_disk:
                                         dup_guarded_result = ToolExecutionResult(
                                             output=(

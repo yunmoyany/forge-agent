@@ -6,16 +6,20 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import random
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Literal
 
 from forge_agent.core.llm import DeltaCallback, LLMClient, LLMResponse, is_context_overflow_error
 
 ErrorCategory = Literal["overflow", "non_retryable", "retryable"]
 
-_NON_RETRYABLE_STATUS_CODES = {401, 402, 403, 404}
+_NON_RETRYABLE_STATUS_CODES = {400, 401, 402, 403, 404, 413, 422}
+_CLIENT_SCHEMA_STATUS_CODES = {400, 413, 422}
 _NON_RETRYABLE_PATTERNS = (
     "insufficient balance",
     "insufficient_quota",
@@ -27,50 +31,110 @@ _NON_RETRYABLE_PATTERNS = (
     "model_not_found",
     "does not exist",
     "permission denied",
+    "unprocessable entity",
+    "invalid_request_error",
+    "400 bad request",
+    "error code: 400",
     "error code: 401",
     "error code: 402",
     "error code: 403",
     "error code: 404",
+    "error code: 413",
+    "error code: 422",
+)
+_CLIENT_SCHEMA_PATTERNS = (
+    "unprocessable entity",
+    "invalid_request_error",
+    "400 bad request",
+    "error code: 400",
+    "error code: 413",
+    "error code: 422",
 )
 _RETRY_AFTER_RE = re.compile(r"retry[- ]after[:=\s]+(\d+(?:\.\d+)?)", re.IGNORECASE)
+_MAX_BACKOFF_SEC = 15.0
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+    resp = getattr(exc, "response", None)
+    resp_code = getattr(resp, "status_code", None) if resp is not None else None
+    return resp_code if isinstance(resp_code, int) else None
+
+
+def _is_client_schema_error(exc: BaseException) -> bool:
+    status_code = _extract_status_code(exc)
+    if status_code in _CLIENT_SCHEMA_STATUS_CODES:
+        return True
+    if status_code in {401, 402, 403, 404}:
+        return False
+    msg = str(exc).lower()
+    return any(pat in msg for pat in _CLIENT_SCHEMA_PATTERNS)
+
+
+def _parse_retry_after(raw: Any) -> float | None:
+    """Parse numeric seconds or RFC 7231 HTTP-date Retry-After header values."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return max(0.0, min(_MAX_BACKOFF_SEC, float(raw)))
+    raw_str = str(raw).strip()
+    if not raw_str:
+        return None
+    try:
+        return max(0.0, min(_MAX_BACKOFF_SEC, float(raw_str)))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw_str)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, min(_MAX_BACKOFF_SEC, delta))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def classify_llm_error(exc: BaseException) -> tuple[ErrorCategory, float | None]:
     """Classify an LLM exception into overflow / non_retryable / retryable and optional Retry-After seconds.
 
     - `overflow`: context-window limit hit; must NOT retry or trip circuit breaker so AgentHarness can compact & recover.
-    - `non_retryable`: auth/billing/missing-model (401/402/403/404); skip sleep+retry and fail over immediately.
+    - `non_retryable`: auth/billing/missing-model (401/402/403/404) or non-overflow client schema errors (400/413/422);
+      skip sleep+retry on the same provider and fail over immediately.
     - `retryable`: transient rate limit (429), 5xx, network timeout; retry with backoff (respecting Retry-After).
     """
     if is_context_overflow_error(exc):
         return "overflow", None
 
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int) and status_code in _NON_RETRYABLE_STATUS_CODES:
+    status_code = _extract_status_code(exc)
+    if status_code is not None and status_code in _NON_RETRYABLE_STATUS_CODES:
         return "non_retryable", None
 
     msg = str(exc).lower()
     if any(pat in msg for pat in _NON_RETRYABLE_PATTERNS):
         return "non_retryable", None
 
-    # Extract Retry-After from httpx/openai response headers or message if available
+    # Extract Retry-After from httpx/openai response headers (numeric or RFC 7231 HTTP-date) or message
     retry_after: float | None = None
     resp = getattr(exc, "response", None)
     headers = getattr(resp, "headers", None)
-    if headers is not None:
-        raw_ra = headers.get("retry-after") or headers.get("Retry-After")
-        if raw_ra is not None:
-            try:
-                retry_after = max(0.0, min(15.0, float(raw_ra)))
-            except (TypeError, ValueError):
-                retry_after = None
+    if headers is not None and hasattr(headers, "get"):
+        raw_ra = headers.get("retry-after")
+        if raw_ra is None:
+            raw_ra = headers.get("Retry-After")
+        if raw_ra is None and isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).lower() == "retry-after":
+                    raw_ra = v
+                    break
+        retry_after = _parse_retry_after(raw_ra)
     if retry_after is None:
         m = _RETRY_AFTER_RE.search(str(exc))
         if m:
-            try:
-                retry_after = max(0.0, min(15.0, float(m.group(1))))
-            except ValueError:
-                retry_after = None
+            retry_after = _parse_retry_after(m.group(1))
 
     return "retryable", retry_after
 
@@ -155,13 +219,15 @@ class ModelRouterClient:
         on_delta: DeltaCallback | None = None,
         on_reasoning_delta: DeltaCallback | None = None,
         on_stream_reset: Callable[[], Awaitable[None]] | None = None,
+        max_tokens: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> LLMResponse:
         self.stats.total_calls += 1
         last_exc: Exception | None = None
-        now = time.monotonic()
+        init_now = time.monotonic()
 
         # Skip providers whose circuit breaker is open unless ALL providers are open (emergency probe).
-        all_open = all(self._is_circuit_open(i, now) for i in range(len(self.clients)))
+        all_open = all(self._is_circuit_open(i, init_now) for i in range(len(self.clients)))
 
         streamed = False
 
@@ -177,6 +243,7 @@ class ModelRouterClient:
             return forward
 
         for idx, client in enumerate(self.clients):
+            now = time.monotonic()
             if not all_open and self._is_circuit_open(idx, now):
                 self.stats.circuit_skipped += 1
                 continue
@@ -184,19 +251,18 @@ class ModelRouterClient:
             for attempt in range(self.max_retries_per_provider + 1):
                 try:
                     sig = inspect.signature(client.complete)
+                    call_kwargs: dict[str, Any] = {
+                        "messages": messages,
+                        "tools": tools,
+                        "on_delta": track(on_delta),
+                    }
                     if "on_reasoning_delta" in sig.parameters:
-                        resp = await client.complete(
-                            messages=messages,
-                            tools=tools,
-                            on_delta=track(on_delta),
-                            on_reasoning_delta=track(on_reasoning_delta),
-                        )
-                    else:
-                        resp = await client.complete(
-                            messages=messages,
-                            tools=tools,
-                            on_delta=track(on_delta),
-                        )
+                        call_kwargs["on_reasoning_delta"] = track(on_reasoning_delta)
+                    if max_tokens is not None and "max_tokens" in sig.parameters:
+                        call_kwargs["max_tokens"] = max_tokens
+                    if prompt_cache_key is not None and "prompt_cache_key" in sig.parameters:
+                        call_kwargs["prompt_cache_key"] = prompt_cache_key
+                    resp = await client.complete(**call_kwargs)
                     self._record_success(idx)
                     client_ep = str(getattr(client, "base_url", "") or "")
                     if not getattr(resp, "endpoint", "") and client_ep:
@@ -206,13 +272,23 @@ class ModelRouterClient:
                         self.stats.failovers += 1
                     return resp
                 except Exception as exc:
+                    category, retry_after = classify_llm_error(exc)
                     if streamed:
                         if on_stream_reset is None:
-                            # A consumer without rollback cannot safely concatenate attempts.
+                            # A consumer without rollback cannot safely concatenate attempts,
+                            # but non-overflow mid-stream failures must still update circuit state.
+                            if category != "overflow":
+                                self.stats.errors_by_model[client.model] = (
+                                    self.stats.errors_by_model.get(client.model, 0) + 1
+                                )
+                                self._record_failure(
+                                    idx,
+                                    time.monotonic(),
+                                    force_open=(category == "non_retryable" and not _is_client_schema_error(exc)),
+                                )
                             raise
                         await on_stream_reset()
                         streamed = False
-                    category, retry_after = classify_llm_error(exc)
                     # Context-window overflow must propagate immediately to AgentHarness for compaction recovery
                     # without wasting retries or poisoning the provider's circuit breaker.
                     if category == "overflow":
@@ -224,7 +300,12 @@ class ModelRouterClient:
                     )
                     if category == "non_retryable":
                         # 401/402/403/404: open this provider's circuit immediately and fail over without sleeping.
-                        self._record_failure(idx, time.monotonic(), force_open=True)
+                        # Non-overflow 400/413/422: skip same-provider retries without force-tripping the circuit.
+                        self._record_failure(
+                            idx,
+                            time.monotonic(),
+                            force_open=not _is_client_schema_error(exc),
+                        )
                         self.stats.fast_failovers += 1
                         break
 
@@ -233,7 +314,15 @@ class ModelRouterClient:
                         idx, time.monotonic()
                     ):
                         self.stats.retries += 1
-                        delay = retry_after if retry_after is not None else self.base_backoff_sec * (2**attempt)
+                        if retry_after is not None:
+                            delay = retry_after
+                        else:
+                            base_delay = self.base_backoff_sec * (2**attempt)
+                            delay = (
+                                min(_MAX_BACKOFF_SEC, base_delay * random.uniform(0.75, 1.25))
+                                if base_delay > 0
+                                else 0.0
+                            )
                         await asyncio.sleep(delay)
 
         assert last_exc is not None

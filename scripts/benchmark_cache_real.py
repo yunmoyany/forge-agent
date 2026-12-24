@@ -263,8 +263,8 @@ def _scenario_definition(scenario: str) -> dict[str, Any]:
         return {
             "scenario": "short_qa",
             "group": "short_qa",
-            "compact_threshold_tokens": 64000,
-            "tool_output_max_chars": 4000,
+            "compact_threshold_tokens": 0,  # 0 = dynamic model-window scaling (60% / max 512k)
+            "tool_output_max_chars": 30_000,
             "max_steps": 10,
             "reopen_between_turns": False,
             "turns": [
@@ -284,8 +284,8 @@ def _scenario_definition(scenario: str) -> dict[str, Any]:
         return {
             "scenario": "continuous_dev",
             "group": "continuous_dev",
-            "compact_threshold_tokens": 64000,
-            "tool_output_max_chars": 4000,
+            "compact_threshold_tokens": 0,  # 0 = dynamic model-window scaling (60% / max 512k)
+            "tool_output_max_chars": 30_000,
             "max_steps": 16,
             "reopen_between_turns": False,
             "turns": [
@@ -347,8 +347,8 @@ def _scenario_definition(scenario: str) -> dict[str, Any]:
         return {
             "scenario": "cross_session_resume",
             "group": "continuous_dev",
-            "compact_threshold_tokens": 64000,
-            "tool_output_max_chars": 4000,
+            "compact_threshold_tokens": 0,  # 0 = dynamic model-window scaling (60% / max 512k)
+            "tool_output_max_chars": 30_000,
             "max_steps": 14,
             "reopen_between_turns": True,
             "turns": [
@@ -556,20 +556,31 @@ async def _run_single_trial_inproc(
         _init_frozen_workspace(repo_root, FROZEN_REPO_COMMIT, ws)
         db_path = tmp_path / "bench.db"
 
-        cfg = Settings(
-            _env_file=None,
-            forge_db_path=str(db_path),
-            forge_skills_dirs="",
-            forge_enable_explorer_subagent=True,
-            forge_subagent_max_steps=6,
-            forge_adaptive_gating_threshold=8,
-            forge_max_steps=spec["max_steps"],
-            forge_max_token_budget=400000,
-            forge_max_cost_usd=per_trial_cost_cap,
-            forge_compact_threshold_tokens=spec["compact_threshold_tokens"],
-            forge_tool_output_max_chars=spec["tool_output_max_chars"],
-            forge_temperature=0.0,
+        explicit_compact: int | None = (
+            spec["compact_threshold_tokens"]
+            if spec["compact_threshold_tokens"] and spec["compact_threshold_tokens"] > 0
+            else None
         )
+        cfg_kwargs: dict[str, Any] = {
+            "_env_file": None,
+            "forge_db_path": str(db_path),
+            "forge_skills_dirs": "",
+            "forge_enable_explorer_subagent": True,
+            "forge_subagent_max_steps": 15,
+            "forge_adaptive_gating_threshold": 8,
+            "forge_max_steps": spec["max_steps"],
+            "forge_max_token_budget": 5_000_000,
+            "forge_max_cost_usd": per_trial_cost_cap,
+            "forge_tool_output_max_chars": spec["tool_output_max_chars"],
+            "forge_temperature": 0.0,
+        }
+        if explicit_compact is not None:
+            cfg_kwargs["forge_compact_threshold_tokens"] = explicit_compact
+        elif "forge_auto_compact_threshold" in Settings.model_fields:
+            cfg_kwargs["forge_auto_compact_threshold"] = True
+        cfg = Settings(**cfg_kwargs)
+        if explicit_compact is None:
+            cfg.model_fields_set.discard("forge_compact_threshold_tokens")
 
         raw_client = OpenAICompatibleClient(
             api_key=provider.api_key,
@@ -700,7 +711,7 @@ async def _run_single_trial_inproc(
                 enable_worker_subagent=True,
                 include_todo_tool=True,
                 adaptive_file_threshold=8,
-                compact_threshold_tokens=spec["compact_threshold_tokens"],
+                compact_threshold_tokens=explicit_compact,
                 max_steps=spec["max_steps"],
                 use_user_permissions=False,
                 use_user_post_hooks=False,

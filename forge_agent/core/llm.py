@@ -9,6 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
+from urllib.parse import urlparse
 
 from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient, Timeout
 
@@ -55,19 +56,50 @@ class LLMResponse:
 
 def parse_cache_usage(usage) -> tuple[int, int, int, bool]:
     """Return total input, output, hits and whether input and hits were both observed."""
+    def get_field(obj, name):
+        if obj is None:
+            return None
+        if isinstance(obj, dict):
+            return obj.get(name)
+        val = getattr(obj, name, None)
+        if val is None:
+            extra = getattr(obj, "model_extra", None)
+            if isinstance(extra, dict):
+                val = extra.get(name)
+        return val
+
     def count(obj, name):
-        n = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
-        return n if type(n) is int and n >= 0 else None
+        n = get_field(obj, name)
+        if isinstance(n, bool) or n is None:
+            return None
+        if isinstance(n, int) and n >= 0:
+            return n
+        if isinstance(n, float) and n >= 0 and n.is_integer():
+            return int(n)
+        return None
 
     prompt = count(usage, "prompt_tokens")
     output = count(usage, "completion_tokens")
-    details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else getattr(usage, "prompt_tokens_details", None)
-    hits = next((v for v in (count(usage, "prompt_cache_hit_tokens"), count(details, "cached_tokens"),
-                              count(usage, "cache_read_input_tokens")) if v is not None), None)
+    prompt_details = get_field(usage, "prompt_tokens_details")
+    input_details = get_field(usage, "input_tokens_details")
+    hit_candidates = [
+        v
+        for v in (
+            count(usage, "prompt_cache_hit_tokens"),
+            count(prompt_details, "cached_tokens"),
+            count(input_details, "cached_tokens"),
+            count(usage, "cache_read_input_tokens"),
+            count(usage, "cached_tokens"),
+            count(usage, "cached_content_token_count"),
+        )
+        if v is not None
+    ]
+    hits = max(hit_candidates) if hit_candidates else None
     if prompt is None and (raw := count(usage, "input_tokens")) is not None:
         # Native Anthropic input_tokens excludes cache reads and writes.
         prompt = raw + (count(usage, "cache_read_input_tokens") or 0) + (count(usage, "cache_creation_input_tokens") or 0)
-        output = count(usage, "output_tokens")
+        if output is None:
+            output = count(usage, "output_tokens")
     if prompt is None and hits is not None and (miss := count(usage, "prompt_cache_miss_tokens")) is not None:
         prompt = hits + miss
     reported = bool(prompt and hits is not None and hits <= prompt)
@@ -394,7 +426,12 @@ class LLMClient(Protocol):
 
 
 def _rough_tokens(text: str) -> int:
-    return max(1, len(text) // 4)
+    """CJK-aware rough token estimator (~4 chars/token for ASCII, ~1.5 chars/token for non-ASCII)."""
+    if not text:
+        return 1
+    non_ascii = sum(1 for ch in text if ord(ch) > 127)
+    ascii_chars = len(text) - non_ascii
+    return max(1, int((ascii_chars / 4.0) + (non_ascii / 1.5)))
 
 
 _OVERFLOW_PATTERNS = (
@@ -559,6 +596,22 @@ def is_anthropic_model(model: str, base_url: str = "") -> bool:
     return "claude" in m or "anthropic" in m or "anthropic.com" in u
 
 
+def _is_direct_anthropic_url(base_url: str) -> bool:
+    """True only when targeting Anthropic's own API host directly (not OpenRouter/proxies)."""
+    if not base_url:
+        return False
+    host = (urlparse(base_url).hostname or "").strip().lower().rstrip(".")
+    return host == "anthropic.com" or host.endswith(".anthropic.com")
+
+
+def _is_direct_openai_url(base_url: str) -> bool:
+    """True only when targeting OpenAI's official API host directly."""
+    if not base_url:
+        return False
+    host = (urlparse(base_url).hostname or "").strip().lower().rstrip(".")
+    return host == "api.openai.com"
+
+
 def supports_wire_reasoning_content(model: str, base_url: str = "") -> bool:
     """True for explicit reasoning models that require `reasoning_content` preserved on tool-call turns."""
     m = (model or "").lower()
@@ -614,26 +667,63 @@ def _attach_ephemeral_cache(msg: dict[str, Any]) -> dict[str, Any]:
     return dict(msg)
 
 
+def _has_attachable_content(msg: dict[str, Any]) -> bool:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return bool(content)
+    if isinstance(content, list):
+        return any(isinstance(b, dict) for b in content)
+    return False
+
+
+def inject_anthropic_tools_cache_control(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a shallow-copied tool list with Anthropic ephemeral `cache_control` on the last tool."""
+    if not tools:
+        return []
+    out = [dict(t) if isinstance(t, dict) else t for t in tools]
+    if isinstance(out[-1], dict):
+        out[-1] = {**out[-1], "cache_control": {"type": "ephemeral"}}
+    return out
+
+
 def inject_anthropic_cache_control(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Inject explicit Anthropic/OpenRouter prompt-caching breakpoints (frozen system prefix + recent boundary)."""
     if not messages:
         return []
     out = [dict(m) for m in messages]
-    # 1. Mark up to the first 2 system messages (static system prompt + frozen workspace/repo map prefix)
+    # 1. Mark leading static system prefix (up to 2 breakpoints).
+    # Avoid wasting a breakpoint on a short messages[0] (<3600 chars, ~1024 tokens minimum on Anthropic)
+    # when messages[1] is also a system message and the combined prefix reaches >= 3600 chars.
+    sys0_len = len(str(out[0].get("content") or "")) if out[0].get("role") == "system" else 0
+    sys1_len = (
+        len(str(out[1].get("content") or ""))
+        if len(out) > 1 and out[1].get("role") == "system"
+        else 0
+    )
+    skip_sys0 = (
+        len(out) > 1
+        and out[0].get("role") == "system"
+        and out[1].get("role") == "system"
+        and sys0_len < 3600
+        and (sys0_len + sys1_len) >= 3600
+    )
     sys_marked = 0
     for idx, msg in enumerate(out):
         if msg.get("role") == "system" and sys_marked < 2:
+            if idx == 0 and skip_sys0:
+                continue
             out[idx] = _attach_ephemeral_cache(msg)
             sys_marked += 1
         elif msg.get("role") != "system":
             break
-    # 2. Mark the latest historical user/tool turn so multi-step loops hit cache across steps
-    # Skip ephemeral checklist messages that shift position between steps.
+    # 2. Mark the latest eligible assistant/user turn so multi-step loops hit cache across steps.
+    # Never convert role="tool" string content into an array (Anthropic OpenAI-compat proxies reject it
+    # with HTTP 400), and skip ephemeral checklist messages that shift position between steps.
     for idx in range(len(out) - 1, -1, -1):
         role = out[idx].get("role")
         if role == "user" and isinstance(out[idx].get("content"), str) and out[idx]["content"].startswith("[Active Task Checklist]\n"):
             continue
-        if role in {"user", "tool"}:
+        if role in {"assistant", "user"} and _has_attachable_content(out[idx]):
             out[idx] = _attach_ephemeral_cache(out[idx])
             break
     return out
@@ -649,6 +739,7 @@ class OpenAICompatibleClient:
         model: str,
         temperature: float = 0.1,
         completions_path: str | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         from forge_agent.core.providers import (
             DEFAULT_COMPLETIONS_PATH,
@@ -677,8 +768,16 @@ class OpenAICompatibleClient:
         self.base_url = sdk_base_url
         self.completions_path = completions_path or DEFAULT_COMPLETIONS_PATH
         self.temperature = temperature
+        self.max_tokens: int | None = (
+            max_tokens
+            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0
+            else None
+        )
         self._wire_reasoning_override: bool | None = None
         self._backfill_missing_reasoning: bool = False
+        self._disable_stream_options: bool = False
+        self._disable_temperature: bool = False
+        self._disable_anthropic_cache: bool = False
 
         stream_timeout = Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
         http_client = None
@@ -697,6 +796,7 @@ class OpenAICompatibleClient:
             base_url=sdk_base_url,
             timeout=stream_timeout,
             http_client=http_client,
+            max_retries=0,
         )
 
     async def aclose(self) -> None:
@@ -718,11 +818,16 @@ class OpenAICompatibleClient:
         tools: list[dict[str, Any]],
         on_delta: DeltaCallback | None = None,
         on_reasoning_delta: DeltaCallback | None = None,
+        max_tokens: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> LLMResponse:
         from forge_agent.core.providers import is_reasoning_only_temp_model
 
         start = time.perf_counter()
-        use_anthropic_cache = is_anthropic_model(self.model, self.base_url)
+        use_anthropic_cache = (
+            not self._disable_anthropic_cache
+            and is_anthropic_model(self.model, self.base_url)
+        )
         keep_reasoning = (
             supports_wire_reasoning_content(self.model, self.base_url)
             if self._wire_reasoning_override is None
@@ -740,12 +845,30 @@ class OpenAICompatibleClient:
             "model": self.model,
             "messages": wire_messages,
             "stream": True,
-            "stream_options": {"include_usage": True},
         }
-        if not is_reasoning_only_temp_model(self.model):
+        if not self._disable_stream_options:
+            kwargs["stream_options"] = {"include_usage": True}
+        if not self._disable_temperature and not is_reasoning_only_temp_model(self.model):
             kwargs["temperature"] = self.temperature
+
+        effective_max_tokens = max_tokens if max_tokens is not None else self.max_tokens
+        if (
+            isinstance(effective_max_tokens, int)
+            and not isinstance(effective_max_tokens, bool)
+            and effective_max_tokens > 0
+        ):
+            kwargs["max_tokens"] = effective_max_tokens
+        elif effective_max_tokens is None and _is_direct_anthropic_url(self.base_url):
+            kwargs["max_tokens"] = 8192
+
+        clean_cache_key = (prompt_cache_key or "").strip() if isinstance(prompt_cache_key, str) else ""
+        if clean_cache_key and _is_direct_openai_url(self.base_url):
+            kwargs["extra_body"] = {"prompt_cache_key": clean_cache_key}
+
         if tools:
-            kwargs["tools"] = tools
+            kwargs["tools"] = (
+                inject_anthropic_tools_cache_control(tools) if use_anthropic_cache else tools
+            )
             kwargs["tool_choice"] = "auto"
 
         try:
@@ -755,8 +878,9 @@ class OpenAICompatibleClient:
             # surface immediately so AgentHarness can run emergency compaction & recover.
             if is_context_overflow_error(exc):
                 raise
-            # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1),
-            # reasoning_content, or structured cache_control blocks; retry cleanly.
+            # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1/GPT-5),
+            # reasoning_content, prompt_cache_key, or structured cache_control blocks; retry cleanly
+            # and remember unsupported capabilities via sticky flags.
             exc_body = getattr(exc, "body", None)
             if isinstance(exc_body, dict):
                 err_low = f"{exc} {json.dumps(exc_body, ensure_ascii=False)}".lower()
@@ -764,13 +888,54 @@ class OpenAICompatibleClient:
                 err_low = f"{exc} {exc_body}".lower()
             else:
                 err_low = str(exc).lower()
+
+            retried_change = False
             # A retry for temperature or content format should still collect usage.
-            if ("stream_options" in err_low or "include_usage" in err_low or not any(
-                key in err_low for key in ("temperature", "reasoning_content", "cache_control")
-            )):
-                kwargs.pop("stream_options", None)
-            if "temperature" in err_low:
+            if (
+                "stream_options" in err_low
+                or "include_usage" in err_low
+                or not any(
+                    key in err_low
+                    for key in ("temperature", "reasoning_content", "cache_control", "prompt_cache_key")
+                )
+            ):
+                if "stream_options" in kwargs:
+                    kwargs.pop("stream_options", None)
+                    self._disable_stream_options = True
+                    retried_change = True
+
+            if "temperature" in err_low and "temperature" in kwargs:
                 kwargs.pop("temperature", None)
+                self._disable_temperature = True
+                retried_change = True
+
+            if "prompt_cache_key" in err_low and "extra_body" in kwargs:
+                extra = dict(kwargs["extra_body"])
+                if "prompt_cache_key" in extra:
+                    extra.pop("prompt_cache_key", None)
+                    if extra:
+                        kwargs["extra_body"] = extra
+                    else:
+                        kwargs.pop("extra_body", None)
+                    retried_change = True
+
+            disable_cache_now = use_anthropic_cache and (
+                "cache_control" in err_low
+                or (
+                    "temperature" not in err_low
+                    and "stream_options" not in err_low
+                    and "include_usage" not in err_low
+                    and "reasoning_content" not in err_low
+                )
+            )
+            if disable_cache_now:
+                self._disable_anthropic_cache = True
+                use_anthropic_cache = False
+                kwargs["messages"] = sanitized_msgs
+                if tools:
+                    kwargs["tools"] = tools
+                retried_change = True
+
             if "reasoning_content" in err_low:
                 needs_reasoning = (
                     "missing" in err_low
@@ -788,14 +953,10 @@ class OpenAICompatibleClient:
                 kwargs["messages"] = (
                     inject_anthropic_cache_control(retried_msgs) if use_anthropic_cache else retried_msgs
                 )
-            elif use_anthropic_cache and (
-                "cache_control" in err_low or ("temperature" not in err_low and "stream_options" not in err_low)
-            ):
-                kwargs["messages"] = _prepare_wire_messages(
-                    messages,
-                    keep_reasoning_content=keep_reasoning,
-                    backfill_missing_reasoning=self._backfill_missing_reasoning,
-                )
+                retried_change = True
+
+            if not retried_change:
+                raise
             stream = await self._client.chat.completions.create(**kwargs)
 
         content_parts: list[str] = []
@@ -912,6 +1073,8 @@ class OpenAICompatibleClient:
         latency_ms = int((time.perf_counter() - start) * 1000)
         if prompt_tokens == 0:
             prompt_tokens = _rough_tokens(json.dumps(messages, ensure_ascii=False))
+            if tools:
+                prompt_tokens += _rough_tokens(json.dumps(tools, ensure_ascii=False))
         if completion_tokens == 0:
             completion_tokens = _rough_tokens(
                 reasoning_content + content + json.dumps(tc_acc, ensure_ascii=False)

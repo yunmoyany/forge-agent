@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     openai_base_url: str = Field(default="")
     forge_model: str = Field(default="")
     forge_temperature: float = Field(default=0.1)
+    forge_max_output_tokens: int | None = Field(default=None, ge=0)
 
     # Sandbox & permission settings
     forge_sandbox_mode: Literal["local", "docker"] = Field(default="local")

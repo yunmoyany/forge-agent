@@ -977,8 +977,8 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
             "test_pipeline.py": (
                 "from pipeline import aggregate_metrics\n\n"
                 "def test_aggregate_sums_duplicate_keys_and_ignores_invalid():\n"
-                "    # Emit realistic noisy batch log (>6000 chars) to exercise tool output truncation / spill-to-disk\n"
-                "    for idx in range(120):\n"
+                "    # Emit realistic noisy batch log (~42,800 chars) to exercise tool output truncation / spill-to-disk under the 30k default\n"
+                "    for idx in range(400):\n"
                 "        print(f'[PIPELINE-DEBUG] batch_chunk={idx:03d} status=processed payload=' + 'x' * 48)\n"
                 "    rows = [\n"
                 "        '# comment',\n"

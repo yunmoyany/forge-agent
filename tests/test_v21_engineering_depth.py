@@ -259,10 +259,10 @@ def test_anthropic_cache_control_breakpoints_and_pricing() -> None:
     # First two system messages get ephemeral cache_control breakpoints
     assert cached[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
     assert cached[1]["content"][0]["cache_control"] == {"type": "ephemeral"}
-    # Latest tool/user message gets a rolling history breakpoint
-    assert cached[4]["content"][0]["cache_control"] == {"type": "ephemeral"}
-    # Intermediate assistant message stays untouched
-    assert isinstance(cached[3]["content"], str)
+    # Latest eligible assistant/user message gets a rolling history breakpoint;
+    # role="tool" string content is NEVER converted into a structured array (Anthropic 400 safety)
+    assert cached[3]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert isinstance(cached[4]["content"], str)
 
     # Claude cache hit discount reduces cost dramatically (~90% off cached input)
     uncached_cost = estimate_llm_cost_usd("claude-3.7-sonnet", prompt_tokens=100_000, completion_tokens=1_000, cached_tokens=0)
