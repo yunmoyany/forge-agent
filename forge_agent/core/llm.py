@@ -74,6 +74,45 @@ def parse_cache_usage(usage) -> tuple[int, int, int, bool]:
     return prompt or 0, output or 0, hits if reported else 0, reported
 
 
+_GATEWAY_ROUTING_SUFFIXES = frozenset({
+    "free",
+    "thinking",
+    "nitro",
+    "online",
+    "extended",
+    "floor",
+    "exacto",
+})
+
+
+def _split_model_id(model: str) -> tuple[str, str, bool, bool]:
+    """Split a model ID into `(base_id, tag_suffix, is_local_tag, is_free_tier)`.
+
+    - Strips `provider/` path prefixes from `base_id` (e.g. `openai/o3` -> `o3`).
+    - Distinguishes gateway routing suffixes (`:free`, `:thinking`, `:nitro`, `:online`,
+      `:extended`, `:floor`, `:exacto`, or any `provider/model:suffix` with `/` before `:`)
+      from local Ollama model tags (e.g. `qwen2.5-coder:7b`, `deepseek-v4:7b`, `llama3.1:128k`).
+    """
+    raw = (model or "").strip().lower()
+    if not raw:
+        return "", "", False, False
+    if raw.startswith(("arn:", "http")):
+        base = raw.rsplit("/", 1)[-1] if raw.startswith("arn:") and "/" in raw else raw
+        return base, "", False, False
+
+    if ":" in raw:
+        head, suffix = raw.rsplit(":", 1)
+        has_slash_before_colon = "/" in head
+        is_routing = has_slash_before_colon or (suffix in _GATEWAY_ROUTING_SUFFIXES)
+        is_local_tag = not is_routing
+        is_free_tier = suffix == "free"
+        base = head.rsplit("/", 1)[-1] if "/" in head else head
+        return base, suffix, is_local_tag, is_free_tier
+
+    base = raw.rsplit("/", 1)[-1] if "/" in raw else raw
+    return base, "", False, False
+
+
 def estimate_llm_cost_usd(
     model: str,
     prompt_tokens: int,
@@ -87,9 +126,9 @@ def estimate_llm_cost_usd(
 
     if base_url and is_local_base_url(base_url):
         return 0.0
-    m = (model or "").lower()
-    # Local Ollama model tags (e.g. qwen2.5-coder:7b, llama3.1:8b) have zero cloud API cost
-    if ":" in m and not m.startswith(("arn:", "http")):
+    m, _suffix, is_local_tag, is_free_tier = _split_model_id(model)
+    # Local Ollama model tags (e.g. qwen2.5-coder:7b, llama3.1:8b) and :free gateway tiers cost $0.00
+    if is_local_tag or is_free_tier:
         return 0.0
     uncached_prompt = max(0, prompt_tokens - cached_tokens)
     # (input_per_1M, cache_hit_per_1M, output_per_1M)
@@ -107,6 +146,10 @@ def estimate_llm_cost_usd(
         in_rate, cache_rate, out_rate = 1.25, 0.31, 10.00
     elif "gemini" in m:
         in_rate, cache_rate, out_rate = 0.15, 0.0375, 0.60
+    elif "gpt-5-mini" in m:
+        in_rate, cache_rate, out_rate = 0.25, 0.025, 2.00
+    elif "gpt-5" in m:
+        in_rate, cache_rate, out_rate = 1.25, 0.125, 10.00
     elif "gpt-4.1-mini" in m or "gpt-4o-mini" in m:
         in_rate, cache_rate, out_rate = 0.15, 0.075, 0.60
     elif "gpt-4.1" in m:
@@ -142,7 +185,7 @@ _OFFICIAL_TARIFF_HOSTS: dict[str, tuple[str, ...]] = {
 
 
 def pricing_info(model: str, base_url: str = "") -> dict[str, Any]:
-    """Classify whether `(model, base_url)` has a local ($0), known official, or unknown tariff.
+    """Classify whether `(model, base_url)` has a local ($0), known official/free, or unknown tariff.
 
     Third-party/custom gateways (e.g. Alibaba Cloud MaaS hosting DeepSeek variants) or unrecognized
     models are marked `status='unknown'` so benchmark reports can list unknown pricing separately
@@ -153,8 +196,10 @@ def pricing_info(model: str, base_url: str = "") -> dict[str, Any]:
 
     if base_url and is_local_base_url(base_url):
         return {"status": "local", "reason": "local_endpoint"}
-    m = (model or "").strip().lower()
-    if ":" in m and not m.startswith(("arn:", "http")):
+    m, _suffix, is_local_tag, is_free_tier = _split_model_id(model)
+    if is_free_tier:
+        return {"status": "known", "reason": "free_tier"}
+    if is_local_tag:
         return {"status": "local", "reason": "local_model_tag"}
 
     host = (urlparse(base_url).hostname or "").lower() if base_url else ""
@@ -163,7 +208,7 @@ def pricing_info(model: str, base_url: str = "") -> dict[str, Any]:
             if m in {"deepseek-chat", "deepseek-reasoner", "deepseek-v3", "deepseek-r1"}:
                 return {"status": "known", "reason": "official_deepseek_tariff"}
         return {"status": "unknown", "reason": "third_party_gateway_or_custom_variant"}
-    if any(p in m for p in ("gpt-4o", "gpt-4.1", "o1-mini", "o3-mini", "o4-mini")):
+    if any(p in m for p in ("gpt-5", "gpt-4o", "gpt-4.1", "o1-mini", "o3-mini", "o4-mini")):
         if not host or host in _OFFICIAL_TARIFF_HOSTS["openai"]:
             return {"status": "known", "reason": "official_openai_tariff"}
         return {"status": "unknown", "reason": "third_party_gateway"}
@@ -178,42 +223,95 @@ def pricing_info(model: str, base_url: str = "") -> dict[str, Any]:
     return {"status": "unknown", "reason": "unpublished_model_tariff"}
 
 
-_CTX_SUFFIX_RE = re.compile(r"(?:^|[-_/])(\d+)\s*([km])(?:$|[-_/])", re.IGNORECASE)
+_CTX_SUFFIX_RE = re.compile(r"(?:^|[-_/:.\[])(\d+)\s*([km])(?=$|[-_/:.\]])", re.IGNORECASE)
+_O_SERIES_RE = re.compile(r"(?:^|[-_/])o[134](?:$|[-_.])")
+_QWEN25_INSTRUCT_RE = re.compile(r"qwen2\.5-.+-instruct(?:$|[-_.])")
 
 
-def infer_model_context_window(model: str) -> int:
+def infer_model_context_window(model: str, *, base_url: str = "") -> int:
     """Infer a model's context window (in tokens) from its identifier for dynamic compaction scaling."""
-    m = (model or "").strip().lower()
-    if not m:
+    raw = (model or "").strip().lower()
+    if not raw:
         return 128_000
-    # Honor explicit size suffixes like moonshot-v1-32k, doubao-1-5-pro-32k, qwen-1m, etc.
-    suffix = _CTX_SUFFIX_RE.search(m)
-    if suffix:
-        val = int(suffix.group(1))
-        unit = suffix.group(2).lower()
-        if unit == "m" and 1 <= val <= 10:
-            return val * 1_000_000
-        if unit == "k" and 4 <= val <= 2048:
-            return val * 1_000
-    # 1M-context long-window families
+    base, _suffix, is_local_tag, _is_free = _split_model_id(raw)
+
+    # Guard known output-cap suffixes (MiniMax-M1-80k / 40k have 1M context; 80k/40k is output budget)
+    is_minimax_m1_outcap = "minimax-m1" in base and any(
+        tok in base for tok in ("-80k", "-40k", "_80k", "_40k")
+    )
+
+    # 1. Honor explicit size suffixes like moonshot-v1-32k, qwen2.5-coder:128k, claude-sonnet-4-6[1m]
+    if not is_minimax_m1_outcap:
+        for suffix_match in _CTX_SUFFIX_RE.finditer(raw):
+            val = int(suffix_match.group(1))
+            unit = suffix_match.group(2).lower()
+            if unit == "m" and 1 <= val <= 10:
+                return val * 1_000_000
+            if unit == "k" and 4 <= val <= 2048:
+                return val * 1_000
+
+    # 2. Local Ollama tags or local endpoints without explicit size suffix (conservative 32k default)
+    # Checked BEFORE cloud 1M rules so e.g. `deepseek-v4:7b` resolves to 32k rather than 1M.
+    if is_local_tag:
+        return 32_000
+    if base_url:
+        from forge_agent.core.providers import is_local_base_url
+
+        if is_local_base_url(base_url):
+            return 32_000
+
+    # 3. 32k cloud families
     if (
-        "deepseek-v4" in m
-        or "deepseek-v4." in m
-        or "gpt-4.1" in m
-        or "gemini-1.5" in m
-        or "gemini-2" in m
-        or "qwen4" in m
-        or "qwen-long" in m
-        or "qwen-turbo" in m
+        ("qwen-max" in base and "qwen3-max" not in base and "qwen2.5-max" not in base)
+        or "hunyuan-pro" in base
+        or (_QWEN25_INSTRUCT_RE.search(base) and "-1m" not in base and "-128k" not in base)
+    ):
+        return 32_000
+
+    # 4. 1M-context long-window families
+    if (
+        "deepseek-v4" in base
+        or "gpt-4.1" in base
+        or "gemini-1.5" in base
+        or "gemini-2" in base
+        or "gemini-3" in base
+        or "qwen4" in base
+        or "qwen-long" in base
+        or "qwen-turbo" in base
+        or "qwen-plus" in base
+        or "qwen3-coder-plus" in base
+        or "minimax-text-01" in base
+        or "minimax-m1" in base
     ):
         return 1_000_000
-    # 200k-context families
-    if "claude" in m or any(k in m for k in ("o1-", "o3-", "o4-")) or m in {"o1", "o3", "o4"}:
+
+    # 5. 400k-context families
+    if "gpt-5" in base:
+        return 400_000
+
+    # 6. 256k-context families
+    if (
+        "qwen3-max" in base
+        or "qwen3-coder" in base
+        or "kimi-k2.5" in base
+        or "kimi-k2-0905" in base
+        or "kimi-k2-thinking" in base
+        or "doubao-seed" in base
+    ):
+        return 256_000
+
+    # 7. 200k-context families
+    if (
+        "claude" in base
+        or _O_SERIES_RE.search(base)
+        or "glm-4.6" in base
+        or "glm-4.7" in base
+        or "glm-5" in base
+        or "minimax-m2" in base
+    ):
         return 200_000
-    # Local Ollama tags without explicit window suffix (conservative 32k default)
-    if ":" in m and not m.startswith(("arn:", "http")):
-        return 32_000
-    # Modern cloud standard (DeepSeek v3/chat/reasoner, GPT-4o, Qwen3/Plus/Max, Kimi K2, GLM-4)
+
+    # 8. Modern cloud standard fallback (DeepSeek v3/chat/reasoner, GPT-4o, Qwen2.5-Max, Kimi K2, GLM-4)
     return 128_000
 
 
@@ -222,18 +320,32 @@ def resolve_compact_threshold(
     *,
     explicit_tokens: int = 0,
     ratio: float = 0.60,
-    max_tokens: int = 512_000,
+    max_tokens: int | None = None,
     min_tokens: int = 4_000,
+    base_url: str = "",
 ) -> int:
-    """Compute proactive compaction threshold as `ratio` (default 60%) of model context window, capped at 512k.
+    """Compute proactive compaction threshold as `ratio` (default 60%) of model context window.
 
-    When `explicit_tokens > 0`, returns the caller's explicit override verbatim.
+    - Defaults to capping at 512k when `ratio <= 0.60`; scales up to `min(900_000, int(window * ratio))`
+      when `ratio > 0.60` and the caller did not specify `max_tokens`.
+    - Clamps `effective_min = min(min_tokens, int(window * 0.80))` so small (e.g. 4k) models still
+      compact before 100% context saturation.
+    - When `explicit_tokens > 0`, returns the caller's explicit override verbatim.
     """
     if explicit_tokens and explicit_tokens > 0:
         return int(explicit_tokens)
-    window = infer_model_context_window(model)
-    scaled = int(window * max(0.20, min(0.90, float(ratio))))
-    return max(min_tokens, min(max_tokens, scaled))
+    window = infer_model_context_window(model, base_url=base_url)
+    clamped_ratio = max(0.20, min(0.90, float(ratio)))
+    scaled = int(window * clamped_ratio)
+    effective_min = min(min_tokens, int(window * 0.80))
+    if max_tokens is None:
+        if clamped_ratio <= 0.60:
+            effective_max = 512_000
+        else:
+            effective_max = min(900_000, int(window * clamped_ratio))
+    else:
+        effective_max = int(max_tokens)
+    return max(effective_min, min(effective_max, scaled))
 
 
 def resolve_session_compact_threshold(
@@ -295,25 +407,92 @@ _OVERFLOW_PATTERNS = (
     "reduce the length of the messages",
     "exceeds the maximum number of tokens",
     "input length and `max_tokens` exceed",
+    # DashScope / Qwen
+    "range of input length",
+    "输入长度超过",
+    "输入过长",
+    "prompt超长",
+    "token数超过限制",
+    "上下文长度超过",
+    "超过最大上下文",
+    # Moonshot / Kimi
+    "exceeded model token limit",
+    "token limit:",
+    # Doubao / Ark
+    "exceed max message tokens",
+    "exceeds max input tokens",
+    # Bedrock / OpenRouter / OpenAI
+    "input is too long for requested model",
+    "string_above_max_length",
+    "model_context_window_exceeded",
+    # llama.cpp / SGLang / vLLM
+    "exceeds the available context size",
+    "exceed_context_size_error",
+    "longer than the model's context length",
+    "exceeds max_model_len",
+    "maximum model length",
 )
+
+_OVERFLOW_ERROR_CODES = frozenset({
+    "context_length_exceeded",
+    "string_above_max_length",
+    "model_context_window_exceeded",
+    "exceed_context_size_error",
+})
 
 
 def is_context_overflow_error(exc: BaseException) -> bool:
-    """Detect provider context-window / maximum-token overflow errors across OpenAI, DeepSeek, Anthropic, vLLM, and Ollama."""
-    msg = str(exc).lower()
-    if any(pat in msg for pat in _OVERFLOW_PATTERNS):
+    """Detect provider context-window / maximum-token overflow errors across cloud and local APIs."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None) if resp is not None else None
+    if status_code == 429:
+        return False
+    if status_code == 413:
         return True
-    code = str(getattr(exc, "code", "") or "").lower()
-    if code == "context_length_exceeded":
-        return True
+
+    texts: list[str] = [str(exc).lower()]
+    codes: list[str] = []
+    for attr in ("code", "type"):
+        val = getattr(exc, attr, None)
+        if val is not None and val != "":
+            codes.append(str(val).lower())
+
     body = getattr(exc, "body", None)
-    if isinstance(body, dict):
+    if isinstance(body, str) and body:
+        texts.append(body.lower())
+    elif isinstance(body, dict):
         err = body.get("error") if isinstance(body.get("error"), dict) else body
-        err_code = str(err.get("code", "") or "").lower()
-        err_msg = str(err.get("message", "") or "").lower()
-        if err_code == "context_length_exceeded" or any(pat in err_msg for pat in _OVERFLOW_PATTERNS):
-            return True
-    return False
+        for k in ("code", "type"):
+            v = err.get(k)
+            if v is not None and v != "":
+                codes.append(str(v).lower())
+        for k in ("message", "detail", "error_msg"):
+            v = err.get(k)
+            if v:
+                texts.append(str(v).lower())
+        meta = err.get("metadata")
+        if isinstance(meta, dict):
+            raw = meta.get("raw")
+            if isinstance(raw, str) and raw:
+                texts.append(raw.lower())
+            elif isinstance(raw, dict):
+                texts.append(json.dumps(raw, ensure_ascii=False).lower())
+                raw_err = raw.get("error") if isinstance(raw.get("error"), dict) else raw
+                for k in ("code", "type"):
+                    v = raw_err.get(k)
+                    if v is not None and v != "":
+                        codes.append(str(v).lower())
+        if err is not body:
+            if body.get("code") is not None and body.get("code") != "":
+                codes.append(str(body.get("code")).lower())
+            if body.get("message"):
+                texts.append(str(body.get("message")).lower())
+
+    if any(c in _OVERFLOW_ERROR_CODES or c == "413" for c in codes):
+        return True
+    return any(pat in txt for txt in texts for pat in _OVERFLOW_PATTERNS)
 
 
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
@@ -390,11 +569,23 @@ def _prepare_wire_messages(
     messages: list[dict[str, Any]],
     *,
     keep_reasoning_content: bool,
+    backfill_missing_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
-    """Strip non-standard `reasoning_content` keys when talking to providers that reject unknown message fields."""
+    """Strip or preserve (and optionally backfill) `reasoning_content` for wire compatibility."""
     if keep_reasoning_content:
-        return [dict(m) for m in messages]
-    out: list[dict[str, Any]] = []
+        out: list[dict[str, Any]] = []
+        for m in messages:
+            copied = dict(m)
+            if (
+                backfill_missing_reasoning
+                and copied.get("role") == "assistant"
+                and copied.get("tool_calls")
+                and ("reasoning_content" not in copied or copied["reasoning_content"] is None)
+            ):
+                copied["reasoning_content"] = ""
+            out.append(copied)
+        return out
+    out = []
     for m in messages:
         if "reasoning_content" in m:
             cleaned = {k: v for k, v in m.items() if k != "reasoning_content"}
@@ -487,6 +678,7 @@ class OpenAICompatibleClient:
         self.completions_path = completions_path or DEFAULT_COMPLETIONS_PATH
         self.temperature = temperature
         self._wire_reasoning_override: bool | None = None
+        self._backfill_missing_reasoning: bool = False
 
         stream_timeout = Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
         http_client = None
@@ -536,7 +728,11 @@ class OpenAICompatibleClient:
             if self._wire_reasoning_override is None
             else self._wire_reasoning_override
         )
-        sanitized_msgs = _prepare_wire_messages(messages, keep_reasoning_content=keep_reasoning)
+        sanitized_msgs = _prepare_wire_messages(
+            messages,
+            keep_reasoning_content=keep_reasoning,
+            backfill_missing_reasoning=self._backfill_missing_reasoning,
+        )
         wire_messages = (
             inject_anthropic_cache_control(sanitized_msgs) if use_anthropic_cache else sanitized_msgs
         )
@@ -561,7 +757,13 @@ class OpenAICompatibleClient:
                 raise
             # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1),
             # reasoning_content, or structured cache_control blocks; retry cleanly.
-            err_low = str(exc).lower()
+            exc_body = getattr(exc, "body", None)
+            if isinstance(exc_body, dict):
+                err_low = f"{exc} {json.dumps(exc_body, ensure_ascii=False)}".lower()
+            elif isinstance(exc_body, str) and exc_body:
+                err_low = f"{exc} {exc_body}".lower()
+            else:
+                err_low = str(exc).lower()
             # A retry for temperature or content format should still collect usage.
             if ("stream_options" in err_low or "include_usage" in err_low or not any(
                 key in err_low for key in ("temperature", "reasoning_content", "cache_control")
@@ -570,21 +772,37 @@ class OpenAICompatibleClient:
             if "temperature" in err_low:
                 kwargs.pop("temperature", None)
             if "reasoning_content" in err_low:
-                flipped = not keep_reasoning
-                self._wire_reasoning_override = flipped
-                retried_msgs = _prepare_wire_messages(messages, keep_reasoning_content=flipped)
+                needs_reasoning = (
+                    "missing" in err_low
+                    or "required" in err_low
+                    or ("must" in err_low and "must not" not in err_low)
+                )
+                target_keep = bool(needs_reasoning)
+                self._wire_reasoning_override = target_keep
+                self._backfill_missing_reasoning = target_keep
+                retried_msgs = _prepare_wire_messages(
+                    messages,
+                    keep_reasoning_content=target_keep,
+                    backfill_missing_reasoning=target_keep,
+                )
                 kwargs["messages"] = (
                     inject_anthropic_cache_control(retried_msgs) if use_anthropic_cache else retried_msgs
                 )
             elif use_anthropic_cache and (
                 "cache_control" in err_low or ("temperature" not in err_low and "stream_options" not in err_low)
             ):
-                kwargs["messages"] = _prepare_wire_messages(messages, keep_reasoning_content=False)
+                kwargs["messages"] = _prepare_wire_messages(
+                    messages,
+                    keep_reasoning_content=keep_reasoning,
+                    backfill_missing_reasoning=self._backfill_missing_reasoning,
+                )
             stream = await self._client.chat.completions.create(**kwargs)
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
         tc_acc: dict[int, dict[str, str]] = {}
+        next_slot = 0
+        index_to_slot: dict[int, int] = {}
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
@@ -629,12 +847,29 @@ class OpenAICompatibleClient:
 
             if delta.tool_calls:
                 for tc in delta.tool_calls:
-                    idx = tc.index
+                    tc_index = getattr(tc, "index", None)
+                    tc_id = getattr(tc, "id", None) or ""
+                    if tc_index is not None:
+                        slot = index_to_slot.get(tc_index)
+                        if slot is None:
+                            slot = next_slot
+                            next_slot += 1
+                            index_to_slot[tc_index] = slot
+                        elif tc_id and tc_acc[slot]["id"] and tc_id != tc_acc[slot]["id"]:
+                            slot = next_slot
+                            next_slot += 1
+                            index_to_slot[tc_index] = slot
+                    else:
+                        if not tc_acc or (tc_id and tc_id != tc_acc[next_slot - 1]["id"]):
+                            slot = next_slot
+                            next_slot += 1
+                        else:
+                            slot = next_slot - 1
                     entry = tc_acc.setdefault(
-                        idx, {"id": "", "name": "", "arguments": ""}
+                        slot, {"id": "", "name": "", "arguments": ""}
                     )
-                    if tc.id:
-                        entry["id"] = tc.id
+                    if tc_id:
+                        entry["id"] = tc_id
                     if tc.function and tc.function.name:
                         entry["name"] += tc.function.name
                     if tc.function and tc.function.arguments:
@@ -646,13 +881,31 @@ class OpenAICompatibleClient:
         for idx in sorted(tc_acc.keys()):
             entry = tc_acc[idx]
             raw_args = entry["arguments"] or "{}"
-            args_dict, _ = repair_tool_arguments_json(raw_args)
+            native_dict_ok = False
+            try:
+                native_parsed = json.loads(raw_args)
+                if isinstance(native_parsed, dict):
+                    native_dict_ok = True
+                    args_dict: dict[str, Any] = native_parsed
+                    ok = True
+            except json.JSONDecodeError:
+                pass
+            if not native_dict_ok:
+                args_dict, ok = repair_tool_arguments_json(raw_args)
+
+            if native_dict_ok:
+                wire_raw_args = raw_args
+            elif ok:
+                wire_raw_args = json.dumps(args_dict, ensure_ascii=False)
+            else:
+                wire_raw_args = "{}"
+
             parsed_calls.append(
                 ToolCall(
                     id=entry["id"] or f"call_{uuid.uuid4().hex[:8]}",
                     name=entry["name"],
                     arguments=args_dict,
-                    raw_arguments=raw_args,
+                    raw_arguments=wire_raw_args,
                 )
             )
 

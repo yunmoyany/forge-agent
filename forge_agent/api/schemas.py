@@ -107,7 +107,7 @@ class RevertHunkRequest(BaseModel):
 
 class CompactSessionRequest(BaseModel):
     focus: str = Field(default="", max_length=300)
-    use_llm: bool = False
+    use_llm: bool = True
 
 
 class ApprovalDecisionRequest(BaseModel):

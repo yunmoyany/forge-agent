@@ -804,9 +804,10 @@ class SessionStore:
         """Bound the task snapshot independently of the number of compactions."""
         with self._connect() as conn:
             query = """
-                SELECT seq, substr(content, 1, CASE WHEN length(content) > 260 THEN 180 ELSE 260 END) AS head,
-                       CASE WHEN length(content) > 260 THEN substr(content, -80) ELSE '' END AS tail
+                SELECT seq, substr(content, 1, CASE WHEN length(content) > 1400 THEN 1000 ELSE 1400 END) AS head,
+                       CASE WHEN length(content) > 1400 THEN substr(content, -400) ELSE '' END AS tail
                 FROM messages WHERE session_id = ? AND seq <= ? AND role = 'user'
+                AND COALESCE(name, '') NOT IN ('scoped_rules', 'stuck_guard')
                 AND content NOT LIKE '[Stop Completion Gate Blocked%'
                 AND content NOT LIKE 'Output limit reached. Continue exactly%'
             """
@@ -1285,7 +1286,7 @@ class SessionStore:
                 SELECT
                     COUNT(*) AS total_spans,
                     COALESCE(SUM(CASE WHEN kind = 'tool' THEN 1 ELSE 0 END), 0) AS tool_calls,
-                    COALESCE(SUM(CASE WHEN kind = 'compaction' THEN 1 ELSE 0 END), 0) AS compactions,
+                    COALESCE(SUM(CASE WHEN kind = 'compaction' OR name = 'overflow_recovery_compact' THEN 1 ELSE 0 END), 0) AS compactions,
                     COALESCE(SUM(CASE
                         WHEN kind='llm' AND json_valid(metadata_json)
                              AND json_extract(metadata_json, '$.subagent_id') IS NOT NULL THEN 0

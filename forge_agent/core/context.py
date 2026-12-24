@@ -124,14 +124,14 @@ class ContextManager:
 
     def __init__(
         self,
-        tool_output_max_chars: int = 4000,
-        compact_threshold_tokens: int = 24000,
+        tool_output_max_chars: int = 30_000,
+        compact_threshold_tokens: int = 64_000,
         auto_compact_threshold: bool = False,
         compact_threshold_ratio: float = 0.60,
         keep_recent_messages: int = 6,
         skills_catalog: str = "",
         prune_tool_age_messages: int = 6,
-        prune_tool_min_chars: int = 900,
+        prune_tool_min_chars: int = 3000,
         plan_only: bool = False,
         mode_prompt: str = "",
         use_personal_context: bool = True,
@@ -436,8 +436,28 @@ class ContextManager:
 
     @staticmethod
     def estimate_tokens(messages: list[dict[str, Any]]) -> int:
-        raw = json.dumps(messages, ensure_ascii=False)
-        return max(1, ContextManager.estimate_text_tokens(raw))
+        """CJK-aware token estimate across messages, substituting fixed vision tokens for base64 images."""
+        vision_tokens = 0
+        normalized: list[dict[str, Any]] | None = None
+        for idx, m in enumerate(messages):
+            content = m.get("content")
+            if isinstance(content, list):
+                if normalized is None:
+                    normalized = list(messages[:idx])
+                clean_blocks: list[Any] = []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "image_url":
+                        url = str((block.get("image_url") or {}).get("url") or "")
+                        if url.startswith("data:image/"):
+                            vision_tokens += 1024
+                            clean_blocks.append({"type": "image_url"})
+                            continue
+                    clean_blocks.append(block)
+                normalized.append({**m, "content": clean_blocks})
+            elif normalized is not None:
+                normalized.append(m)
+        raw = json.dumps(normalized if normalized is not None else messages, ensure_ascii=False)
+        return max(1, ContextManager.estimate_text_tokens(raw) + vision_tokens)
 
     def truncate_or_spill(
         self,
@@ -761,7 +781,17 @@ class ContextManager:
         repo_map_text = self._get_stable_repo_map(workspace_root)
         project_memory = self._get_stable_project_memory(workspace_root)
         always_rules = self._get_stable_always_rules(workspace_root)
-        ws_tok = est(file_preview) + est(repo_map_text) + est(project_memory) + est(always_rules) + 25
+        prefix_mode_block = (
+            self._pinned_mode_block if self._pinned_mode_block is not None else self._desired_mode_block()
+        )
+        ws_tok = (
+            est(file_preview)
+            + est(repo_map_text)
+            + est(project_memory)
+            + est(always_rules)
+            + est(prefix_mode_block)
+            + 25
+        )
 
         active_raw = [m for m in stored_messages if not m.get("is_compacted")]
         compacted_count = sum(1 for m in stored_messages if m.get("is_compacted"))
@@ -770,16 +800,48 @@ class ContextManager:
         compaction_tok = 0
         prunable_tools = 0
         total_active = len(active_raw)
+        pruned_wm = self._pruned_through_seq
+        last_user_idx = -1
+        for idx in range(total_active - 1, -1, -1):
+            if active_raw[idx].get("role") == "user":
+                last_user_idx = idx
+                break
         for idx, m in enumerate(active_raw):
             role = m.get("role")
             content = str(m.get("content") or "")
-            t = est(content) + (est(json.dumps(m.get("tool_calls") or [])) if m.get("tool_calls") else 0)
+            seq_val = m.get("seq")
+            seq_key = str(seq_val) if seq_val is not None else ""
+            if role == "user" and seq_key:
+                if upd := self._index_updates.get(seq_key):
+                    content = f"{upd}\n\n{content}"
+                if att := self._turn_attachments.get(seq_key):
+                    content = f"{content}\n\n{att}"
+            is_already_pruned = bool(
+                role == "tool"
+                and pruned_wm is not None
+                and seq_val is not None
+                and int(seq_val) <= pruned_wm
+                and len(content) >= self.prune_tool_min_chars
+                and not content.startswith("[Pruned stale ")
+            )
+            if is_already_pruned:
+                content = self._condense_stale_tool_output(m.get("name") or "tool", content)
+            t = est(content) + (
+                est(json.dumps(m.get("tool_calls") or [], ensure_ascii=False)) if m.get("tool_calls") else 0
+            )
+            if role == "assistant" and idx > last_user_idx and m.get("reasoning_content"):
+                t += est(m["reasoning_content"])
             if role == "system" and m.get("name") == "context_compaction":
                 compaction_tok += t
             elif role == "tool":
                 tool_tok += t
                 age = total_active - 1 - idx
-                if age >= self.prune_tool_age_messages and len(content) >= self.prune_tool_min_chars:
+                if (
+                    not is_already_pruned
+                    and not content.startswith("[Pruned stale ")
+                    and age >= self.prune_tool_age_messages
+                    and len(content) >= self.prune_tool_min_chars
+                ):
                     prunable_tools += 1
             else:
                 conv_tok += t
@@ -812,14 +874,63 @@ class ContextManager:
         files_edited: list[str] = []
         key_errors: list[str] = []
         spilled_files: list[str] = []
+        prior_notes: list[str] = []
         timeline: list[str] = []
+
+        def _add_unique(target: list[str], item: str, cap: int = 30) -> None:
+            clean = item.strip()
+            if clean and clean not in target and len(target) < cap:
+                target.append(clean)
 
         for m in older:
             role = m["role"]
             raw_content = m.get("content") or ""
+            # Carry forward structured state & semantic prose from prior compactions on Compaction #2+
+            if role == "system" and m.get("name") == "context_compaction":
+                body = raw_content.split("\nArchived requests (", 1)[0]
+                section = ""
+                prose_lines: list[str] = []
+                for line in body.splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("[Context Compaction Summary"):
+                        continue
+                    if s.startswith("Files inspected:"):
+                        section = "read"
+                        for p in s.split(":", 1)[1].split(","):
+                            _add_unique(files_read, p, 30)
+                        continue
+                    if s.startswith("Files modified:"):
+                        section = "edited"
+                        for p in s.split(":", 1)[1].split(","):
+                            _add_unique(files_edited, p, 30)
+                        continue
+                    if s.startswith("Observed errors/failures:"):
+                        section = "errors"
+                        continue
+                    if s.startswith("Spilled full outputs:"):
+                        section = "spilled"
+                        continue
+                    if s.startswith("Condensed timeline:"):
+                        section = "timeline"
+                        continue
+                    if s.startswith("Earlier summary notes:"):
+                        section = "prose"
+                        continue
+                    if section == "errors" and s.startswith("*"):
+                        _add_unique(key_errors, s.lstrip("* ").strip()[:200], 12)
+                    elif section == "spilled" and s.startswith("*"):
+                        _add_unique(spilled_files, s.lstrip("* ").strip()[:180], 10)
+                    elif section == "timeline" and s.startswith("- "):
+                        timeline.append(s)
+                    elif section in {"", "prose"}:
+                        prose_lines.append(s)
+                if prose_lines:
+                    prior_notes.append("\n".join(prose_lines)[:2400])
+                continue
+
             snippet = raw_content.replace("\n", " ").strip()
-            if len(snippet) > 160:
-                snippet = snippet[:160] + "..."
+            if len(snippet) > 180:
+                snippet = snippet[:180] + "..."
 
             if role == "assistant" and m.get("tool_calls"):
                 names: list[str] = []
@@ -832,21 +943,25 @@ class ContextManager:
                     except json.JSONDecodeError:
                         args = {}
                     p = args.get("path")
-                    if p and name == "read_file" and p not in files_read:
-                        files_read.append(str(p))
-                    elif p and name in {"edit_file", "write_file", "multi_edit"} and p not in files_edited:
-                        files_edited.append(str(p))
+                    if p and name == "read_file":
+                        _add_unique(files_read, str(p), 30)
+                    elif p and name in {"edit_file", "write_file", "multi_edit"}:
+                        _add_unique(files_edited, str(p), 30)
+                    elif name == "apply_patch" and isinstance(args.get("patch"), str):
+                        for pline in args["patch"].splitlines():
+                            if pline.startswith("+++ b/"):
+                                _add_unique(files_edited, pline[6:].strip(), 30)
+                            elif pline.startswith("*** Update File:") or pline.startswith("*** Add File:"):
+                                _add_unique(files_edited, pline.split(":", 1)[1].strip(), 30)
                 timeline.append(f"- assistant called [{', '.join(names)}]: {snippet}")
             elif role == "tool":
                 tname = m.get("name", "tool")
                 for line in raw_content.splitlines():
                     low = line.lower()
-                    if ".forge/tool_outputs/" in line and line.strip() not in spilled_files:
-                        spilled_files.append(line.strip()[:140])
+                    if ".forge/tool_outputs/" in line:
+                        _add_unique(spilled_files, line.strip()[:180], 10)
                     elif any(k in low for k in ("failed", "error:", "assertionerror", "traceback")):
-                        err_line = line.strip()[:140]
-                        if err_line not in key_errors and len(key_errors) < 6:
-                            key_errors.append(err_line)
+                        _add_unique(key_errors, line.strip()[:200], 12)
                 timeline.append(f"- tool({tname}): {snippet}")
             else:
                 timeline.append(f"- {role}: {snippet}")
@@ -856,21 +971,32 @@ class ContextManager:
         ]
         if focus.strip():
             summary_sections.append(f"Preservation focus: {focus.strip()}")
+        if prior_notes:
+            summary_sections.append("Earlier summary notes:\n" + prior_notes[-1])
         if files_read:
-            summary_sections.append(f"Files inspected: {', '.join(files_read[:15])}")
+            summary_sections.append(f"Files inspected: {', '.join(files_read[:30])}")
         if files_edited:
-            summary_sections.append(f"Files modified: {', '.join(files_edited[:15])}")
+            summary_sections.append(f"Files modified: {', '.join(files_edited[:30])}")
         if key_errors:
-            summary_sections.append("Observed errors/failures:\n  * " + "\n  * ".join(key_errors))
+            summary_sections.append("Observed errors/failures:\n  * " + "\n  * ".join(key_errors[:12]))
         if spilled_files:
-            summary_sections.append("Spilled full outputs:\n  * " + "\n  * ".join(spilled_files[:5]))
+            summary_sections.append("Spilled full outputs:\n  * " + "\n  * ".join(spilled_files[:10]))
         summary_sections.append("Condensed timeline:")
-        summary_sections.extend([line for line in timeline if not line.startswith("- user:")][-8:])
+        summary_sections.extend([line for line in timeline if not line.startswith("- user:")][-12:])
         return "\n".join(summary_sections), files_read, files_edited
 
     @staticmethod
     def _task_snapshot(store: SessionStore, session_id: str, older: list[dict[str, Any]]) -> str:
-        requests = store.archived_requests(session_id, max(m["seq"] for m in older))
+        # Exclude context_compaction rows whose late-inserted MAX(seq)+1 exceeds retained active user turns!
+        non_summary_seqs = [
+            int(m["seq"])
+            for m in older
+            if m.get("seq") is not None
+            and not (m.get("role") == "system" and m.get("name") == "context_compaction")
+        ]
+        if not non_summary_seqs:
+            return ""
+        requests = store.archived_requests(session_id, max(non_summary_seqs))
         if not requests:
             return ""
         lines = ["Archived requests (historical excerpts, later corrections take precedence):"]
@@ -880,23 +1006,68 @@ class ContextManager:
         return "\n".join(lines)
 
     @staticmethod
-    def _transcript(older: list[dict[str, Any]], snapshot: str) -> str:
-        """Retain the previous digest, goal and recent evidence within a 12k character cap."""
-        prior = []
-        lines = []
+    def _format_tool_calls_brief(tool_calls: list[dict[str, Any]]) -> str:
+        items: list[str] = []
+        for tc in tool_calls[:8]:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or "tool")
+            brief_arg = ""
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+                if isinstance(args, dict):
+                    for k in ("path", "command", "pattern", "query", "task"):
+                        if args.get(k):
+                            val = str(args[k]).replace("\n", " ").strip()[:80]
+                            brief_arg = f"{k}={val!r}"
+                            break
+            except (TypeError, json.JSONDecodeError):
+                pass
+            items.append(f"{name}({brief_arg})" if brief_arg else f"{name}()")
+        if len(tool_calls) > 8:
+            items.append(f"+{len(tool_calls) - 8} more")
+        return ", ".join(items)
+
+    @staticmethod
+    def _transcript(older: list[dict[str, Any]], snapshot: str, *, max_chars: int = 12000) -> str:
+        """Retain previous digest, goal, tool calls, and recent evidence within `max_chars`."""
+        cap = max(2000, int(max_chars))
+        prior_cap = 6000 if cap > 12000 else 2400
+        msg_cap = 2000 if cap > 12000 else 800
+        half_cap = msg_cap // 2
+        prior: list[str] = []
+        lines: list[str] = []
         for m in older:
             text = str(m.get("content") or "").strip()
             if m.get("name") == "context_compaction" and m["role"] == "system":
-                prior.append(text.split("\nArchived requests (", 1)[0][:2400])
+                prior.append(text.split("\nArchived requests (", 1)[0][:prior_cap])
                 continue
-            excerpt = text if len(text) <= 800 else text[:400] + " … " + text[-390:]
+            tc_note = ""
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                tc_str = ContextManager._format_tool_calls_brief(m["tool_calls"])
+                if tc_str:
+                    tc_note = f"[calls: {tc_str}] "
+            combined = f"{tc_note}{text}".strip()
+            excerpt = combined if len(combined) <= msg_cap else combined[:half_cap] + " … " + combined[-(half_cap - 10):]
             lines.append(f'#{m["seq"]} [{m["role"]} {m.get("name") or ""}] {excerpt}')
         prefix = "\n".join(p for p in [*prior[-1:], snapshot, *lines[:1]] if p) + "\n"
-        tail = "\n".join(lines[1:])
-        if len(prefix) >= 12000:
-            return prefix[:12000]
-        budget = 12000 - len(prefix)
-        return prefix + (tail[-budget:] if tail else "")
+        if len(prefix) >= cap:
+            return prefix[:cap]
+        budget = cap - len(prefix)
+        # Keep as many whole recent lines as fit in `budget` (falling back to tail slice for a single giant line)
+        kept_tail: list[str] = []
+        used = 0
+        for ln in reversed(lines[1:]):
+            add = len(ln) + (1 if kept_tail else 0)
+            if used + add > budget:
+                if not kept_tail and budget > 0:
+                    kept_tail.append(ln[-budget:])
+                break
+            kept_tail.append(ln)
+            used += add
+        kept_tail.reverse()
+        return prefix + "\n".join(kept_tail)
 
     def _plan_compaction_split(
         self,
@@ -1031,7 +1202,12 @@ class ContextManager:
         usage = None
         # Use LLM semantic distillation whenever an LLM client is supplied
         if llm is not None:
-            transcript = self._transcript(older, snapshot)
+            transcript_cap = (
+                12_000
+                if int(self.compact_threshold_tokens) <= 64_000
+                else min(64_000, max(16_000, int(self.compact_threshold_tokens) // 4))
+            )
+            transcript = self._transcript(older, snapshot, max_chars=transcript_cap)
             focus_clause = (
                 f"\nUser preservation focus: prioritize retaining details about: {focus.strip()}"
                 if focus.strip()
@@ -1044,7 +1220,7 @@ class ContextManager:
                         "You are an engineering context condenser. Distill the conversation history into a concise, "
                         "high-signal handoff summary with these exact sections:\n"
                         "## Goal\n## Verified Facts & Findings\n## Files Modified\n## Failed Attempts / Pitfalls\n## Next Steps\n"
-                        "Be factual, cite exact file paths/symbols/errors, and keep it under 350 words."
+                        "Be factual, cite exact file paths/symbols/errors, and keep it under 700 words."
                         + focus_clause
                     ),
                 },
@@ -1055,6 +1231,12 @@ class ContextManager:
                 from forge_agent.core.llm import estimate_llm_cost_usd
 
                 model = resp.model or llm.model
+                served_ep = str(
+                    getattr(resp, "endpoint", "")
+                    or getattr(llm, "last_base_url", "")
+                    or getattr(llm, "base_url", "")
+                    or ""
+                )
                 usage = {
                     "model": model, "prompt_tokens": resp.prompt_tokens,
                     "completion_tokens": resp.completion_tokens, "cached_tokens": resp.cached_tokens,
@@ -1063,10 +1245,14 @@ class ContextManager:
                     "latency_ms": resp.latency_ms,
                     "cost_usd": estimate_llm_cost_usd(
                         model, resp.prompt_tokens, resp.completion_tokens, resp.cached_tokens,
-                        base_url=str(getattr(llm, "base_url", "") or ""),
+                        base_url=served_ep,
                     ),
                 }
-                llm_out = (resp.content or "").strip() if resp.finish_reason == "stop" else ""
+                llm_out = (
+                    (resp.content or "").strip()
+                    if resp.finish_reason in {"stop", "end_turn", "length"}
+                    else ""
+                )
                 if llm_out:
                     summary_text = (
                         "[Context Compaction Summary — LLM semantic handoff]\n"
@@ -1097,3 +1283,125 @@ class ContextManager:
             "usage": usage,
             "focus": focus.strip(),
         }
+
+    def emergency_overflow_compact(
+        self,
+        store: SessionStore,
+        session_id: str,
+        workspace_root: Path,
+        sandbox_mode: str,
+        *,
+        condense_all_tools: bool = False,
+        focus: str = "emergency context-overflow recovery",
+    ) -> dict[str, Any] | None:
+        """Multi-stage emergency recovery when a provider rejects a request for context overflow.
+
+        Handles edge cases where standard `maybe_compact(force=True)` returns None:
+        - Parallel tool wave (`[U1, A1, T1..T8]`) where `_align_split` walks back to `idx <= 1`.
+        - Early turns (`len(active) <= 3`) with oversized tool outputs.
+        - Retained recent turns whose oversized tool outputs still overflow after Stage 1 compaction.
+        """
+        if not condense_all_tools:
+            standard = self.maybe_compact(
+                store,
+                session_id,
+                workspace_root,
+                sandbox_mode,
+                force=True,
+                focus=focus,
+            )
+            if standard is not None:
+                return standard
+
+        active_all = store.get_messages(session_id, include_compacted=False)
+        before_tokens = self.estimate_tokens(
+            self.to_openai_messages(active_all, workspace_root, sandbox_mode)
+        )
+        summaries = [m for m in active_all if m["role"] == "system" and m.get("name") == "context_compaction"]
+        non_summary = [m for m in active_all if not (m["role"] == "system" and m.get("name") == "context_compaction")]
+
+        # Stage A: Force Tier-1 watermark past ALL large active tool outputs (including the latest wave)
+        max_tool_seq = max(
+            (
+                int(m["seq"])
+                for m in non_summary
+                if m.get("role") == "tool"
+                and m.get("seq") is not None
+                and len(str(m.get("content") or "")) >= 600
+                and not str(m.get("content") or "").startswith("[Pruned stale ")
+            ),
+            default=None,
+        )
+        condensed_tools = 0
+        if max_tool_seq is not None and (
+            self._pruned_through_seq is None or max_tool_seq > self._pruned_through_seq
+        ):
+            # Lower prune_tool_min_chars transiently via watermark + count affected tools
+            for m in non_summary:
+                if (
+                    m.get("role") == "tool"
+                    and m.get("seq") is not None
+                    and int(m["seq"]) <= max_tool_seq
+                    and len(str(m.get("content") or "")) >= min(self.prune_tool_min_chars, 600)
+                    and not str(m.get("content") or "").startswith("[Pruned stale ")
+                ):
+                    condensed_tools += 1
+            if self.prune_tool_min_chars > 600:
+                self.prune_tool_min_chars = 600
+            self._pruned_through_seq = max_tool_seq
+            if self._prefix_state:
+                self._prefix_state["pruned_through_seq"] = max_tool_seq
+                store.save_prefix(session_id, self._prefix_state)
+
+        after_stage_a = self.estimate_tokens(
+            self.to_openai_messages(active_all, workspace_root, sandbox_mode)
+        )
+        if condensed_tools > 0 and after_stage_a < before_tokens and not condense_all_tools:
+            return {
+                "compacted_messages": 0,
+                "condensed_tools": condensed_tools,
+                "before_tokens": before_tokens,
+                "after_tokens": after_stage_a,
+                "files_read": 0,
+                "files_edited": 0,
+                "compaction_mode": "emergency_tool_condense",
+                "focus": focus,
+            }
+
+        # Stage B: Collapse the entire overflowing assistant+tool wave (preserving the initial user prompt)
+        if len(non_summary) >= 2:
+            # Keep non_summary[0] (the user task) and summarize non_summary[1:] + any prior summaries
+            older = summaries + non_summary[1:]
+            snapshot = self._task_snapshot(store, session_id, older)
+            summary_text, files_read, files_edited = self._build_rule_summary(older, focus=focus)
+            if snapshot:
+                summary_text = summary_text.rstrip() + "\n" + snapshot
+            store.commit_compaction(session_id, older, summary_text)
+            self.bind_session(store, session_id, workspace_root, sandbox_mode, preserve_frozen_rules=True)
+            refreshed = store.get_messages(session_id, include_compacted=False)
+            after_tokens = self.estimate_tokens(
+                self.to_openai_messages(refreshed, workspace_root, sandbox_mode)
+            )
+            return {
+                "compacted_messages": len(older),
+                "condensed_tools": condensed_tools,
+                "before_tokens": before_tokens,
+                "after_tokens": after_tokens,
+                "files_read": len(files_read),
+                "files_edited": len(files_edited),
+                "compaction_mode": "emergency_wave_collapse",
+                "focus": focus,
+            }
+
+        if condensed_tools > 0:
+            return {
+                "compacted_messages": 0,
+                "condensed_tools": condensed_tools,
+                "before_tokens": before_tokens,
+                "after_tokens": after_stage_a,
+                "files_read": 0,
+                "files_edited": 0,
+                "compaction_mode": "emergency_tool_condense",
+                "focus": focus,
+            }
+        return None

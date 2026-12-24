@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -673,6 +674,7 @@ async def handle_repl_command(
     sandbox_mode: str,
     compact_threshold: int = 0,
     provider_id: str = "",
+    llm: Any = None,
 ) -> tuple[bool, str]:
     """Handle built-in `forge chat` REPL slash commands. Returns (should_exit, output_text)."""
     effective_compact_threshold = (
@@ -744,17 +746,48 @@ async def handle_repl_command(
 
     if cmd == "/compact":
         ctx_mgr = ContextManager(compact_threshold_tokens=effective_compact_threshold)
-        info = ctx_mgr.maybe_compact(
+        await asyncio.to_thread(
+            ctx_mgr.bind_session, store, state.session_id, state.workspace, sandbox_mode
+        )
+        info = await ctx_mgr.maybe_compact_async(
             store=store,
             session_id=state.session_id,
             workspace_root=state.workspace,
             sandbox_mode=sandbox_mode,
             force=True,
+            llm=llm,
             focus=arg,
         )
         if info is None:
             return False, "Conversation is too short to compact."
-        return False, f"Compacted {info['compacted_messages']} older messages (focus={arg or 'default'})."
+        manual_run_id = f"cli_manual_{uuid.uuid4().hex[:8]}"
+        if usage := info.get("usage"):
+            store.add_trace(
+                session_id=state.session_id,
+                run_id=manual_run_id,
+                step=0,
+                kind="llm",
+                name=usage["model"],
+                status="ok",
+                latency_ms=usage["latency_ms"],
+                prompt_tokens=usage["prompt_tokens"],
+                completion_tokens=usage["completion_tokens"],
+                metadata={**usage, "purpose": "compaction"},
+            )
+        store.add_trace(
+            session_id=state.session_id,
+            run_id=manual_run_id,
+            step=0,
+            kind="compaction",
+            name="manual_context_compaction",
+            status="ok",
+            metadata=info,
+        )
+        return (
+            False,
+            f"Compacted {info['compacted_messages']} older messages "
+            f"({info.get('compaction_mode', 'rule_based')}, focus={arg or 'default'}).",
+        )
 
     if cmd == "/clear":
         resolved_provider_id = provider_id
@@ -881,6 +914,7 @@ async def _chat_repl_async(
                     sandbox_mode=chosen_sandbox,
                     compact_threshold=resolve_session_compact_threshold(cfg, chosen_model),
                     provider_id=chosen_provider_id,
+                    llm=llm,
                 )
                 if msg:
                     console.print(msg)

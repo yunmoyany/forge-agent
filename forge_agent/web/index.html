@@ -1962,7 +1962,7 @@
         try {
           const res = await api(`/api/sessions/${state.activeSessionId}/compact`, {
             method: 'POST',
-            body: JSON.stringify({ focus, use_llm: false }),
+            body: JSON.stringify({ focus, use_llm: true }),
           });
           if (res.compacted) {
             showToast(`已压缩 ${res.compacted_messages} 条消息 (${res.before_tokens} → ${res.after_tokens} tok)`, 'ok');
@@ -4564,7 +4564,7 @@
       $('ctxBdRows').innerHTML = '<div class="empty-subtle" style="padding:10px;">正在统计上下文构成…</div>';
       try {
         const d = await api(`/api/sessions/${state.activeSessionId}/context-breakdown`);
-        const limit = Math.max(1, Number(d.compact_threshold_tokens || 24000));
+        const limit = Math.max(1, Number(d.compact_threshold_tokens || 64000));
         const total = Number(d.total_tokens_est || 0);
         const pct = Number(d.pressure_pct || 0);
         if (state.stats) {
@@ -4579,10 +4579,11 @@
           badge.className = `pill ${pct >= 85 ? 'err' : pct >= 60 ? 'warn' : 'ok'}`;
         }
         const segs = d.segments || [];
+        const barBase = Math.max(limit, total, 1);
         $('ctxBdStackBar').innerHTML = segs
           .filter(s => Number(s.tokens || 0) > 0)
           .map(s => {
-            const w = Math.max(1.5, Math.min(100, (Number(s.tokens) / limit) * 100));
+            const w = Math.max(1.5, Math.min(100, (Number(s.tokens) / barBase) * 100));
             return `<span class="ctx-stack-seg" style="width:${w.toFixed(2)}%;background:${esc(s.color || '#6366f1')};" title="${esc(s.label)}: ${Number(s.tokens).toLocaleString()} tok"></span>`;
           }).join('');
         $('ctxBdRows').innerHTML = segs.map(s => {
@@ -4614,7 +4615,7 @@
       if (!pill) return;
       const s = state.stats || {};
       const est = Number(s.context_tokens_est || 0);
-      const limit = Number(s.compact_threshold_tokens || 24000);
+      const limit = Number(s.compact_threshold_tokens || 64000);
       const pct = Number(s.context_pressure_pct || 0);
       if ((state.activeView || 'chat') !== 'chat' || !state.activeSessionId || est <= 0) {
         pill.style.display = 'none';

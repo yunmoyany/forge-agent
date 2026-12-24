@@ -13,7 +13,13 @@ from forge_agent.core.cache_metrics import rate
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
-from forge_agent.core.llm import LLMClient, LLMResponse, estimate_llm_cost_usd, resolve_compact_threshold
+from forge_agent.core.llm import (
+    LLMClient,
+    LLMResponse,
+    estimate_llm_cost_usd,
+    is_context_overflow_error,
+    resolve_compact_threshold,
+)
 from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.stuck import StuckDetector
@@ -43,13 +49,26 @@ Rules:
 5. Return a concise, high-signal report with exact file paths, line numbers, and key code observations."""
 
 
+def _resolve_served_endpoint(client: LLMClient, response: LLMResponse) -> str:
+    """Resolve the actual serving endpoint (`response.endpoint` -> `client.last_base_url` -> `client.base_url`)."""
+    for candidate in (
+        getattr(response, "endpoint", ""),
+        getattr(client, "last_base_url", ""),
+        getattr(client, "base_url", ""),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return ""
+
+
 def _record_call(parent: ToolContext | None, sub_id: str, purpose: str,
                  client: LLMClient, response: LLMResponse) -> float:
     """Charge the caller immediately, even if a later request fails or is cancelled."""
     model = response.model or client.model
+    served_endpoint = _resolve_served_endpoint(client, response)
     cost = estimate_llm_cost_usd(
         model, response.prompt_tokens, response.completion_tokens,
-        response.cached_tokens, base_url=str(getattr(client, "base_url", "") or ""),
+        response.cached_tokens, base_url=served_endpoint,
     )
     if parent and parent.record_usage:
         parent.record_usage({
@@ -195,6 +214,20 @@ def _extract_prior_digest(
     return "\n".join(parts)[:max_chars]
 
 
+def _truncate_emergency_tool_output(tool_name: str, raw: str, max_chars: int = 2000) -> str:
+    """Hard head+tail truncation for context-overflow recovery when turns cannot be split further."""
+    if len(raw) <= max_chars:
+        return raw
+    notice = (
+        f"\n... [Truncated {tool_name} output ({len(raw)} chars) "
+        f"for context-overflow recovery] ...\n"
+    )
+    budget = max(200, max_chars - len(notice))
+    head = int(budget * 0.6)
+    tail = budget - head
+    return f"{raw[:head]}{notice}{raw[-tail:]}"
+
+
 def _prune_ephemeral_messages(
     messages: list[dict[str, Any]],
     context: ContextManager,
@@ -202,6 +235,7 @@ def _prune_ephemeral_messages(
     *,
     state: dict[str, Any] | None = None,
     observed_prompt_tokens: int | None = None,
+    force: bool = False,
 ) -> bool:
     """Keep long-running subagent contexts inside the model's dynamic threshold.
 
@@ -210,10 +244,16 @@ def _prune_ephemeral_messages(
     - Tier 2 (>=95% of threshold): adaptive anti-thrashing collapse of older middle turns into
       a strict-alternation assistant digest + user continuation pair, carrying forward prior
       digests while preserving system prompts, the initial delegated task, and recent turns.
+    - Emergency (`force=True`): bypasses thresholds and anti-thrashing skips, condenses stale
+      tool outputs down to `keep_recent=2`, collapses older turns into the digest pair, and
+      head+tail truncates oversized tool contents in `messages[3:]` (~2000 chars) if needed so
+      overflow recovery always shrinks the prompt.
     """
     threshold = max(4_000, int(context.compact_threshold_tokens))
     min_keep = min(max(1, keep_recent), 2)
-    if len(messages) <= 3 + min_keep:
+    if len(messages) <= 3:
+        return False
+    if not force and len(messages) <= 3 + min_keep:
         return False
 
     obs_raw = max(0, int(observed_prompt_tokens or 0))
@@ -226,60 +266,70 @@ def _prune_ephemeral_messages(
         pruned_delta = max(0, int(state.get("pruned_delta") or 0))
     else:
         pruned_delta = 0
+    pruned_delta_start = pruned_delta
 
     def _effective_tokens(current_est: int) -> int:
         if obs_raw <= 0:
             return current_est
         return max(current_est, max(0, obs_raw - pruned_delta))
 
-    est = context.estimate_tokens(messages)
+    est_initial = context.estimate_tokens(messages)
+    est = est_initial
     effective = _effective_tokens(est)
-    if effective < int(threshold * 0.75):
+    if not force and effective < int(threshold * 0.75):
         return False
 
     mutated = False
-    prune_end = len(messages) - keep_recent
-    watermark = max(3, min(int(state["pruned_until"]), len(messages))) if state is not None else 3
+    tier1_keep = min_keep if force else keep_recent
+    prune_end = len(messages) - tier1_keep
+    watermark = (
+        3
+        if force
+        else (max(3, min(int(state["pruned_until"]), len(messages))) if state is not None else 3)
+    )
 
     if prune_end > watermark:
         eligible_indices: list[int] = []
+        min_tool_chars = 600 if force else 1200
         for idx in range(watermark, prune_end):
             m = messages[idx]
             if m.get("role") != "tool":
                 continue
             raw = str(m.get("content") or "")
-            if len(raw) >= 1200 and not raw.startswith("[Pruned stale "):
+            if len(raw) >= min_tool_chars and not raw.startswith("[Pruned stale "):
                 eligible_indices.append(idx)
 
         should_tier1 = (
             bool(eligible_indices)
-            if state is None
+            if (force or state is None)
             else (
                 bool(eligible_indices)
                 and (len(eligible_indices) >= 2 or effective >= int(threshold * 0.90))
             )
         )
         if should_tier1:
+            t1_changed = False
             for idx in eligible_indices:
                 m = messages[idx]
                 raw = str(m.get("content") or "")
-                messages[idx] = {
-                    **m,
-                    "content": context._condense_stale_tool_output(m.get("name") or "tool", raw),
-                }
-            mutated = True
-            est_after_t1 = context.estimate_tokens(messages)
-            pruned_delta += max(0, est - est_after_t1)
-            est = est_after_t1
-            if state is not None:
-                state["pruned_until"] = prune_end
-                state["pruned_delta"] = pruned_delta
+                condensed = context._condense_stale_tool_output(m.get("name") or "tool", raw)
+                if not force or len(condensed) < len(raw):
+                    messages[idx] = {**m, "content": condensed}
+                    t1_changed = True
+            if t1_changed:
+                mutated = True
+                est = context.estimate_tokens(messages)
+                pruned_delta = pruned_delta_start + max(0, est_initial - est)
+                if state is not None:
+                    state["pruned_until"] = max(int(state.get("pruned_until", 3)), prune_end)
+                    state["pruned_delta"] = pruned_delta
 
     effective = _effective_tokens(est)
-    if effective < int(threshold * 0.95):
+    if not force and effective < int(threshold * 0.95):
         return mutated
 
     # Tier 2: adaptive anti-thrashing collapse aligned so we never orphan a tool response.
+    tier2_applied = False
     has_prior_digest_pair = (
         len(messages) > 4
         and _is_prior_summary_message(messages[3])
@@ -296,78 +346,136 @@ def _prune_ephemeral_messages(
             idx -= 1
         return idx
 
-    effective_keep = max(min_keep, keep_recent)
-    overhead = max(0, effective - est)
-    prefix_est = context.estimate_tokens(messages[:3])
-    summary_est = 650 if has_prior_digest_pair else 450
-    target_tokens = int(threshold * 0.65)
+    if force:
+        split_idx = _align_split(min_keep)
+    else:
+        effective_keep = max(min_keep, keep_recent)
+        overhead = max(0, effective - est)
+        prefix_est = context.estimate_tokens(messages[:3])
+        summary_est = 650 if has_prior_digest_pair else 450
+        target_tokens = int(threshold * 0.65)
 
-    split_idx = _align_split(effective_keep)
-    while effective_keep > min_keep:
-        cand_idx = _align_split(effective_keep)
-        if cand_idx >= min_split:
-            recent_est = context.estimate_tokens(messages[cand_idx:])
-            split_idx = cand_idx
-            if overhead + prefix_est + summary_est + recent_est <= target_tokens:
-                break
-        effective_keep -= 1
         split_idx = _align_split(effective_keep)
+        while effective_keep > min_keep:
+            cand_idx = _align_split(effective_keep)
+            if cand_idx >= min_split:
+                recent_est = context.estimate_tokens(messages[cand_idx:])
+                split_idx = cand_idx
+                if overhead + prefix_est + summary_est + recent_est <= target_tokens:
+                    break
+            effective_keep -= 1
+            split_idx = _align_split(effective_keep)
 
-    if split_idx < min_split or split_idx >= len(messages):
-        return mutated
+    if min_split <= split_idx < len(messages):
+        older = messages[3:split_idx]
+        prior_digests: list[str] = []
+        fresh_older: list[dict[str, Any]] = []
+        for m in older:
+            c = str(m.get("content") or "").strip()
+            if any(c.startswith(marker) for marker in _PRIOR_SUMMARY_MARKERS):
+                prior_digests.append(c)
+            elif m.get("role") == "user" and c == _SUBAGENT_CONTINUE_PROMPT:
+                continue
+            else:
+                fresh_older.append(m)
 
-    older = messages[3:split_idx]
-    prior_digests: list[str] = []
-    fresh_older: list[dict[str, Any]] = []
-    for m in older:
-        c = str(m.get("content") or "").strip()
-        if any(c.startswith(marker) for marker in _PRIOR_SUMMARY_MARKERS):
-            prior_digests.append(c)
-        elif m.get("role") == "user" and c == _SUBAGENT_CONTINUE_PROMPT:
-            continue
-        else:
-            fresh_older.append(m)
+        if fresh_older:
+            new_summary, _, _ = context._build_rule_summary(fresh_older)
+            carried = _extract_prior_digest(prior_digests) if prior_digests else ""
+            if carried:
+                merged_summary = (
+                    f"Prior summary (carried forward):\n{carried}\n\n"
+                    f"Latest compacted turns:\n{new_summary}"
+                )
+            else:
+                merged_summary = new_summary
 
-    if not fresh_older:
-        return mutated
+            digest_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": f"{_SUBAGENT_DIGEST_PREFIX}\n{merged_summary}",
+            }
+            if messages[split_idx].get("role") == "user":
+                replacement = [digest_msg]
+            else:
+                replacement = [
+                    digest_msg,
+                    {"role": "user", "content": _SUBAGENT_CONTINUE_PROMPT},
+                ]
 
-    new_summary, _, _ = context._build_rule_summary(fresh_older)
-    carried = _extract_prior_digest(prior_digests) if prior_digests else ""
-    if carried:
-        merged_summary = (
-            f"Prior summary (carried forward):\n{carried}\n\n"
-            f"Latest compacted turns:\n{new_summary}"
-        )
-    else:
-        merged_summary = new_summary
+            est_after_t2 = context.estimate_tokens(messages[:3] + replacement + messages[split_idx:])
+            reclaimed_t2 = est - est_after_t2
+            net_reclaimed_t2 = est_initial - est_after_t2
+            min_reclaim = max(350, int(threshold * 0.10))
+            should_apply_t2 = (
+                net_reclaimed_t2 > 0
+                if force
+                else (
+                    reclaimed_t2 > 0
+                    and (reclaimed_t2 >= min_reclaim or effective >= int(threshold * 1.15))
+                )
+            )
+            if should_apply_t2:
+                messages[3:split_idx] = replacement
+                est = est_after_t2
+                pruned_delta = pruned_delta_start + max(0, est_initial - est)
+                mutated = True
+                tier2_applied = True
+                if state is not None:
+                    state["pruned_until"] = 3 + len(replacement)
+                    state["pruned_delta"] = pruned_delta
 
-    digest_msg: dict[str, Any] = {
-        "role": "assistant",
-        "content": f"{_SUBAGENT_DIGEST_PREFIX}\n{merged_summary}",
-    }
-    if messages[split_idx].get("role") == "user":
-        replacement = [digest_msg]
-    else:
-        replacement = [
-            digest_msg,
-            {"role": "user", "content": _SUBAGENT_CONTINUE_PROMPT},
-        ]
+    # Emergency overflow fallback: when `force=True` cannot split older turns (e.g., a single huge
+    # tool output overflowed the context window) or failed to reclaim meaningful headroom, head+tail
+    # truncate oversized tool contents in `messages[3:]` to ~2000 chars so retry ALWAYS shrinks context.
+    if force and (not tier2_applied or (est_initial - est) < max(500, int(est_initial * 0.20))):
+        emergency_changed = False
+        for idx in range(3, len(messages)):
+            m = messages[idx]
+            if m.get("role") != "tool":
+                continue
+            raw = str(m.get("content") or "")
+            if len(raw) > 2000:
+                truncated = _truncate_emergency_tool_output(
+                    m.get("name") or "tool", raw, max_chars=2000
+                )
+                if len(truncated) < len(raw):
+                    messages[idx] = {**m, "content": truncated}
+                    emergency_changed = True
+        if emergency_changed:
+            est = context.estimate_tokens(messages)
+            pruned_delta = pruned_delta_start + max(0, est_initial - est)
+            mutated = True
+            if state is not None:
+                state["pruned_delta"] = pruned_delta
 
-    est_after_t2 = context.estimate_tokens(messages[:3] + replacement + messages[split_idx:])
-    reclaimed_t2 = est - est_after_t2
-    if reclaimed_t2 <= 0:
-        return mutated
+    if force and not mutated:
+        prose_changed = False
+        for idx in range(3, len(messages)):
+            m = messages[idx]
+            updated = dict(m)
+            changed_here = False
+            if updated.get("reasoning_content"):
+                updated.pop("reasoning_content", None)
+                changed_here = True
+            content = updated.get("content")
+            if isinstance(content, str) and len(content) > 2000:
+                trimmed = _truncate_emergency_tool_output(
+                    str(updated.get("role") or "message"), content, max_chars=2000
+                )
+                if len(trimmed) < len(content):
+                    updated["content"] = trimmed
+                    changed_here = True
+            if changed_here:
+                messages[idx] = updated
+                prose_changed = True
+        if prose_changed:
+            est = context.estimate_tokens(messages)
+            pruned_delta = pruned_delta_start + max(0, est_initial - est)
+            mutated = True
+            if state is not None:
+                state["pruned_delta"] = pruned_delta
 
-    min_reclaim = max(350, int(threshold * 0.10))
-    if reclaimed_t2 < min_reclaim and effective < int(threshold * 1.15):
-        return mutated
-
-    messages[3:split_idx] = replacement
-    pruned_delta += reclaimed_t2
-    if state is not None:
-        state["pruned_until"] = 3 + len(replacement)
-        state["pruned_delta"] = pruned_delta
-    return True
+    return mutated
 
 
 @dataclass(slots=True)
@@ -426,18 +534,20 @@ class ExplorerSubagent:
                 )
             ]
         )
+        self._compact_threshold_pinned = (
+            compact_threshold_tokens is not None and compact_threshold_tokens > 0
+        )
+        raw_model = getattr(llm, "model", "")
+        init_model = raw_model.strip() if isinstance(raw_model, str) else ""
         resolved_compact = (
             int(compact_threshold_tokens)
-            if compact_threshold_tokens is not None and compact_threshold_tokens > 0
-            else (
-                resolve_compact_threshold(str(getattr(llm, "model", "") or ""))
-                if getattr(llm, "model", "")
-                else 64_000
-            )
+            if self._compact_threshold_pinned
+            else (resolve_compact_threshold(init_model) if init_model else 64_000)
         )
         self.context = ContextManager(
             tool_output_max_chars=tool_output_max_chars,
             compact_threshold_tokens=resolved_compact,
+            auto_compact_threshold=not self._compact_threshold_pinned,
         )
 
     async def explore(
@@ -486,6 +596,23 @@ class ExplorerSubagent:
         ]
 
         tool_schemas = self.tools.to_openai_schemas()
+        active_ctx = ContextManager(
+            tool_output_max_chars=self.context.tool_output_max_chars,
+            compact_threshold_tokens=self.context.compact_threshold_tokens,
+            auto_compact_threshold=not self._compact_threshold_pinned,
+        )
+        raw_primary_model = getattr(self.llm, "model", "")
+        current_model = raw_primary_model.strip() if isinstance(raw_primary_model, str) else ""
+
+        def _sync_failover_window(resp: LLMResponse) -> None:
+            nonlocal current_model
+            if self._compact_threshold_pinned:
+                return
+            served_model = str(getattr(resp, "model", "") or "").strip()
+            if served_model and served_model != current_model:
+                current_model = served_model
+                active_ctx.compact_threshold_tokens = resolve_compact_threshold(served_model)
+
         total_tokens = 0
         prompt_tokens = 0
         completion_tokens = 0
@@ -494,10 +621,34 @@ class ExplorerSubagent:
         steps_taken = 0
         files_inspected: list[str] = []
         final_report = ""
+        status = "completed"
+        error_text = ""
+        latency_ms: int | None = None
         stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
         stuck_halted = False
         prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
         last_prompt_tokens: int | None = None
+
+        async def _complete_with_overflow_recovery(
+            msgs: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+        ) -> LLMResponse:
+            try:
+                return await self.llm.complete(messages=msgs, tools=tools)
+            except Exception as exc:
+                if not is_context_overflow_error(exc):
+                    raise
+                reduced = _prune_ephemeral_messages(
+                    msgs,
+                    active_ctx,
+                    keep_recent=2,
+                    state=prune_state,
+                    observed_prompt_tokens=last_prompt_tokens,
+                    force=True,
+                )
+                if not reduced:
+                    raise
+                return await self.llm.complete(messages=msgs, tools=tools)
 
         child_tool_ctx = ToolContext(
             workspace_root=workspace_root,
@@ -506,181 +657,270 @@ class ExplorerSubagent:
             run_id=parent_ctx.run_id if parent_ctx else sub_id,
         )
 
-        for step in range(1, self.max_steps + 1):
-            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
-                break
-            _prune_ephemeral_messages(
-                messages,
-                self.context,
-                state=prune_state,
-                observed_prompt_tokens=last_prompt_tokens,
-            )
-            steps_taken = step
-            resp = await self.llm.complete(messages=messages, tools=tool_schemas)
-            total_tokens += resp.prompt_tokens + resp.completion_tokens
-            prompt_tokens += resp.prompt_tokens
-            completion_tokens += resp.completion_tokens
-            cached_tokens += resp.cached_tokens
-            if resp.prompt_tokens > 0:
-                last_prompt_tokens = resp.prompt_tokens
-                prune_state["pruned_delta"] = 0
-                prune_state["_last_observed_tokens"] = resp.prompt_tokens
-            cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, resp), 6)
-
-            assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
-            if resp.tool_calls:
-                assistant_msg["tool_calls"] = [tc.to_openai_dict() for tc in resp.tool_calls]
-                if getattr(resp, "reasoning_content", ""):
-                    assistant_msg["reasoning_content"] = resp.reasoning_content
-            messages.append(assistant_msg)
-
-            if not resp.tool_calls:
-                final_report = resp.content
-                break
-
-            # Pre-check stuck loops deterministically before running read-only calls concurrently
-            pre_actions: list[tuple[Any, str | None]] = []
-            for tc_item in resp.tool_calls:
-                if isinstance(tc_item.arguments, dict) and "_parse_error" in tc_item.arguments:
-                    pre_actions.append((tc_item, None))
-                    continue
-                pre_sig = stuck_detector.check_pre_call(tc_item.name, tc_item.arguments)
-                if pre_sig is not None and pre_sig.recovery_stage == "halt":
-                    stuck_halted = True
-                    final_report = (
-                        f"Explorer halted due to stuck loop ({pre_sig.pattern}): {pre_sig.message}\n"
-                        f"Files inspected: {', '.join(files_inspected) or 'none'}"
-                    )
+        try:
+            for step in range(1, self.max_steps + 1):
+                if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                    status = "budget_exceeded"
                     break
-                if pre_sig is not None and pre_sig.recovery_stage == "nudge":
-                    pre_actions.append((tc_item, f"[Stuck Guard] {pre_sig.message}"))
-                else:
-                    pre_actions.append((tc_item, None))
-            if stuck_halted:
-                break
-
-            async def _run_sub_tc(tc_item: Any, override_out: str | None) -> tuple[Any, str, bool]:
-                if override_out is not None:
-                    return tc_item, override_out, False
-                if isinstance(tc_item.arguments, dict) and "_parse_error" in tc_item.arguments:
-                    raw_snip = str(tc_item.arguments.get("_parse_error", ""))[:200]
-                    return (
-                        tc_item,
-                        f"Error: Malformed JSON arguments for tool '{tc_item.name}' ({raw_snip!r}). "
-                        "Please emit strictly valid JSON matching its schema.",
-                        True,
-                    )
-                # Enforce security hook (strictly blocks .env / private keys even in read-only mode)
-                decision = self.hooks.evaluate_pre_tool(tc_item.name, tc_item.arguments)
-                if decision.action != HookAction.ALLOW:
-                    return tc_item, f"Blocked in read-only explorer subagent: {decision.reason}", True
-                if tc_item.name == "read_file" and tc_item.arguments.get("path"):
-                    p = str(tc_item.arguments["path"])
-                    if p not in files_inspected:
-                        files_inspected.append(p)
-                exec_res = await self.tools.execute(tc_item.name, tc_item.arguments, child_tool_ctx)
-                out_str, _ = self.context.truncate_or_spill(
-                    redact_text(exec_res.output), workspace_root=workspace_root, tool_call_id=tc_item.id
+                _prune_ephemeral_messages(
+                    messages,
+                    active_ctx,
+                    state=prune_state,
+                    observed_prompt_tokens=last_prompt_tokens,
                 )
-                return tc_item, out_str, exec_res.is_error
+                steps_taken = step
+                resp = await _complete_with_overflow_recovery(messages, tool_schemas)
+                total_tokens += resp.prompt_tokens + resp.completion_tokens
+                prompt_tokens += resp.prompt_tokens
+                completion_tokens += resp.completion_tokens
+                cached_tokens += resp.cached_tokens
+                if resp.prompt_tokens > 0:
+                    last_prompt_tokens = resp.prompt_tokens
+                    prune_state["pruned_delta"] = 0
+                    prune_state["_last_observed_tokens"] = resp.prompt_tokens
+                _sync_failover_window(resp)
+                cost_usd = round(
+                    cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, resp),
+                    6,
+                )
 
-            # Execute read-only tool calls in parallel via asyncio.gather while preserving result order
-            batch_out = await asyncio.gather(*(_run_sub_tc(tc, ov) for tc, ov in pre_actions))
-            for tc, out, is_err in batch_out:
-                if not (isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments):
-                    post_sig = stuck_detector.record_observation(
-                        tc.name, tc.arguments, is_error=is_err, output=out
+                if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                    status = "budget_exceeded"
+                    if (
+                        not resp.tool_calls
+                        and resp.finish_reason not in {"length", "max_tokens", "content_filter"}
+                        and (resp.content or "").strip()
+                    ):
+                        final_report = f"{resp.content.strip()}\n\n[Explorer token budget reached.]"
+                    else:
+                        final_report = "Explorer token budget reached. Inspected: " + (
+                            ", ".join(files_inspected) or "none"
+                        )
+                    break
+
+                if resp.finish_reason in {"length", "max_tokens", "content_filter"}:
+                    status = "incomplete"
+                    partial_note = (resp.content or "").strip()
+                    inspected_str = ", ".join(files_inspected) or "none"
+                    reason_label = (
+                        "content filter"
+                        if resp.finish_reason == "content_filter"
+                        else f"output limit ({resp.finish_reason})"
                     )
-                    if post_sig is not None and post_sig.recovery_stage == "halt":
-                        stuck_halted = True
+                    if resp.tool_calls:
+                        prefix = f"{partial_note}\n\n" if partial_note else ""
                         final_report = (
-                            f"Explorer halted due to repeated errors ({post_sig.pattern}): {post_sig.message}\n"
+                            f"{prefix}Explorer stopped before completing: response was truncated by {reason_label}; "
+                            f"partial tool calls were not executed. Inspected: {inspected_str}"
+                        )
+                    elif resp.finish_reason == "content_filter":
+                        prefix = f"{partial_note}\n\n" if partial_note else ""
+                        final_report = (
+                            f"{prefix}Explorer stopped before completing: response was blocked by content filter. "
+                            f"Inspected: {inspected_str}"
+                        )
+                    else:
+                        messages.append({"role": "assistant", "content": resp.content})
+                        if partial_note:
+                            final_report = (
+                                f"{partial_note}\n\n"
+                                f"[Note: Explorer response truncated by {reason_label}. "
+                                f"Inspected: {inspected_str}]"
+                            )
+                        else:
+                            final_report = (
+                                f"Explorer response truncated by {reason_label}. "
+                                f"Inspected: {inspected_str}"
+                            )
+                    break
+
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content}
+                if resp.tool_calls:
+                    assistant_msg["tool_calls"] = [tc.to_openai_dict() for tc in resp.tool_calls]
+                    if getattr(resp, "reasoning_content", ""):
+                        assistant_msg["reasoning_content"] = resp.reasoning_content
+                messages.append(assistant_msg)
+
+                if not resp.tool_calls:
+                    final_report = resp.content
+                    break
+
+                # Pre-check stuck loops deterministically before running read-only calls concurrently
+                pre_actions: list[tuple[Any, str | None]] = []
+                for tc_item in resp.tool_calls:
+                    if isinstance(tc_item.arguments, dict) and "_parse_error" in tc_item.arguments:
+                        pre_actions.append((tc_item, None))
+                        continue
+                    pre_sig = stuck_detector.check_pre_call(tc_item.name, tc_item.arguments)
+                    if pre_sig is not None and pre_sig.recovery_stage == "halt":
+                        stuck_halted = True
+                        status = "stuck_halted"
+                        final_report = (
+                            f"Explorer halted due to stuck loop ({pre_sig.pattern}): {pre_sig.message}\n"
                             f"Files inspected: {', '.join(files_inspected) or 'none'}"
                         )
                         break
-                    if post_sig is not None and post_sig.recovery_stage == "nudge":
-                        out = f"{out}\n\n[Stuck Guard] {post_sig.message}"
+                    if pre_sig is not None and pre_sig.recovery_stage == "nudge":
+                        pre_actions.append((tc_item, f"[Stuck Guard] {pre_sig.message}"))
+                    else:
+                        pre_actions.append((tc_item, None))
+                if stuck_halted:
+                    break
+
+                async def _run_sub_tc(tc_item: Any, override_out: str | None) -> tuple[Any, str, bool]:
+                    if override_out is not None:
+                        return tc_item, override_out, False
+                    if isinstance(tc_item.arguments, dict) and "_parse_error" in tc_item.arguments:
+                        raw_snip = str(tc_item.arguments.get("_parse_error", ""))[:200]
+                        return (
+                            tc_item,
+                            f"Error: Malformed JSON arguments for tool '{tc_item.name}' ({raw_snip!r}). "
+                            "Please emit strictly valid JSON matching its schema.",
+                            True,
+                        )
+                    # Enforce security hook (strictly blocks .env / private keys even in read-only mode)
+                    decision = self.hooks.evaluate_pre_tool(tc_item.name, tc_item.arguments)
+                    if decision.action != HookAction.ALLOW:
+                        return tc_item, f"Blocked in read-only explorer subagent: {decision.reason}", True
+                    if tc_item.name == "read_file" and tc_item.arguments.get("path"):
+                        p = str(tc_item.arguments["path"])
+                        if p not in files_inspected:
+                            files_inspected.append(p)
+                    exec_res = await self.tools.execute(tc_item.name, tc_item.arguments, child_tool_ctx)
+                    out_str, _ = active_ctx.truncate_or_spill(
+                        redact_text(exec_res.output), workspace_root=workspace_root, tool_call_id=tc_item.id
+                    )
+                    return tc_item, out_str, exec_res.is_error
+
+                # Execute read-only tool calls in parallel via asyncio.gather while preserving result order
+                batch_out = await asyncio.gather(*(_run_sub_tc(tc, ov) for tc, ov in pre_actions))
+                for tc, out, is_err in batch_out:
+                    if not (isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments):
+                        post_sig = stuck_detector.record_observation(
+                            tc.name, tc.arguments, is_error=is_err, output=out
+                        )
+                        if post_sig is not None and post_sig.recovery_stage == "halt":
+                            stuck_halted = True
+                            status = "stuck_halted"
+                            final_report = (
+                                f"Explorer halted due to repeated errors ({post_sig.pattern}): {post_sig.message}\n"
+                                f"Files inspected: {', '.join(files_inspected) or 'none'}"
+                            )
+                            break
+                        if post_sig is not None and post_sig.recovery_stage == "nudge":
+                            out = f"{out}\n\n[Stuck Guard] {post_sig.message}"
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": out,
+                        }
+                    )
+                if stuck_halted:
+                    break
+
+                if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                    status = "budget_exceeded"
+                    break
+
+            # Never issue an extra synthesis call after the token ceiling.
+            if not final_report and _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                status = "budget_exceeded"
+                final_report = "Explorer token budget reached. Inspected: " + (", ".join(files_inspected) or "none")
+            if not final_report:
+                _prune_ephemeral_messages(
+                    messages,
+                    active_ctx,
+                    state=prune_state,
+                    observed_prompt_tokens=last_prompt_tokens,
+                )
                 messages.append(
                     {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": out,
+                        "role": "user",
+                        "content": (
+                            "Exploration step budget reached. Do NOT call any more tools; "
+                            "summarize your concrete findings concisely now."
+                        ),
                     }
                 )
-            if stuck_halted:
-                break
-
-            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
-                break
-
-        # Never issue an extra synthesis call after the token ceiling.
-        if not final_report and _exhausted(parent_ctx, total_tokens, self.max_token_budget):
-            final_report = "Explorer token budget reached. Inspected: " + (", ".join(files_inspected) or "none")
-        if not final_report:
-            _prune_ephemeral_messages(
-                messages,
-                self.context,
-                state=prune_state,
-                observed_prompt_tokens=last_prompt_tokens,
-            )
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "Exploration step budget reached. Do NOT call any more tools; "
-                        "summarize your concrete findings concisely now."
-                    ),
-                }
-            )
-            synth = await self.llm.complete(messages=messages, tools=tool_schemas)
-            total_tokens += synth.prompt_tokens + synth.completion_tokens
-            prompt_tokens += synth.prompt_tokens
-            completion_tokens += synth.completion_tokens
-            cached_tokens += synth.cached_tokens
-            if synth.prompt_tokens > 0:
-                last_prompt_tokens = synth.prompt_tokens
-                prune_state["pruned_delta"] = 0
-                prune_state["_last_observed_tokens"] = synth.prompt_tokens
-            cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, synth), 6)
-            synth_text = (synth.content or "").strip()
-            if synth_text:
-                final_report = synth.content
-            else:
-                final_report = (
-                    "Explorer subagent reached step budget. Inspected: "
-                    + (", ".join(files_inspected) or "none")
+                synth = await _complete_with_overflow_recovery(messages, tool_schemas)
+                total_tokens += synth.prompt_tokens + synth.completion_tokens
+                prompt_tokens += synth.prompt_tokens
+                completion_tokens += synth.completion_tokens
+                cached_tokens += synth.cached_tokens
+                if synth.prompt_tokens > 0:
+                    last_prompt_tokens = synth.prompt_tokens
+                    prune_state["pruned_delta"] = 0
+                    prune_state["_last_observed_tokens"] = synth.prompt_tokens
+                _sync_failover_window(synth)
+                cost_usd = round(
+                    cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, synth),
+                    6,
                 )
+                synth_text = (synth.content or "").strip()
+                if synth.finish_reason in {"length", "max_tokens", "content_filter"}:
+                    status = "incomplete"
+                    inspected_str = ", ".join(files_inspected) or "none"
+                    if synth_text:
+                        final_report = (
+                            f"{synth_text}\n\n"
+                            f"[Note: Explorer synthesis truncated ({synth.finish_reason}). Inspected: {inspected_str}]"
+                        )
+                    else:
+                        final_report = (
+                            f"Explorer synthesis truncated ({synth.finish_reason}). Inspected: {inspected_str}"
+                        )
+                elif synth_text:
+                    final_report = synth.content
+                else:
+                    final_report = (
+                        "Explorer subagent reached step budget. Inspected: "
+                        + (", ".join(files_inspected) or "none")
+                    )
 
-        latency_ms = int((time.perf_counter() - start) * 1000)
-        result = SubagentResult(
-            subagent_id=sub_id,
-            report=final_report,
-            steps=steps_taken,
-            total_tokens=total_tokens,
-            latency_ms=latency_ms,
-            files_inspected=files_inspected,
-            isolated_messages=len(messages),
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_tokens=cached_tokens,
-            estimated_cost_usd=cost_usd,
-        )
-
-        await _emit_parent(
-            EventType.SUBAGENT_COMPLETED,
-            {
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            return SubagentResult(
+                subagent_id=sub_id,
+                report=final_report,
+                steps=steps_taken,
+                total_tokens=total_tokens,
+                latency_ms=latency_ms,
+                files_inspected=files_inspected,
+                isolated_messages=len(messages),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cached_tokens=cached_tokens,
+                estimated_cost_usd=cost_usd,
+            )
+        except asyncio.CancelledError:
+            status = "cancelled"
+            error_text = "cancelled"
+            raise
+        except Exception as exc:
+            status = "error"
+            error_text = redact_text(str(exc))[:500]
+            raise
+        finally:
+            if latency_ms is None:
+                latency_ms = int((time.perf_counter() - start) * 1000)
+            completed_payload: dict[str, Any] = {
                 "subagent_id": sub_id,
                 "role": "explorer",
-                "steps": result.steps,
-                "total_tokens": result.total_tokens,
-                "estimated_cost_usd": result.estimated_cost_usd,
-                "latency_ms": result.latency_ms,
-                "files_inspected": result.files_inspected,
-                "isolated_messages": result.isolated_messages,
-            },
-        )
-        return result
+                "status": status,
+                "steps": steps_taken,
+                "total_tokens": total_tokens,
+                "estimated_cost_usd": cost_usd,
+                "latency_ms": latency_ms,
+                "files_inspected": files_inspected,
+                "isolated_messages": len(messages),
+            }
+            if error_text:
+                completed_payload["error"] = error_text
+            try:
+                await _emit_parent(EventType.SUBAGENT_COMPLETED, completed_payload)
+            except Exception:
+                pass
 
 
 def build_explorer_subagent_tool(
@@ -826,18 +1066,20 @@ class WorkerSubagent:
         self.doom_loop_threshold = max(2, int(doom_loop_threshold))
         self.store = store
         self.tools = build_worker_registry()
+        self._compact_threshold_pinned = (
+            compact_threshold_tokens is not None and compact_threshold_tokens > 0
+        )
+        raw_model = getattr(llm, "model", "")
+        init_model = raw_model.strip() if isinstance(raw_model, str) else ""
         resolved_compact = (
             int(compact_threshold_tokens)
-            if compact_threshold_tokens is not None and compact_threshold_tokens > 0
-            else (
-                resolve_compact_threshold(str(getattr(llm, "model", "") or ""))
-                if getattr(llm, "model", "")
-                else 64_000
-            )
+            if self._compact_threshold_pinned
+            else (resolve_compact_threshold(init_model) if init_model else 64_000)
         )
         self.context = ContextManager(
             tool_output_max_chars=tool_output_max_chars,
             compact_threshold_tokens=resolved_compact,
+            auto_compact_threshold=not self._compact_threshold_pinned,
         )
 
     async def execute_task(
@@ -864,23 +1106,6 @@ class WorkerSubagent:
             worktree_path = wt_info.path
             worktree_branch = wt_info.branch
             base_commit = wt_info.base_commit
-            active_sandbox = create_sandbox(
-                mode=self.sandbox.mode,
-                workspace_root=worktree_path,
-                docker_image=getattr(self.sandbox, "image", "python:3.12-slim"),
-            )
-
-        workspace_root: Path = active_sandbox.workspace_root
-        hooks = HookEngine(
-            [
-                SecurityPolicyHook(
-                    require_approval_for_edits=False,
-                    read_only_tools=self.tools.read_only_names(),
-                    plan_only=False,
-                    permission_mode="auto",
-                )
-            ]
-        )
 
         async def _emit_parent(ev_type: EventType, payload: dict[str, Any]) -> None:
             if parent_ctx is not None and parent_ctx.emit_event is not None:
@@ -894,32 +1119,7 @@ class WorkerSubagent:
                     )
                 )
 
-        await _emit_parent(
-            EventType.SUBAGENT_STARTED,
-            {
-                "subagent_id": sub_id,
-                "role": "worker",
-                "task_id": task_id,
-                "task": task,
-                "focus_paths": focus_paths or [],
-                "use_worktree": use_worktree,
-                "worktree_branch": worktree_branch,
-                "allowed_tools": self.tools.list_names(),
-            },
-        )
-
-        focus_note = f"\nFocus paths: {', '.join(focus_paths)}" if focus_paths else ""
-        wt_note = f" worktree_branch={worktree_branch}" if worktree_branch else ""
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": WORKER_SYSTEM_PROMPT},
-            {
-                "role": "system",
-                "content": f"[Worker Workspace] root={workspace_root.name} mode=read_write{wt_note}",
-            },
-            {"role": "user", "content": f"Delegated subtask: {task}{focus_note}"},
-        ]
-
-        tool_schemas = self.tools.to_openai_schemas()
+        messages: list[dict[str, Any]] = []
         total_tokens = 0
         prompt_tokens = 0
         completion_tokens = 0
@@ -929,72 +1129,243 @@ class WorkerSubagent:
         files_modified: list[str] = []
         final_report = ""
         status = "reported"
-        worker_fingerprints: dict[str, tuple[int, str]] = {}
-        stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
-        stuck_halted = False
-        prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
-        last_prompt_tokens: int | None = None
+        verification: list[dict[str, Any]] = []
+        handoff_id = ""
+        handoff_captured = False
+        started_emitted = False
+        error_text = ""
+        latency_ms: int | None = None
 
-        child_ctx = ToolContext(
-            workspace_root=workspace_root,
-            sandbox=active_sandbox,
-            session_id=parent_ctx.session_id if parent_ctx else sub_id,
-            run_id=parent_ctx.run_id if parent_ctx else sub_id,
-            file_fingerprints=worker_fingerprints,
-        )
-
-        for step in range(1, self.max_steps + 1):
-            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
-                status = "budget_exceeded"
-                final_report = "Worker budget reached."
-                break
-            _prune_ephemeral_messages(
-                messages,
-                self.context,
-                state=prune_state,
-                observed_prompt_tokens=last_prompt_tokens,
-            )
-            steps_taken = step
-            child_ctx.step = step
-            resp = await self.llm.complete(messages=messages, tools=tool_schemas)
-            total_tokens += resp.prompt_tokens + resp.completion_tokens
-            prompt_tokens += resp.prompt_tokens
-            completion_tokens += resp.completion_tokens
-            cached_tokens += resp.cached_tokens
-            if resp.prompt_tokens > 0:
-                last_prompt_tokens = resp.prompt_tokens
-                prune_state["pruned_delta"] = 0
-                prune_state["_last_observed_tokens"] = resp.prompt_tokens
-            cost_usd = round(cost_usd + _record_call(parent_ctx, sub_id, "delegate_task", self.llm, resp), 6)
-
-            if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
-                status = "budget_exceeded"
-                final_report = "Worker token budget reached."
-                break
-            if resp.finish_reason in {"length", "max_tokens", "content_filter"}:
-                status = "incomplete"
-                final_report = "Worker response was incomplete."
-                break
-            if not resp.tool_calls:
-                final_report = resp.content or "Worker subagent completed without text summary."
-                break
-
-            worker_asst: dict[str, Any] = {
-                "role": "assistant",
-                "content": resp.content or "",
-                "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
-            }
-            if getattr(resp, "reasoning_content", ""):
-                worker_asst["reasoning_content"] = resp.reasoning_content
-            messages.append(worker_asst)
-
-            for tc in resp.tool_calls:
-                if isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments:
-                    raw_snip = str(tc.arguments.get("_parse_error", ""))[:200]
-                    out_text = (
-                        f"Error: Malformed JSON arguments for tool '{tc.name}' ({raw_snip!r}). "
-                        "Please emit strictly valid JSON matching its schema."
+        async def _capture_handoff_once() -> None:
+            nonlocal handoff_id, base_commit, handoff_captured
+            if handoff_captured:
+                return
+            handoff_captured = True
+            if use_worktree and worktree_path and self.store is not None and parent_ctx is not None:
+                try:
+                    handoff = await capture_worker_handoff(
+                        store=self.store,
+                        session_id=parent_ctx.session_id,
+                        run_id=parent_ctx.run_id,
+                        subagent_id=sub_id,
+                        main_workspace=self.sandbox.workspace_root,
+                        worktree_path=Path(worktree_path),
+                        worktree_branch=worktree_branch,
+                        base_commit=base_commit,
+                        worker_status=status,
+                        worker_verification=verification,
+                        task_id=task_id,
+                        task_prompt=task,
+                        retry_of=retry_of,
                     )
+                    handoff_id = handoff["id"]
+                    if not base_commit:
+                        base_commit = handoff.get("base_commit", "")
+                except Exception:
+                    handoff_id = ""
+
+        try:
+            if use_worktree and worktree_path:
+                active_sandbox = create_sandbox(
+                    mode=self.sandbox.mode,
+                    workspace_root=worktree_path,
+                    docker_image=getattr(self.sandbox, "image", "python:3.12-slim"),
+                )
+
+            workspace_root: Path = active_sandbox.workspace_root
+            hooks = HookEngine(
+                [
+                    SecurityPolicyHook(
+                        require_approval_for_edits=False,
+                        read_only_tools=self.tools.read_only_names(),
+                        plan_only=False,
+                        permission_mode="auto",
+                    )
+                ]
+            )
+
+            await _emit_parent(
+                EventType.SUBAGENT_STARTED,
+                {
+                    "subagent_id": sub_id,
+                    "role": "worker",
+                    "task_id": task_id,
+                    "task": task,
+                    "focus_paths": focus_paths or [],
+                    "use_worktree": use_worktree,
+                    "worktree_branch": worktree_branch,
+                    "allowed_tools": self.tools.list_names(),
+                },
+            )
+            started_emitted = True
+
+            focus_note = f"\nFocus paths: {', '.join(focus_paths)}" if focus_paths else ""
+            wt_note = f" worktree_branch={worktree_branch}" if worktree_branch else ""
+            messages = [
+                {"role": "system", "content": WORKER_SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": f"[Worker Workspace] root={workspace_root.name} mode=read_write{wt_note}",
+                },
+                {"role": "user", "content": f"Delegated subtask: {task}{focus_note}"},
+            ]
+
+            tool_schemas = self.tools.to_openai_schemas()
+            active_ctx = ContextManager(
+                tool_output_max_chars=self.context.tool_output_max_chars,
+                compact_threshold_tokens=self.context.compact_threshold_tokens,
+                auto_compact_threshold=not self._compact_threshold_pinned,
+            )
+            raw_primary_model = getattr(self.llm, "model", "")
+            current_model = raw_primary_model.strip() if isinstance(raw_primary_model, str) else ""
+
+            def _sync_failover_window(resp: LLMResponse) -> None:
+                nonlocal current_model
+                if self._compact_threshold_pinned:
+                    return
+                served_model = str(getattr(resp, "model", "") or "").strip()
+                if served_model and served_model != current_model:
+                    current_model = served_model
+                    active_ctx.compact_threshold_tokens = resolve_compact_threshold(served_model)
+
+            worker_fingerprints: dict[str, tuple[int, str]] = {}
+            stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
+            stuck_halted = False
+            prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
+            last_prompt_tokens: int | None = None
+
+            async def _complete_with_overflow_recovery(
+                msgs: list[dict[str, Any]],
+                tools: list[dict[str, Any]],
+            ) -> LLMResponse:
+                try:
+                    return await self.llm.complete(messages=msgs, tools=tools)
+                except Exception as exc:
+                    if not is_context_overflow_error(exc):
+                        raise
+                    reduced = _prune_ephemeral_messages(
+                        msgs,
+                        active_ctx,
+                        keep_recent=2,
+                        state=prune_state,
+                        observed_prompt_tokens=last_prompt_tokens,
+                        force=True,
+                    )
+                    if not reduced:
+                        raise
+                    return await self.llm.complete(messages=msgs, tools=tools)
+
+            child_ctx = ToolContext(
+                workspace_root=workspace_root,
+                sandbox=active_sandbox,
+                session_id=parent_ctx.session_id if parent_ctx else sub_id,
+                run_id=parent_ctx.run_id if parent_ctx else sub_id,
+                file_fingerprints=worker_fingerprints,
+            )
+
+            for step in range(1, self.max_steps + 1):
+                if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                    status = "budget_exceeded"
+                    final_report = "Worker budget reached."
+                    break
+                _prune_ephemeral_messages(
+                    messages,
+                    active_ctx,
+                    state=prune_state,
+                    observed_prompt_tokens=last_prompt_tokens,
+                )
+                steps_taken = step
+                child_ctx.step = step
+                resp = await _complete_with_overflow_recovery(messages, tool_schemas)
+                total_tokens += resp.prompt_tokens + resp.completion_tokens
+                prompt_tokens += resp.prompt_tokens
+                completion_tokens += resp.completion_tokens
+                cached_tokens += resp.cached_tokens
+                if resp.prompt_tokens > 0:
+                    last_prompt_tokens = resp.prompt_tokens
+                    prune_state["pruned_delta"] = 0
+                    prune_state["_last_observed_tokens"] = resp.prompt_tokens
+                _sync_failover_window(resp)
+                cost_usd = round(
+                    cost_usd + _record_call(parent_ctx, sub_id, "delegate_task", self.llm, resp),
+                    6,
+                )
+
+                if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
+                    status = "budget_exceeded"
+                    final_report = "Worker token budget reached."
+                    break
+                if resp.finish_reason in {"length", "max_tokens", "content_filter"}:
+                    status = "incomplete"
+                    final_report = "Worker response was incomplete."
+                    break
+                if not resp.tool_calls:
+                    final_report = resp.content or "Worker subagent completed without text summary."
+                    break
+
+                worker_asst: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": resp.content or "",
+                    "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
+                }
+                if getattr(resp, "reasoning_content", ""):
+                    worker_asst["reasoning_content"] = resp.reasoning_content
+                messages.append(worker_asst)
+
+                for tc in resp.tool_calls:
+                    if isinstance(tc.arguments, dict) and "_parse_error" in tc.arguments:
+                        raw_snip = str(tc.arguments.get("_parse_error", ""))[:200]
+                        out_text = (
+                            f"Error: Malformed JSON arguments for tool '{tc.name}' ({raw_snip!r}). "
+                            "Please emit strictly valid JSON matching its schema."
+                        )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": out_text,
+                            }
+                        )
+                        continue
+                    decision = hooks.evaluate_pre_tool(tc.name, tc.arguments)
+                    if decision.action != HookAction.ALLOW:
+                        out_text = f"Blocked by worker safety policy ({decision.action.value}): {decision.reason}"
+                    else:
+                        pre_sig = stuck_detector.check_pre_call(tc.name, tc.arguments)
+                        if pre_sig is not None and pre_sig.recovery_stage == "halt":
+                            status = "stuck_halted"
+                            final_report = f"Worker halted due to stuck loop ({pre_sig.pattern}): {pre_sig.message}"
+                            stuck_halted = True
+                            break
+                        if pre_sig is not None and pre_sig.recovery_stage == "nudge":
+                            out_text = f"[Stuck Guard] {pre_sig.message}"
+                        else:
+                            child_ctx.tool_call_id = tc.id
+                            res = await self.tools.execute(tc.name, tc.arguments, child_ctx)
+                            out_text, _ = active_ctx.truncate_or_spill(
+                                redact_text(res.output), workspace_root=workspace_root, tool_call_id=tc.id
+                            )
+                            if not res.is_error:
+                                if tc.name in {"write_file", "edit_file", "multi_edit"}:
+                                    p = str(tc.arguments.get("path") or "").strip()
+                                    if p and p not in files_modified:
+                                        files_modified.append(p)
+                                elif tc.name == "apply_patch":
+                                    for p in res.metadata.get("paths") or []:
+                                        if p and p not in files_modified:
+                                            files_modified.append(str(p))
+                            post_sig = stuck_detector.record_observation(
+                                tc.name, tc.arguments, is_error=res.is_error, output=out_text
+                            )
+                            if post_sig is not None and post_sig.recovery_stage == "halt":
+                                status = "stuck_halted"
+                                final_report = f"Worker halted due to repeated errors ({post_sig.pattern}): {post_sig.message}"
+                                stuck_halted = True
+                                break
+                            if post_sig is not None and post_sig.recovery_stage == "nudge":
+                                out_text = f"{out_text}\n\n[Stuck Guard] {post_sig.message}"
+
                     messages.append(
                         {
                             "role": "tool",
@@ -1003,136 +1374,80 @@ class WorkerSubagent:
                             "content": out_text,
                         }
                     )
-                    continue
-                decision = hooks.evaluate_pre_tool(tc.name, tc.arguments)
-                if decision.action != HookAction.ALLOW:
-                    out_text = f"Blocked by worker safety policy ({decision.action.value}): {decision.reason}"
-                else:
-                    pre_sig = stuck_detector.check_pre_call(tc.name, tc.arguments)
-                    if pre_sig is not None and pre_sig.recovery_stage == "halt":
-                        status = "stuck_halted"
-                        final_report = f"Worker halted due to stuck loop ({pre_sig.pattern}): {pre_sig.message}"
-                        stuck_halted = True
-                        break
-                    if pre_sig is not None and pre_sig.recovery_stage == "nudge":
-                        out_text = f"[Stuck Guard] {pre_sig.message}"
-                    else:
-                        child_ctx.tool_call_id = tc.id
-                        res = await self.tools.execute(tc.name, tc.arguments, child_ctx)
-                        out_text, _ = self.context.truncate_or_spill(
-                            redact_text(res.output), workspace_root=workspace_root, tool_call_id=tc.id
-                        )
-                        if not res.is_error:
-                            if tc.name in {"write_file", "edit_file", "multi_edit"}:
-                                p = str(tc.arguments.get("path") or "").strip()
-                                if p and p not in files_modified:
-                                    files_modified.append(p)
-                            elif tc.name == "apply_patch":
-                                for p in res.metadata.get("paths") or []:
-                                    if p and p not in files_modified:
-                                        files_modified.append(str(p))
-                        post_sig = stuck_detector.record_observation(
-                            tc.name, tc.arguments, is_error=res.is_error, output=out_text
-                        )
-                        if post_sig is not None and post_sig.recovery_stage == "halt":
-                            status = "stuck_halted"
-                            final_report = f"Worker halted due to repeated errors ({post_sig.pattern}): {post_sig.message}"
-                            stuck_halted = True
-                            break
-                        if post_sig is not None and post_sig.recovery_stage == "nudge":
-                            out_text = f"{out_text}\n\n[Stuck Guard] {post_sig.message}"
+                if stuck_halted:
+                    break
 
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": out_text,
-                    }
-                )
-            if stuck_halted:
-                break
+            if not final_report:
+                status = "max_steps_exceeded"
+                final_report = "Worker step limit reached before the task was finished."
 
-        if not final_report:
-            status = "max_steps_exceeded"
-            final_report = "Worker step limit reached before the task was finished."
+            if verifier is not None and status == "reported":
+                # The parent supplies the verifier. Run it on the actual worker tree,
+                # not the main checkout, and never accept a model's assertion as proof.
+                checks = await verifier.run_stop_hooks(workspace_root=workspace_root, sandbox=active_sandbox)
+                verification = [check.to_dict() for check in checks]
+                status = "verified" if checks and all(check.passed for check in checks) else "verification_failed"
+                details = "\n".join(check.message for check in checks) or "No active Stop checks."
+                final_report += "\nParent verification:\n" + details
 
-        verification = []
-        if verifier is not None and status == "reported":
-            # The parent supplies the verifier. Run it on the actual worker tree,
-            # not the main checkout, and never accept a model's assertion as proof.
-            checks = await verifier.run_stop_hooks(workspace_root=workspace_root, sandbox=active_sandbox)
-            verification = [check.to_dict() for check in checks]
-            status = "verified" if checks and all(check.passed for check in checks) else "verification_failed"
-            details = "\n".join(check.message for check in checks) or "No active Stop checks."
-            final_report += "\nParent verification:\n" + details
+            await _capture_handoff_once()
 
-        handoff_id = ""
-        if use_worktree and worktree_path and self.store is not None and parent_ctx is not None:
-            try:
-                handoff = await capture_worker_handoff(
-                    store=self.store,
-                    session_id=parent_ctx.session_id,
-                    run_id=parent_ctx.run_id,
-                    subagent_id=sub_id,
-                    main_workspace=self.sandbox.workspace_root,
-                    worktree_path=Path(worktree_path),
-                    worktree_branch=worktree_branch,
-                    base_commit=base_commit,
-                    worker_status=status,
-                    worker_verification=verification,
-                    task_id=task_id,
-                    task_prompt=task,
-                    retry_of=retry_of,
-                )
-                handoff_id = handoff["id"]
-                if not base_commit:
-                    base_commit = handoff.get("base_commit", "")
-            except Exception:
-                handoff_id = ""
-
-        latency_ms = int((time.perf_counter() - start) * 1000)
-        result = WorkerSubagentResult(
-            subagent_id=sub_id,
-            status=status,
-            verification=verification,
-            report=final_report,
-            steps=steps_taken,
-            total_tokens=total_tokens,
-            latency_ms=latency_ms,
-            files_modified=files_modified,
-            isolated_messages=len(messages),
-            worktree_path=worktree_path,
-            worktree_branch=worktree_branch,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_tokens=cached_tokens,
-            estimated_cost_usd=cost_usd,
-            base_commit=base_commit,
-            handoff_id=handoff_id,
-        )
-
-        await _emit_parent(
-            EventType.SUBAGENT_COMPLETED,
-            {
-                "subagent_id": sub_id,
-                "role": "worker",
-                "task_id": task_id,
-                "status": result.status,
-                "verification": result.verification,
-                "steps": result.steps,
-                "total_tokens": result.total_tokens,
-                "estimated_cost_usd": result.estimated_cost_usd,
-                "latency_ms": result.latency_ms,
-                "files_modified": result.files_modified,
-                "worktree_path": result.worktree_path,
-                "worktree_branch": result.worktree_branch,
-                "base_commit": result.base_commit,
-                "handoff_id": result.handoff_id,
-                "isolated_messages": result.isolated_messages,
-            },
-        )
-        return result
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            return WorkerSubagentResult(
+                subagent_id=sub_id,
+                status=status,
+                verification=verification,
+                report=final_report,
+                steps=steps_taken,
+                total_tokens=total_tokens,
+                latency_ms=latency_ms,
+                files_modified=files_modified,
+                isolated_messages=len(messages),
+                worktree_path=worktree_path,
+                worktree_branch=worktree_branch,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cached_tokens=cached_tokens,
+                estimated_cost_usd=cost_usd,
+                base_commit=base_commit,
+                handoff_id=handoff_id,
+            )
+        except asyncio.CancelledError:
+            status = "cancelled"
+            error_text = "cancelled"
+            raise
+        except Exception as exc:
+            status = "error"
+            error_text = redact_text(str(exc))[:500]
+            raise
+        finally:
+            await _capture_handoff_once()
+            if started_emitted:
+                if latency_ms is None:
+                    latency_ms = int((time.perf_counter() - start) * 1000)
+                completed_payload: dict[str, Any] = {
+                    "subagent_id": sub_id,
+                    "role": "worker",
+                    "task_id": task_id,
+                    "status": status,
+                    "verification": verification,
+                    "steps": steps_taken,
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": cost_usd,
+                    "latency_ms": latency_ms,
+                    "files_modified": files_modified,
+                    "worktree_path": worktree_path,
+                    "worktree_branch": worktree_branch,
+                    "base_commit": base_commit,
+                    "handoff_id": handoff_id,
+                    "isolated_messages": len(messages),
+                }
+                if error_text:
+                    completed_payload["error"] = error_text
+                try:
+                    await _emit_parent(EventType.SUBAGENT_COMPLETED, completed_payload)
+                except Exception:
+                    pass
 
 
 def build_worker_subagent_tool(

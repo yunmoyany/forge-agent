@@ -353,6 +353,100 @@ def _prune_completed_channels(channel_map: dict[str, Any], max_entries: int = 12
         channel_map.pop(k, None)
 
 
+def _latest_main_llm_prompt_tokens(traces: list[dict[str, Any]]) -> int:
+    """Return latest post-compaction main-agent LLM prompt_tokens (ignoring subagent & compaction calls)."""
+    for tr in reversed(traces):
+        kind = tr.get("kind")
+        name = tr.get("name")
+        if kind == "compaction" or name == "overflow_recovery_compact":
+            break
+        if kind != "llm":
+            continue
+        meta = tr.get("metadata")
+        if isinstance(meta, dict):
+            if meta.get("subagent_id") or meta.get("purpose") == "compaction":
+                continue
+        prompt_tokens = int(tr.get("prompt_tokens") or 0)
+        if prompt_tokens > 0:
+            return prompt_tokens
+    return 0
+
+
+def _hydrate_cm_prefix_readonly(
+    cm: ContextManager,
+    store: SessionStore,
+    session_id: str,
+    ws_dir: Path,
+) -> None:
+    """Hydrate ContextManager's pinned prefix & watermark state from SQLite without writing to the DB."""
+    old, _ = store.prefix_state(session_id)
+    if not isinstance(old, dict) or not old:
+        return
+    resolved_key = str(ws_dir.resolve())
+    cache_key = resolved_key if ws_dir.exists() else str(ws_dir)
+    old_scope = old.get("scope") if isinstance(old.get("scope"), list) else []
+    if old_scope and old_scope[0] != resolved_key:
+        return
+    if len(old_scope) >= 3 and isinstance(old_scope[2], bool):
+        cm.use_personal_context = old_scope[2]
+    updates = old.get("updates")
+    if isinstance(updates, dict):
+        cm._index_updates = {str(k): v for k, v in updates.items() if isinstance(v, str)}
+    attachments = old.get("turn_attachments")
+    if isinstance(attachments, dict):
+        cm._turn_attachments = {str(k): v for k, v in attachments.items() if isinstance(v, str)}
+    pruned_wm = old.get("pruned_through_seq")
+    if isinstance(pruned_wm, int) and not isinstance(pruned_wm, bool):
+        cm._pruned_through_seq = pruned_wm
+    if isinstance(old.get("initial_mode_block"), str):
+        cm._pinned_mode_block = old["initial_mode_block"]
+    if isinstance(old.get("complex_repo"), bool):
+        cm.complex_repo = old["complex_repo"]
+        if old["complex_repo"] is False:
+            cm.skills_catalog = ""
+    base = old.get("base")
+    if isinstance(base, dict):
+        files = base.get("files")
+        if isinstance(files, list):
+            str_files = [str(f) for f in files]
+            cm._frozen_file_previews[cache_key] = (
+                "[" + ", ".join(str_files) + (", ..." if len(str_files) >= 40 else "") + "]"
+            )
+        repo_map = base.get("map")
+        if isinstance(repo_map, str):
+            cm._frozen_repo_maps[cache_key] = repo_map
+
+
+def _reconcile_breakdown_with_llm(
+    bd: dict[str, Any],
+    latest_main_llm: int,
+) -> dict[str, Any]:
+    """Reconcile char-estimated context breakdown against actual latest post-compaction main-agent LLM prompt_tokens."""
+    if latest_main_llm <= 0:
+        return bd
+    est_total = int(bd.get("total_tokens_est") or 0)
+    if latest_main_llm <= est_total:
+        return bd
+    delta = latest_main_llm - est_total
+    segments = list(bd.get("segments") or [])
+    segments.append(
+        {
+            "id": "overhead",
+            "label": "工具 Schema & Tokenizer 开销",
+            "tokens": delta,
+            "color": "#94a3b8",
+        }
+    )
+    limit = max(1, int(bd.get("compact_threshold_tokens") or 1))
+    return {
+        **bd,
+        "total_tokens_est": latest_main_llm,
+        "pressure_pct": min(100, round((latest_main_llm / limit) * 100)),
+        "free_tokens_est": max(0, limit - latest_main_llm),
+        "segments": segments,
+    }
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     store = SessionStore(cfg.resolved_db_path())
@@ -1101,6 +1195,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sess_model = str(session.get("model") or "").strip() or llm_config.effective_default_model()
         return resolve_session_compact_threshold(cfg, sess_model)
 
+    def _inspect_session_context(
+        session: dict[str, Any],
+        all_msgs: list[dict[str, Any]],
+        traces: list[dict[str, Any]],
+        eff_compact_threshold: int,
+    ) -> dict[str, Any]:
+        ws_dir = Path(session["workspace"]).resolve()
+        cm = ContextManager(
+            tool_output_max_chars=cfg.forge_tool_output_max_chars,
+            compact_threshold_tokens=eff_compact_threshold,
+        )
+        _hydrate_cm_prefix_readonly(cm, store, session["id"], ws_dir)
+        if cm.complex_repo is not False:
+            skills = _build_skill_registry(str(ws_dir))
+            cm.skills_catalog = skills.format_catalog().strip()
+        bd = cm.inspect_context_breakdown(
+            stored_messages=all_msgs,
+            workspace_root=ws_dir,
+            sandbox_mode=session["sandbox_mode"],
+            active_todos=session.get("todos") or None,
+        )
+        if any(not m.get("is_compacted") for m in all_msgs):
+            latest_main_llm = _latest_main_llm_prompt_tokens(traces)
+            bd = _reconcile_breakdown_with_llm(bd, latest_main_llm)
+        return bd
+
     @app.get("/api/sessions/{session_id}")
     async def get_session_detail(session_id: str, light: bool = False) -> dict[str, Any]:
         session = store.get_session(session_id)
@@ -1112,52 +1232,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         stats = store.get_session_stats(session_id)
         eff_compact_threshold = _session_compact_threshold(session)
         if active_msgs and not light:
-            def _compute_ctx_pressure() -> dict[str, Any]:
-                ws_dir = Path(session["workspace"]).resolve()
-                skills = _build_skill_registry(str(ws_dir))
-                cm = ContextManager(
-                    tool_output_max_chars=cfg.forge_tool_output_max_chars,
-                    compact_threshold_tokens=eff_compact_threshold,
-                    skills_catalog=skills.format_catalog(),
-                )
-                return cm.inspect_context_breakdown(
-                    stored_messages=all_msgs,
-                    workspace_root=ws_dir,
-                    sandbox_mode=session["sandbox_mode"],
-                    active_todos=session.get("todos") or None,
-                )
-
-            bd = await asyncio.to_thread(_compute_ctx_pressure)
+            bd = await asyncio.to_thread(
+                _inspect_session_context, session, all_msgs, traces, eff_compact_threshold
+            )
             stats["context_tokens_est"] = bd["total_tokens_est"]
             stats["compact_threshold_tokens"] = bd["compact_threshold_tokens"]
             stats["context_pressure_pct"] = bd["pressure_pct"]
         elif active_msgs:
-            # Fast O(N) CJK-aware estimate including static system prompt + latest post-compaction LLM trace
-            est = ContextManager.estimate_text_tokens(SYSTEM_PROMPT) + sum(
-                ContextManager.estimate_text_tokens(m.get("content") or "")
-                + (
-                    ContextManager.estimate_text_tokens(
+            # Fast O(N) CJK-aware estimate respecting Tier-1 pruned watermark + latest post-compaction main LLM trace
+            old_prefix, _ = store.prefix_state(session_id)
+            ws_key = str(Path(session["workspace"]).resolve())
+            old_scope = (
+                old_prefix.get("scope")
+                if isinstance(old_prefix, dict) and isinstance(old_prefix.get("scope"), list)
+                else []
+            )
+            prefix_valid = isinstance(old_prefix, dict) and (not old_scope or old_scope[0] == ws_key)
+            raw_wm = old_prefix.get("pruned_through_seq") if prefix_valid else None
+            pruned_wm = raw_wm if isinstance(raw_wm, int) and not isinstance(raw_wm, bool) else None
+            turn_att = (
+                old_prefix.get("turn_attachments")
+                if prefix_valid and isinstance(old_prefix.get("turn_attachments"), dict)
+                else {}
+            )
+            idx_upd = (
+                old_prefix.get("updates")
+                if prefix_valid and isinstance(old_prefix.get("updates"), dict)
+                else {}
+            )
+            est = ContextManager.estimate_text_tokens(SYSTEM_PROMPT)
+            for m in active_msgs:
+                raw_c = str(m.get("content") or "")
+                seq_val = m.get("seq")
+                seq_k = str(seq_val) if seq_val is not None else ""
+                if (
+                    pruned_wm is not None
+                    and seq_val is not None
+                    and int(seq_val) <= pruned_wm
+                    and m.get("role") == "tool"
+                    and len(raw_c) >= 900
+                    and not raw_c.startswith("[Pruned stale ")
+                ):
+                    raw_c = ContextManager._condense_stale_tool_output(m.get("name") or "tool", raw_c)
+                est += ContextManager.estimate_text_tokens(raw_c) + 12
+                if m.get("role") == "user" and seq_k:
+                    if isinstance(idx_upd.get(seq_k), str):
+                        est += ContextManager.estimate_text_tokens(idx_upd[seq_k])
+                    if isinstance(turn_att.get(seq_k), str):
+                        est += ContextManager.estimate_text_tokens(turn_att[seq_k])
+                if m.get("tool_calls"):
+                    est += ContextManager.estimate_text_tokens(
                         json.dumps(m.get("tool_calls") or [], ensure_ascii=False)
                     )
-                    if m.get("tool_calls")
-                    else 0
-                )
-                + 12
-                for m in active_msgs
-            )
-            latest_llm_prompt = 0
-            for tr in reversed(traces):
-                kind = tr.get("kind")
-                if kind == "compaction":
-                    break
-                if kind == "llm" and int(tr.get("prompt_tokens") or 0) > 0:
-                    latest_llm_prompt = int(tr["prompt_tokens"])
-                    break
+            latest_llm_prompt = _latest_main_llm_prompt_tokens(traces)
             est = max(est, latest_llm_prompt)
             thresh = max(1, eff_compact_threshold)
             stats["context_tokens_est"] = est
             stats["compact_threshold_tokens"] = thresh
-            stats["context_pressure_pct"] = min(100, round(est * 100 / thresh))
+            stats["context_pressure_pct"] = min(100, round((est / thresh) * 100))
         else:
             stats["context_tokens_est"] = 0
             stats["compact_threshold_tokens"] = eff_compact_threshold
@@ -1802,40 +1934,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         all_msgs = store.get_messages(session_id, include_compacted=True)
+        traces = store.get_traces(session_id)
         eff_compact_threshold = _session_compact_threshold(session)
-
-        def _inspect() -> dict[str, Any]:
-            ws = Path(session["workspace"]).resolve()
-            skills = _build_skill_registry(str(ws))
-            cm = ContextManager(
-                tool_output_max_chars=cfg.forge_tool_output_max_chars,
-                compact_threshold_tokens=eff_compact_threshold,
-                skills_catalog=skills.format_catalog(),
-            )
-            return cm.inspect_context_breakdown(
-                stored_messages=all_msgs,
-                workspace_root=ws,
-                sandbox_mode=session["sandbox_mode"],
-                active_todos=session.get("todos") or None,
-            )
-
-        return await asyncio.to_thread(_inspect)
+        return await asyncio.to_thread(
+            _inspect_session_context, session, all_msgs, traces, eff_compact_threshold
+        )
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session_now(
         session_id: str,
         req: CompactSessionRequest | None = None,
+        x_tenant_id: str = Header(default="default"),
     ) -> dict[str, Any]:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
+        existing_rid = active_session_runs.get(session_id)
+        if existing_rid:
+            existing_task = active_run_tasks.get(existing_rid)
+            if existing_task is not None and not existing_task.done():
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话有任务正在运行，请等待完成或取消后再手动压缩上下文。",
+                )
+            active_session_runs.pop(session_id, None)
+        ws = Path(session["workspace"]).resolve()
+        old_prefix, _ = store.prefix_state(session_id)
+        old_scope = old_prefix.get("scope") if isinstance(old_prefix.get("scope"), list) else []
+        include_skills = not (
+            bool(old_scope and old_scope[0] == str(ws))
+            and old_prefix.get("complex_repo") is False
+        )
+        skills = _build_skill_registry(str(ws)) if include_skills else None
         cm = ContextManager(
             tool_output_max_chars=cfg.forge_tool_output_max_chars,
             compact_threshold_tokens=_session_compact_threshold(session),
+            skills_catalog=skills.format_catalog() if skills is not None else "",
         )
+        await asyncio.to_thread(cm.bind_session, store, session_id, ws, session["sandbox_mode"])
         focus = (req.focus if req else "").strip()
+        use_llm = True if req is None else req.use_llm
         condense_llm = None
-        if req and req.use_llm:
+        if use_llm and llm_config.has_available_llm():
             try:
                 condense_llm = llm_config.build_client(
                     provider=session["provider"],
@@ -1848,21 +1988,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             info = await cm.maybe_compact_async(
                 store=store,
                 session_id=session_id,
-                workspace_root=Path(session["workspace"]),
+                workspace_root=ws,
                 sandbox_mode=session["sandbox_mode"],
                 force=True,
                 llm=condense_llm,
                 focus=focus,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         finally:
             closer = getattr(condense_llm, "aclose", None)
             if callable(closer):
                 await closer()
         if info is None:
             return {"compacted": False, "reason": "消息数过少，当前无需压缩。"}
+        manual_run_id = f"manual_{uuid.uuid4().hex[:8]}"
+        if usage := info.get("usage"):
+            store.add_trace(
+                session_id=session_id,
+                run_id=manual_run_id,
+                step=0,
+                kind="llm",
+                name=usage["model"],
+                status="ok",
+                latency_ms=usage["latency_ms"],
+                prompt_tokens=usage["prompt_tokens"],
+                completion_tokens=usage["completion_tokens"],
+                metadata={**usage, "purpose": "compaction"},
+            )
+            rate_limiter.record_token_usage(
+                x_tenant_id,
+                int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
+            )
         store.add_trace(
             session_id=session_id,
-            run_id=f"manual_{uuid.uuid4().hex[:8]}",
+            run_id=manual_run_id,
             step=0,
             kind="compaction",
             name="manual_context_compaction",

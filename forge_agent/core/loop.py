@@ -502,45 +502,55 @@ class AgentHarness:
                 except Exception as exc:
                     if not is_context_overflow_error(exc):
                         raise
-                    # Automatic Context-Overflow Recovery: run instant deterministic compaction & retry once
-                    emergency = self.context.maybe_compact(
-                        self.store,
-                        session_id,
-                        workspace_root,
-                        self.sandbox.mode,
-                        force=True,
-                        focus="emergency context-overflow recovery",
-                    )
-                    if emergency is None:
-                        raise
-                    self._record_trace(
-                        session_id=session_id,
-                        run_id=run_id,
-                        step=step,
-                        kind="context",
-                        name="overflow_recovery_compact",
-                        status="ok",
-                        metadata={**emergency, "reason": "overflow_recovery"},
-                    )
-                    await emit(
-                        EventType.CONTEXT_COMPACTED,
-                        step,
-                        {**emergency, "reason": "overflow_recovery"},
-                    )
-                    stored_msgs = self.store.get_messages(session_id, include_compacted=False)
-                    llm_messages = self.context.to_openai_messages(
-                        stored_msgs,
-                        workspace_root=workspace_root,
-                        sandbox_mode=self.sandbox.mode,
-                        active_todos=active_todos or None,
-                        attached_context="",
-                        attached_images=images or None,
-                        interrupted_tool_notes=interrupted_tool_notes or None,
-                        turn_checklist_seq=user_msg_seq,
-                        attached_images_seq=user_msg_seq,
-                    )
-                    rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
-                    llm_resp = await _invoke_llm(llm_messages)
+                    # Multi-stage Automatic Context-Overflow Recovery (Stage 1: standard force compact / tool condense;
+                    # Stage 2 if retry still overflows: collapse remaining overflowing tool wave).
+                    llm_resp = None
+                    for stage_idx in range(2):
+                        emergency = self.context.emergency_overflow_compact(
+                            self.store,
+                            session_id,
+                            workspace_root,
+                            self.sandbox.mode,
+                            condense_all_tools=(stage_idx > 0),
+                            focus="emergency context-overflow recovery",
+                        )
+                        if emergency is None:
+                            raise
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="compaction",
+                            name="overflow_recovery_compact",
+                            status="ok",
+                            metadata={**emergency, "reason": "overflow_recovery", "stage": stage_idx + 1},
+                        )
+                        await emit(
+                            EventType.CONTEXT_COMPACTED,
+                            step,
+                            {**emergency, "reason": "overflow_recovery", "stage": stage_idx + 1},
+                        )
+                        stored_msgs = self.store.get_messages(session_id, include_compacted=False)
+                        llm_messages = self.context.to_openai_messages(
+                            stored_msgs,
+                            workspace_root=workspace_root,
+                            sandbox_mode=self.sandbox.mode,
+                            active_todos=active_todos or None,
+                            attached_context="",
+                            attached_images=images or None,
+                            interrupted_tool_notes=interrupted_tool_notes or None,
+                            turn_checklist_seq=user_msg_seq,
+                            turn_checklist_text=run_initial_checklist_text,
+                            attached_images_seq=user_msg_seq,
+                        )
+                        rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
+                        try:
+                            llm_resp = await _invoke_llm(llm_messages)
+                            break
+                        except Exception as retry_exc:
+                            if stage_idx == 1 or not is_context_overflow_error(retry_exc):
+                                raise
+                    assert llm_resp is not None
                 step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
                 total_tokens += step_tokens
                 total_prompt_tokens += llm_resp.prompt_tokens
