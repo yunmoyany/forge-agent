@@ -746,15 +746,15 @@
               </div>
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">自动按模型窗口动态压缩 (<span id="cfgCompactRatioTitlePct">60%</span> / 上限 512k)</div>
-                  <div class="set-row-desc">开启后按模型上下文窗口比例自动计算阈值（如 128k→<span id="cfgCompactRatioExample">76.8k</span>，上限 512k），避免提前破坏 KV-Cache。<span id="cfgCompactEffectiveHint" style="color:var(--ink-2);margin-left:4px;"></span></div>
+                  <div class="set-row-title">自动按模型窗口分层动态压缩 (≥512k 按 <span id="cfgCompactRatioTitlePct">60%</span> / &lt;512k 高水位)</div>
+                  <div class="set-row-desc">优先按 API 实时读取模型上下文与输入/输出上限：≥512k 模型按配置比例（如 1M→<span id="cfgCompactRatioExample">600k</span>）触发压缩；&lt;512k 模型自动放宽至高水位保底（min(85%, 最大输入−输出预留)），不再提前砍半。<div id="cfgActiveModelLimitsBar" style="margin-top:6px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;"><span id="cfgCompactEffectiveHint" style="color:var(--ink-2);"></span><button type="button" id="cfgProbeActiveLimitsBtn" class="fork-mini" style="font-size:11px;padding:2px 8px;">从 API 重新探测上限</button></div></div>
                 </div>
                 <div class="set-row-ctrl" style="display:flex;justify-content:flex-end;align-items:center;"><input id="cfgAutoCompact" type="checkbox" style="width:18px;height:18px;cursor:pointer;" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
-                  <div class="set-row-title">动态压缩触发比例 (compact_threshold_ratio)</div>
-                  <div class="set-row-desc">开启自动动态压缩时，按模型上下文窗口的该比例触发摘要压缩（范围 0.20–0.90，默认 0.60）。</div>
+                  <div class="set-row-title">超长上下文压缩触发比例 (compact_threshold_ratio)</div>
+                  <div class="set-row-desc">仅对上下文窗口 ≥512k 的模型生效（推荐 0.50–0.60，范围 0.20–0.90）；&lt;512k 模型自动采用 ≥85% 高水位保底。</div>
                 </div>
                 <div class="set-row-ctrl"><input id="cfgCompactThresholdRatio" type="number" min="0.20" max="0.90" step="0.05" value="0.60" /></div>
               </div>
@@ -1200,6 +1200,33 @@
             <div id="provFetchStatus" style="display:none;font-size:11.5px;color:var(--ink-2);line-height:1.45;"></div>
             <div class="provider-tag-list" id="provModelsTagList"></div>
           </div>
+        </div>
+
+        <div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--surface-2);">
+          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+            <div style="font-size:12px;font-weight:600;color:var(--ink);">
+              模型上下文与输入/输出上限 <span id="provLimitModelBadge" style="font-family:var(--mono);font-size:11px;color:var(--accent);font-weight:500;"></span>
+            </div>
+            <div class="row" style="gap:6px;align-items:center;">
+              <span id="provLimitSourceBadge" style="font-size:11px;color:var(--ink-3);font-family:var(--mono);"></span>
+              <button type="button" id="provProbeLimitsBtn" class="fork-mini" style="padding:3px 9px;font-size:11px;" title="使用上方 Base URL + API Key + 默认模型实时从接口读取上下文与输入/输出上限">从 API 读取上限</button>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+            <div>
+              <label for="provLimitContextInput" style="font-size:11px;color:var(--ink-3);margin-bottom:3px;">上下文窗口 (tokens)</label>
+              <input id="provLimitContextInput" type="number" min="1024" max="50000000" step="1024" placeholder="自动探测" style="font-family:var(--mono);font-size:12px;" />
+            </div>
+            <div>
+              <label for="provLimitInputInput" style="font-size:11px;color:var(--ink-3);margin-bottom:3px;">最大输入 (可选)</label>
+              <input id="provLimitInputInput" type="number" min="1024" max="50000000" step="1024" placeholder="同上下文" style="font-family:var(--mono);font-size:12px;" />
+            </div>
+            <div>
+              <label for="provLimitOutputInput" style="font-size:11px;color:var(--ink-3);margin-bottom:3px;">最大输出 (tokens)</label>
+              <input id="provLimitOutputInput" type="number" min="64" max="4000000" step="256" placeholder="自动探测" style="font-family:var(--mono);font-size:12px;" />
+            </div>
+          </div>
+          <div id="provLimitProbeStatus" style="display:none;font-size:11px;color:var(--ink-2);margin-top:6px;line-height:1.45;"></div>
         </div>
       </div>
 
@@ -2923,6 +2950,7 @@
       providerWizardState.mode = 'create';
       providerWizardState.editingId = null;
       providerWizardState.models = [...(preset.models || [])];
+      providerWizardState.modelLimits = {};
       providerWizardState.defaultModel = preset.defaultModel || (providerWizardState.models[0] || '');
       providerWizardState.apiKeyMasked = '';
       providerWizardState.requiresApiKey = preset.requiresApiKey !== false;
@@ -2944,6 +2972,7 @@
 
       updateProviderFormBanner();
       renderWizardModelTags();
+      syncWizardModelLimitsInputs();
       setWizardStep(2);
       $('providerWizardModal').classList.add('open');
       setTimeout(() => {
@@ -2960,6 +2989,7 @@
       providerWizardState.mode = 'edit';
       providerWizardState.editingId = prov.id;
       providerWizardState.models = [...(prov.models || [])];
+      providerWizardState.modelLimits = JSON.parse(JSON.stringify(prov.modelLimits || {}));
       providerWizardState.defaultModel = prov.defaultModel || (providerWizardState.models[0] || '');
       providerWizardState.apiKeyMasked = prov.apiKeyMasked || '';
       providerWizardState.requiresApiKey = prov.requiresApiKey !== false;
@@ -2983,6 +3013,7 @@
 
       updateProviderFormBanner();
       renderWizardModelTags();
+      syncWizardModelLimitsInputs();
       setWizardStep(2);
       $('providerWizardModal').classList.add('open');
     };
@@ -3017,17 +3048,118 @@
       if (added > 0) showToast(`已添加 ${added} 个模型`, 'ok');
     }
 
+    function formatLimitSourceLabel(src) {
+      if (src === 'api_probe') return 'API 实时读取';
+      if (src === 'error_calibrated') return '报错自校准';
+      if (src === 'user_override') return '手动指定';
+      if (src === 'fallback_estimate') return '兜底估算';
+      return '未探测（按兜底）';
+    }
+
+    function commitWizardCurrentModelLimitsFromInputs(markUserOverride = true) {
+      const m = (providerWizardState.defaultModel || '').trim();
+      if (!m) return;
+      if (!providerWizardState.modelLimits) providerWizardState.modelLimits = {};
+      const ctxVal = parseInt(($('provLimitContextInput')?.value || '').trim(), 10);
+      const inVal = parseInt(($('provLimitInputInput')?.value || '').trim(), 10);
+      const outVal = parseInt(($('provLimitOutputInput')?.value || '').trim(), 10);
+      const entry = {};
+      if (Number.isFinite(ctxVal) && ctxVal >= 1024) entry.contextWindow = ctxVal;
+      if (Number.isFinite(inVal) && inVal >= 1024) entry.maxInputTokens = inVal;
+      if (Number.isFinite(outVal) && outVal >= 64) entry.maxOutputTokens = outVal;
+      if (Object.keys(entry).length > 0) {
+        const prev = providerWizardState.modelLimits[m] || null;
+        const changed = !prev
+          || (entry.contextWindow ?? null) !== (prev.contextWindow ?? null)
+          || (entry.maxInputTokens ?? null) !== (prev.maxInputTokens ?? null)
+          || (entry.maxOutputTokens ?? null) !== (prev.maxOutputTokens ?? null);
+        entry.source = (markUserOverride || changed) ? 'user_override' : (prev.source || 'api_probe');
+        providerWizardState.modelLimits[m] = entry;
+      } else {
+        delete providerWizardState.modelLimits[m];
+      }
+    }
+
+    function syncWizardModelLimitsInputs() {
+      const m = (providerWizardState.defaultModel || '').trim();
+      const badge = $('provLimitModelBadge');
+      const srcBadge = $('provLimitSourceBadge');
+      const status = $('provLimitProbeStatus');
+      if (badge) badge.textContent = m ? `(${m})` : '(请先选择模型)';
+      const entry = (m && providerWizardState.modelLimits) ? (providerWizardState.modelLimits[m] || null) : null;
+      if ($('provLimitContextInput')) $('provLimitContextInput').value = entry?.contextWindow ?? '';
+      if ($('provLimitInputInput')) $('provLimitInputInput').value = entry?.maxInputTokens ?? '';
+      if ($('provLimitOutputInput')) $('provLimitOutputInput').value = entry?.maxOutputTokens ?? '';
+      if (srcBadge) srcBadge.textContent = entry ? `来源: ${formatLimitSourceLabel(entry.source)}` : '来源: 未探测';
+      if (status) { status.style.display = 'none'; status.textContent = ''; }
+    }
+
+    async function probeWizardModelLimits() {
+      const baseUrl = ($('provBaseUrlInput')?.value || '').trim();
+      const apiKey = ($('provApiKeyInput')?.value || '').trim();
+      const model = (providerWizardState.defaultModel || '').trim();
+      const btn = $('provProbeLimitsBtn');
+      const status = $('provLimitProbeStatus');
+      if (!baseUrl || !model) {
+        showToast('请先填写 Base URL 并选中一个模型', 'err');
+        return;
+      }
+      btn.disabled = true;
+      status.style.display = 'block';
+      status.style.color = 'var(--ink-2)';
+      status.textContent = `正在根据 API 地址实时探测 ${model} 的上下文与输入/输出上限…`;
+      try {
+        const res = await api('/api/providers/probe-model-limits', {
+          method: 'POST',
+          body: JSON.stringify({
+            baseUrl,
+            apiKey,
+            model,
+            providerId: providerWizardState.editingId || null,
+            forceRefresh: true,
+          }),
+        });
+        const lim = res.limits || {};
+        if (!providerWizardState.modelLimits) providerWizardState.modelLimits = {};
+        if (lim.source && lim.source !== 'fallback_estimate') {
+          providerWizardState.modelLimits[model] = {
+            ...(lim.contextWindow ? { contextWindow: lim.contextWindow } : {}),
+            ...(lim.maxInputTokens ? { maxInputTokens: lim.maxInputTokens } : {}),
+            ...(lim.maxOutputTokens ? { maxOutputTokens: lim.maxOutputTokens } : {}),
+            source: lim.source,
+          };
+          syncWizardModelLimitsInputs();
+          status.style.display = 'block';
+          status.style.color = 'var(--emerald)';
+          const ci = res.compactThresholdInfo || {};
+          status.textContent = `✓ ${res.message} · 生效压缩阈值: ${Number(ci.threshold_tokens || 0).toLocaleString()} tok`;
+        } else {
+          status.style.color = 'var(--amber)';
+          status.textContent = res.message || '该接口未返回模型上限字段，请手动填写或使用兜底估算。';
+        }
+      } catch (e) {
+        status.style.color = 'var(--rose)';
+        status.textContent = `✕ 探测失败: ${e.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     window.setWizardDefaultModel = (model) => {
+      commitWizardCurrentModelLimitsFromInputs(false);
       providerWizardState.defaultModel = model;
       renderWizardModelTags();
+      syncWizardModelLimitsInputs();
     };
 
     window.removeWizardModel = (model) => {
       providerWizardState.models = providerWizardState.models.filter(m => m !== model);
+      if (providerWizardState.modelLimits) delete providerWizardState.modelLimits[model];
       if (providerWizardState.defaultModel === model) {
         providerWizardState.defaultModel = providerWizardState.models[0] || '';
       }
       renderWizardModelTags();
+      syncWizardModelLimitsInputs();
     };
 
     async function fetchModelsForWizard() {
@@ -3063,9 +3195,19 @@
           if (!providerWizardState.defaultModel && providerWizardState.models.length) {
             providerWizardState.defaultModel = providerWizardState.models[0];
           }
+          if (res.modelLimits && typeof res.modelLimits === 'object') {
+            if (!providerWizardState.modelLimits) providerWizardState.modelLimits = {};
+            for (const [mid, entry] of Object.entries(res.modelLimits)) {
+              if (!providerWizardState.modelLimits[mid] || providerWizardState.modelLimits[mid].source !== 'user_override') {
+                providerWizardState.modelLimits[mid] = entry;
+              }
+            }
+          }
           renderWizardModelTags();
+          syncWizardModelLimitsInputs();
           status.style.color = 'var(--emerald)';
-          status.textContent = `✓ 成功从 ${res.sourceUrl || '/models'} 拉取 ${res.models.length} 个模型（新增 ${mergedCount} 个并已合并）`;
+          const limCnt = Number(res.limitsDetectedCount || 0);
+          status.textContent = `✓ 成功从 ${res.sourceUrl || '/models'} 拉取 ${res.models.length} 个模型（新增 ${mergedCount} 个` + (limCnt > 0 ? `，自动读取 ${limCnt} 个上限` : '，接口未返回上限字段') + '）';
         } else {
           status.style.color = 'var(--amber)';
           status.textContent = res.message || '该供应商暂不支持自动拉取 /models，请在上方手动输入模型 ID 添加。';
@@ -3079,8 +3221,9 @@
     }
 
     async function saveProviderWizard() {
-      // Auto-commit any pending text typed into the model input box before saving
+      // Auto-commit any pending text typed into the model input box or limit fields before saving
       if (($('provModelTagInput')?.value || '').trim()) addModelsFromInput();
+      commitWizardCurrentModelLimitsFromInputs(false);
 
       const name = ($('provNameInput')?.value || '').trim();
       const providerType = ($('provTypeSelect')?.value || 'custom').trim();
@@ -3089,6 +3232,7 @@
       const apiKey = ($('provApiKeyInput')?.value || '').trim();
       const models = [...(providerWizardState.models || [])];
       const defaultModel = providerWizardState.defaultModel || (models[0] || '');
+      const modelLimits = { ...(providerWizardState.modelLimits || {}) };
 
       if (!name) { showToast('请填写供应商名称', 'err'); $('provNameInput')?.focus(); return; }
       if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
@@ -3101,7 +3245,7 @@
       btn.disabled = true;
       try {
         if (providerWizardState.mode === 'edit' && providerWizardState.editingId) {
-          const payload = { name, providerType, baseUrl, completionsPath, models, defaultModel };
+          const payload = { name, providerType, baseUrl, completionsPath, models, modelLimits, defaultModel };
           if (apiKey) payload.apiKey = apiKey; // Blank keeps existing encrypted key!
           await api(`/api/providers/${encodeURIComponent(providerWizardState.editingId)}`, {
             method: 'PUT',
@@ -3111,7 +3255,7 @@
         } else {
           await api('/api/providers', {
             method: 'POST',
-            body: JSON.stringify({ name, providerType, baseUrl, completionsPath, apiKey, models, defaultModel, enabled: true }),
+            body: JSON.stringify({ name, providerType, baseUrl, completionsPath, apiKey, models, modelLimits, defaultModel, enabled: true }),
           });
           showToast(`已添加供应商「${name}」`, 'ok');
         }
@@ -6011,7 +6155,8 @@
       if ($('cfgCompactThresholdRatio')) $('cfgCompactThresholdRatio').value = compactRatio.toFixed(2);
       $('cfgCompactThreshold').value = cfg.compact_threshold_tokens ?? 64000;
       const effTok = Number(cfg.effective_compact_threshold_tokens || cfg.compact_threshold_tokens || 64000);
-      syncCompactThresholdUi(effTok);
+      state._activeModelLimitsInfo = cfg.active_model_limits || null;
+      syncCompactThresholdUi(effTok, state._activeModelLimitsInfo);
       $('cfgToolMaxChars').value = cfg.tool_output_max_chars ?? 30000;
       $('cfgDoomThreshold').value = cfg.doom_loop_threshold ?? 3;
       $('cfgSubagentSteps').value = cfg.subagent_max_steps ?? 15;
@@ -6045,25 +6190,70 @@
       return Math.min(0.90, Math.max(0.20, Math.round(num * 100) / 100));
     }
 
-    function syncCompactThresholdUi(effectiveTok = null) {
+    function syncCompactThresholdUi(effectiveTok = null, limitsInfo = null) {
       const autoOn = $('cfgAutoCompact') ? Boolean($('cfgAutoCompact').checked) : true;
       const ratio = normalizeCompactRatio($('cfgCompactThresholdRatio')?.value ?? '0.60');
       const pct = Math.round(ratio * 100);
+      const info = limitsInfo || state._activeModelLimitsInfo || null;
       if ($('cfgCompactThreshold')) $('cfgCompactThreshold').disabled = autoOn;
       if ($('cfgCompactThresholdRatio')) $('cfgCompactThresholdRatio').disabled = !autoOn;
       if ($('cfgCompactRatioTitlePct')) $('cfgCompactRatioTitlePct').textContent = `${pct}%`;
       if ($('cfgCompactRatioExample')) {
-        const sampleK = ((128000 * ratio) / 1000).toFixed(1).replace(/\.0$/, '');
+        const sampleK = ((1000000 * ratio) / 1000).toFixed(0);
         $('cfgCompactRatioExample').textContent = `${sampleK}k`;
       }
       if ($('cfgCompactEffectiveHint')) {
         if (!autoOn) {
           $('cfgCompactEffectiveHint').textContent = '当前使用下方手动阈值';
-        } else if (effectiveTok !== null && Number.isFinite(Number(effectiveTok)) && Number(effectiveTok) > 0) {
-          $('cfgCompactEffectiveHint').textContent = `当前生效 (${pct}%): ${Number(effectiveTok).toLocaleString()} tok`;
         } else {
-          $('cfgCompactEffectiveHint').textContent = `保存后按当前模型上下文的 ${pct}% 自动计算`;
+          const effVal = effectiveTok !== null && Number.isFinite(Number(effectiveTok)) && Number(effectiveTok) > 0
+            ? Number(effectiveTok)
+            : Number(info?.threshold_tokens || 0);
+          if (info && info.context_window) {
+            const winK = Math.round(info.context_window / 1000);
+            const inPart = info.max_input_tokens ? ` · 输入上限 ${Math.round(info.max_input_tokens / 1000)}k` : '';
+            const outPart = info.max_output_tokens ? ` · 输出上限 ${Math.round(info.max_output_tokens / 1000)}k` : '';
+            const policyPart = info.policy === 'high_watermark_below_512k'
+              ? '<512k 高水位保底'
+              : `≥512k 按 ${pct}%`;
+            const srcLabel = formatLimitSourceLabel(info.source);
+            $('cfgCompactEffectiveHint').textContent =
+              `当前窗口 ${winK}k${inPart}${outPart} [${srcLabel}] · ${policyPart} → 生效 ${effVal.toLocaleString()} tok`;
+          } else if (effVal > 0) {
+            $('cfgCompactEffectiveHint').textContent = `当前生效: ${effVal.toLocaleString()} tok`;
+          } else {
+            $('cfgCompactEffectiveHint').textContent = `保存后按当前模型上下文自动计算（≥512k 用 ${pct}%，<512k 用高水位）`;
+          }
         }
+      }
+    }
+
+    async function probeActiveSettingsModelLimits() {
+      const btn = $('cfgProbeActiveLimitsBtn');
+      if (!btn) return;
+      btn.disabled = true;
+      btn.textContent = '探测中…';
+      try {
+        const chosenPair = ($('cfgAgentDefaultModelSelect')?.value || '').trim();
+        let providerId = null;
+        let model = '';
+        if (chosenPair && chosenPair.includes('::')) {
+          const idx = chosenPair.indexOf('::');
+          providerId = chosenPair.slice(0, idx);
+          model = chosenPair.slice(idx + 2);
+        }
+        const res = await api('/api/providers/probe-model-limits', {
+          method: 'POST',
+          body: JSON.stringify({ providerId, model, forceRefresh: true }),
+        });
+        state._activeModelLimitsInfo = res.compactThresholdInfo || null;
+        syncCompactThresholdUi(res.compactThresholdInfo?.threshold_tokens || null, state._activeModelLimitsInfo);
+        showToast(res.message || '模型上限探测完成', res.ok ? 'ok' : 'info');
+      } catch (e) {
+        showToast('探测模型上限失败: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '从 API 重新探测上限';
       }
     }
 
@@ -6194,6 +6384,15 @@
       }
     });
     $('provFetchModelsBtn')?.addEventListener('click', fetchModelsForWizard);
+    $('provProbeLimitsBtn')?.addEventListener('click', probeWizardModelLimits);
+    $('cfgProbeActiveLimitsBtn')?.addEventListener('click', probeActiveSettingsModelLimits);
+    ['provLimitContextInput', 'provLimitInputInput', 'provLimitOutputInput'].forEach((id) => {
+      $(id)?.addEventListener('change', () => {
+        commitWizardCurrentModelLimitsFromInputs(true);
+        const srcBadge = $('provLimitSourceBadge');
+        if (srcBadge) srcBadge.textContent = '来源: 手动指定';
+      });
+    });
     $('saveProviderWizardBtn')?.addEventListener('click', saveProviderWizard);
     $('newSkillFormBtn').onclick = () => startNewSkillForm(null);
     $('refreshSkillsBtn').onclick = async () => {

@@ -68,9 +68,10 @@ def test_m1_m2_model_windows_openrouter_pricing_and_overflow_patterns():
     assert estimate_llm_cost_usd("anthropic/claude-sonnet-4:thinking", 100_000, 10_000) > 0.0
     assert estimate_llm_cost_usd("gpt-5", 1_000_000, 0) == pytest.approx(1.25)
 
-    # M1: 4k window never clamped to 100% (clamped at 80% = 3,200); elevated ratio > 0.60 scales past 512k
-    assert resolve_compact_threshold("tiny-4k") == 3_200
-    assert resolve_compact_threshold("deepseek-v4.1-flash-1214", ratio=0.60) == 512_000
+    # M1: <512k tiny 4k window uses 85% high watermark (3,400, never 100%); >=512k scales by ratio (50%/60%/75%)
+    assert resolve_compact_threshold("tiny-4k") == 3_400
+    assert resolve_compact_threshold("deepseek-v4.1-flash-1214", ratio=0.50) == 500_000
+    assert resolve_compact_threshold("deepseek-v4.1-flash-1214", ratio=0.60) == 600_000
     assert resolve_compact_threshold("deepseek-v4.1-flash-1214", ratio=0.75) == 750_000
 
     # M2: Full provider context-overflow detection (EN + ZH + OpenRouter metadata.raw + 413 vs 429)

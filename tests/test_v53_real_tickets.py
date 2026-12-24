@@ -63,14 +63,16 @@ def test_dynamic_compact_threshold_scales_with_model_context_window(tmp_path: Pa
     assert infer_model_context_window("moonshot-v1-32k") == 32_000
     assert infer_model_context_window("qwen2.5-coder:7b") == 32_000
 
-    # 60% of 1M capped at 512k; 60% of 200k = 120k; 60% of 128k = 76.8k; explicit override honored
-    assert resolve_compact_threshold("deepseek-v4.1-flash-1214") == 512_000
-    assert resolve_compact_threshold("claude-3-7-sonnet-latest") == 120_000
-    assert resolve_compact_threshold("deepseek-chat") == 76_800
-    assert resolve_compact_threshold("moonshot-v1-32k") == 19_200
+    # Tiered dynamic policy: >=512k uses configured ratio (60% of 1M = 600k);
+    # <512k skips 50%-60% early compaction and uses high-watermark (85% of window); explicit override honored.
+    assert resolve_compact_threshold("deepseek-v4.1-flash-1214") == 600_000
+    assert resolve_compact_threshold("deepseek-v4.1-flash-1214", ratio=0.50) == 500_000
+    assert resolve_compact_threshold("claude-3-7-sonnet-latest") == 170_000
+    assert resolve_compact_threshold("deepseek-chat") == 108_800
+    assert resolve_compact_threshold("moonshot-v1-32k") == 27_200
     assert resolve_compact_threshold("deepseek-v4.1-flash-1214", explicit_tokens=11_000) == 11_000
 
-    # Verify EvalRunner adaptive_harness resolves 512k dynamically for deepseek-v4.1-flash-1214
+    # Verify EvalRunner adaptive_harness resolves 600k (60% of 1M) dynamically for deepseek-v4.1-flash-1214
     from forge_agent.storage.store import SessionStore
 
     cfg = Settings(forge_db_path=str(tmp_path / "dyn.db"))
@@ -78,10 +80,11 @@ def test_dynamic_compact_threshold_scales_with_model_context_window(tmp_path: Pa
     runner = EvalRunner(cfg)
     stub_llm = Mock()
     stub_llm.model = "deepseek-v4.1-flash-1214"
+    stub_llm.base_url = ""
     harness = runner._build_strategy_harness(
         EVAL_STRATEGIES["adaptive_harness"], stub_llm, tmp_path, "local", store
     )
-    assert harness.context.compact_threshold_tokens == 512_000
+    assert harness.context.compact_threshold_tokens == 600_000
 
 
 async def test_e2_all_12_tickets_reproduce_on_baseline_and_pass_with_reference_patch():

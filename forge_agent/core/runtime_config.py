@@ -9,7 +9,12 @@ from typing import Any
 
 from forge_agent.config import Settings
 from forge_agent.core.crypto import is_encrypted_secret, mask_api_key
-from forge_agent.core.llm import LLMClient, OpenAICompatibleClient, resolve_session_compact_threshold
+from forge_agent.core.llm import (
+    LLMClient,
+    OpenAICompatibleClient,
+    describe_compact_threshold,
+    resolve_session_compact_threshold,
+)
 from forge_agent.core.providers import (
     DEFAULT_COMPLETIONS_PATH,
     PROVIDER_PRESETS,
@@ -128,6 +133,12 @@ class RuntimeLLMConfig:
                 val = data.get(key)
                 if isinstance(val, int) and not isinstance(val, bool):
                     setattr(s, attr, val)
+            if "max_output_tokens" in data:
+                raw_mot = data.get("max_output_tokens")
+                if raw_mot is None:
+                    s.forge_max_output_tokens = None
+                elif isinstance(raw_mot, int) and not isinstance(raw_mot, bool):
+                    s.forge_max_output_tokens = raw_mot if raw_mot > 0 else None
             if isinstance(data.get("compact_threshold_ratio"), (int, float)) and not isinstance(
                 data.get("compact_threshold_ratio"), bool
             ):
@@ -170,6 +181,7 @@ class RuntimeLLMConfig:
             "max_steps": s.forge_max_steps,
             "max_token_budget": s.forge_max_token_budget,
             "max_cost_usd": s.forge_max_cost_usd,
+            "max_output_tokens": s.forge_max_output_tokens,
             "compact_threshold_tokens": s.forge_compact_threshold_tokens,
             "auto_compact_threshold": s.forge_auto_compact_threshold,
             "compact_threshold_ratio": s.forge_compact_threshold_ratio,
@@ -307,6 +319,22 @@ class RuntimeLLMConfig:
 
     def to_full_settings_dict(self) -> dict[str, Any]:
         s = self._settings
+        creds = self.resolve_credentials()
+        active_model = creds.get("model") or self.effective_default_model()
+        active_url = creds.get("base_url") or ""
+        effective_thresh = resolve_session_compact_threshold(
+            s, active_model, base_url=active_url
+        )
+        active_limits_info = (
+            describe_compact_threshold(
+                active_model,
+                explicit_tokens=0 if s.forge_auto_compact_threshold else effective_thresh,
+                ratio=s.forge_compact_threshold_ratio,
+                base_url=active_url,
+            )
+            if active_model
+            else None
+        )
         return {
             **self.to_public_dict(),
             "fallback_base_url": self.fallback_base_url,
@@ -320,12 +348,12 @@ class RuntimeLLMConfig:
             "max_steps": s.forge_max_steps,
             "max_token_budget": s.forge_max_token_budget,
             "max_cost_usd": s.forge_max_cost_usd,
+            "max_output_tokens": s.forge_max_output_tokens,
             "compact_threshold_tokens": s.forge_compact_threshold_tokens,
             "auto_compact_threshold": s.forge_auto_compact_threshold,
             "compact_threshold_ratio": s.forge_compact_threshold_ratio,
-            "effective_compact_threshold_tokens": resolve_session_compact_threshold(
-                s, self.effective_default_model()
-            ),
+            "effective_compact_threshold_tokens": effective_thresh,
+            "active_model_limits": active_limits_info,
             "tool_output_max_chars": s.forge_tool_output_max_chars,
             "doom_loop_threshold": s.forge_doom_loop_threshold,
             "subagent_max_steps": s.forge_subagent_max_steps,
@@ -400,6 +428,12 @@ class RuntimeLLMConfig:
             if isinstance(val, int) and not isinstance(val, bool):
                 setattr(s, attr, max(lo, min(hi, val)))
 
+        if "max_output_tokens" in updates:
+            raw_mot = updates.get("max_output_tokens")
+            if raw_mot is None:
+                s.forge_max_output_tokens = None
+            elif isinstance(raw_mot, int) and not isinstance(raw_mot, bool):
+                s.forge_max_output_tokens = min(4_000_000, raw_mot) if raw_mot > 0 else None
         if isinstance(updates.get("compact_threshold_ratio"), (int, float)) and not isinstance(
             updates.get("compact_threshold_ratio"), bool
         ):

@@ -539,10 +539,11 @@ class ExplorerSubagent:
         )
         raw_model = getattr(llm, "model", "")
         init_model = raw_model.strip() if isinstance(raw_model, str) else ""
+        init_base_url = str(getattr(llm, "base_url", "") or "").strip()
         resolved_compact = (
             int(compact_threshold_tokens)
             if self._compact_threshold_pinned
-            else (resolve_compact_threshold(init_model) if init_model else 64_000)
+            else (resolve_compact_threshold(init_model, base_url=init_base_url) if init_model else 64_000)
         )
         self.context = ContextManager(
             tool_output_max_chars=tool_output_max_chars,
@@ -609,9 +610,17 @@ class ExplorerSubagent:
             if self._compact_threshold_pinned:
                 return
             served_model = str(getattr(resp, "model", "") or "").strip()
-            if served_model and served_model != current_model:
-                current_model = served_model
-                active_ctx.compact_threshold_tokens = resolve_compact_threshold(served_model)
+            served_url = str(
+                getattr(resp, "endpoint", "")
+                or getattr(self.llm, "last_base_url", "")
+                or getattr(self.llm, "base_url", "")
+                or ""
+            ).strip()
+            if served_model:
+                new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
+                if served_model != current_model or new_thresh != active_ctx.compact_threshold_tokens:
+                    current_model = served_model
+                    active_ctx.compact_threshold_tokens = new_thresh
 
         total_tokens = 0
         prompt_tokens = 0
@@ -1071,10 +1080,11 @@ class WorkerSubagent:
         )
         raw_model = getattr(llm, "model", "")
         init_model = raw_model.strip() if isinstance(raw_model, str) else ""
+        init_base_url = str(getattr(llm, "base_url", "") or "").strip()
         resolved_compact = (
             int(compact_threshold_tokens)
             if self._compact_threshold_pinned
-            else (resolve_compact_threshold(init_model) if init_model else 64_000)
+            else (resolve_compact_threshold(init_model, base_url=init_base_url) if init_model else 64_000)
         )
         self.context = ContextManager(
             tool_output_max_chars=tool_output_max_chars,
@@ -1224,9 +1234,17 @@ class WorkerSubagent:
                 if self._compact_threshold_pinned:
                     return
                 served_model = str(getattr(resp, "model", "") or "").strip()
-                if served_model and served_model != current_model:
-                    current_model = served_model
-                    active_ctx.compact_threshold_tokens = resolve_compact_threshold(served_model)
+                served_url = str(
+                    getattr(resp, "endpoint", "")
+                    or getattr(self.llm, "last_base_url", "")
+                    or getattr(self.llm, "base_url", "")
+                    or ""
+                ).strip()
+                if served_model:
+                    new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
+                    if served_model != current_model or new_thresh != active_ctx.compact_threshold_tokens:
+                        current_model = served_model
+                        active_ctx.compact_threshold_tokens = new_thresh
 
             worker_fingerprints: dict[str, tuple[int, str]] = {}
             stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)

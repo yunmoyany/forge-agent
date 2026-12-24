@@ -184,6 +184,7 @@ class CreateProviderRequest(BaseModel):
     completionsPath: str = Field(default=DEFAULT_COMPLETIONS_PATH, max_length=200)
     apiKey: str = Field(default="", max_length=1000)
     models: list[str] = Field(default_factory=list)
+    modelLimits: dict[str, dict[str, Any]] | None = None
     defaultModel: str = Field(default="", max_length=200)
     enabled: bool = True
     isDefault: bool | None = None
@@ -197,6 +198,7 @@ class UpdateProviderRequest(BaseModel):
     apiKey: str | None = Field(default=None, max_length=1000)
     clearApiKey: bool = False
     models: list[str] | None = None
+    modelLimits: dict[str, dict[str, Any]] | None = None
     defaultModel: str | None = Field(default=None, max_length=200)
     enabled: bool | None = None
     isDefault: bool | None = None
@@ -206,6 +208,22 @@ class FetchProviderModelsRequest(BaseModel):
     baseUrl: str = Field(min_length=1, max_length=500)
     apiKey: str = Field(default="", max_length=1000)
     providerId: str | None = None
+
+
+class ProbeModelLimitsRequest(BaseModel):
+    baseUrl: str = Field(default="", max_length=500)
+    apiKey: str = Field(default="", max_length=1000)
+    model: str = Field(default="", max_length=200)
+    providerId: str | None = None
+    forceRefresh: bool = True
+
+
+class UpdateProviderModelLimitsRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    contextWindow: int | None = Field(default=None, ge=1024, le=50_000_000)
+    maxInputTokens: int | None = Field(default=None, ge=1024, le=50_000_000)
+    maxOutputTokens: int | None = Field(default=None, ge=64, le=4_000_000)
+    clear: bool = False
 
 
 class TestProviderRequest(BaseModel):
@@ -237,6 +255,7 @@ class UpdateGlobalSettingsRequest(BaseModel):
     max_steps: int | None = None
     max_token_budget: int | None = None
     max_cost_usd: float | None = Field(default=None, ge=0.0, le=100.0)
+    max_output_tokens: int | None = Field(default=None, ge=0, le=4_000_000)
     compact_threshold_tokens: int | None = None
     auto_compact_threshold: bool | None = None
     compact_threshold_ratio: float | None = Field(default=None, ge=0.20, le=0.90)

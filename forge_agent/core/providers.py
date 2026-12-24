@@ -649,13 +649,29 @@ async def fetch_remote_models(
 
             model_ids = _extract_model_ids(data)
             if model_ids:
+                from forge_agent.core.model_limits import (
+                    extract_model_limits_map,
+                    get_model_limits_registry,
+                )
+
+                limits_map = extract_model_limits_map(
+                    data, base_url=clean_base, detail=f"GET {final_url}"
+                )
+                if limits_map:
+                    get_model_limits_registry().record_probe_batch(clean_base, limits_map)
                 return {
                     "ok": True,
                     "models": model_ids,
+                    "modelLimits": {mid: lim.to_storage_dict() for mid, lim in limits_map.items()},
+                    "limitsDetectedCount": len(limits_map),
                     "count": len(model_ids),
                     "sourceUrl": final_url,
                     "triedUrls": candidates,
-                    "message": f"成功拉取 {len(model_ids)} 个模型。",
+                    "message": (
+                        f"成功拉取 {len(model_ids)} 个模型（其中 {len(limits_map)} 个已自动读取上下文/输出上限）。"
+                        if limits_map
+                        else f"成功拉取 {len(model_ids)} 个模型（该接口未返回上下文上限字段，可在下方手动补充或自动兜底）。"
+                    ),
                 }
             last_error = "接口返回空模型列表"
 
@@ -815,6 +831,7 @@ class ProviderStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.cipher = SecretCipher(self.db_path.parent, master_key=master_key)
         self._init_db()
+        self.sync_all_limits_to_registry()
 
     @contextmanager
     def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -852,6 +869,7 @@ class ProviderStore:
                     completions_path TEXT NOT NULL DEFAULT '/v1/chat/completions',
                     api_key_encrypted TEXT NOT NULL DEFAULT '',
                     models_json TEXT NOT NULL DEFAULT '[]',
+                    model_limits_json TEXT NOT NULL DEFAULT '{}',
                     default_model TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     is_default INTEGER NOT NULL DEFAULT 0,
@@ -862,6 +880,38 @@ class ProviderStore:
                     ON llm_providers(is_default DESC, enabled DESC, created_at ASC);
                 """
             )
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(llm_providers)").fetchall()
+            }
+            if "model_limits_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE llm_providers ADD COLUMN model_limits_json TEXT NOT NULL DEFAULT '{}'"
+                )
+
+    @staticmethod
+    def _normalize_model_limits_map(raw_map: Any, *, default_source: str = "user_override") -> dict[str, dict[str, Any]]:
+        from forge_agent.core.model_limits import ModelLimits
+
+        if not isinstance(raw_map, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for mid, entry in raw_map.items():
+            clean_mid = str(mid or "").strip()
+            if not clean_mid:
+                continue
+            lim = ModelLimits.from_dict(entry, model=clean_mid, default_source=default_source)  # type: ignore[arg-type]
+            if lim is not None:
+                out[clean_mid] = lim.to_storage_dict()
+        return out
+
+    def sync_all_limits_to_registry(self) -> None:
+        """Push all persisted provider model_limits into the global in-memory ModelLimitsRegistry."""
+        from forge_agent.core.model_limits import get_model_limits_registry
+
+        reg = get_model_limits_registry()
+        for prov in self.list_providers(include_disabled=False, include_secret=False):
+            reg.sync_provider_limits(prov.get("baseUrl", ""), prov.get("modelLimits"))
 
     def _decrypt_stored_key(self, encrypted_value: str) -> tuple[str, bool]:
         raw = (encrypted_value or "").strip()
@@ -886,6 +936,12 @@ class ProviderStore:
                 models_raw = []
         except (TypeError, json.JSONDecodeError):
             models_raw = []
+        try:
+            limits_raw = json.loads(row["model_limits_json"] or "{}") if "model_limits_json" in row.keys() else {}
+            if not isinstance(limits_raw, dict):
+                limits_raw = {}
+        except (TypeError, json.JSONDecodeError):
+            limits_raw = {}
         models, default_model = normalize_models_list(models_raw, str(row["default_model"] or ""))
         item: dict[str, Any] = {
             "id": str(row["id"]),
@@ -899,6 +955,7 @@ class ProviderStore:
             "requiresApiKey": not local,
             "isReady": bool(decrypted_key) or local,
             "models": models,
+            "modelLimits": limits_raw,
             "defaultModel": default_model,
             "enabled": bool(row["enabled"]),
             "isDefault": bool(row["is_default"]),
@@ -987,6 +1044,7 @@ class ProviderStore:
         completions_path: str = DEFAULT_COMPLETIONS_PATH,
         api_key: str = "",
         models: list[str] | None = None,
+        model_limits: dict[str, Any] | None = None,
         default_model: str = "",
         enabled: bool = True,
         is_default: bool | None = None,
@@ -1002,6 +1060,7 @@ class ProviderStore:
             raise ValueError(url_err)
 
         clean_models, clean_default_model = normalize_models_list(models, default_model)
+        clean_limits = self._normalize_model_limits_map(model_limits)
         encrypted_key = self.cipher.encrypt(api_key) if (api_key or "").strip() else ""
         pid = f"prov_{uuid.uuid4().hex[:10]}"
         now = _utc_now()
@@ -1021,9 +1080,9 @@ class ProviderStore:
                 """
                 INSERT INTO llm_providers (
                     id, name, provider_type, base_url, completions_path,
-                    api_key_encrypted, models_json, default_model,
+                    api_key_encrypted, models_json, model_limits_json, default_model,
                     enabled, is_default, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pid,
@@ -1033,6 +1092,7 @@ class ProviderStore:
                     clean_path,
                     encrypted_key,
                     json.dumps(clean_models, ensure_ascii=False),
+                    json.dumps(clean_limits, ensure_ascii=False),
                     clean_default_model,
                     1 if enabled else 0,
                     1 if make_default else 0,
@@ -1040,7 +1100,12 @@ class ProviderStore:
                     now,
                 ),
             )
-        return self.get_provider(pid)  # type: ignore[return-value]
+        created = self.get_provider(pid)
+        if created and enabled:
+            from forge_agent.core.model_limits import get_model_limits_registry
+
+            get_model_limits_registry().sync_provider_limits(created["baseUrl"], created.get("modelLimits"))
+        return created  # type: ignore[return-value]
 
     def update_provider(
         self,
@@ -1053,6 +1118,7 @@ class ProviderStore:
         api_key: str | None = None,
         clear_api_key: bool = False,
         models: list[str] | None = None,
+        model_limits: dict[str, Any] | None = None,
         default_model: str | None = None,
         enabled: bool | None = None,
         is_default: bool | None = None,
@@ -1100,6 +1166,22 @@ class ProviderStore:
             target_default = str(row["default_model"] or "") if default_model is None else default_model
             clean_models, clean_default_model = normalize_models_list(target_models, target_default)
 
+            try:
+                existing_limits = (
+                    json.loads(row["model_limits_json"] or "{}")
+                    if "model_limits_json" in row.keys()
+                    else {}
+                )
+                if not isinstance(existing_limits, dict):
+                    existing_limits = {}
+            except (TypeError, json.JSONDecodeError):
+                existing_limits = {}
+            clean_limits = (
+                existing_limits
+                if model_limits is None
+                else self._normalize_model_limits_map(model_limits)
+            )
+
             new_enabled = bool(row["enabled"]) if enabled is None else bool(enabled)
             new_is_default = bool(row["is_default"]) if is_default is None else bool(is_default)
             if not new_enabled:
@@ -1112,7 +1194,7 @@ class ProviderStore:
                 """
                 UPDATE llm_providers
                 SET name = ?, provider_type = ?, base_url = ?, completions_path = ?,
-                    api_key_encrypted = ?, models_json = ?, default_model = ?,
+                    api_key_encrypted = ?, models_json = ?, model_limits_json = ?, default_model = ?,
                     enabled = ?, is_default = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -1123,6 +1205,7 @@ class ProviderStore:
                     new_path,
                     new_enc_key,
                     json.dumps(clean_models, ensure_ascii=False),
+                    json.dumps(clean_limits, ensure_ascii=False),
                     clean_default_model,
                     1 if new_enabled else 0,
                     1 if new_is_default else 0,
@@ -1143,14 +1226,80 @@ class ProviderStore:
                     if nxt:
                         conn.execute("UPDATE llm_providers SET is_default = 1 WHERE id = ?", (nxt["id"],))
 
-        return self.get_provider(provider_id)
+        updated = self.get_provider(provider_id)
+        if updated:
+            from forge_agent.core.model_limits import get_model_limits_registry
+
+            reg = get_model_limits_registry()
+            if origin_changed and old_url:
+                reg.clear_provider_limits(old_url)
+            if updated["enabled"]:
+                reg.sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
+            else:
+                reg.clear_provider_limits(updated["baseUrl"])
+        return updated
+
+    def update_provider_model_limits(
+        self,
+        provider_id: str,
+        limits_updates: dict[str, Any],
+        *,
+        clear_models: list[str] | None = None,
+        overwrite_user: bool = False,
+        default_source: str = "user_override",
+    ) -> dict[str, Any] | None:
+        """Merge or clear per-model limits on a provider without clobbering user_override on auto-probe."""
+        with self._connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+            if not row:
+                return None
+            try:
+                existing = (
+                    json.loads(row["model_limits_json"] or "{}")
+                    if "model_limits_json" in row.keys()
+                    else {}
+                )
+                if not isinstance(existing, dict):
+                    existing = {}
+            except (TypeError, json.JSONDecodeError):
+                existing = {}
+
+            for rm_mid in clear_models or []:
+                existing.pop(str(rm_mid).strip(), None)
+
+            normalized = self._normalize_model_limits_map(limits_updates, default_source=default_source)
+            for mid, entry in normalized.items():
+                prev = existing.get(mid)
+                if (
+                    not overwrite_user
+                    and isinstance(prev, dict)
+                    and prev.get("source") == "user_override"
+                    and entry.get("source") != "user_override"
+                ):
+                    continue
+                existing[mid] = entry
+
+            conn.execute(
+                "UPDATE llm_providers SET model_limits_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(existing, ensure_ascii=False), _utc_now(), provider_id),
+            )
+        updated = self.get_provider(provider_id)
+        if updated and updated["enabled"]:
+            from forge_agent.core.model_limits import get_model_limits_registry
+
+            get_model_limits_registry().sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
+        return updated
 
     def delete_provider(self, provider_id: str) -> bool:
+        deleted_url = ""
         with self._connect(immediate=True) as conn:
-            row = conn.execute("SELECT is_default FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+            row = conn.execute(
+                "SELECT is_default, base_url FROM llm_providers WHERE id = ?", (provider_id,)
+            ).fetchone()
             if not row:
                 return False
             was_default = bool(row["is_default"])
+            deleted_url = str(row["base_url"] or "")
             conn.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
             if was_default:
                 nxt = conn.execute(
@@ -1158,4 +1307,9 @@ class ProviderStore:
                 ).fetchone()
                 if nxt:
                     conn.execute("UPDATE llm_providers SET is_default = 1 WHERE id = ?", (nxt["id"],))
-            return True
+        if deleted_url:
+            from forge_agent.core.model_limits import get_model_limits_registry
+
+            get_model_limits_registry().clear_provider_limits(deleted_url)
+            self.sync_all_limits_to_registry()
+        return True

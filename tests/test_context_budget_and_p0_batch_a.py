@@ -74,8 +74,8 @@ async def test_a1_dynamic_compaction_persists_across_settings_reload_and_full_st
     rc2 = RuntimeLLMConfig(cfg2, config_path=cfg_path)
     assert cfg2.forge_auto_compact_threshold is True
     assert "forge_compact_threshold_tokens" not in cfg2.model_fields_set
-    assert resolve_session_compact_threshold(cfg2, "deepseek-v4.1-flash-1214") == 512_000
-    assert rc2.to_full_settings_dict()["effective_compact_threshold_tokens"] == 512_000
+    assert resolve_session_compact_threshold(cfg2, "deepseek-v4.1-flash-1214") == 600_000
+    assert rc2.to_full_settings_dict()["effective_compact_threshold_tokens"] == 600_000
 
     store = SessionStore(db_path)
     harness, _ = assemble_harness(
@@ -85,7 +85,7 @@ async def test_a1_dynamic_compaction_persists_across_settings_reload_and_full_st
         store=store,
         approvals=ApprovalManager(),
     )
-    assert harness.context.compact_threshold_tokens == 512_000
+    assert harness.context.compact_threshold_tokens == 600_000
     assert harness.context.auto_compact_threshold is True
 
     # 2. Legacy llm_config.json migration: 64000 keeps auto, customized value stays manual
@@ -93,7 +93,7 @@ async def test_a1_dynamic_compaction_persists_across_settings_reload_and_full_st
     cfg_leg_default = Settings(_env_file=None, forge_db_path=str(db_path))
     RuntimeLLMConfig(cfg_leg_default, config_path=cfg_path)
     assert cfg_leg_default.forge_auto_compact_threshold is True
-    assert resolve_session_compact_threshold(cfg_leg_default, "deepseek-v4.1-flash-1214") == 512_000
+    assert resolve_session_compact_threshold(cfg_leg_default, "deepseek-v4.1-flash-1214") == 600_000
 
     cfg_path.write_text(json.dumps({"compact_threshold_tokens": 95000}), encoding="utf-8")
     cfg_leg_custom = Settings(_env_file=None, forge_db_path=str(db_path))
@@ -129,9 +129,9 @@ async def test_a1_dynamic_compaction_persists_across_settings_reload_and_full_st
         light_detail = client.get(f"/api/sessions/{sid}?light=1").json()
         breakdown = client.get(f"/api/sessions/{sid}/context-breakdown").json()
 
-        assert full_detail["stats"]["compact_threshold_tokens"] == 512_000
-        assert light_detail["stats"]["compact_threshold_tokens"] == 512_000
-        assert breakdown["compact_threshold_tokens"] == 512_000
+        assert full_detail["stats"]["compact_threshold_tokens"] == 600_000
+        assert light_detail["stats"]["compact_threshold_tokens"] == 600_000
+        assert breakdown["compact_threshold_tokens"] == 600_000
         # light=1 must include SYSTEM_PROMPT / observed LLM prompt_tokens and never collapse to ~10 tokens
         assert light_detail["stats"]["context_tokens_est"] >= 12_000
 
@@ -168,7 +168,7 @@ async def test_a1_dynamic_compaction_persists_across_settings_reload_and_full_st
         model="deepseek-v4.1-flash-1214",
         sandbox_mode="local",
     )
-    assert "/ 512000 tok" in out
+    assert "/ 600000 tok" in out
 
 
 @pytest.mark.asyncio
@@ -186,11 +186,11 @@ async def test_a2_subagent_defaults_budget_scaling_and_worker_stuck_detector(tmp
     assert exp.max_steps == 15
     assert exp.max_token_budget is None
     assert exp.context.tool_output_max_chars == 30_000
-    assert exp.context.compact_threshold_tokens == 512_000
+    assert exp.context.compact_threshold_tokens == 600_000
     assert wrk.max_steps == 25
     assert wrk.max_token_budget is None
     assert wrk.context.tool_output_max_chars == 30_000
-    assert wrk.context.compact_threshold_tokens == 512_000
+    assert wrk.context.compact_threshold_tokens == 600_000
 
     # Subagents do NOT artificially stop at 240k+ cumulative tokens when max_token_budget=None,
     # and DO respect parent.budget_exhausted() when parent budget runs out.
@@ -333,9 +333,9 @@ async def test_a3_transcript_bound_cjk_tokens_always_rules_repomap_lru_and_failo
         store=store,
         approvals=ApprovalManager(),
     )
-    assert harness.context.compact_threshold_tokens == 512_000
+    assert harness.context.compact_threshold_tokens == 600_000
     await harness.run(session_id=sess["id"], user_input="hi")
-    assert harness.context.compact_threshold_tokens == 76_800
+    assert harness.context.compact_threshold_tokens == 108_800
 
 
 def test_a4_a7_rate_limiter_live_updates_existing_buckets(tmp_path: Path):

@@ -117,6 +117,7 @@ def assemble_harness(
         cfg,
         str(getattr(llm, "model", "") or ""),
         explicit_tokens=compact_threshold_tokens,
+        base_url=str(getattr(llm, "base_url", "") or ""),
     )
     dynamic_auto_compact = bool(
         (compact_threshold_tokens is None or compact_threshold_tokens <= 0)

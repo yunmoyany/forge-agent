@@ -540,7 +540,7 @@ def eval_list() -> None:
     s_table.add_column("Compact Threshold", justify="right")
     for s in EVAL_STRATEGIES.values():
         if s.compact_threshold_tokens == 0:
-            compact_disp = "dynamic (60% / max 512k)"
+            compact_disp = "dynamic (>=512k: 60%, <512k: 85%)"
         elif s.compact_threshold_tokens < 0:
             compact_disp = "disabled (overflow only)"
         else:

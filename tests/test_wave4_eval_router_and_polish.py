@@ -252,7 +252,7 @@ def test_t7_eval_strategies_dynamic_compaction_and_bug12_spill(tmp_path: Path):
         EVAL_STRATEGIES["adaptive_harness"], dummy_llm, tmp_path, "local", store, max_steps_override=9
     )
     assert h_dyn.context.auto_compact_threshold is True
-    assert h_dyn.context.compact_threshold_tokens == 512_000
+    assert h_dyn.context.compact_threshold_tokens == 600_000
     assert h_dyn.max_steps == 9
 
     # bug-12-noisy-pipeline-spill exceeds 30k default spill threshold

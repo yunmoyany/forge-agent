@@ -23,6 +23,7 @@ from forge_agent.core.llm import (
     is_context_overflow_error,
     resolve_compact_threshold,
 )
+from forge_agent.core.model_limits import calibrate_limits_from_error, ensure_model_limits
 from forge_agent.core.mentions import resolve_at_mentions
 from forge_agent.core.redaction import redact_secrets, redact_text, redact_value
 from forge_agent.core.post_hooks import (
@@ -328,6 +329,37 @@ class AgentHarness:
         current_step = 0
         try:
             await asyncio.to_thread(self.context.bind_session, self.store, session_id, workspace_root, self.sandbox.mode)
+            if self.context.auto_compact_threshold:
+                # Non-blocking live discovery of `(context_window, max_input, max_output)` via API
+                # (0ms when already cached, user-overridden, or error-calibrated; gracefully skipped on mock LLMs).
+                primary_client = (
+                    self.llm.clients[0]
+                    if hasattr(self.llm, "clients") and getattr(self.llm, "clients")
+                    else self.llm
+                )
+                init_model = str(getattr(primary_client, "model", "") or getattr(self.llm, "model", "") or "").strip()
+                init_url = str(
+                    getattr(primary_client, "raw_base_url", "")
+                    or getattr(primary_client, "base_url", "")
+                    or getattr(self.llm, "base_url", "")
+                    or ""
+                ).strip()
+                init_key = str(getattr(primary_client, "_api_key", "") or "").strip()
+                if init_model and init_url.lower().startswith(("http://", "https://")):
+                    try:
+                        await asyncio.wait_for(
+                            ensure_model_limits(
+                                init_model, base_url=init_url, api_key=init_key, timeout=2.5
+                            ),
+                            timeout=2.8,
+                        )
+                    except (asyncio.TimeoutError, Exception):
+                        pass
+                    self.context.compact_threshold_tokens = resolve_compact_threshold(
+                        init_model,
+                        ratio=self.context.compact_threshold_ratio,
+                        base_url=init_url,
+                    )
             if attached_mentions_ctx:
                 self.context.anchor_turn_attachment(user_msg_seq, attached_mentions_ctx)
             if self.context._mode_transition_note:
@@ -524,6 +556,19 @@ class AgentHarness:
                 try:
                     llm_resp = await _invoke_llm(llm_messages)
                 except Exception as exc:
+                    err_endpoint = str(
+                        getattr(self.llm, "last_base_url", "")
+                        or getattr(self.llm, "base_url", "")
+                        or ""
+                    )
+                    err_model = str(getattr(self.llm, "model", "") or "").strip()
+                    calibrated = calibrate_limits_from_error(exc, model=err_model, base_url=err_endpoint)
+                    if calibrated is not None and self.context.auto_compact_threshold and err_model:
+                        self.context.compact_threshold_tokens = resolve_compact_threshold(
+                            err_model,
+                            ratio=self.context.compact_threshold_ratio,
+                            base_url=err_endpoint,
+                        )
                     if not is_context_overflow_error(exc):
                         raise
                     # Multi-stage Automatic Context-Overflow Recovery (Stage 1: standard force compact / tool condense;
@@ -594,6 +639,7 @@ class AgentHarness:
                     expected_thresh = resolve_compact_threshold(
                         served_model,
                         ratio=self.context.compact_threshold_ratio,
+                        base_url=served_endpoint,
                     )
                     if expected_thresh != self.context.compact_threshold_tokens:
                         self.context.compact_threshold_tokens = expected_thresh

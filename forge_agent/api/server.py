@@ -35,6 +35,7 @@ from forge_agent.api.schemas import (
     GetMCPPromptRequest,
     ImportMCPJsonRequest,
     PermissionRuleRequest,
+    ProbeModelLimitsRequest,
     ReadMCPResourceRequest,
     RevertHunkRequest,
     RewindSessionRequest,
@@ -54,6 +55,7 @@ from forge_agent.api.schemas import (
     ToggleSkillRequest,
     UpdateGlobalSettingsRequest,
     UpdateLLMConfigRequest,
+    UpdateProviderModelLimitsRequest,
     UpdateProviderRequest,
     UpdateSessionRequest,
     WorkerHandoffAdoptRequest,
@@ -71,7 +73,8 @@ from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import SecurityPolicyHook
 from forge_agent.core.ignore import iter_workspace_files
-from forge_agent.core.llm import resolve_session_compact_threshold
+from forge_agent.core.llm import describe_compact_threshold, resolve_session_compact_threshold
+from forge_agent.core.model_limits import ensure_model_limits
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
@@ -822,6 +825,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 completions_path=req.completionsPath,
                 api_key=req.apiKey,
                 models=req.models,
+                model_limits=req.modelLimits,
                 default_model=req.defaultModel,
                 enabled=req.enabled,
                 is_default=req.isDefault,
@@ -833,13 +837,122 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/providers/fetch-models")
     async def fetch_provider_models(req: FetchProviderModelsRequest) -> dict[str, Any]:
         effective_key = (req.apiKey or "").strip()
-        if not effective_key and req.providerId:
+        matched_prov = None
+        if req.providerId:
             existing = llm_config.providers.get_provider(req.providerId, include_secret=True)
             # Only reuse a saved provider's decrypted API key when targeting the exact same origin
             # (prevents stored-key exfiltration via caller-supplied baseUrl override).
             if existing and same_origin(req.baseUrl, str(existing.get("baseUrl") or "")):
-                effective_key = str(existing.get("apiKey") or "").strip()
-        return await fetch_remote_models(base_url=req.baseUrl, api_key=effective_key)
+                matched_prov = existing
+                if not effective_key:
+                    effective_key = str(existing.get("apiKey") or "").strip()
+        res = await fetch_remote_models(base_url=req.baseUrl, api_key=effective_key)
+        if res.get("ok") and res.get("modelLimits") and matched_prov is not None:
+            llm_config.providers.update_provider_model_limits(
+                str(matched_prov["id"]),
+                res["modelLimits"],
+                overwrite_user=False,
+                default_source="api_probe",
+            )
+        return res
+
+    @app.post("/api/providers/probe-model-limits")
+    async def probe_provider_model_limits(req: ProbeModelLimitsRequest) -> dict[str, Any]:
+        target_url = (req.baseUrl or "").strip()
+        target_key = (req.apiKey or "").strip()
+        target_model = (req.model or "").strip()
+        matched_prov = None
+
+        if req.providerId:
+            existing = llm_config.providers.get_provider(req.providerId, include_secret=True)
+            if existing:
+                if not target_url:
+                    target_url = str(existing.get("baseUrl") or "").strip()
+                if same_origin(target_url, str(existing.get("baseUrl") or "")):
+                    matched_prov = existing
+                    if not target_key:
+                        target_key = str(existing.get("apiKey") or "").strip()
+                if not target_model:
+                    target_model = str(existing.get("defaultModel") or "").strip()
+
+        if not target_url or not target_model:
+            creds = llm_config.resolve_credentials(provider_id=req.providerId, model=target_model or None)
+            if not target_url:
+                target_url = str(creds.get("base_url") or "").strip()
+            if not target_key and same_origin(target_url, str(creds.get("base_url") or "")):
+                target_key = str(creds.get("api_key") or "").strip()
+            if not target_model:
+                target_model = str(creds.get("model") or "").strip()
+            if matched_prov is None and creds.get("provider_id"):
+                cand = llm_config.providers.get_provider(str(creds["provider_id"]), include_secret=False)
+                if cand and same_origin(target_url, str(cand.get("baseUrl") or "")):
+                    matched_prov = cand
+
+        if not target_model:
+            raise HTTPException(status_code=400, detail="请先指定模型名称后再探测上限。")
+
+        limits = await ensure_model_limits(
+            target_model,
+            base_url=target_url,
+            api_key=target_key,
+            timeout=6.0,
+            force_refresh=bool(req.forceRefresh),
+        )
+        if limits.source == "api_probe" and matched_prov is not None:
+            llm_config.providers.update_provider_model_limits(
+                str(matched_prov["id"]),
+                {target_model: limits.to_storage_dict()},
+                overwrite_user=False,
+                default_source="api_probe",
+            )
+        compact_info = describe_compact_threshold(
+            target_model,
+            ratio=cfg.forge_compact_threshold_ratio,
+            base_url=target_url,
+            limits=limits,
+        )
+        return {
+            "ok": limits.source in {"api_probe", "error_calibrated", "user_override"},
+            "model": target_model,
+            "baseUrl": target_url,
+            "limits": limits.to_dict(),
+            "compactThresholdInfo": compact_info,
+            "message": (
+                f"已从 API 读取 {target_model} 上限"
+                if limits.source == "api_probe"
+                else (
+                    f"使用已校准/手动指定的 {target_model} 上限（{limits.source}）"
+                    if limits.source in {"user_override", "error_calibrated"}
+                    else f"该 API 未返回 {target_model} 的上下文/输出字段，当前使用兜底估算，可在下方手动填写覆盖。"
+                )
+            ),
+        }
+
+    @app.patch("/api/providers/{provider_id}/model-limits")
+    async def patch_provider_model_limits(
+        provider_id: str, req: UpdateProviderModelLimitsRequest
+    ) -> dict[str, Any]:
+        prov = llm_config.providers.get_provider(provider_id)
+        if not prov:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        if req.clear:
+            updated = llm_config.providers.update_provider_model_limits(
+                provider_id, {}, clear_models=[req.model], overwrite_user=True
+            )
+        else:
+            entry: dict[str, Any] = {"source": "user_override", "detail": "manual override"}
+            if req.contextWindow is not None:
+                entry["contextWindow"] = req.contextWindow
+            if req.maxInputTokens is not None:
+                entry["maxInputTokens"] = req.maxInputTokens
+            if req.maxOutputTokens is not None:
+                entry["maxOutputTokens"] = req.maxOutputTokens
+            if len(entry) <= 2:
+                raise HTTPException(status_code=400, detail="请至少填写上下文窗口、最大输入或最大输出中的一项。")
+            updated = llm_config.providers.update_provider_model_limits(
+                provider_id, {req.model: entry}, overwrite_user=True, default_source="user_override"
+            )
+        return {"provider": updated, **_providers_state_payload()}
 
     @app.put("/api/providers/{provider_id}")
     async def update_provider(provider_id: str, req: UpdateProviderRequest) -> dict[str, Any]:
@@ -853,6 +966,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 api_key=req.apiKey,
                 clear_api_key=req.clearApiKey,
                 models=req.models,
+                model_limits=req.modelLimits,
                 default_model=req.defaultModel,
                 enabled=req.enabled,
                 is_default=req.isDefault,
@@ -1199,9 +1313,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"session": session}
 
-    def _session_compact_threshold(session: dict[str, Any]) -> int:
+    def _session_model_context(session: dict[str, Any]) -> tuple[str, str]:
         sess_model = str(session.get("model") or "").strip() or llm_config.effective_default_model()
-        return resolve_session_compact_threshold(cfg, sess_model)
+        sess_pid = str(session.get("provider_id") or "").strip() or None
+        creds = llm_config.resolve_credentials(provider_id=sess_pid, model=sess_model or None)
+        return sess_model, str(creds.get("base_url") or "").strip()
+
+    def _session_compact_threshold(session: dict[str, Any]) -> int:
+        sess_model, sess_url = _session_model_context(session)
+        return resolve_session_compact_threshold(cfg, sess_model, base_url=sess_url)
 
     def _inspect_session_context(
         session: dict[str, Any],
@@ -1239,6 +1359,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         traces = store.get_traces(session_id)
         stats = store.get_session_stats(session_id)
         eff_compact_threshold = _session_compact_threshold(session)
+        sess_model_name, sess_base_url = _session_model_context(session)
+        if sess_model_name:
+            stats["model_limits"] = describe_compact_threshold(
+                sess_model_name,
+                explicit_tokens=0 if cfg.forge_auto_compact_threshold else eff_compact_threshold,
+                ratio=cfg.forge_compact_threshold_ratio,
+                base_url=sess_base_url,
+            )
         if active_msgs and not light:
             bd = await asyncio.to_thread(
                 _inspect_session_context, session, all_msgs, traces, eff_compact_threshold
@@ -1944,9 +2072,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         all_msgs = store.get_messages(session_id, include_compacted=True)
         traces = store.get_traces(session_id)
         eff_compact_threshold = _session_compact_threshold(session)
-        return await asyncio.to_thread(
+        bd = await asyncio.to_thread(
             _inspect_session_context, session, all_msgs, traces, eff_compact_threshold
         )
+        sess_model_name, sess_base_url = _session_model_context(session)
+        if sess_model_name:
+            bd["model_limits"] = describe_compact_threshold(
+                sess_model_name,
+                explicit_tokens=0 if cfg.forge_auto_compact_threshold else eff_compact_threshold,
+                ratio=cfg.forge_compact_threshold_ratio,
+                base_url=sess_base_url,
+            )
+        return bd
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session_now(
