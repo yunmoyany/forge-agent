@@ -277,12 +277,45 @@ def extract_limits_from_model_payload(
     if not isinstance(entry, dict):
         return None
 
-    # Gather primary + nested capability dicts in priority order
-    nested_dicts: list[dict[str, Any]] = [entry]
-    for sub_key in ("top_provider", "limits", "model_info", "capabilities", "architecture", "meta", "metadata", "spec"):
-        sub = entry.get(sub_key)
-        if isinstance(sub, dict):
-            nested_dicts.append(sub)
+    # Gather primary + nested capability dicts in breadth-first priority order (up to depth 3),
+    # supporting OpenRouter `top_provider`, LiteLLM `model_info`, Alibaba Cloud MaaS `extra_info.default_envs`,
+    # OneAPI/NewAPI `limits`/`meta`, etc.
+    _priority_subkeys = (
+        "top_provider",
+        "limits",
+        "model_info",
+        "extra_info",
+        "default_envs",
+        "capabilities",
+        "architecture",
+        "meta",
+        "metadata",
+        "spec",
+        "config",
+        "parameters",
+        "data",
+    )
+    _skip_subkeys = {"pricing", "permission", "permissions", "rates", "costs"}
+    nested_dicts: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    queue: list[tuple[dict[str, Any], int]] = [(entry, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        if id(cur) in seen_ids:
+            continue
+        seen_ids.add(id(cur))
+        nested_dicts.append(cur)
+        if depth >= 3:
+            continue
+        for sub_key in _priority_subkeys:
+            sub = cur.get(sub_key)
+            if isinstance(sub, dict) and id(sub) not in seen_ids:
+                queue.append((sub, depth + 1))
+        for k, v in cur.items():
+            if k in _priority_subkeys or str(k).lower() in _skip_subkeys:
+                continue
+            if isinstance(v, dict) and id(v) not in seen_ids:
+                queue.append((v, depth + 1))
 
     ctx = _pick_int(
         nested_dicts,
@@ -348,8 +381,14 @@ def extract_limits_from_model_payload(
             if runtime_ctx is not None:
                 ctx = runtime_ctx
 
-    # Disambiguate generic `max_tokens` (only use as max_output when context/input is already known,
-    # and strictly smaller than context window to avoid misreading total window as output cap).
+    # Disambiguate generic `max_tokens`:
+    # - Alibaba Cloud MaaS / DashScope `extra_info.default_envs` exposes `max_tokens` as total context
+    #   window alongside explicit `max_input_tokens` + `max_output_tokens` (e.g. 131072 / 129024 / 8192).
+    # - Other gateways expose `max_tokens` as max_output when `context_length` or `max_input_tokens` is present.
+    if ctx is None and max_out is not None:
+        raw_ctx_mt = _pick_int(nested_dicts, ("max_tokens",), lo=_MIN_VALID_CONTEXT, hi=_MAX_VALID_CONTEXT)
+        if raw_ctx_mt is not None and raw_ctx_mt > max_out and (max_in is None or raw_ctx_mt >= max_in):
+            ctx = raw_ctx_mt
     if max_out is None:
         raw_mt = _pick_int(nested_dicts, ("max_tokens",), lo=_MIN_VALID_OUTPUT, hi=_MAX_VALID_OUTPUT)
         if raw_mt is not None:

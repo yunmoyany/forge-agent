@@ -100,6 +100,25 @@ def test_payload_extraction_across_major_gateways():
     assert litellm_map["corp-pro"].max_input_tokens == 200000
     assert litellm_map["corp-pro"].max_output_tokens == 32768
 
+    # 6. Alibaba Cloud MaaS `extra_info.default_envs` format
+    maas_lim = extract_limits_from_model_payload(
+        {
+            "id": "deepseek-v4.1-flash-1214",
+            "object": "model",
+            "extra_info": {
+                "default_envs": {
+                    "max_tokens": 131072,
+                    "max_input_tokens": 129024,
+                    "max_output_tokens": 8192,
+                }
+            },
+        }
+    )
+    assert maas_lim is not None
+    assert maas_lim.context_window == 131072
+    assert maas_lim.max_input_tokens == 129024
+    assert maas_lim.max_output_tokens == 8192
+
 
 def test_tiered_compaction_policy_above_and_below_512k():
     # >= 512k models strictly use configured ratio (e.g. 50% or 60%)
