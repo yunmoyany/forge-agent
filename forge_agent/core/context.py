@@ -44,16 +44,67 @@ def count_workspace_files(workspace_root: Path, limit: int | None = None) -> int
     return sum(1 for _ in iter_workspace_files(workspace_root, limit=limit))
 
 
-def _workspace_file_preview(workspace_root: Path, max_files: int = 40) -> str:
-    """Deterministic, compact listing of workspace files so the agent skips blind discovery turns."""
+def _collect_workspace_file_preview(workspace_root: Path, max_files: int = 80) -> tuple[list[str], bool]:
+    """Deterministic breadth-balanced listing of workspace files across top-level directories.
+
+    Avoids depth-first starvation (where e.g. `docs/` or `assets/icons/` consumes every slot
+    and hides `src/` or `tests/`). Returns `(selected_paths, truncated)`.
+    """
     if not workspace_root.exists():
+        return [], False
+    scan_cap = max(max_files * 12, 1000)
+    all_rels = [rel for rel, _ in iter_workspace_files(workspace_root, limit=scan_cap + 1)]
+    has_more = len(all_rels) > max_files
+    if len(all_rels) <= max_files:
+        return all_rels, False
+
+    # Group by top-level directory ("" for root files), prioritizing shallower files within each group
+    groups: dict[str, list[str]] = {}
+    for rel in all_rels[:scan_cap]:
+        top = rel.split("/", 1)[0] if "/" in rel else ""
+        groups.setdefault(top, []).append(rel)
+    for bucket in groups.values():
+        bucket.sort(key=lambda r: (r.count("/"), r))
+
+    selected: list[str] = []
+    # Include root files first (capped so a busy root never starves subdirs)
+    root_bucket = groups.pop("", [])
+    root_take = min(len(root_bucket), max(12, max_files // 4))
+    selected.extend(root_bucket[:root_take])
+    remaining_root = root_bucket[root_take:]
+
+    # Round-robin across top-level directories so every package/folder is represented
+    dir_keys = sorted(groups.keys())
+    offsets = {k: 0 for k in dir_keys}
+    while len(selected) < max_files:
+        progressed = False
+        for k in dir_keys:
+            idx = offsets[k]
+            bucket = groups[k]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                offsets[k] = idx + 1
+                progressed = True
+                if len(selected) >= max_files:
+                    break
+        if not progressed:
+            break
+    if len(selected) < max_files and remaining_root:
+        selected.extend(remaining_root[: max_files - len(selected)])
+    selected.sort()
+    return selected, has_more
+
+
+def _workspace_file_preview(workspace_root: Path, max_files: int = 80) -> str:
+    """Deterministic, compact listing of workspace files so the agent skips blind discovery turns."""
+    found, has_more = _collect_workspace_file_preview(workspace_root, max_files=max_files)
+    if not found:
         return "[]"
-    found = [rel for rel, _ in iter_workspace_files(workspace_root, limit=max_files)]
-    suffix = ", ..." if len(found) >= max_files else ""
+    suffix = ", ..." if has_more else ""
     return "[" + ", ".join(found) + suffix + "]"
 
 
-def _load_project_memory(workspace_root: Path, max_chars: int = 4000) -> str:
+def _load_project_memory(workspace_root: Path, max_chars: int = 12000) -> str:
     """Auto-discover two-level memory: global `~/.forge/FORGE.md` + project `FORGE.md`/`AGENTS.md` (frozen for KV-Cache)."""
     return load_layered_memory(workspace_root, max_project_chars=max_chars)
 
@@ -290,7 +341,8 @@ class ContextManager:
                 old = {}
                 policy.append(None)
         scope = [key, sandbox, self.use_personal_context, policy]
-        files = [redact_text(rel) for rel, _ in iter_workspace_files(root, limit=40)]
+        preview_files, _ = _collect_workspace_file_preview(root, max_files=80)
+        files = [redact_text(rel) for rel in preview_files]
         current = {"files": files, "map": redact_text(self._get_stable_repo_map(root))}
         active = store.get_messages(sid, include_compacted=False)
         active_seqs = {str(m["seq"]) for m in active if m.get("seq") is not None}
@@ -375,7 +427,7 @@ class ContextManager:
         self._pinned_mode_block = pinned_mode_block
         self._prefix_state = state
         initial = state["base"]["files"]
-        self._frozen_file_previews[key] = "[" + ", ".join(initial) + (", ..." if len(initial) >= 40 else "") + "]"
+        self._frozen_file_previews[key] = "[" + ", ".join(initial) + (", ..." if len(initial) >= 80 else "") + "]"
         self._frozen_repo_maps[key] = state["base"]["map"]
         if state != old:
             store.save_prefix(sid, state)
@@ -401,7 +453,7 @@ class ContextManager:
     def _get_stable_repo_map(self, workspace_root: Path) -> str:
         key = str(workspace_root.resolve()) if workspace_root.exists() else str(workspace_root)
         if key not in self._frozen_repo_maps:
-            res = build_repo_map(workspace_root, max_files=16, max_chars=1800)
+            res = build_repo_map(workspace_root, max_files=32, max_chars=6000)
             self._frozen_repo_maps[key] = res.text if res.symbols_count > 0 else ""
         return self._frozen_repo_maps[key]
 

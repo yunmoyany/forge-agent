@@ -6,16 +6,22 @@ import asyncio
 from collections import deque
 import hashlib
 import json
+import logging
 import os
 import shutil
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Awaitable, Callable, Literal, Protocol, TypeVar
 
 import httpx
 
 from forge_agent import __version__
 
+logger = logging.getLogger(__name__)
+
 MCP_PROTOCOL_VERSION = "2025-03-26"
+_MAX_MCP_PAGES = 20
+_MAX_STDIO_FRAME_BYTES = 10 * 1024 * 1024  # 10 MB max single JSON-RPC stdio line
+_T = TypeVar("_T")
 
 
 @dataclass(slots=True)
@@ -238,6 +244,35 @@ def _format_mcp_prompt_messages(result: dict[str, Any]) -> str:
     return "\n\n".join(p for p in parts if p).strip()
 
 
+async def _paginate_mcp_list(
+    request_fn: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
+    method: str,
+    server_name: str,
+    parser: Callable[[str, dict[str, Any]], list[_T]],
+    *,
+    allow_not_found: bool = False,
+) -> list[_T]:
+    """Follow MCP `nextCursor` pagination safely up to `_MAX_MCP_PAGES` pages."""
+    items: list[_T] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(_MAX_MCP_PAGES):
+        params: dict[str, Any] = {"cursor": cursor} if cursor else {}
+        try:
+            res = await request_fn(method, params)
+        except RuntimeError as exc:
+            if allow_not_found and ("-32601" in str(exc) or "not found" in str(exc).lower()):
+                return items
+            raise
+        items.extend(parser(server_name, res))
+        next_cursor = res.get("nextCursor")
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return items
+
+
 class StdioMCPClient:
     """Async newline-delimited JSON-RPC 2.0 MCP client over subprocess stdio."""
 
@@ -302,27 +337,74 @@ class StdioMCPClient:
         except Exception:
             pass
 
+    def _handle_stdio_line(self, raw_line: bytes) -> None:
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if not isinstance(msg, dict):
+            return
+        req_id = msg.get("id")
+        if req_id is not None and req_id in self._pending:
+            fut = self._pending.pop(req_id)
+            if not fut.done():
+                fut.set_result(msg)
+
     async def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
+        buf = bytearray()
+        discarding = False
         try:
             while True:
-                raw_line = await self._proc.stdout.readline()
-                if not raw_line:
+                chunk = await self._proc.stdout.read(65536)
+                if not chunk:
+                    if buf and not discarding:
+                        self._handle_stdio_line(bytes(buf))
                     break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                req_id = msg.get("id")
-                if req_id is not None and req_id in self._pending:
-                    fut = self._pending.pop(req_id)
-                    if not fut.done():
-                        fut.set_result(msg)
+                pos = 0
+                n = len(chunk)
+                while pos < n:
+                    nl = chunk.find(b"\n", pos)
+                    if discarding:
+                        if nl == -1:
+                            break
+                        discarding = False
+                        pos = nl + 1
+                        continue
+                    if nl != -1:
+                        piece_len = nl - pos
+                        if len(buf) + piece_len > _MAX_STDIO_FRAME_BYTES:
+                            logger.warning(
+                                "MCP stdio server '%s' emitted oversized frame (>%d bytes); skipping frame.",
+                                self.config.name,
+                                _MAX_STDIO_FRAME_BYTES,
+                            )
+                            buf.clear()
+                        else:
+                            if buf:
+                                buf.extend(chunk[pos:nl])
+                                line_bytes = bytes(buf)
+                                buf.clear()
+                            else:
+                                line_bytes = chunk[pos:nl]
+                            self._handle_stdio_line(line_bytes)
+                        pos = nl + 1
+                    else:
+                        piece_len = n - pos
+                        if len(buf) + piece_len > _MAX_STDIO_FRAME_BYTES:
+                            logger.warning(
+                                "MCP stdio server '%s' emitted oversized frame (>%d bytes); skipping frame.",
+                                self.config.name,
+                                _MAX_STDIO_FRAME_BYTES,
+                            )
+                            buf.clear()
+                            discarding = True
+                        else:
+                            buf.extend(chunk[pos:])
+                        break
         except asyncio.CancelledError:
             pass
         finally:
@@ -374,34 +456,35 @@ class StdioMCPClient:
         return resp.get("result") or {}
 
     async def list_tools(self) -> list[MCPToolDef]:
-        res = await self._request("tools/list", {})
-        return _parse_mcp_tool_list(self.config.name, res)
+        return await _paginate_mcp_list(
+            self._request, "tools/list", self.config.name, _parse_mcp_tool_list
+        )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         res = await self._request("tools/call", {"name": name, "arguments": arguments})
         return _format_mcp_call_result(res)
 
     async def list_resources(self) -> list[MCPResourceDef]:
-        try:
-            res = await self._request("resources/list", {})
-        except RuntimeError as exc:
-            if "-32601" in str(exc) or "not found" in str(exc).lower():
-                return []
-            raise
-        return _parse_mcp_resource_list(self.config.name, res)
+        return await _paginate_mcp_list(
+            self._request,
+            "resources/list",
+            self.config.name,
+            _parse_mcp_resource_list,
+            allow_not_found=True,
+        )
 
     async def read_resource(self, uri: str) -> str:
         res = await self._request("resources/read", {"uri": uri})
         return _format_mcp_resource_contents(res)
 
     async def list_prompts(self) -> list[MCPPromptDef]:
-        try:
-            res = await self._request("prompts/list", {})
-        except RuntimeError as exc:
-            if "-32601" in str(exc) or "not found" in str(exc).lower():
-                return []
-            raise
-        return _parse_mcp_prompt_list(self.config.name, res)
+        return await _paginate_mcp_list(
+            self._request,
+            "prompts/list",
+            self.config.name,
+            _parse_mcp_prompt_list,
+            allow_not_found=True,
+        )
 
     async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> str:
         params: dict[str, Any] = {"name": name}
@@ -604,34 +687,35 @@ class StreamableHttpMCPClient:
         return init_res
 
     async def list_tools(self) -> list[MCPToolDef]:
-        res = await self._request("tools/list", {})
-        return _parse_mcp_tool_list(self.config.name, res)
+        return await _paginate_mcp_list(
+            self._request, "tools/list", self.config.name, _parse_mcp_tool_list
+        )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         res = await self._request("tools/call", {"name": name, "arguments": arguments})
         return _format_mcp_call_result(res)
 
     async def list_resources(self) -> list[MCPResourceDef]:
-        try:
-            res = await self._request("resources/list", {})
-        except RuntimeError as exc:
-            if "-32601" in str(exc) or "not found" in str(exc).lower():
-                return []
-            raise
-        return _parse_mcp_resource_list(self.config.name, res)
+        return await _paginate_mcp_list(
+            self._request,
+            "resources/list",
+            self.config.name,
+            _parse_mcp_resource_list,
+            allow_not_found=True,
+        )
 
     async def read_resource(self, uri: str) -> str:
         res = await self._request("resources/read", {"uri": uri})
         return _format_mcp_resource_contents(res)
 
     async def list_prompts(self) -> list[MCPPromptDef]:
-        try:
-            res = await self._request("prompts/list", {})
-        except RuntimeError as exc:
-            if "-32601" in str(exc) or "not found" in str(exc).lower():
-                return []
-            raise
-        return _parse_mcp_prompt_list(self.config.name, res)
+        return await _paginate_mcp_list(
+            self._request,
+            "prompts/list",
+            self.config.name,
+            _parse_mcp_prompt_list,
+            allow_not_found=True,
+        )
 
     async def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> str:
         params: dict[str, Any] = {"name": name}

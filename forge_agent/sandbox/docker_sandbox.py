@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import re
 import time
 import uuid
@@ -11,6 +12,9 @@ from pathlib import Path
 from forge_agent.sandbox.base import CommandResult, OutputCallback
 
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+_MAX_CAPTURE_BYTES = 4 * 1024 * 1024  # 4 MB per-stream hard capture cap
+_MAX_STREAM_CALLBACK_BYTES = 512 * 1024  # 512 KB per-command cap for live on_output callbacks
+_STREAM_TRUNCATION_NOTICE = "\n... [stream truncated at 4MB cap] ..."
 
 
 def _close_proc_transport(proc: asyncio.subprocess.Process | None) -> None:
@@ -117,8 +121,32 @@ class DockerSandbox:
             "while true; do sleep 3600; done",
         ]
 
-    def build_exec_args(self, command: str) -> list[str]:
-        """Build `docker exec` args against the warm session container."""
+    def build_exec_args(self, command: str, *, timeout: int | None = None) -> list[str]:
+        """Build `docker exec` args against the warm session container.
+
+        When `timeout` is provided, wraps execution with POSIX `timeout -k 5 <int_timeout>`
+        inside the persistent container (passing `command` safely as `$1` with zero shell quoting)
+        so runaway commands are actually terminated inside the container on timeout.
+        """
+        if timeout is not None:
+            int_timeout = max(1, int(timeout))
+            wrapper = (
+                f'if command -v timeout >/dev/null 2>&1; then '
+                f'timeout -k 5 {int_timeout} sh -c "$1"; '
+                f'else sh -c "$1"; fi'
+            )
+            return [
+                "docker",
+                "exec",
+                "-w",
+                "/workspace",
+                self.container_name,
+                "sh",
+                "-c",
+                wrapper,
+                "_",
+                command,
+            ]
         return [
             "docker",
             "exec",
@@ -212,7 +240,7 @@ class DockerSandbox:
             start_err = await self.ensure_started()
             if start_err is not None:
                 return start_err
-            docker_args = self.build_exec_args(command)
+            docker_args = self.build_exec_args(command, timeout=timeout)
         else:
             ephemeral_name = f"forge-eph-{uuid.uuid4().hex[:10]}"
             docker_args = self.build_docker_args(command, container_name=ephemeral_name)
@@ -250,52 +278,95 @@ class DockerSandbox:
 
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
+        streamed_bytes = 0
+
+        async def _emit_callback(seg: str) -> None:
+            nonlocal streamed_bytes
+            if on_output is None or streamed_bytes >= _MAX_STREAM_CALLBACK_BYTES:
+                return
+            seg_bytes = len(seg.encode("utf-8", errors="replace"))
+            remaining_cb = _MAX_STREAM_CALLBACK_BYTES - streamed_bytes
+            if seg_bytes <= remaining_cb:
+                streamed_bytes += seg_bytes
+                await on_output(seg)
+            else:
+                clipped = (
+                    seg.encode("utf-8", errors="replace")[:remaining_cb]
+                    .decode("utf-8", errors="ignore")
+                )
+                streamed_bytes = _MAX_STREAM_CALLBACK_BYTES
+                if clipped:
+                    await on_output(clipped)
 
         async def _pump(stream: asyncio.StreamReader | None, bucket: list[str]) -> None:
-            """Chunked stream reader immune to asyncio's 64 KiB readline() ValueError limit."""
+            """Bounded chunked stream reader immune to 64 KiB readline() errors and OOM blowups."""
             if stream is None:
                 return
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             pending = ""
-            while True:
-                raw = await stream.read(8192)
-                if not raw:
-                    break
-                text = pending + raw.decode("utf-8", errors="replace")
-                if "\n" in text:
-                    parts = text.splitlines(keepends=True)
-                    pending = parts.pop() if (parts and not parts[-1].endswith("\n")) else ""
-                    for seg in parts:
-                        bucket.append(seg)
-                        if on_output is not None:
-                            await on_output(seg)
-                elif len(text) >= 4096:
-                    bucket.append(text)
-                    if on_output is not None:
-                        await on_output(text)
+            captured_bytes = 0
+            truncated = False
+            try:
+                while True:
+                    raw = await stream.read(8192)
+                    if not raw:
+                        break
+                    if truncated:
+                        # Keep draining pipe so child never deadlocks on full buffers
+                        continue
+                    remaining = _MAX_CAPTURE_BYTES - captured_bytes
+                    if len(raw) > remaining:
+                        raw_keep = raw[:remaining]
+                        captured_bytes = _MAX_CAPTURE_BYTES
+                        truncated = True
+                    else:
+                        raw_keep = raw
+                        captured_bytes += len(raw_keep)
+                    decoded = decoder.decode(raw_keep, final=truncated)
+                    text = pending + decoded
+                    if "\n" in text:
+                        parts = text.splitlines(keepends=True)
+                        pending = parts.pop() if (parts and not parts[-1].endswith("\n")) else ""
+                        for seg in parts:
+                            bucket.append(seg)
+                            await _emit_callback(seg)
+                    elif len(text) >= 4096:
+                        bucket.append(text)
+                        await _emit_callback(text)
+                        pending = ""
+                    else:
+                        pending = text
+                    if truncated:
+                        if pending:
+                            bucket.append(pending)
+                            await _emit_callback(pending)
+                            pending = ""
+                        bucket.append(_STREAM_TRUNCATION_NOTICE)
+                if not truncated:
+                    tail = pending + decoder.decode(b"", final=True)
                     pending = ""
-                else:
-                    pending = text
-            if pending:
-                bucket.append(pending)
-                if on_output is not None:
-                    await on_output(pending)
+                    if tail:
+                        bucket.append(tail)
+                        await _emit_callback(tail)
+            except asyncio.CancelledError:
+                if not truncated:
+                    tail = pending + decoder.decode(b"", final=True)
+                    pending = ""
+                    if tail:
+                        bucket.append(tail)
+                raise
 
         try:
-            if on_output is None:
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-                stdout_str = stdout_b.decode("utf-8", errors="replace")
-                stderr_str = stderr_b.decode("utf-8", errors="replace")
-            else:
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        _pump(proc.stdout, stdout_chunks),
-                        _pump(proc.stderr, stderr_chunks),
-                        proc.wait(),
-                    ),
-                    timeout=timeout,
-                )
-                stdout_str = "".join(stdout_chunks)
-                stderr_str = "".join(stderr_chunks)
+            await asyncio.wait_for(
+                asyncio.gather(
+                    _pump(proc.stdout, stdout_chunks),
+                    _pump(proc.stderr, stderr_chunks),
+                    proc.wait(),
+                ),
+                timeout=timeout,
+            )
+            stdout_str = "".join(stdout_chunks)
+            stderr_str = "".join(stderr_chunks)
             self.last_used_at = time.monotonic()
             duration_ms = int((time.perf_counter() - start) * 1000)
             return CommandResult(
@@ -308,7 +379,7 @@ class DockerSandbox:
         except asyncio.CancelledError:
             try:
                 proc.kill()
-                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
             await _rm_ephemeral()
@@ -316,15 +387,22 @@ class DockerSandbox:
         except asyncio.TimeoutError:
             try:
                 proc.kill()
-                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
             await _rm_ephemeral()
             duration_ms = int((time.perf_counter() - start) * 1000)
+            partial_stderr = "".join(stderr_chunks)
+            timeout_msg = f"Docker command timed out after {timeout}s."
+            if partial_stderr:
+                sep = "" if partial_stderr.endswith("\n") else "\n"
+                stderr_out = f"{partial_stderr}{sep}{timeout_msg}"
+            else:
+                stderr_out = timeout_msg
             return CommandResult(
                 exit_code=-1,
                 stdout="".join(stdout_chunks),
-                stderr=f"Docker command timed out after {timeout}s.",
+                stderr=stderr_out,
                 timed_out=True,
                 duration_ms=duration_ms,
             )

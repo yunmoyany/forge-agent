@@ -23,6 +23,9 @@ _IGNORED_SKILL_SCAN_DIRS = frozenset(
 _ALLOWED_RESOURCE_SUBDIRS = frozenset({"references", "scripts", "templates"})
 _MAX_INSTALL_FILES = 100
 _MAX_INSTALL_BYTES = 10 * 1024 * 1024
+_MAX_SKILL_DESC_CHARS = 200
+_MAX_CATALOG_CHARS = 16_000
+_DEFAULT_SKILL_RESOURCE_MAX_CHARS = 120_000
 
 
 @dataclass(slots=True)
@@ -157,8 +160,11 @@ class SkillRegistry:
         for skill_file in sorted(skill_files):
             try:
                 meta, _ = _parse_skill_file(skill_file)
-                # Later roots (e.g., workspace-local `.forge/skills`) override built-in skills of the same name
-                self._skills[meta.name] = meta
+                key = meta.name.strip().lower()
+                if not key:
+                    continue
+                # Later roots (e.g., workspace-local `.forge/skills`) override built-in skills of the same name (case-insensitive)
+                self._skills[key] = meta
                 loaded += 1
             except OSError:
                 continue
@@ -175,15 +181,9 @@ class SkillRegistry:
         ]
 
     def get(self, name: str) -> SkillMetadata | None:
-        if name in self._skills:
-            return self._skills[name]
-        low = name.strip().lower()
-        for k, meta in self._skills.items():
-            if k.lower() == low:
-                return meta
-        return None
+        return self._skills.get(name.strip().lower())
 
-    def format_catalog(self) -> str:
+    def format_catalog(self, *, max_chars: int = _MAX_CATALOG_CHARS) -> str:
         """Render a compact, deterministic catalog suitable for the static system prompt prefix."""
         skills = self.list_skills()
         if not skills:
@@ -192,9 +192,29 @@ class SkillRegistry:
             "[Available Skills — Progressive Disclosure]",
             "Call `load_skill(name)` ONLY when a task matches a skill below to load its full SOP:",
         ]
-        for s in skills:
-            tag_str = f" [{', '.join(s.tags)}]" if s.tags else ""
-            lines.append(f"- {s.name}{tag_str}: {s.description}")
+        used_chars = sum(len(ln) for ln in lines) + max(0, len(lines) - 1)
+        omitted = 0
+        total = len(skills)
+        for idx, s in enumerate(skills):
+            clean_tags = sorted({t.strip() for t in s.tags if t and t.strip()})
+            tag_str = f" [{', '.join(clean_tags)}]" if clean_tags else ""
+            desc = " ".join(s.description.split())
+            if len(desc) > _MAX_SKILL_DESC_CHARS:
+                desc = desc[: _MAX_SKILL_DESC_CHARS - 3].rstrip() + "..."
+            entry_line = f"- {s.name}{tag_str}: {desc}"
+            remaining_after = total - idx - 1
+            footer_reserve = (
+                len(f"\n... (+{remaining_after} more skills omitted)")
+                if remaining_after > 0
+                else 0
+            )
+            if used_chars + 1 + len(entry_line) + footer_reserve > max_chars:
+                omitted = total - idx
+                break
+            lines.append(entry_line)
+            used_chars += 1 + len(entry_line)
+        if omitted > 0:
+            lines.append(f"... (+{omitted} more skills omitted)")
         return "\n".join(lines)
 
     def load_skill_body(self, name: str, *, allow_disabled: bool = False) -> tuple[SkillMetadata, str, list[str]]:
@@ -220,7 +240,14 @@ class SkillRegistry:
                         extras.append(child.relative_to(skill_dir).as_posix())
         return meta, body, extras
 
-    def read_skill_resource(self, name: str, rel_resource: str, max_chars: int = 12000) -> str:
+    def read_skill_resource(
+        self,
+        name: str,
+        rel_resource: str,
+        max_chars: int = _DEFAULT_SKILL_RESOURCE_MAX_CHARS,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
         """Safely read a bundled resource inside a skill package (`references/`, `scripts/`, `templates/`)."""
         meta = self.get(name)
         if meta is None:
@@ -244,6 +271,42 @@ class SkillRegistry:
         target = resolve_safe_path(sub_root, "/".join(parts[1:]))
         if not target.is_file():
             raise FileNotFoundError(f"Resource '{'/'.join(parts)}' not found inside skill '{meta.name}'.")
+        if start_line is not None or end_line is not None:
+            s_line = max(1, int(start_line)) if start_line is not None else 1
+            e_line = max(s_line, int(end_line)) if end_line is not None else None
+            selected: list[str] = []
+            total_lines = 0
+            collected_chars = 0
+            truncated = False
+            with target.open("r", encoding="utf-8", errors="replace") as fh:
+                for lineno, raw_line in enumerate(fh, start=1):
+                    total_lines = lineno
+                    if lineno < s_line:
+                        continue
+                    if e_line is not None and lineno > e_line:
+                        continue
+                    if truncated:
+                        continue
+                    clean_line = raw_line.rstrip("\r\n")
+                    formatted = f"{lineno:>4} | {clean_line}"
+                    if collected_chars + len(formatted) + 1 > max_chars:
+                        remaining = max(0, max_chars - collected_chars)
+                        if remaining > 0 and not selected:
+                            selected.append(formatted[:remaining])
+                        truncated = True
+                        continue
+                    selected.append(formatted)
+                    collected_chars += len(formatted) + 1
+            if total_lines == 0:
+                return "(empty resource, 0 lines)"
+            if s_line > total_lines:
+                return f"(resource has only {total_lines} lines; requested start_line={s_line})"
+            actual_end = min(total_lines, e_line) if e_line is not None else total_lines
+            header = f"(showing lines {s_line}-{actual_end} of {total_lines})\n"
+            body = "\n".join(selected)
+            if truncated:
+                return header + body + f"\n... [truncated at {max_chars} chars]"
+            return header + body
         max_bytes = max(1024, max_chars * 4)
         with target.open("rb") as fh:
             raw_bytes = fh.read(max_bytes + 1)
@@ -341,8 +404,14 @@ def build_load_skill_tool(registry: SkillRegistry) -> Tool:
                 is_error=True,
             )
         if resource:
+            start_line_raw = args.get("start_line")
+            end_line_raw = args.get("end_line")
+            start_line = int(start_line_raw) if start_line_raw is not None else None
+            end_line = int(end_line_raw) if end_line_raw is not None else None
             try:
-                res_text = registry.read_skill_resource(name, resource)
+                res_text = registry.read_skill_resource(
+                    name, resource, start_line=start_line, end_line=end_line
+                )
             except (KeyError, PermissionError, FileNotFoundError) as exc:
                 return ToolExecutionResult(output=str(exc), is_error=True)
             return ToolExecutionResult(
@@ -390,6 +459,14 @@ def build_load_skill_tool(registry: SkillRegistry) -> Tool:
                 "resource": {
                     "type": "string",
                     "description": "Optional bundled relative path inside the skill (e.g. 'references/checklist.md').",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Optional 1-indexed first line to read when loading a bundled `resource`.",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional 1-indexed last line (inclusive) to read when loading a bundled `resource`.",
                 },
             },
             "required": ["name"],

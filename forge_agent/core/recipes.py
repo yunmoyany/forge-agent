@@ -57,6 +57,7 @@ class RecipeStep:
     max_retries: int = 0
     required_task_ids: list[str] = field(default_factory=list)
     require_verification: bool = False
+    verify_timeout: int = 90
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +65,7 @@ class RecipeStep:
             "prompt": self.prompt,
             "mode": self.mode,
             "verify_cmd": self.verify_cmd,
+            "verify_timeout": self.verify_timeout,
             "max_steps": self.max_steps,
             "max_retries": self.max_retries,
             "required_task_ids": self.required_task_ids,
@@ -182,6 +184,45 @@ def _safe_nonneg_int(val: Any, *, field_name: str, cap: int | None = None) -> in
     return min(cap, parsed) if cap is not None else parsed
 
 
+def _safe_verify_timeout(val: Any, *, default: int = 90) -> int:
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        raise ValueError("Recipe field 'verify_timeout' must be an integer.")
+    try:
+        parsed = int(val)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Recipe field 'verify_timeout' must be an integer.") from exc
+    return max(5, min(600, parsed))
+
+
+def _clip_verify_output(text: str, max_chars: int = 4000) -> str:
+    """Head+tail clipping preserving 1,000 chars head + 2,800 chars tail (pytest tracebacks)."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars < 200:
+        return text[:max_chars]
+    if max_chars == 4000:
+        head_len = 1000
+        tail_len = 2800
+    else:
+        head_len = max(40, int(max_chars * 0.25))
+        tail_len = max(80, int(max_chars * 0.70))
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text
+    marker = f"\n... [{omitted} chars omitted] ...\n"
+    if head_len + tail_len + len(marker) > max_chars:
+        excess = head_len + tail_len + len(marker) - max_chars
+        head_len = max(20, head_len - excess // 2)
+        tail_len = max(40, tail_len - (excess - excess // 2))
+        omitted = max(0, len(text) - head_len - tail_len)
+        marker = f"\n... [{omitted} chars omitted] ...\n"
+    return text[:head_len] + marker + text[-tail_len:]
+
+
 def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "file", path: str = "") -> RecipeSpec:
     data = yaml.safe_load(raw)
     if not isinstance(data, dict):
@@ -230,6 +271,7 @@ def parse_recipe_yaml(raw: str, *, default_name: str = "recipe", source: str = "
                     prompt=str(st["prompt"]).strip(),
                     mode=str(st.get("mode") or "").strip().lower(),
                     verify_cmd=str(st.get("verify_cmd") or "").strip(),
+                    verify_timeout=_safe_verify_timeout(st.get("verify_timeout"), default=90),
                     max_steps=_safe_nonneg_int(st.get("max_steps", 0), field_name="max_steps"),
                     max_retries=_safe_nonneg_int(
                         st.get("max_retries", st.get("verify_retries", 0)),
@@ -427,11 +469,13 @@ async def run_recipe(
                 st_status = "verify_failed"
                 break
             before = await workspace_revision(sandbox.workspace_root)
-            vres = await sandbox.run_command(vcmd, timeout=30)
+            verify_timeout = max(5, min(600, int(step_spec.verify_timeout or 90)))
+            vres = await sandbox.run_command(vcmd, timeout=verify_timeout)
             verify_exit = vres.exit_code
-            verify_out = redact_text(
+            raw_verify_out = redact_text(
                 ((vres.stdout or "") + ("\n" + vres.stderr if vres.stderr else "")).strip()
-            )[:600]
+            )
+            verify_out = _clip_verify_output(raw_verify_out, max_chars=4000)
             if not before or before != await workspace_revision(sandbox.workspace_root):
                 verify_out = "Workspace changed or could not be fingerprinted"
                 st_status = "verify_failed"

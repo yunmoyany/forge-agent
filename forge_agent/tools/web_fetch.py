@@ -209,7 +209,7 @@ async def fetch_url_safely(
 
 async def _web_fetch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     url = str(args.get("url", "")).strip()
-    max_chars = min(16000, max(500, int(args.get("max_chars", 6000))))
+    max_chars = min(150_000, max(500, int(args.get("max_chars", 24_000))))
 
     try:
         final_url, ctype, raw_text, byte_truncated = await fetch_url_safely(url)
@@ -241,8 +241,8 @@ def build_web_fetch_tool() -> Tool:
                 "url": {"type": "string", "description": "Public http:// or https:// URL to fetch."},
                 "max_chars": {
                     "type": "integer",
-                    "description": "Maximum characters to return (500..16000, default 6000).",
-                    "default": 6000,
+                    "description": "Maximum characters to return (500..150000, default 24000; oversized pages spill to .forge/tool_outputs/).",
+                    "default": 24000,
                 },
             },
             "required": ["url"],

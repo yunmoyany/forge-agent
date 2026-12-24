@@ -28,6 +28,33 @@ from forge_agent.core.verification import workspace_revision
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 
 
+def _clip_hook_output(text: str, max_chars: int = 4000) -> str:
+    """Head+tail clipping preserving 1,000 chars head + 2,800 chars tail (pytest tracebacks)."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars < 200:
+        return text[:max_chars]
+    if max_chars == 4000:
+        head_len = 1000
+        tail_len = 2800
+    else:
+        head_len = max(40, int(max_chars * 0.25))
+        tail_len = max(80, int(max_chars * 0.70))
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text
+    marker = f"\n... [{omitted} chars omitted] ...\n"
+    if head_len + tail_len + len(marker) > max_chars:
+        excess = head_len + tail_len + len(marker) - max_chars
+        head_len = max(20, head_len - excess // 2)
+        tail_len = max(40, tail_len - (excess - excess // 2))
+        omitted = max(0, len(text) - head_len - tail_len)
+        marker = f"\n... [{omitted} chars omitted] ...\n"
+    return text[:head_len] + marker + text[-tail_len:]
+
+
 def _quote_shell_path(raw_path: str) -> str:
     clean = str(raw_path or "").strip()
     if not clean:
@@ -301,7 +328,9 @@ class PostToolHookRunner:
                 ):
                     diag = await run_diagnostics(workspace_root, rel_path=rel_path, timeout=5.0)
                     if diag.error_count > 0:
-                        top_lines = "\n".join(d.format_line() for d in diag.items[:6])
+                        top_lines = "\n".join(d.format_line() for d in diag.items[:20])
+                        if len(diag.items) > 20:
+                            top_lines += f"\n... (+{len(diag.items) - 20} more)"
                         results.append(
                             PostHookResult(
                                 name=f"diagnostics:{','.join(diag.providers_used)}",
@@ -321,7 +350,7 @@ class PostToolHookRunner:
                 res = await sandbox.run_command(cmd, timeout=hook.timeout)
                 ms = int((time.perf_counter() - t0) * 1000)
                 combined = redact_text(((res.stdout or "") + "\n" + (res.stderr or "")).strip())
-                snippet = combined[:600] + ("..." if len(combined) > 600 else "")
+                snippet = _clip_hook_output(combined, max_chars=4000)
                 passed = res.exit_code == 0 and not res.timed_out
                 msg = (
                     f"{hook.name}: OK ({ms}ms)"
@@ -358,7 +387,7 @@ class PostToolHookRunner:
             res = await sandbox.run_command(hook.command, timeout=hook.timeout)
             ms = int((time.perf_counter() - t0) * 1000)
             combined = redact_text(((res.stdout or "") + "\n" + (res.stderr or "")).strip())
-            snippet = combined[:600] + ("..." if len(combined) > 600 else "")
+            snippet = _clip_hook_output(combined, max_chars=4000)
             passed = res.exit_code == 0 and not res.timed_out
             msg = (
                 f"{hook.name}: OK ({ms}ms)"

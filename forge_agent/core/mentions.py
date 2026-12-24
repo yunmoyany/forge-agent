@@ -34,6 +34,19 @@ _SPECIAL_MENTION_RE = re.compile(
 )
 
 
+_MAX_WHOLE_FILE_BYTES = 256_000
+_MAX_RANGED_FILE_BYTES = 20 * 1024 * 1024
+_DEFAULT_LINE_WINDOW = 400
+_DIFF_PROVIDER_MAX_CHARS = 12_000
+_DEFAULT_PROVIDER_MAX_CHARS = 4000
+_PROBLEMS_PY_SCAN_LIMIT = 300
+
+
+def _is_binary_file(path: Path) -> bool:
+    with path.open("rb") as fh:
+        return b"\x00" in fh.read(8192)
+
+
 @dataclass(slots=True)
 class ResolvedMention:
     raw: str
@@ -43,6 +56,7 @@ class ResolvedMention:
     total_lines: int
     content: str
     truncated: bool = False
+    total_lines_exact: bool = True
 
 
 @dataclass(slots=True)
@@ -57,14 +71,17 @@ class MentionResolutionResult:
             file_parts = ["[Referenced Workspace Files via @mention]"]
             for m in self.mentions:
                 trunc_note = " [truncated]" if m.truncated else ""
+                total_suffix = "" if m.total_lines_exact else "+"
                 file_parts.append(
-                    f"--- {m.rel_path} (lines {m.start_line}-{m.end_line} of {m.total_lines}){trunc_note} ---\n"
+                    f"--- {m.rel_path} (lines {m.start_line}-{m.end_line} of {m.total_lines}{total_suffix}){trunc_note} ---\n"
                     f"{m.content}"
                 )
             parts.append("\n\n".join(file_parts))
         for pname, body in self.providers:
             if body.strip():
                 parts.append(f"[Attached Context Provider: @{pname}]\n{body.strip()}")
+        if self.skipped:
+            parts.append("[Skipped @mentions: " + "; ".join(self.skipped) + "]")
         return "\n\n".join(parts)
 
 
@@ -84,7 +101,12 @@ def _run_git_text(ws: Path, args: list[str], timeout: float = 4.0) -> tuple[bool
         return False, ""
 
 
-def _resolve_special_provider(name: str, ws: Path, max_chars: int = 4000) -> str:
+def _resolve_special_provider(name: str, ws: Path, max_chars: int | None = None) -> str:
+    effective_max = (
+        max_chars
+        if max_chars is not None
+        else (_DIFF_PROVIDER_MAX_CHARS if name == "diff" else _DEFAULT_PROVIDER_MAX_CHARS)
+    )
     if name == "git":
         ok_b, branch = _run_git_text(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
         if not ok_b:
@@ -96,7 +118,7 @@ def _resolve_special_provider(name: str, ws: Path, max_chars: int = 4000) -> str
             f"Status:\n{status or '(clean working tree)'}\n\n"
             f"Recent commits:\n{log or '(no commits)'}"
         )
-        return text[:max_chars] + ("\n... [truncated]" if len(text) > max_chars else "")
+        return text[:effective_max] + ("\n... [truncated]" if len(text) > effective_max else "")
 
     if name == "diff":
         ok_b, _ = _run_git_text(ws, ["rev-parse", "--is-inside-work-tree"])
@@ -107,13 +129,17 @@ def _resolve_special_provider(name: str, ws: Path, max_chars: int = 4000) -> str
             _, diff_out = _run_git_text(ws, ["diff"])
         if not diff_out:
             return "(No uncommitted diff.)"
-        return diff_out[:max_chars] + ("\n... [truncated]" if len(diff_out) > max_chars else "")
+        return diff_out[:effective_max] + ("\n... [truncated]" if len(diff_out) > effective_max else "")
 
     if name == "problems":
         lines: list[str] = []
-        for rel, fp in iter_workspace_files(ws, limit=80):
+        py_scanned = 0
+        for rel, fp in iter_workspace_files(ws):
             if fp.suffix.lower() != ".py":
                 continue
+            py_scanned += 1
+            if py_scanned > _PROBLEMS_PY_SCAN_LIMIT:
+                break
             try:
                 src = fp.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -126,10 +152,10 @@ def _resolve_special_provider(name: str, ws: Path, max_chars: int = 4000) -> str
                 break
         if not lines:
             return "(No static Python AST problems detected.)"
-        return "\n".join(lines)[:max_chars]
+        return "\n".join(lines)[:effective_max]
 
     if name == "map":
-        rm = build_repo_map(ws, max_files=24, max_chars=max_chars)
+        rm = build_repo_map(ws, max_files=24, max_chars=effective_max)
         return rm.text or "(No source symbols discovered.)"
 
     return ""
@@ -139,9 +165,9 @@ def resolve_at_mentions(
     user_input: str,
     workspace_root: Path,
     *,
-    max_files: int = 5,
-    max_chars_per_file: int = 4500,
-    max_total_chars: int = 12000,
+    max_files: int = 8,
+    max_chars_per_file: int = 12_000,
+    max_total_chars: int = 32_000,
 ) -> MentionResolutionResult:
     """Safely extract and read `@file`, `@file:start-end`, and `@git/@diff/@problems/@map` references."""
     result = MentionResolutionResult()
@@ -153,9 +179,6 @@ def resolve_at_mentions(
     used_chars = 0
 
     for match in _MENTION_RE.finditer(user_input):
-        if len(result.mentions) >= max_files or used_chars >= max_total_chars:
-            break
-
         raw_path = match.group(1).replace("\\", "/").strip()
         start_raw = int(match.group(2)) if match.group(2) else None
         end_raw = int(match.group(3)) if match.group(3) else (start_raw if start_raw is not None else None)
@@ -188,11 +211,89 @@ def resolve_at_mentions(
         if not target.exists() or not target.is_file():
             continue
 
+        if len(result.mentions) >= max_files:
+            result.skipped.append(f"{raw_path} (max_files limit {max_files} reached)")
+            continue
+        if used_chars >= max_total_chars:
+            result.skipped.append(f"{raw_path} (context budget {max_total_chars} chars reached)")
+            continue
+
+        has_explicit_range = start_raw is not None
         try:
             st = target.stat()
-            if st.st_size > 256_000:
-                result.skipped.append(f"{raw_path} (file too large)")
+            if _is_binary_file(target):
+                result.skipped.append(f"{raw_path} (binary file)")
                 continue
+            if st.st_size > _MAX_WHOLE_FILE_BYTES:
+                if not has_explicit_range:
+                    result.skipped.append(f"{raw_path} (file too large; use @{raw_path}:start-end)")
+                    continue
+                if st.st_size > _MAX_RANGED_FILE_BYTES:
+                    result.skipped.append(f"{raw_path} (file too large: >20 MB)")
+                    continue
+                # Stream only up to requested end_line for large files with explicit line ranges
+                s_line = max(1, start_raw)
+                req_end = max(s_line, end_raw if end_raw is not None else s_line)
+                remaining_budget = max(400, min(max_chars_per_file, max_total_chars - used_chars))
+                selected_numbered: list[str] = []
+                selected_chars = 0
+                line_count = 0
+                actual_end = 0
+                reached_eof = True
+                with target.open("r", encoding="utf-8", errors="replace") as fh:
+                    for idx, raw_ln in enumerate(fh, start=1):
+                        line_count = idx
+                        if idx < s_line:
+                            continue
+                        if idx > req_end:
+                            reached_eof = False
+                            break
+                        formatted = f"{idx:>4} | {raw_ln.rstrip(chr(13) + chr(10))}"
+                        selected_numbered.append(formatted)
+                        actual_end = idx
+                        selected_chars += len(formatted) + 1
+                        if selected_chars > remaining_budget + 1024:
+                            if fh.readline():
+                                reached_eof = False
+                            break
+                rel_norm = target.relative_to(ws).as_posix()
+                if line_count == 0:
+                    result.mentions.append(
+                        ResolvedMention(
+                            raw=match.group(0),
+                            rel_path=rel_norm,
+                            start_line=1,
+                            end_line=0,
+                            total_lines=0,
+                            content="(empty file)",
+                        )
+                    )
+                    continue
+                if not selected_numbered:
+                    numbered = f"(requested start line {s_line} exceeds file length of {line_count} lines)"
+                    e_line = line_count
+                    truncated = False
+                else:
+                    numbered = "\n".join(selected_numbered)
+                    e_line = actual_end
+                    truncated = len(numbered) > remaining_budget or not reached_eof or e_line < line_count
+                    if len(numbered) > remaining_budget:
+                        numbered = numbered[:remaining_budget] + "\n... [truncated]"
+                result.mentions.append(
+                    ResolvedMention(
+                        raw=match.group(0),
+                        rel_path=rel_norm,
+                        start_line=s_line,
+                        end_line=e_line,
+                        total_lines=line_count,
+                        content=numbered,
+                        truncated=truncated,
+                        total_lines_exact=reached_eof,
+                    )
+                )
+                used_chars += len(numbered)
+                continue
+
             lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
@@ -213,7 +314,10 @@ def resolve_at_mentions(
             continue
 
         s_line = max(1, start_raw if start_raw is not None else 1)
-        e_line = min(total_lines, max(s_line, end_raw if end_raw is not None else min(total_lines, s_line + 199)))
+        e_line = min(
+            total_lines,
+            max(s_line, end_raw if end_raw is not None else min(total_lines, s_line + _DEFAULT_LINE_WINDOW - 1)),
+        )
         selected = lines[s_line - 1 : e_line]
         numbered = "\n".join(f"{idx:>4} | {ln}" for idx, ln in enumerate(selected, start=s_line))
 
@@ -240,10 +344,14 @@ def resolve_at_mentions(
     seen_providers: set[str] = set()
     for sp_match in _SPECIAL_MENTION_RE.finditer(user_input):
         pname = sp_match.group(1).lower()
-        if pname in seen_providers or used_chars >= max_total_chars:
+        if pname in seen_providers:
             continue
         seen_providers.add(pname)
-        budget = max(800, min(4000, max_total_chars - used_chars))
+        if used_chars >= max_total_chars:
+            result.skipped.append(f"@{pname} (context budget {max_total_chars} chars reached)")
+            continue
+        provider_cap = _DIFF_PROVIDER_MAX_CHARS if pname == "diff" else _DEFAULT_PROVIDER_MAX_CHARS
+        budget = max(800, min(provider_cap, max_total_chars - used_chars))
         body = _resolve_special_provider(pname, ws, max_chars=budget)
         if body:
             result.providers.append((pname, body))

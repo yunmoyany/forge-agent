@@ -23,12 +23,32 @@ def resolve_global_memory_path(override: str | Path | None = None) -> Path:
     return (Path.home() / ".forge" / "FORGE.md").resolve()
 
 
+_MIDDLE_TRUNC_MARKER = "\n... [middle truncated to preserve recent learned notes] ...\n"
+
+
+def _truncate_head_tail(raw: str, max_chars: int) -> str:
+    """Keep 60% head + 35% tail when memory exceeds max_chars so newly appended tail notes stay visible."""
+    if max_chars <= 0:
+        return ""
+    if len(raw) <= max_chars:
+        return raw
+    if max_chars <= len(_MIDDLE_TRUNC_MARKER) + 20:
+        return raw[:max_chars]
+    head_len = int(max_chars * 0.60)
+    tail_len = int(max_chars * 0.35)
+    avail = max_chars - len(_MIDDLE_TRUNC_MARKER)
+    if head_len + tail_len > avail:
+        head_len = max(1, int(avail * (60 / 95)))
+        tail_len = max(1, avail - head_len)
+    return raw[:head_len].rstrip() + _MIDDLE_TRUNC_MARKER + raw[-tail_len:].lstrip()
+
+
 def load_layered_memory(
     workspace_root: Path,
     *,
     global_memory_path: str | Path | None = None,
-    max_global_chars: int = 2000,
-    max_project_chars: int = 4000,
+    max_global_chars: int = 4000,
+    max_project_chars: int = 12000,
 ) -> str:
     """Load global user memory (`~/.forge/FORGE.md`) + project memory (`FORGE.md`/`AGENTS.md`).
 
@@ -43,7 +63,7 @@ def load_layered_memory(
         except OSError:
             g_raw = ""
         if g_raw:
-            clipped = g_raw[:max_global_chars] + ("\n... [truncated]" if len(g_raw) > max_global_chars else "")
+            clipped = _truncate_head_tail(g_raw, max_global_chars)
             sections.append(f"[Global User Memory (~/.forge/FORGE.md)]\n{clipped}")
 
     if workspace_root.exists():
@@ -56,7 +76,7 @@ def load_layered_memory(
                     continue
                 if not raw:
                     continue
-                clipped = raw[:max_project_chars] + ("\n... [truncated]" if len(raw) > max_project_chars else "")
+                clipped = _truncate_head_tail(raw, max_project_chars)
                 sections.append(f"[Project Instructions ({fname})]\n{clipped}")
                 break
 

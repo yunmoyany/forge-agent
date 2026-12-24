@@ -109,7 +109,7 @@ async def test_grep_search_filters_context_and_files_only(
         encoding="utf-8",
     )
     (tmp_path / "b.txt").write_text("FOO(bar[0]) in txt\n", encoding="utf-8")
-    (tmp_path / "long.py").write_text("needle " + ("x" * 500) + "\n", encoding="utf-8")
+    (tmp_path / "long.py").write_text("needle " + ("x" * 700) + "\n", encoding="utf-8")
 
     reg = build_default_registry()
     grep = reg.get("grep_search")
@@ -146,11 +146,12 @@ async def test_grep_search_filters_context_and_files_only(
     lines = [ln.strip() for ln in r2.output.splitlines() if ln.strip() and not ln.startswith("...")]
     assert "a.py" in lines and "b.txt" in lines
 
-    # Long line truncation (300-char cap)
+    # Long line truncation (500-char cap)
     r3 = await grep.handler({"pattern": "needle", "glob": "long.py"}, ctx)
     assert r3.is_error is False
     assert "needle" in r3.output
-    assert len(r3.output) < 360
+    assert r3.output.endswith("...")
+    assert len(r3.output) < 560
 
 
 async def test_read_file_long_line_eof_and_empty(tmp_path: Path) -> None:
@@ -169,11 +170,11 @@ async def test_read_file_long_line_eof_and_empty(tmp_path: Path) -> None:
     assert r_eof.is_error is False
     assert "2 lines" in r_eof.output
 
-    (tmp_path / "min.js").write_text("var x='" + ("a" * 3000) + "';\n", encoding="utf-8")
+    (tmp_path / "min.js").write_text("var x='" + ("a" * 5000) + "';\n", encoding="utf-8")
     r_min = await read_tool.handler({"path": "min.js"}, ctx)
     assert r_min.is_error is False
     assert "truncated" in r_min.output
-    assert len(r_min.output) < 2500
+    assert len(r_min.output) < 4500
 
 
 async def test_git_inspect_blame_and_show_patch(tmp_path: Path) -> None:

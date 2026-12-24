@@ -59,6 +59,8 @@ class DiagnosticItem:
 class DiagnosticReport:
     target: str
     providers_used: list[str] = field(default_factory=list)
+    providers_timed_out: list[str] = field(default_factory=list)
+    files_capped: bool = False
     items: list[DiagnosticItem] = field(default_factory=list)
     latency_ms: int = 0
 
@@ -74,19 +76,30 @@ class DiagnosticReport:
         return {
             "target": self.target,
             "providers_used": self.providers_used,
+            "providers_timed_out": self.providers_timed_out,
+            "files_capped": self.files_capped,
             "error_count": self.error_count,
             "warning_count": self.warning_count,
             "latency_ms": self.latency_ms,
             "items": [item.to_dict() for item in self.items],
         }
 
-    def format_text(self, max_items: int = 30) -> str:
+    def format_text(self, max_items: int = 150) -> str:
+        provs = ", ".join(self.providers_used) if self.providers_used else "ast"
+        timeout_note = (
+            f"; TIMED OUT: {', '.join(self.providers_timed_out)}" if self.providers_timed_out else ""
+        )
+        cap_note = "; AST scan capped at 300 .py files" if self.files_capped else ""
         if not self.items:
-            provs = ", ".join(self.providers_used) if self.providers_used else "ast"
-            return f"Diagnostics clean ({self.target}; providers: {provs}; {self.latency_ms}ms)."
+            if self.providers_timed_out:
+                return (
+                    f"Diagnostics incomplete ({self.target}; completed: {provs}{timeout_note}{cap_note}; "
+                    f"{self.latency_ms}ms — timed-out analyzers did NOT verify cleanliness)."
+                )
+            return f"Diagnostics clean ({self.target}; providers: {provs}{cap_note}; {self.latency_ms}ms)."
         lines = [
             f"Diagnostics for '{self.target}' ({self.error_count} error(s), {self.warning_count} warning(s); "
-            f"providers: {', '.join(self.providers_used)}):"
+            f"providers: {provs}{timeout_note}{cap_note}):"
         ]
         for item in self.items[:max_items]:
             lines.append(f"- {item.format_line()}")
@@ -333,8 +346,8 @@ async def _run_diag_subprocess(
     args: list[str],
     cwd: Path,
     timeout: float,
-) -> bytes | None:
-    """Run an external diagnostic CLI with guaranteed timeout/cancel kill and transport cleanup."""
+) -> tuple[bytes | None, bool]:
+    """Run an external diagnostic CLI with guaranteed timeout/cancel kill. Returns `(stdout_or_none, timed_out)`."""
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -344,7 +357,7 @@ async def _run_diag_subprocess(
             stderr=asyncio.subprocess.PIPE,
         )
         stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return stdout_b
+        return stdout_b, False
     except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
         if proc is not None and proc.returncode is None:
             try:
@@ -354,7 +367,7 @@ async def _run_diag_subprocess(
                 pass
         if isinstance(exc, asyncio.CancelledError):
             raise
-        return None
+        return None, isinstance(exc, asyncio.TimeoutError)
     finally:
         if proc is not None:
             tr = getattr(proc, "_transport", None)
@@ -370,22 +383,22 @@ async def _run_ruff(
     workspace_root: Path,
     target_rel: str | None,
     timeout: float,
-) -> list[DiagnosticItem]:
+) -> tuple[list[DiagnosticItem], bool]:
     args = [ruff_bin, "check", "--output-format", "json", "--no-fix"]
     if target_rel:
         args.append(target_rel)
     else:
         args.append(".")
-    stdout_b = await _run_diag_subprocess(args, workspace_root, timeout)
+    stdout_b, timed_out = await _run_diag_subprocess(args, workspace_root, timeout)
     if stdout_b is None:
-        return []
+        return [], timed_out
     raw = stdout_b.decode("utf-8", errors="replace").strip()
     if not raw:
-        return []
+        return [], False
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return []
+        return [], False
     items: list[DiagnosticItem] = []
     for entry in data if isinstance(data, list) else []:
         if not isinstance(entry, dict):
@@ -409,7 +422,7 @@ async def _run_ruff(
                 source="ruff",
             )
         )
-    return items
+    return items, False
 
 
 async def _run_pyright(
@@ -417,20 +430,20 @@ async def _run_pyright(
     workspace_root: Path,
     target_rel: str | None,
     timeout: float,
-) -> list[DiagnosticItem]:
+) -> tuple[list[DiagnosticItem], bool]:
     args = [pyright_bin, "--outputjson"]
     if target_rel:
         args.append(target_rel)
-    stdout_b = await _run_diag_subprocess(args, workspace_root, timeout)
+    stdout_b, timed_out = await _run_diag_subprocess(args, workspace_root, timeout)
     if stdout_b is None:
-        return []
+        return [], timed_out
     raw = stdout_b.decode("utf-8", errors="replace").strip()
     if not raw:
-        return []
+        return [], False
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return []
+        return [], False
     items: list[DiagnosticItem] = []
     for entry in (data.get("generalDiagnostics") if isinstance(data, dict) else []) or []:
         if not isinstance(entry, dict):
@@ -455,21 +468,21 @@ async def _run_pyright(
                 source="pyright",
             )
         )
-    return items
+    return items, False
 
 
 async def _run_tsc(
     tsc_bin: str,
     workspace_root: Path,
     timeout: float,
-) -> list[DiagnosticItem]:
+) -> tuple[list[DiagnosticItem], bool]:
     if not (workspace_root / "tsconfig.json").is_file():
-        return []
-    stdout_b = await _run_diag_subprocess(
+        return [], False
+    stdout_b, timed_out = await _run_diag_subprocess(
         [tsc_bin, "--noEmit", "--pretty", "false"], workspace_root, timeout
     )
     if stdout_b is None:
-        return []
+        return [], timed_out
     items: list[DiagnosticItem] = []
     for line in stdout_b.decode("utf-8", errors="replace").splitlines():
         m = _TSC_LINE_RE.match(line.strip())
@@ -486,14 +499,14 @@ async def _run_tsc(
                 source="tsc",
             )
         )
-    return items
+    return items, False
 
 
 async def run_diagnostics(
     workspace_root: Path,
     rel_path: str | None = None,
     *,
-    timeout: float = 10.0,
+    timeout: float = 25.0,
     use_external: bool = True,
 ) -> DiagnosticReport:
     """Run static diagnostics on a specific file or workspace, auto-selecting installed analyzers."""
@@ -501,6 +514,8 @@ async def run_diagnostics(
     ws = workspace_root.resolve()
     target_label = (rel_path or ".").strip() or "."
     providers_used: list[str] = []
+    providers_timed_out: list[str] = []
+    files_capped = False
     items: list[DiagnosticItem] = []
 
     target_file: Path | None = None
@@ -546,14 +561,15 @@ async def run_diagnostics(
         for rel, fp in iter_workspace_files(ws, base=target_dir):
             if fp.suffix.lower() != ".py":
                 continue
+            if py_checked >= 300:
+                files_capped = True
+                break
             py_checked += 1
             try:
                 src = fp.read_text(encoding="utf-8", errors="replace")
                 items.extend(analyze_python_ast(rel, src))
             except OSError:
                 continue
-            if py_checked >= 80:
-                break
         if py_checked > 0:
             providers_used.append("ast")
 
@@ -575,11 +591,15 @@ async def run_diagnostics(
         if tasks:
             results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
             for (pname, _), res in zip(tasks, results):
-                providers_used.append(pname)
-                if isinstance(res, list):
-                    if target_file is not None and pname == "tsc":
-                        res = [d for d in res if d.file == target_label]
-                    items.extend(res)
+                if isinstance(res, tuple) and len(res) == 2:
+                    found_items, timed_out = res
+                    if timed_out:
+                        providers_timed_out.append(pname)
+                    else:
+                        providers_used.append(pname)
+                        if target_file is not None and pname == "tsc":
+                            found_items = [d for d in found_items if d.file == target_label]
+                        items.extend(found_items)
 
     # Deduplicate overlapping diagnostics on same (file, line, code/message)
     deduped: list[DiagnosticItem] = []
@@ -595,6 +615,8 @@ async def run_diagnostics(
     return DiagnosticReport(
         target=target_label,
         providers_used=providers_used or ["ast"],
+        providers_timed_out=providers_timed_out,
+        files_capped=files_capped,
         items=deduped,
         latency_ms=int((time.perf_counter() - t0) * 1000),
     )

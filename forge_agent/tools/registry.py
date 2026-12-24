@@ -34,6 +34,15 @@ class ToolExecutionResult:
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[ToolExecutionResult]]
 
 
+def _canonicalize_json(obj: Any) -> Any:
+    """Recursively sort all dict keys for byte-identical JSON schema serialization."""
+    if isinstance(obj, dict):
+        return {k: _canonicalize_json(obj[k]) for k in sorted(obj.keys(), key=str)}
+    if isinstance(obj, (list, tuple)):
+        return [_canonicalize_json(item) for item in obj]
+    return obj
+
+
 @dataclass(slots=True)
 class Tool:
     name: str
@@ -48,7 +57,7 @@ class Tool:
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": _canonicalize_json(self.parameters),
             },
         }
 
@@ -69,7 +78,7 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def list_names(self) -> list[str]:
-        return list(self._tools.keys())
+        return sorted(self._tools.keys())
 
     def read_only_names(self) -> set[str]:
         return {name for name, tool in self._tools.items() if tool.read_only}

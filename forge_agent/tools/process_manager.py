@@ -29,7 +29,7 @@ class ManagedProcess:
     cwd: Path
     proc: asyncio.subprocess.Process
     started_at: float = field(default_factory=time.monotonic)
-    lines: deque[str] = field(default_factory=lambda: deque(maxlen=400))
+    lines: deque[str] = field(default_factory=lambda: deque(maxlen=4000))
     total_lines: int = 0
     _reader_tasks: list[asyncio.Task[None]] = field(default_factory=list)
 
@@ -131,25 +131,39 @@ class BackgroundProcessManager:
     def get(self, process_id: str) -> ManagedProcess | None:
         return self._procs.get(process_id)
 
+    def read_output_window(
+        self,
+        process_id: str,
+        tail_lines: int = 100,
+        *,
+        since_line: int | None = None,
+    ) -> tuple[ManagedProcess | None, str, int, int]:
+        """Return `(mp, text, actual_next_line, dropped_lines)` without skipping unread output."""
+        mp = self._procs.get(process_id)
+        if mp is None:
+            return None, "", 0, 0
+        buf = list(mp.lines)
+        buf_start_idx = max(0, mp.total_lines - len(buf))
+        if since_line is not None and since_line >= 0:
+            dropped = max(0, buf_start_idx - since_line)
+            offset = max(0, since_line - buf_start_idx)
+            max_slice = max(1, min(1000, int(tail_lines))) if tail_lines else 1000
+            sliced = buf[offset : offset + max_slice]
+            actual_next_line = buf_start_idx + offset + len(sliced)
+            return mp, "\n".join(sliced), actual_next_line, dropped
+        n = max(1, min(1000, int(tail_lines)))
+        tail = buf[-n:]
+        return mp, "\n".join(tail), mp.total_lines, 0
+
     def read_output(
         self,
         process_id: str,
-        tail_lines: int = 60,
+        tail_lines: int = 100,
         *,
         since_line: int | None = None,
     ) -> tuple[ManagedProcess | None, str]:
-        mp = self._procs.get(process_id)
-        if mp is None:
-            return None, ""
-        buf = list(mp.lines)
-        if since_line is not None and since_line >= 0:
-            buf_start_idx = max(0, mp.total_lines - len(buf))
-            offset = max(0, since_line - buf_start_idx)
-            sliced = buf[offset : offset + 200]
-            return mp, "\n".join(sliced)
-        n = max(1, min(200, int(tail_lines)))
-        tail = buf[-n:]
-        return mp, "\n".join(tail)
+        mp, text, _, _ = self.read_output_window(process_id, tail_lines=tail_lines, since_line=since_line)
+        return mp, text
 
     def list_processes(self, *, run_id: str = "") -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []

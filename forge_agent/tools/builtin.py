@@ -8,6 +8,7 @@ import difflib
 import fnmatch
 import hashlib
 import inspect
+import json
 import re
 import shutil
 from pathlib import Path
@@ -119,7 +120,7 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
 
     start_line = max(1, int(args.get("start_line", 1)))
     end_line_raw = args.get("end_line")
-    end_line = int(end_line_raw) if end_line_raw is not None else start_line + 249
+    end_line = int(end_line_raw) if end_line_raw is not None else start_line + 499
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
     sec_err = _check_resolved_secret_path(target, rel_path)
@@ -129,8 +130,8 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
         return ToolExecutionResult(output=f"Error: file '{rel_path}' does not exist.", is_error=True)
     if target.is_dir():
         all_entries = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())
-        shown = all_entries[:200]
-        extra = f"\n... (+{len(all_entries) - 200} more entries; narrow with glob_files)" if len(all_entries) > 200 else ""
+        shown = all_entries[:500]
+        extra = f"\n... (+{len(all_entries) - 500} more entries; narrow with glob_files)" if len(all_entries) > 500 else ""
         return ToolExecutionResult(
             output=f"Directory listing for '{rel_path}' ({len(all_entries)} entries):\n" + "\n".join(shown) + extra
         )
@@ -161,19 +162,27 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
         )
     end_clamped = min(total_lines, max(start_line, end_line))
     selected = lines[start_line - 1 : end_clamped]
-    max_line_chars = 2000
+    max_line_chars = 4000
+    max_rendered_chars = 100_000
     numbered = []
+    rendered_chars = 0
+    actual_end = start_line - 1
     for idx, line in enumerate(selected, start=start_line):
         if len(line) > max_line_chars:
             line = f"{line[:max_line_chars]} ... [+{len(line) - max_line_chars} chars truncated]"
-        numbered.append(f"{idx:>4} | {line}")
-    header = f"File: {rel_path} (showing lines {start_line}-{end_clamped} of {total_lines})\n"
+        row = f"{idx:>4} | {line}"
+        if numbered and rendered_chars + len(row) + 1 > max_rendered_chars:
+            break
+        numbered.append(row)
+        rendered_chars += len(row) + 1
+        actual_end = idx
+    header = f"File: {rel_path} (showing lines {start_line}-{actual_end} of {total_lines})\n"
     footer = ""
-    if end_clamped < total_lines:
-        footer = f"\n... ({total_lines - end_clamped} more lines; call read_file with start_line={end_clamped + 1})"
+    if actual_end < total_lines:
+        footer = f"\n... ({total_lines - actual_end} more lines; call read_file with start_line={actual_end + 1})"
     return ToolExecutionResult(
         output=header + "\n".join(numbered) + footer,
-        metadata={"path": rel_path, "total_lines": total_lines},
+        metadata={"path": rel_path, "total_lines": total_lines, "end_line": actual_end},
     )
 
 
@@ -709,6 +718,38 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     )
 
 
+def _clip_grep_line(raw: str, limit: int = 500) -> str:
+    s = raw.strip()
+    if len(s) > limit:
+        return s[:limit] + "..."
+    return s
+
+
+async def _read_bounded_stream(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    """Read up to `max_bytes` from an async pipe without buffering unbounded subprocess output."""
+    if stream is None:
+        return b"", False
+    buf = bytearray()
+    truncated = False
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        remaining = max_bytes - len(buf)
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(chunk) > remaining:
+            buf.extend(chunk[:remaining])
+            truncated = True
+            break
+        buf.extend(chunk)
+    return bytes(buf), truncated
+
+
 async def _rg_grep(
     rg_bin: str,
     pattern: str,
@@ -721,21 +762,22 @@ async def _rg_grep(
     fixed_strings: bool = False,
     context_lines: int = 0,
     files_only: bool = False,
-) -> list[str] | None:
-    """Fast native ripgrep search honoring .gitignore & .forgeignore; returns None on failure to trigger Python fallback."""
+) -> tuple[list[str], bool] | None:
+    """Fast native ripgrep search honoring .gitignore & .forgeignore with deterministic sorting and bounded RAM."""
     ws = workspace_root.resolve()
     args: list[str] = [
         rg_bin,
-        "--no-heading",
         "--color=never",
         "--no-require-git",
+        "--sort",
+        "path",
         "--max-count",
-        str(max_results),
+        str(max_results + 1),
     ]
     if files_only:
         args.append("--files-with-matches")
     else:
-        args.append("--line-number")
+        args.append("--json")
         if context_lines > 0:
             args.extend(["-C", str(context_lines)])
     if case_insensitive:
@@ -770,6 +812,97 @@ async def _rg_grep(
         args.extend(["--ignore-file", str(forgeignore)])
     args.extend(["--", pattern, str(base)])
     proc = None
+    output_lines: list[str] = []
+    match_count = 0
+    truncated = False
+    early_stopped = False
+    max_bytes = 2 * 1024 * 1024
+
+    async def _stream_rg() -> None:
+        nonlocal match_count, truncated, early_stopped
+        assert proc is not None and proc.stdout is not None
+        bytes_read = 0
+        pending = b""
+        while True:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                break
+            bytes_read += len(chunk)
+            if bytes_read > max_bytes:
+                truncated = True
+                early_stopped = True
+                break
+            data = pending + chunk
+            parts = data.split(b"\n")
+            pending = parts.pop()
+            for raw_b in parts:
+                line = raw_b.decode("utf-8", errors="replace").rstrip("\r")
+                if not line:
+                    continue
+                if files_only:
+                    fp = Path(line.strip())
+                    resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
+                    if _check_resolved_secret_path(resolved_fp, line.strip()):
+                        continue
+                    try:
+                        rel = resolved_fp.relative_to(ws).as_posix()
+                    except Exception:
+                        rel = line.strip().replace("\\", "/")
+                    match_count += 1
+                    if match_count > max_results:
+                        truncated = True
+                        early_stopped = True
+                        return
+                    output_lines.append(rel)
+                else:
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    ev_type = ev.get("type")
+                    if ev_type not in {"match", "context"}:
+                        continue
+                    ev_data = ev.get("data") or {}
+                    p_txt = str((ev_data.get("path") or {}).get("text") or "")
+                    if not p_txt:
+                        continue
+                    fp = Path(p_txt)
+                    resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
+                    if _check_resolved_secret_path(resolved_fp, p_txt):
+                        continue
+                    try:
+                        rel = resolved_fp.relative_to(ws).as_posix()
+                    except Exception:
+                        rel = p_txt.replace("\\", "/")
+                    ln_num = ev_data.get("line_number")
+                    txt_obj = ev_data.get("lines") or {}
+                    raw_txt = str(txt_obj.get("text") or "")
+                    if ev_type == "match":
+                        match_count += 1
+                        if match_count > max_results:
+                            truncated = True
+                            early_stopped = True
+                            return
+                        output_lines.append(f"{rel}:{ln_num}: {_clip_grep_line(raw_txt)}")
+                    else:
+                        if match_count < max_results or (match_count == max_results and context_lines > 0):
+                            output_lines.append(f"{rel}:{ln_num}- {_clip_grep_line(raw_txt)}")
+        if pending and not early_stopped:
+            line = pending.decode("utf-8", errors="replace").rstrip("\r")
+            if line and files_only:
+                fp = Path(line.strip())
+                resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
+                if not _check_resolved_secret_path(resolved_fp, line.strip()):
+                    try:
+                        rel = resolved_fp.relative_to(ws).as_posix()
+                    except Exception:
+                        rel = line.strip().replace("\\", "/")
+                    match_count += 1
+                    if match_count > max_results:
+                        truncated = True
+                    else:
+                        output_lines.append(rel)
+
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -777,17 +910,24 @@ async def _rg_grep(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        await asyncio.wait_for(_stream_rg(), timeout=15.0)
+        if early_stopped and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
     except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
         if proc is not None and proc.returncode is None:
             try:
                 proc.kill()
-                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
         if isinstance(exc, asyncio.CancelledError):
             raise
-        return None
+        if not early_stopped:
+            return None
     finally:
         if proc is not None:
             tr = getattr(proc, "_transport", None)
@@ -797,53 +937,11 @@ async def _rg_grep(
                 except Exception:
                     pass
     # rg exit codes: 0 = matches found, 1 = no matches, 2 = error (e.g. invalid regex)
-    if proc.returncode not in (0, 1):
+    if not early_stopped and proc.returncode not in (0, 1):
         return None
-    if proc.returncode == 1:
-        return []
-
-    matches: list[str] = []
-    for raw_line in stdout_b.decode("utf-8", errors="replace").splitlines():
-        if not raw_line:
-            continue
-        if files_only:
-            fp = Path(raw_line.strip())
-            resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
-            if _check_resolved_secret_path(resolved_fp, raw_line.strip()):
-                continue
-            try:
-                rel = resolved_fp.relative_to(ws).as_posix()
-            except Exception:
-                rel = raw_line.strip().replace("\\", "/")
-            matches.append(rel)
-        elif raw_line == "--":
-            matches.append("--")
-            continue
-        elif base.is_file():
-            # Single-file rg output omits filename: `lineno:text` or `lineno-text` (context)
-            rel = base.resolve().relative_to(ws).as_posix()
-            m_single = re.match(r"^(?P<ln>\d+)(?P<sep>[:\-])(?P<txt>.*)$", raw_line)
-            if m_single:
-                sep = ":" if m_single.group("sep") == ":" else "-"
-                matches.append(f"{rel}:{m_single.group('ln')}{sep} {m_single.group('txt').strip()[:300]}")
-        else:
-            # Multi-file rg output: `path:lineno:text` or `path-lineno-text` (context)
-            m = re.match(r"^(?P<fp>(?:[A-Za-z]:)?[^:]+?)(?P<sep>[:\-])(?P<ln>\d+)(?P=sep)(?P<txt>.*)$", raw_line)
-            if not m:
-                continue
-            fp = Path(m.group("fp"))
-            resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
-            if _check_resolved_secret_path(resolved_fp, m.group("fp")):
-                continue
-            try:
-                rel = resolved_fp.relative_to(ws).as_posix()
-            except Exception:
-                rel = m.group("fp").replace("\\", "/")
-            sep = ":" if m.group("sep") == ":" else "-"
-            matches.append(f"{rel}:{m.group('ln')}{sep} {m.group('txt').strip()[:300]}")
-        if len(matches) >= max_results:
-            break
-    return matches
+    if not early_stopped and proc.returncode == 1 and not output_lines:
+        return [], False
+    return output_lines, truncated
 
 
 def _match_glob_filter(rel_posix: str, glob_filter: str) -> bool:
@@ -861,7 +959,7 @@ def _match_glob_filter(rel_posix: str, glob_filter: str) -> bool:
 async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pattern = str(args.get("pattern", "")).strip()
     subpath = str(args.get("path", ".")).strip() or "."
-    max_results = min(100, max(1, int(args.get("max_results", 40))))
+    max_results = min(500, max(1, int(args.get("max_results", 100))))
     glob_filter = str(args.get("glob", "") or "").strip()
     case_insensitive = bool(args.get("case_insensitive", False))
     fixed_strings = bool(args.get("fixed_strings", False))
@@ -886,7 +984,7 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     # Prefer native ripgrep (`rg`) when installed for multi-threaded C/Rust speed, with seamless Python fallback
     rg_bin = shutil.which("rg")
     if rg_bin:
-        rg_hits = await _rg_grep(
+        rg_res = await _rg_grep(
             rg_bin,
             pattern,
             base,
@@ -898,15 +996,21 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             context_lines=context_lines,
             files_only=files_only,
         )
-        if rg_hits is not None:
+        if rg_res is not None:
+            rg_hits, rg_truncated = rg_res
             if not rg_hits:
                 return ToolExecutionResult(
                     output=f"No matches found for '{pattern}' under '{subpath}'.",
-                    metadata={"match_count": 0, "engine": "ripgrep"},
+                    metadata={"match_count": 0, "truncated": False, "engine": "ripgrep"},
                 )
+            footer = (
+                f"\n... (truncated at {max_results} matches; narrow with path or glob to see all matches)"
+                if rg_truncated
+                else ""
+            )
             return ToolExecutionResult(
-                output="\n".join(rg_hits),
-                metadata={"match_count": len(rg_hits), "engine": "ripgrep"},
+                output="\n".join(rg_hits) + footer,
+                metadata={"match_count": len(rg_hits), "truncated": rg_truncated, "engine": "ripgrep"},
             )
 
     rx_flags = re.IGNORECASE if case_insensitive else 0
@@ -919,6 +1023,8 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             regex = re.compile(re.escape(pattern), rx_flags)
 
     matches: list[str] = []
+    matched_count = 0
+    truncated = False
     files: list[Path]
     if base.is_file():
         files = [base]
@@ -946,14 +1052,20 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         if not hit_indices:
             continue
         if files_only:
-            matches.append(rel)
-            if len(matches) >= max_results:
+            matched_count += 1
+            if matched_count > max_results:
+                truncated = True
                 break
+            matches.append(rel)
             continue
         if context_lines > 0:
             emitted_idx: set[int] = set()
             hit_set = set(hit_indices)
             for idx in hit_indices:
+                matched_count += 1
+                if matched_count > max_results:
+                    truncated = True
+                    break
                 lo = max(0, idx - context_lines)
                 hi = min(len(file_lines) - 1, idx + context_lines)
                 for j in range(lo, hi + 1):
@@ -961,27 +1073,32 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
                         continue
                     emitted_idx.add(j)
                     sep = ":" if j in hit_set else "-"
-                    matches.append(f"{rel}:{j + 1}{sep} {file_lines[j].strip()[:300]}")
-                    if len(matches) >= max_results:
-                        break
-                if len(matches) >= max_results:
-                    break
+                    matches.append(f"{rel}:{j + 1}{sep} {_clip_grep_line(file_lines[j])}")
+            if truncated:
+                break
         else:
             for idx in hit_indices:
-                matches.append(f"{rel}:{idx + 1}: {file_lines[idx].strip()[:300]}")
-                if len(matches) >= max_results:
+                matched_count += 1
+                if matched_count > max_results:
+                    truncated = True
                     break
-        if len(matches) >= max_results:
-            break
+                matches.append(f"{rel}:{idx + 1}: {_clip_grep_line(file_lines[idx])}")
+            if truncated:
+                break
 
     if not matches:
         return ToolExecutionResult(
             output=f"No matches found for '{pattern}' under '{subpath}'.",
-            metadata={"match_count": 0, "engine": "python"},
+            metadata={"match_count": 0, "truncated": False, "engine": "python"},
         )
+    footer = (
+        f"\n... (truncated at {max_results} matches; narrow with path or glob to see all matches)"
+        if truncated
+        else ""
+    )
     return ToolExecutionResult(
-        output="\n".join(matches),
-        metadata={"match_count": len(matches), "engine": "python"},
+        output="\n".join(matches) + footer,
+        metadata={"match_count": len(matches), "truncated": truncated, "engine": "python"},
     )
 
 
@@ -989,7 +1106,7 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     """Fast cross-platform workspace glob file finder (ignores .git/.venv/node_modules)."""
     pattern = str(args.get("pattern", "**/*")).strip() or "**/*"
     subpath = str(args.get("path", ".")).strip() or "."
-    max_results = min(200, max(1, int(args.get("max_results", 80))))
+    max_results = min(1000, max(1, int(args.get("max_results", 200))))
 
     base = resolve_safe_path(ctx.workspace_root, subpath)
     if err := _check_resolved_secret_path(base, subpath):
@@ -999,6 +1116,7 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
 
     root = ctx.workspace_root.resolve()
     matches: list[str] = []
+    total_matched = 0
     # Normalize simple filename globs like "*.py" to match recursively under base
     match_full = "/" in pattern or "\\" in pattern or "**" in pattern
     norm_pat = pattern.replace("\\", "/")
@@ -1011,25 +1129,30 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
             else fnmatch.fnmatchcase(p.name, norm_pat)
         )
         if matched:
-            matches.append(rel_str)
-            if len(matches) >= max_results:
-                break
+            total_matched += 1
+            if len(matches) < max_results:
+                matches.append(rel_str)
 
     if not matches:
         return ToolExecutionResult(
             output=f"No files matched pattern '{pattern}' under '{subpath}'.",
-            metadata={"match_count": 0},
+            metadata={"match_count": 0, "total_matched": 0},
         )
-    suffix = f"\n... (capped at {max_results} results)" if len(matches) >= max_results else ""
+    truncated = total_matched > max_results
+    suffix = (
+        f"\n... (showing {len(matches)} of {total_matched} matched files; narrow pattern or path)"
+        if truncated
+        else ""
+    )
     return ToolExecutionResult(
         output="\n".join(matches) + suffix,
-        metadata={"match_count": len(matches), "pattern": pattern},
+        metadata={"match_count": len(matches), "total_matched": total_matched, "truncated": truncated, "pattern": pattern},
     )
 
 
 async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     command = str(args.get("command", "")).strip()
-    timeout = min(120, max(1, int(args.get("timeout", 30))))
+    timeout = min(600, max(1, int(args.get("timeout", 30))))
     background = bool(args.get("background", False))
     if not command:
         return ToolExecutionResult(output="Error: 'command' is required.", is_error=True)
@@ -1045,7 +1168,7 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
             cwd=ctx.workspace_root,
             run_id=ctx.run_id,
         )
-        _, initial = get_process_manager().read_output(mp.id, tail_lines=30)
+        _, initial = get_process_manager().read_output(mp.id, tail_lines=50)
         summary = mp.status_summary()
         out = (
             f"[background started] process_id={mp.id} pid={mp.proc.pid} "
@@ -1099,21 +1222,28 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
 
 async def _process_output(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pid = str(args.get("process_id", "")).strip()
-    tail_lines = min(200, max(1, int(args.get("tail_lines", 60))))
+    tail_lines = min(1000, max(1, int(args.get("tail_lines", 100))))
     since_line_raw = args.get("since_line")
     since_line = int(since_line_raw) if since_line_raw is not None else None
     if not pid:
         return ToolExecutionResult(output="Error: 'process_id' is required.", is_error=True)
-    mp, text = get_process_manager().read_output(pid, tail_lines=tail_lines, since_line=since_line)
+    mp, text, actual_next_line, dropped = get_process_manager().read_output_window(
+        pid, tail_lines=tail_lines, since_line=since_line
+    )
     if mp is None or (ctx.run_id and mp.run_id and mp.run_id != ctx.run_id):
         return ToolExecutionResult(output=f"Error: background process '{pid}' not found.", is_error=True)
     summary = mp.status_summary()
     header = (
         f"[process={mp.id}] running={mp.running} exit_code={mp.proc.returncode} "
-        f"uptime={summary['uptime_sec']}s next_line={summary['total_lines']}"
+        f"uptime={summary['uptime_sec']}s next_line={actual_next_line} total_lines={summary['total_lines']}"
     )
+    if dropped > 0:
+        header += f"\n[Note: {dropped} earlier line(s) evicted from 4000-line ring buffer]"
     body = text.strip() or "(no new output)"
-    return ToolExecutionResult(output=f"{header}\n{body}", metadata={**summary, "next_line": summary["total_lines"]})
+    return ToolExecutionResult(
+        output=f"{header}\n{body}",
+        metadata={**summary, "next_line": actual_next_line, "dropped_lines": dropped},
+    )
 
 
 async def _process_list(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -1144,8 +1274,8 @@ async def _process_kill(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
 
 async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     query = str(args.get("query", "")).strip()
-    max_files = min(40, max(1, int(args.get("max_files", 20))))
-    max_chars = min(6000, max(400, int(args.get("max_chars", 2800))))
+    max_files = min(120, max(1, int(args.get("max_files", 40))))
+    max_chars = min(30_000, max(400, int(args.get("max_chars", 8000))))
     res = build_repo_map(ctx.workspace_root, query=query, max_files=max_files, max_chars=max_chars)
     if not res.text:
         return ToolExecutionResult(
@@ -1178,8 +1308,17 @@ def build_todo_write_tool(store: Any) -> Tool:
                 output="Error: 'todos' must be an array of {id, content, status} items.",
                 is_error=True,
             )
+        if len(raw_todos) > 100:
+            return ToolExecutionResult(
+                output="Invalid task checklist: maximum 100 tasks allowed.",
+                is_error=True,
+            )
+        bounded_todos = [
+            {**t, "content": str(t.get("content") or "")[:500]} if isinstance(t, dict) else t
+            for t in raw_todos
+        ]
         try:
-            saved = store.set_todos(ctx.session_id, raw_todos)
+            saved = store.set_todos(ctx.session_id, bounded_todos)
         except ValueError as exc:
             return ToolExecutionResult(output=f"Invalid task checklist: {exc}", is_error=True)
         if ctx.emit_event is not None:
@@ -1244,13 +1383,16 @@ def build_todo_write_tool(store: Any) -> Tool:
 
 async def _lsp_diagnostics(arguments: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     rel_path = str(arguments.get("path") or "").strip() or None
-    report = await run_diagnostics(ctx.workspace_root, rel_path=rel_path, timeout=10.0)
+    timeout = min(60.0, max(5.0, float(arguments.get("timeout", 25.0))))
+    report = await run_diagnostics(ctx.workspace_root, rel_path=rel_path, timeout=timeout)
     return ToolExecutionResult(
         output=report.format_text(),
         is_error=False,
         metadata={
             "target": report.target,
             "providers": report.providers_used,
+            "providers_timed_out": report.providers_timed_out,
+            "files_capped": report.files_capped,
             "error_count": report.error_count,
             "warning_count": report.warning_count,
             "latency_ms": report.latency_ms,
@@ -1281,20 +1423,26 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     symbol = str(args.get("symbol") or "").strip()
     action = str(args.get("action") or "definition").strip().lower()
     subpath = str(args.get("path") or ".").strip() or "."
+    max_results = min(500, max(1, int(args.get("max_results", 100))))
     if not symbol:
         return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
     if action not in {"definition", "references"}:
         return ToolExecutionResult(output="Error: 'action' must be 'definition' or 'references'.", is_error=True)
-    hits = find_symbols(ctx.workspace_root, symbol, action=action, subpath=subpath, max_results=40)
+    raw_hits = find_symbols(ctx.workspace_root, symbol, action=action, subpath=subpath, max_results=max_results + 1)
+    truncated = len(raw_hits) > max_results
+    hits = raw_hits[:max_results]
     if not hits:
         return ToolExecutionResult(
             output=f"No {action} hits found for symbol '{symbol}' under '{subpath}'.",
-            metadata={"symbol": symbol, "action": action, "hit_count": 0},
+            metadata={"symbol": symbol, "action": action, "hit_count": 0, "truncated": False},
         )
-    header = f"Found {len(hits)} {action} hit(s) for '{symbol}':"
+    header = f"Found {len(hits)}{'+' if truncated else ''} {action} hit(s) for '{symbol}':"
+    lines = [header] + [f"- {h.format_line()}" for h in hits]
+    if truncated:
+        lines.append(f"... (truncated at {max_results} hits; narrow 'path' or raise 'max_results' up to 500)")
     return ToolExecutionResult(
-        output="\n".join([header] + [f"- {h.format_line()}" for h in hits]),
-        metadata={"symbol": symbol, "action": action, "hit_count": len(hits)},
+        output="\n".join(lines),
+        metadata={"symbol": symbol, "action": action, "hit_count": len(hits), "truncated": truncated},
     )
 
 
@@ -1341,7 +1489,7 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             return ToolExecutionResult(output=f"Error: invalid path '{rel_path}': {exc}", is_error=True)
 
     staged = bool(args.get("staged", False))
-    max_count = max(1, min(50, int(args.get("max_count", 15))))
+    max_count = max(1, min(200, int(args.get("max_count", 25))))
 
     cmd: list[str] = ["git", "-C", str(ctx.workspace_root)]
     if action == "status":
@@ -1384,23 +1532,37 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         cmd.extend(["--", safe_rel])
 
     proc = None
+    git_max_bytes = 4 * 1024 * 1024
+    stdout_trunc = False
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        (stdout_b, stdout_trunc), (stderr_b, _) = await asyncio.wait_for(
+            asyncio.gather(
+                _read_bounded_stream(proc.stdout, git_max_bytes),
+                _read_bounded_stream(proc.stderr, 256 * 1024),
+            ),
+            timeout=30.0,
+        )
+        if stdout_trunc and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
     except FileNotFoundError:
         return ToolExecutionResult(output="Error: `git` CLI is not installed on this host.", is_error=True)
     except asyncio.TimeoutError:
         if proc is not None:
             try:
                 proc.kill()
-                await proc.communicate()
-            except ProcessLookupError:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
                 pass
-        return ToolExecutionResult(output=f"Error: git {action} timed out after 15s.", is_error=True)
+        return ToolExecutionResult(output=f"Error: git {action} timed out after 30s.", is_error=True)
     finally:
         if proc is not None:
             transport = getattr(proc, "_transport", None)
@@ -1412,17 +1574,19 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
 
     stdout_s = stdout_b.decode("utf-8", errors="replace").strip()
     stderr_s = stderr_b.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0:
+    if not stdout_trunc and proc.returncode != 0:
         return ToolExecutionResult(
             output=f"git {action} failed (exit {proc.returncode}): {stderr_s or stdout_s}",
             is_error=True,
             metadata={"action": action, "exit_code": proc.returncode},
         )
+    if stdout_trunc:
+        stdout_s += "\n... [git output truncated at 4MB cap]"
     if not stdout_s:
         stdout_s = f"(no output for `git {action}`)"
     return ToolExecutionResult(
         output=stdout_s,
-        metadata={"action": action, "ref": ref, "path": safe_rel},
+        metadata={"action": action, "ref": ref, "path": safe_rel, "truncated": stdout_trunc},
     )
 
 
@@ -1437,7 +1601,7 @@ def build_default_registry() -> ToolRegistry:
                 "properties": {
                     "path": {"type": "string", "description": "Relative path inside the workspace."},
                     "start_line": {"type": "integer", "description": "1-based start line (default 1)."},
-                    "end_line": {"type": "integer", "description": "1-based inclusive end line."},
+                    "end_line": {"type": "integer", "description": "1-based inclusive end line (defaults to start_line + 499)."},
                 },
                 "required": ["path"],
             },
@@ -1523,7 +1687,7 @@ def build_default_registry() -> ToolRegistry:
                     "fixed_strings": {"type": "boolean", "description": "Treat pattern as literal substring (default false)."},
                     "context_lines": {"type": "integer", "description": "Surrounding context lines to include (0..5, default 0)."},
                     "files_only": {"type": "boolean", "description": "Return only matching file paths (default false)."},
-                    "max_results": {"type": "integer", "description": "Max matching lines/files (default 40)."},
+                    "max_results": {"type": "integer", "description": "Max matching lines/files (default 100, max 500)."},
                 },
                 "required": ["pattern"],
             },
@@ -1542,7 +1706,8 @@ def build_default_registry() -> ToolRegistry:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Optional symbol/file keywords to zoom in on."},
-                    "max_files": {"type": "integer", "description": "Max files to include (default 20)."},
+                    "max_files": {"type": "integer", "description": "Max files to include (default 40, max 120)."},
+                    "max_chars": {"type": "integer", "description": "Max characters to render (default 8000, max 30000)."},
                 },
             },
             handler=_repo_map,
@@ -1561,7 +1726,7 @@ def build_default_registry() -> ToolRegistry:
                 "properties": {
                     "pattern": {"type": "string", "description": "Glob pattern such as '*.py' or 'tests/**/test_*.py'."},
                     "path": {"type": "string", "description": "Optional starting directory (default '.')."},
-                    "max_results": {"type": "integer", "description": "Max files to return (default 80, max 200)."},
+                    "max_results": {"type": "integer", "description": "Max files to return (default 200, max 1000)."},
                 },
                 "required": ["pattern"],
             },
@@ -1580,7 +1745,7 @@ def build_default_registry() -> ToolRegistry:
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
-                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 30, max 120)."},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 30, max 600)."},
                     "background": {"type": "boolean", "description": "Run asynchronously in background (default false)."},
                 },
                 "required": ["command"],
@@ -1597,7 +1762,7 @@ def build_default_registry() -> ToolRegistry:
                 "type": "object",
                 "properties": {
                     "process_id": {"type": "string", "description": "Background process ID (e.g. bg_1234abcd)."},
-                    "tail_lines": {"type": "integer", "description": "Number of recent lines to return (default 60)."},
+                    "tail_lines": {"type": "integer", "description": "Number of lines to return (default 100, max 1000)."},
                     "since_line": {"type": "integer", "description": "Optional 0-based line cursor from previous next_line to read only new output."},
                 },
                 "required": ["process_id"],
@@ -1643,7 +1808,11 @@ def build_default_registry() -> ToolRegistry:
                     "path": {
                         "type": "string",
                         "description": "Optional relative file path to diagnose (omit or '.' for workspace).",
-                    }
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "description": "Optional per-analyzer timeout in seconds (5..60, default 25).",
+                    },
                 },
             },
             handler=_lsp_diagnostics,
@@ -1724,6 +1893,10 @@ def build_default_registry() -> ToolRegistry:
                         "type": "string",
                         "description": "Optional relative directory or file scope (default '.').",
                     },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Optional max symbol hits to return (1..500, default 100).",
+                    },
                 },
                 "required": ["symbol"],
             },
@@ -1772,7 +1945,7 @@ def build_default_registry() -> ToolRegistry:
                     },
                     "max_count": {
                         "type": "integer",
-                        "description": "For action='log', number of commits to show (1..50, default 15).",
+                        "description": "For action='log', number of commits to show (1..200, default 25).",
                     },
                 },
             },

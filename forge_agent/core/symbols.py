@@ -148,13 +148,16 @@ def _polyglot_find_references(rel: str, src: str, symbol: str) -> list[SymbolHit
     return hits
 
 
+_MAX_SYMBOL_FILE_BYTES = 2 * 1024 * 1024
+
+
 def find_symbols(
     workspace_root: Path,
     symbol: str,
     *,
     action: str = "definition",
     subpath: str = ".",
-    max_results: int = 40,
+    max_results: int = 100,
 ) -> list[SymbolHit]:
     """Find definitions or references of `symbol` across workspace files."""
     ws = workspace_root.resolve()
@@ -167,6 +170,8 @@ def find_symbols(
         if ext != ".py" and ext not in _POLYGLOT_EXTS:
             continue
         try:
+            if fp.stat().st_size > _MAX_SYMBOL_FILE_BYTES:
+                continue
             src = fp.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue

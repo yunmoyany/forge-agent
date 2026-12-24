@@ -239,20 +239,24 @@ def build_repo_map(
     q_tokens = [tok for tok in re.split(r"[\s/._-]+", query.lower().strip()) if tok]
     focus_set = {f.replace("\\", "/").strip("/") for f in (focus_files or []) if f}
 
-    # Prioritize focus/query-matching paths BEFORE capping so large >300-file repos never hide matching files!
+    # Prioritize focus/query-matching paths BEFORE capping so large >1500-file repos never hide matching files!
+    max_indexed_files = 1500
     priority_files: list[tuple[str, Path]] = []
     regular_files: list[tuple[str, Path]] = []
+    has_targeting = bool(q_tokens or focus_set)
     for rel_str, p in iter_workspace_files(root):
         if p.suffix.lower() not in CODE_EXTENSIONS:
             continue
         low_rel = rel_str.lower()
         if rel_str in focus_set or (q_tokens and any(tok in low_rel for tok in q_tokens)):
             priority_files.append((rel_str, p))
-        elif len(regular_files) < 350:
+        elif len(regular_files) < max_indexed_files:
             regular_files.append((rel_str, p))
-        if len(priority_files) >= 150 and len(regular_files) >= 350:
+        if not has_targeting and len(regular_files) >= max_indexed_files:
             break
-    code_files = (priority_files + regular_files)[:350]
+        if has_targeting and len(priority_files) >= 150 and len(regular_files) >= max_indexed_files:
+            break
+    code_files = (priority_files + regular_files)[:max_indexed_files]
 
     if not code_files:
         return RepoMapResult(text="", files_indexed=0, files_shown=0, symbols_count=0, truncated=False)
@@ -283,7 +287,8 @@ def build_repo_map(
         if ("test_" in low_path or low_path.startswith("tests/")) and not any("test" in t for t in q_tokens):
             score *= 0.65
         # Focus file boost
-        if rel in focus_set:
+        matched_zoom = rel in focus_set
+        if matched_zoom:
             score += 25.0
         # Query keyword boost
         if q_tokens:
@@ -293,6 +298,8 @@ def build_repo_map(
                 score *= 0.08
             else:
                 score += hits * 12.0
+                matched_zoom = True
+        item["matched_zoom"] = matched_zoom
         item["score"] = round(score, 2)
 
     # Filter out symbol-less files if we have symbol-rich ones, then sort by rank
@@ -307,25 +314,57 @@ def build_repo_map(
         )
     ranked.sort(key=lambda x: (-x["score"], x["path"]))
 
-    # Phase 3: Token-budgeted rendering
+    # Phase 3: Token-budgeted rendering with dynamic per-file symbol budgeting
+    def _render_file_block(path_str: str, syms: list[dict[str, Any]], total_syms: int) -> str:
+        out_lines = [f"{path_str}:"]
+        for sym in syms:
+            out_lines.append(f"  L{sym['line']}: {sym['signature']}")
+        omitted = total_syms - len(syms)
+        if omitted > 0:
+            out_lines.append(f"  ... (+{omitted} more symbols)")
+        return "\n".join(out_lines)
+
+    zoom_matches = sum(1 for f in ranked if f.get("matched_zoom")) if has_targeting else 0
+    if has_targeting and zoom_matches > 0:
+        zoom_target = max(1, min(max_files, zoom_matches))
+        per_file_sym_cap = max(4, min(60, max_chars // max(1, zoom_target * 50)))
+    else:
+        per_file_sym_cap = max(4, min(24, max_chars // max(1, min(max_files, len(ranked)) * 45)))
+
     lines: list[str] = []
     entries_out: list[dict[str, Any]] = []
     used_chars = 0
     total_symbols = 0
     truncated = False
 
-    for item in ranked[:max_files]:
-        file_lines = [f"{item['path']}:"]
-        shown_syms: list[dict[str, Any]] = []
-        for sym in item["symbols"][:24]:
-            file_lines.append(f"  L{sym['line']}: {sym['signature']}")
-            shown_syms.append(sym)
-        block = "\n".join(file_lines)
-        if used_chars + len(block) + 2 > max_chars and lines:
+    for item in ranked:
+        if len(entries_out) >= max_files:
+            break
+        remaining = max_chars - used_chars - (1 if lines else 0)
+        if lines and remaining < 80:
             truncated = True
             break
+
+        all_syms: list[dict[str, Any]] = item["symbols"]
+        file_cap = per_file_sym_cap
+        if has_targeting and zoom_matches > 0 and not item.get("matched_zoom"):
+            file_cap = min(per_file_sym_cap, 12)
+        shown_syms = all_syms[:file_cap]
+        block = _render_file_block(item["path"], shown_syms, len(all_syms))
+
+        if len(block) > remaining:
+            min_syms = min(2, len(all_syms))
+            trimmed_syms = shown_syms
+            while len(trimmed_syms) > min_syms and len(block) > remaining:
+                trimmed_syms = trimmed_syms[:-1]
+                block = _render_file_block(item["path"], trimmed_syms, len(all_syms))
+            if len(block) > remaining and lines:
+                truncated = True
+                continue
+            shown_syms = trimmed_syms
+
         lines.append(block)
-        used_chars += len(block) + 1
+        used_chars += len(block) + (1 if len(lines) > 1 else 0)
         total_symbols += len(shown_syms)
         entries_out.append(
             {
@@ -335,10 +374,10 @@ def build_repo_map(
             }
         )
 
-    if len(ranked) > len(entries_out):
+    omitted_files = len(ranked) - len(entries_out)
+    if omitted_files > 0:
         truncated = True
-    if truncated:
-        lines.append(f"... ({len(ranked) - len(entries_out)} more files omitted; call repo_map(query=...) to zoom in)")
+        lines.append(f"... ({omitted_files} more files omitted; call repo_map(query=...) to zoom in)")
 
     return RepoMapResult(
         text="\n".join(lines),

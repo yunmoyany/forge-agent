@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from forge_agent.mcp.client import (
     StreamableHttpMCPClient,
 )
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
+
+_MAX_MCP_TOOL_DESC_CHARS = 800
 
 
 @dataclass(slots=True)
@@ -141,14 +144,17 @@ class MCPManager:
                 prompts = []
 
         self._failed.pop(config.name, None)
+        tools_sorted = sorted(tools, key=lambda t: (t.server_name, t.name))
+        resources_sorted = sorted(resources, key=lambda r: (r.server_name, r.uri))
+        prompts_sorted = sorted(prompts, key=lambda p: (p.server_name, p.name))
         self._servers[config.name] = ConnectedMCPServer(
             config=config,
             client=client,
-            tools=tools,
-            resources=resources,
-            prompts=prompts,
+            tools=tools_sorted,
+            resources=resources_sorted,
+            prompts=prompts_sorted,
         )
-        return tools
+        return tools_sorted
 
     def save_configs_to_file(self, config_path: Path) -> None:
         """Persist connected MCP configs while preserving temporarily unreachable/failed configs on disk."""
@@ -257,14 +263,14 @@ class MCPManager:
 
     def list_tools(self) -> list[MCPToolDef]:
         result: list[MCPToolDef] = []
-        for entry in self._servers.values():
-            result.extend(entry.tools)
+        for name in sorted(self._servers):
+            result.extend(sorted(self._servers[name].tools, key=lambda t: (t.server_name, t.name)))
         return result
 
     def list_resources(self) -> list[MCPResourceDef]:
         result: list[MCPResourceDef] = []
-        for entry in self._servers.values():
-            result.extend(entry.resources)
+        for name in sorted(self._servers):
+            result.extend(sorted(self._servers[name].resources, key=lambda r: (r.server_name, r.uri)))
         return result
 
     async def read_resource(self, server_name: str, uri: str) -> str:
@@ -275,8 +281,8 @@ class MCPManager:
 
     def list_prompts(self) -> list[MCPPromptDef]:
         result: list[MCPPromptDef] = []
-        for entry in self._servers.values():
-            result.extend(entry.prompts)
+        for name in sorted(self._servers):
+            result.extend(sorted(self._servers[name].prompts, key=lambda p: (p.server_name, p.name)))
         return result
 
     def find_prompt_by_slash_name(self, slash_name: str) -> MCPPromptDef | None:
@@ -298,11 +304,20 @@ class MCPManager:
         return await entry.client.get_prompt(prompt_name, arguments)
 
     def mount_into_registry(self, registry: ToolRegistry) -> list[str]:
-        """Register all discovered MCP tools (and read-only resource reader) into ToolRegistry."""
+        """Register all discovered MCP tools (and static read-only resource tools) into ToolRegistry."""
         mounted_names: list[str] = []
-        for entry in self._servers.values():
-            for tool_def in entry.tools:
+        claimed_by: dict[str, str] = {}
+        for name in sorted(self._servers):
+            entry = self._servers[name]
+            for tool_def in sorted(entry.tools, key=lambda t: (t.server_name, t.name)):
                 qname = tool_def.qualified_name
+                prev_owner = claimed_by.get(qname)
+                if prev_owner is not None and prev_owner != entry.config.name:
+                    suffix = hashlib.sha1(entry.config.name.encode("utf-8")).hexdigest()[:6]
+                    max_base = 64 - 1 - len(suffix)
+                    base = qname[:max_base] if len(qname) > max_base else qname
+                    qname = f"{base}_{suffix}"
+                claimed_by[qname] = entry.config.name
 
                 def _make_handler(
                     client: MCPClient, remote_name: str, server_name: str
@@ -322,10 +337,14 @@ class MCPManager:
 
                     return _handler
 
+                raw_desc = f"[MCP:{entry.config.name}] {tool_def.description}".strip()
+                if len(raw_desc) > _MAX_MCP_TOOL_DESC_CHARS:
+                    raw_desc = raw_desc[: _MAX_MCP_TOOL_DESC_CHARS - 3].rstrip() + "..."
+
                 registry.register(
                     Tool(
                         name=qname,
-                        description=f"[MCP:{entry.config.name}] {tool_def.description}",
+                        description=raw_desc,
                         parameters=tool_def.input_schema,
                         handler=_make_handler(entry.client, tool_def.name, entry.config.name),
                         read_only=tool_def.read_only,
@@ -333,10 +352,53 @@ class MCPManager:
                 )
                 mounted_names.append(qname)
 
-        # If any connected server exposes MCP Resources, mount a unified read-only resource reader tool
+        # If any connected server exposes MCP Resources, mount static read-only resource discovery & reader tools
         all_resources = self.list_resources()
         if all_resources:
-            catalog_preview = "; ".join(f"{r.server_name}:{r.uri}" for r in all_resources[:12])
+            async def _list_mcp_resources(
+                arguments: dict[str, Any], ctx: ToolContext
+            ) -> ToolExecutionResult:
+                server_filter = str(arguments.get("server") or "").strip()
+                resources = self.list_resources()
+                if server_filter:
+                    resources = [r for r in resources if r.server_name == server_filter]
+                if not resources:
+                    msg = (
+                        f"No MCP resources found for server '{server_filter}'."
+                        if server_filter
+                        else "No MCP resources available."
+                    )
+                    return ToolExecutionResult(output=msg, is_error=False, metadata={"count": 0, "resources": []})
+                lines: list[str] = []
+                for r in resources:
+                    desc = f" — {r.description}" if r.description else ""
+                    lines.append(f"- [{r.server_name}] {r.uri} ({r.name}, {r.mime_type}){desc}")
+                return ToolExecutionResult(
+                    output="\n".join(lines),
+                    is_error=False,
+                    metadata={"count": len(resources), "resources": [r.to_dict() for r in resources]},
+                )
+
+            registry.register(
+                Tool(
+                    name="mcp_list_resources",
+                    description=(
+                        "List resources exposed by connected MCP servers (server name, URI, name, MIME type, and description)."
+                    ),
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "server": {
+                                "type": "string",
+                                "description": "Optional MCP server name filter.",
+                            },
+                        },
+                    },
+                    handler=_list_mcp_resources,
+                    read_only=True,
+                )
+            )
+            mounted_names.append("mcp_list_resources")
 
             async def _read_mcp_resource(
                 arguments: dict[str, Any], ctx: ToolContext
@@ -346,7 +408,7 @@ class MCPManager:
                 if not uri:
                     return ToolExecutionResult(output="Missing required 'uri' parameter.", is_error=True)
                 if not server:
-                    # Auto-resolve server by URI match
+                    # Auto-resolve server by URI match (deterministic sorted order)
                     for r in self.list_resources():
                         if r.uri == uri:
                             server = r.server_name
@@ -370,7 +432,8 @@ class MCPManager:
                 Tool(
                     name="mcp_read_resource",
                     description=(
-                        f"Read a read-only MCP Resource by URI (available: {catalog_preview})."
+                        "Read a resource exposed by a connected MCP server by server name and URI. "
+                        "Use mcp_list_resources to discover available URIs."
                     ),
                     parameters={
                         "type": "object",
@@ -393,7 +456,11 @@ class MCPManager:
 
     def status_summary(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for name, entry in self._servers.items():
+        for name in sorted(self._servers):
+            entry = self._servers[name]
+            sorted_tools = sorted(entry.tools, key=lambda t: (t.server_name, t.name))
+            sorted_resources = sorted(entry.resources, key=lambda r: (r.server_name, r.uri))
+            sorted_prompts = sorted(entry.prompts, key=lambda p: (p.server_name, p.name))
             rows.append(
                 {
                     "name": name,
@@ -407,13 +474,14 @@ class MCPManager:
                             "description": t.description,
                             "read_only": t.read_only,
                         }
-                        for t in entry.tools
+                        for t in sorted_tools
                     ],
-                    "resources": [r.to_dict() for r in entry.resources],
-                    "prompts": [p.to_dict() for p in entry.prompts],
+                    "resources": [r.to_dict() for r in sorted_resources],
+                    "prompts": [p.to_dict() for p in sorted_prompts],
                 }
             )
-        for name, err in self._failed.items():
+        for name in sorted(self._failed):
+            err = self._failed[name]
             rows.append(
                 {
                     "name": name,
