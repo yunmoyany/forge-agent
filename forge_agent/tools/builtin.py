@@ -278,9 +278,15 @@ def _find_occurrence_lines(text: str, needle: str, limit: int = 8) -> list[int]:
 
 def _suggest_closest_line(original: str, old_text: str) -> str:
     """Return a concise closest-line hint when `edit_file` cannot locate `old_text`."""
+    redact_hint = (
+        " Note: 'old_text' contains '[REDACTED:...]', which was masked in transit by the security redactor "
+        "(not literal file text); anchor 'old_text' on unredacted lines instead."
+        if "[REDACTED:" in old_text
+        else ""
+    )
     probe = next((ln.strip() for ln in old_text.splitlines() if ln.strip()), "")
     if not probe:
-        return ""
+        return redact_hint
     best_ratio = 0.0
     best_ln = 0
     best_text = ""
@@ -294,8 +300,8 @@ def _suggest_closest_line(original: str, old_text: str) -> str:
             best_ln = lineno
             best_text = cand
     if best_ratio >= 0.55 and best_ln > 0:
-        return f" Closest line is L{best_ln}: {best_text[:140]!r}"
-    return ""
+        return f"{redact_hint} Closest line is L{best_ln}: {best_text[:140]!r}"
+    return redact_hint
 
 
 async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:

@@ -103,10 +103,23 @@ async def test_harness_redacts_secrets_across_llm_sqlite_otel_and_html_replay(tm
     res = await harness.run(sess["id"], "Read config_dump.txt")
     assert res.status == "completed"
 
-    # 1. LLM prompt never received raw secret
+    # 1. LLM prompt never received raw secret, AND receives explicit redaction notice so it does not confuse placeholders for file content
     assert llm.seen_tool_outputs
     assert fake_secret not in llm.seen_tool_outputs[0]
     assert "[REDACTED:" in llm.seen_tool_outputs[0]
+    assert "[Security Redaction Notice:" in llm.seen_tool_outputs[0]
+
+    # edit_file returns explicit redaction anchor hint if model mistakenly passes [REDACTED:...] in old_text
+    reg = build_default_registry()
+    edit_ctx = ToolContext(workspace_root=tmp_path, sandbox=LocalSandbox(tmp_path), session_id="s1", run_id="r1", step=1)
+    await reg.execute("read_file", {"path": "config_dump.txt"}, edit_ctx)
+    bad_edit = await reg.execute(
+        "edit_file",
+        {"path": "config_dump.txt", "old_text": "OPENAI_API_KEY=[REDACTED:api_key]", "new_text": "OPENAI_API_KEY=demo"},
+        edit_ctx,
+    )
+    assert bad_edit.is_error is True
+    assert "masked in transit by the security redactor" in bad_edit.output
 
     # 2. SQLite persisted messages never contain raw secret
     persisted = store.get_messages(sess["id"])

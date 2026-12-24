@@ -25,7 +25,7 @@ from forge_agent.core.llm import (
 )
 from forge_agent.core.model_limits import calibrate_limits_from_error, ensure_model_limits
 from forge_agent.core.mentions import resolve_at_mentions
-from forge_agent.core.redaction import redact_secrets, redact_text, redact_value
+from forge_agent.core.redaction import format_redaction_notice, redact_secrets, redact_text, redact_value
 from forge_agent.core.post_hooks import (
     PostToolHookRunner,
     format_post_hook_feedback,
@@ -830,6 +830,8 @@ class AgentHarness:
                     clipped_output, spill_meta = self.context.truncate_or_spill(
                         safe_output, workspace_root=workspace_root, tool_call_id=tc_item.id
                     )
+                    if redaction_count > 0:
+                        clipped_output = clipped_output + format_redaction_notice(redaction_count)
                     if tc_item.name in {"read_file", "write_file", "edit_file", "multi_edit", "lsp_diagnostics"}:
                         rel_p = str(tc_item.arguments.get("path") or "").strip()
                         if rel_p and rel_p != ".":

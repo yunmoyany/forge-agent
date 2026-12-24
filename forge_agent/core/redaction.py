@@ -92,6 +92,22 @@ def redact_text(text: str) -> str:
     return cleaned
 
 
+def format_redaction_notice(count: int) -> str:
+    """Build a concise, cache-friendly suffix explaining in-transit secret masking to the LLM.
+
+    Prevents the model from mistaking `[REDACTED:...]` placeholders in `read_file`/`run_bash`
+    output for literal on-disk file content or corrupted test fixtures.
+    """
+    if count <= 0:
+        return ""
+    return (
+        f"\n[Security Redaction Notice: ForgeAgent masked {count} credential-like pattern(s) "
+        "as [REDACTED:...] in this tool output before sending to the LLM. "
+        "The underlying file/stdout on disk was NOT modified — do NOT treat [REDACTED:...] "
+        "as literal file text, do NOT debug it as a test failure, and anchor edit_file old_text on unredacted lines.]"
+    )
+
+
 def redact_value(value: Any) -> Any:
     """Recursively redact secrets inside strings, dicts, and lists (for trace/OTel metadata)."""
     if isinstance(value, str):

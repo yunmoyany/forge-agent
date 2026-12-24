@@ -21,7 +21,7 @@ from forge_agent.core.llm import (
     resolve_compact_threshold,
 )
 from forge_agent.core.post_hooks import PostToolHookRunner
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import format_redaction_notice, redact_secrets, redact_text
 from forge_agent.core.stuck import StuckDetector
 from forge_agent.core.worker_handoff import capture_worker_handoff
 from forge_agent.storage.store import SessionStore
@@ -796,9 +796,12 @@ class ExplorerSubagent:
                         if p not in files_inspected:
                             files_inspected.append(p)
                     exec_res = await self.tools.execute(tc_item.name, tc_item.arguments, child_tool_ctx)
+                    safe_sub_out, sub_redacted = redact_secrets(exec_res.output)
                     out_str, _ = active_ctx.truncate_or_spill(
-                        redact_text(exec_res.output), workspace_root=workspace_root, tool_call_id=tc_item.id
+                        safe_sub_out, workspace_root=workspace_root, tool_call_id=tc_item.id
                     )
+                    if sub_redacted > 0:
+                        out_str = out_str + format_redaction_notice(sub_redacted)
                     return tc_item, out_str, exec_res.is_error
 
                 # Execute read-only tool calls in parallel via asyncio.gather while preserving result order
@@ -1361,9 +1364,12 @@ class WorkerSubagent:
                         else:
                             child_ctx.tool_call_id = tc.id
                             res = await self.tools.execute(tc.name, tc.arguments, child_ctx)
+                            safe_wrk_out, wrk_redacted = redact_secrets(res.output)
                             out_text, _ = active_ctx.truncate_or_spill(
-                                redact_text(res.output), workspace_root=workspace_root, tool_call_id=tc.id
+                                safe_wrk_out, workspace_root=workspace_root, tool_call_id=tc.id
                             )
+                            if wrk_redacted > 0:
+                                out_text = out_text + format_redaction_notice(wrk_redacted)
                             if not res.is_error:
                                 if tc.name in {"write_file", "edit_file", "multi_edit"}:
                                     p = str(tc.arguments.get("path") or "").strip()
