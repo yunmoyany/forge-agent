@@ -129,11 +129,12 @@ async def test_parallel_readonly_tools_and_otel_span_export(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_api_governance_429_and_telemetry_endpoints(tmp_path: Path) -> None:
+async def test_api_governance_429_and_telemetry_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ws = tmp_path / "ws_api"
     shutil.copytree(EXAMPLE_WORKSPACE, ws)
 
     cfg = Settings(
+        _env_file=None,
         forge_provider="openai",
         openai_api_key="",
         forge_sandbox_mode="local",
@@ -144,28 +145,60 @@ async def test_api_governance_429_and_telemetry_endpoints(tmp_path: Path) -> Non
     transport = httpx.ASGITransport(app=app)
 
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        r_sess = await client.post(
+        r_sess1 = await client.post(
             "/api/sessions",
             json={"workspace": str(ws), "provider": "openai", "model": "deepseek-chat", "sandbox_mode": "local"},
         )
-        sid = r_sess.json()["session"]["id"]
+        sid1 = r_sess1.json()["session"]["id"]
+        r_sess2 = await client.post(
+            "/api/sessions",
+            json={"workspace": str(ws), "provider": "openai", "model": "deepseek-chat", "sandbox_mode": "local"},
+        )
+        sid2 = r_sess2.json()["session"]["id"]
 
-        # First request consumes the 1 RPM slot (returns 400 because API key is empty)
-        r1 = await client.post(
-            f"/api/sessions/{sid}/runs",
+        # Failed validation (missing API key -> 400) must NOT burn the tenant's RPM slot
+        r_bad = await client.post(
+            f"/api/sessions/{sid1}/runs",
             headers={"X-Tenant-Id": "acme"},
             json={"prompt": "修复 bug", "require_approval_for_edits": False},
         )
-        assert r1.status_code == 400
+        assert r_bad.status_code == 400
+
+        # Once a valid LLM client is available, the first run consumes the 1 RPM slot
+        class _DummyLLM:
+            model = "fake-model"
+            base_url = "https://fake.test"
+            raw_base_url = "https://fake.test"
+
+            async def complete(self, *args, **kwargs):
+                return LLMResponse(content="ok", model=self.model, prompt_tokens=10, completion_tokens=5)
+
+            async def aclose(self) -> None:
+                pass
+
+        monkeypatch.setattr(app.state.llm_config, "build_client", lambda **kw: _DummyLLM())
+        r1 = await client.post(
+            f"/api/sessions/{sid1}/runs",
+            headers={"X-Tenant-Id": "acme"},
+            json={"prompt": "修复 bug", "require_approval_for_edits": False},
+        )
+        assert r1.status_code == 200
 
         # Immediate second request from same tenant hits 429 RPM quota
         r2 = await client.post(
-            f"/api/sessions/{sid}/runs",
+            f"/api/sessions/{sid2}/runs",
             headers={"X-Tenant-Id": "acme"},
             json={"prompt": "再次运行"},
         )
         assert r2.status_code == 429
         assert "Retry-After" in r2.headers
+
+        # Wait briefly for background run task to settle cleanly
+        import asyncio
+
+        run_id = r1.json()["run_id"]
+        await client.post(f"/api/runs/{run_id}/cancel")
+        await asyncio.sleep(0.05)
 
         # Check governance quotas & telemetry spans endpoints
         r_q = await client.get("/api/governance/quotas")

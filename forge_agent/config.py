@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -69,7 +70,8 @@ class Settings(BaseSettings):
 
     def resolved_db_path(self) -> Path:
         raw = self.forge_db_path.strip()
-        if is_desktop_mode() and raw in {"", ".forge/forge.db", ".forge\\forge.db"}:
+        has_data_dir = bool(os.environ.get("FORGE_DATA_DIR", "").strip())
+        if (is_desktop_mode() or has_data_dir) and raw in {"", ".forge/forge.db", ".forge\\forge.db"}:
             path = get_app_data_dir() / "forge.db"
         else:
             path = Path(raw or ".forge/forge.db")
@@ -84,4 +86,6 @@ def get_settings() -> Settings:
         app_env = get_app_data_dir() / ".env"
         if app_env.is_file():
             return Settings(_env_file=app_env)
+        # Never accidentally read an unrelated CWD `.env` (e.g. repo FORGE_API_TOKEN) in desktop mode
+        return Settings(_env_file=None)
     return Settings()

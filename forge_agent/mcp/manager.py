@@ -252,8 +252,9 @@ class MCPManager:
 
     async def disconnect_server(self, name: str) -> bool:
         entry = self._servers.pop(name, None)
+        was_failed = self._failed.pop(name, None) is not None
         if entry is None:
-            return False
+            return was_failed
         await entry.client.close()
         return True
 

@@ -104,8 +104,9 @@ class ApprovalManager:
         if entry is None:
             return False
         _, fut = entry
-        if not fut.done():
-            fut.set_result(ApprovalResult(approved=approved, comment=comment))
+        if fut.done():
+            return False
+        fut.set_result(ApprovalResult(approved=approved, comment=comment))
         if self._store is not None:
             try:
                 self._store.update_approval_status(

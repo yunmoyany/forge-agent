@@ -195,15 +195,35 @@ class _EvalChannel:
         heartbeat_sec: float = 15.0,
     ) -> AsyncIterator[tuple[int, str, dict[str, Any]] | None]:
         q: asyncio.Queue[tuple[int, str, dict[str, Any]] | None] = asyncio.Queue(maxsize=_SSE_SUBSCRIBER_MAXSIZE)
-        # Register BEFORE replaying history so no concurrent publish/terminal event is ever missed.
-        self._subscribers.append(q)
         last_sent = max(0, int(after_id))
+        was_done = self.done
+        # Register BEFORE replaying history so no concurrent publish/terminal event is ever missed.
+        if not was_done:
+            self._subscribers.append(q)
         try:
             for ev_id, ev_name, payload in list(self.events):
                 if ev_id > last_sent:
                     last_sent = ev_id
                     yield (ev_id, ev_name, payload)
+            if was_done:
+                return
             if self.done:
+                # Terminal event arrived while replaying the initial snapshot — flush remaining events & queue.
+                for ev_id, ev_name, payload in list(self.events):
+                    if ev_id > last_sent:
+                        last_sent = ev_id
+                        yield (ev_id, ev_name, payload)
+                while True:
+                    try:
+                        item = q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if item is None:
+                        break
+                    ev_id, ev_name, payload = item
+                    if ev_id > last_sent:
+                        last_sent = ev_id
+                        yield (ev_id, ev_name, payload)
                 return
             while True:
                 try:
@@ -211,6 +231,17 @@ class _EvalChannel:
                 except asyncio.TimeoutError:
                     if self.done:
                         for ev_id, ev_name, payload in list(self.events):
+                            if ev_id > last_sent:
+                                last_sent = ev_id
+                                yield (ev_id, ev_name, payload)
+                        while True:
+                            try:
+                                pending = q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                            if pending is None:
+                                break
+                            ev_id, ev_name, payload = pending
                             if ev_id > last_sent:
                                 last_sent = ev_id
                                 yield (ev_id, ev_name, payload)
@@ -325,15 +356,34 @@ class _RunChannel:
         """Yield `(event_id, event)` pairs with `event_id > after_id`, or `None` for periodic SSE keepalive pings."""
         q: asyncio.Queue[tuple[int, AgentEvent] | None] = asyncio.Queue(maxsize=_SSE_SUBSCRIBER_MAXSIZE)
         last_sent = max(0, int(after_id))
+        was_done = self.done
         # Register subscriber BEFORE snapshotting history so zero events are lost in between
-        if not self.done:
+        if not was_done:
             self._subscribers.append(q)
         try:
             for ev_id, past in list(self.events):
                 if ev_id > last_sent:
                     last_sent = ev_id
                     yield (ev_id, past)
+            if was_done:
+                return
             if self.done:
+                # Terminal event arrived while replaying the initial snapshot — flush all events published since!
+                for ev_id, past in list(self.events):
+                    if ev_id > last_sent:
+                        last_sent = ev_id
+                        yield (ev_id, past)
+                while True:
+                    try:
+                        item = q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if item is None:
+                        break
+                    ev_id, ev = item
+                    if ev_id > last_sent:
+                        last_sent = ev_id
+                        yield (ev_id, ev)
                 return
             while True:
                 try:
@@ -342,6 +392,17 @@ class _RunChannel:
                     if self.done:
                         # Drain any remaining buffered events (including terminal event) before closing
                         for ev_id, ev in list(self.events):
+                            if ev_id > last_sent:
+                                last_sent = ev_id
+                                yield (ev_id, ev)
+                        while True:
+                            try:
+                                pending = q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                            if pending is None:
+                                break
+                            ev_id, ev = pending
                             if ev_id > last_sent:
                                 last_sent = ev_id
                                 yield (ev_id, ev)
@@ -483,11 +544,82 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         otlp_endpoint=cfg.forge_otlp_endpoint,
     )
     channels: dict[str, _RunChannel] = {}
-    active_run_tasks: dict[str, asyncio.Task[None]] = {}
+    active_run_tasks: dict[str, asyncio.Task[Any]] = {}
     active_session_runs: dict[str, str] = {}
+    _session_locks: dict[str, asyncio.Lock] = {}
+    _bg_cleanup_tasks: set[asyncio.Task[Any]] = set()
+    app_loop: asyncio.AbstractEventLoop | None = None
     shutting_down = False
     eval_channels: dict[str, _EvalChannel] = {}
     active_eval_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def _active_run_for_session(session_id: str) -> str | None:
+        rid = active_session_runs.get(session_id)
+        if not rid:
+            return None
+        rtask = active_run_tasks.get(rid)
+        if rtask is None or rtask.done():
+            active_session_runs.pop(session_id, None)
+            if rtask is not None and rtask.done():
+                active_run_tasks.pop(rid, None)
+            return None
+        return rid
+
+    def _get_session_lock(session_id: str) -> asyncio.Lock:
+        lock = _session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _session_locks[session_id] = lock
+        return lock
+
+    @asynccontextmanager
+    async def _session_exclusive(
+        session_id: str,
+        detail: str = "该会话正在执行其他操作，请等待完成后重试。",
+    ) -> AsyncIterator[None]:
+        lock = _get_session_lock(session_id)
+        if lock.locked():
+            raise HTTPException(status_code=409, detail=detail)
+        await lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            if not lock.locked() and session_id not in active_session_runs and len(_session_locks) > 512:
+                _session_locks.pop(session_id, None)
+
+    def _do_begin_shutdown() -> None:
+        nonlocal shutting_down
+        shutting_down = True
+        for ch in list(channels.values()):
+            ch.close()
+        for ech in list(eval_channels.values()):
+            ech.close()
+        for rid, t in list(active_run_tasks.items()):
+            if not t.done():
+                t.cancel()
+            approvals.cancel_for_run(rid)
+        for t in list(active_eval_tasks.values()):
+            if not t.done():
+                t.cancel()
+
+    def begin_shutdown() -> None:
+        """Immediately unblock open SSE streams and cancel running tasks before uvicorn awaits lifespan exit."""
+        nonlocal shutting_down
+        shutting_down = True
+        if app_loop is not None and app_loop.is_running():
+            try:
+                if asyncio.get_running_loop() is app_loop:
+                    _do_begin_shutdown()
+                    return
+            except RuntimeError:
+                pass
+            try:
+                app_loop.call_soon_threadsafe(_do_begin_shutdown)
+                return
+            except RuntimeError:
+                pass
+        _do_begin_shutdown()
     _favicon_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
         '<rect width="32" height="32" rx="8" fill="#c96442"/>'
@@ -572,8 +704,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        nonlocal shutting_down
+        nonlocal shutting_down, app_loop
         shutting_down = False
+        app_loop = asyncio.get_running_loop()
         if cfg.forge_mcp_config.strip():
             mcp_path = Path(cfg.forge_mcp_config.strip())
             if not mcp_path.is_absolute():
@@ -595,7 +728,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            shutting_down = True
+            _do_begin_shutdown()
             reaper_task.cancel()
             try:
                 await reaper_task
@@ -603,7 +736,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
             pending_tasks = [
                 t
-                for t in (*list(active_run_tasks.values()), *list(active_eval_tasks.values()))
+                for t in (
+                    *list(active_run_tasks.values()),
+                    *list(active_eval_tasks.values()),
+                    *list(_bg_cleanup_tasks),
+                )
                 if not t.done()
             ]
             for t in pending_tasks:
@@ -613,6 +750,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             active_run_tasks.clear()
             active_session_runs.clear()
             active_eval_tasks.clear()
+            _bg_cleanup_tasks.clear()
             for ch in list(channels.values()):
                 ch.close()
             for ech in list(eval_channels.values()):
@@ -629,6 +767,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.mcp_manager = mcp_manager
     app.state.docker_pool = docker_pool
     app.state.llm_config = llm_config
+    app.state.begin_shutdown = begin_shutdown
+    app.state.channels = channels
+    app.state.eval_channels = eval_channels
+    app.state.active_run_tasks = active_run_tasks
+    app.state.active_session_runs = active_session_runs
 
     _default_safe_hosts = {"127.0.0.1", "localhost", "::1", "test", "testserver"}
     _loopback_hosts = {"127.0.0.1", "localhost", "::1"}
@@ -680,13 +823,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         req_default_port = 443 if request.url.scheme == "https" else 80
         req_host, req_port = _parse_host_port(request.headers.get("host", ""), req_default_port)
         if "*" not in _allowed_hosts and not token_authed:
-            if req_host and req_host not in _allowed_hosts:
+            if not req_host or req_host not in _allowed_hosts:
                 return JSONResponse(
-                    {"detail": f"Blocked untrusted Host header '{req_host}' (DNS rebinding guard)."},
+                    {"detail": f"Blocked missing or untrusted Host header '{req_host}' (DNS rebinding guard)."},
                     status_code=403,
                 )
 
-        # 3. Port-aware Cross-Origin CSRF protection on mutating requests when browser sends Origin header
+        # 3. Scheme- and Port-aware Cross-Origin CSRF protection on mutating requests when Origin is sent
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             origin = (request.headers.get("origin") or "").strip()
             if origin and "*" not in _allowed_hosts:
@@ -700,15 +843,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if origin_port is None and origin_scheme in {"http", "https"}:
                     origin_port = 443 if origin_scheme == "https" else 80
 
-                is_tauri_origin = origin_host == "tauri.localhost" or (
-                    origin_scheme == "tauri" and origin_host == "localhost"
+                is_tauri_origin = (
+                    (origin_scheme == "tauri" and origin_host == "localhost")
+                    or (origin_scheme in {"http", "https"} and origin_host == "tauri.localhost")
                 )
-                same_port = (req_port == origin_port) if (req_port is not None and origin_port is not None) else True
+                is_http_origin = origin_scheme in {"http", "https"}
+                same_port = bool(
+                    is_http_origin
+                    and req_port is not None
+                    and origin_port is not None
+                    and req_port == origin_port
+                )
                 same_origin_exact = bool(req_host and origin_host == req_host and same_port)
                 same_loopback_port = bool(
                     req_host in _loopback_hosts and origin_host in _loopback_hosts and same_port
                 )
-                explicitly_allowed_host = origin_host in _extra_allowed_hosts
+                explicitly_allowed_host = bool(is_http_origin and origin_host in _extra_allowed_hosts)
                 if not (is_tauri_origin or same_origin_exact or same_loopback_port or explicitly_allowed_host):
                     return JSONResponse(
                         {"detail": f"Blocked cross-origin mutating request from '{origin}' (CSRF guard)."},
@@ -1274,9 +1424,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_unicode=True,
         ).strip()
         md_content = f"---\n{fm_yaml}\n---\n\n{req.body.strip()}\n"
-        target_dir = resolve_safe_path(user_skills_dir.resolve(), slug)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        (target_dir / "SKILL.md").write_text(md_content, encoding="utf-8")
+        try:
+            target_dir = resolve_safe_path(user_skills_dir.resolve(), slug)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "SKILL.md").write_text(md_content, encoding="utf-8")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to save skill: {exc}") from exc
 
         skills = await asyncio.to_thread(_build_skill_registry)
         meta, body, extras = skills.load_skill_body(slug, allow_disabled=True)
@@ -1305,7 +1460,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=404,
                 detail=f"Custom skill '{slug}' not found (built-in skills cannot be deleted).",
             )
-        shutil.rmtree(target_dir)
+        try:
+            shutil.rmtree(target_dir)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to delete skill: {exc}") from exc
         return {"name": slug, "status": "deleted"}
 
     @app.get("/api/mcp/servers")
@@ -1435,7 +1595,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws = Path(req.workspace or llm_config.default_workspace)
         if not ws.is_absolute():
             ws = (Path.cwd() / ws).resolve()
-        ws.mkdir(parents=True, exist_ok=True)
+        try:
+            ws.mkdir(parents=True, exist_ok=True)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=f"Cannot create workspace directory: {exc}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid workspace directory: {exc}") from exc
         provider = req.provider or "openai"
         provider_id = (req.provider_id or "").strip() or llm_config.effective_default_provider_id()
         raw_model = (req.model or "").strip()
@@ -1611,12 +1776,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stats["compact_threshold_tokens"] = eff_compact_threshold
             stats["context_pressure_pct"] = 0
         _attach_dual_pressure(stats, int(stats.get("context_tokens_est") or 0), ml_info)
-        running_id = active_session_runs.get(session_id)
-        if running_id:
-            rtask = active_run_tasks.get(running_id)
-            if rtask is None or rtask.done():
-                active_session_runs.pop(session_id, None)
-                running_id = None
+        running_id = _active_run_for_session(session_id)
         progress = store.run_progress(session_id, running_id)
         if progress:
             progress["current_acceptance"] = progress["acceptance"]
@@ -1663,26 +1823,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"session": updated}
 
-    async def _cancel_session_active_run(session_id: str) -> None:
-        rid = active_session_runs.pop(session_id, None)
+    async def _cancel_session_active_run(session_id: str, timeout: float = 2.0) -> bool:
+        rid = _active_run_for_session(session_id)
         if not rid:
-            return
+            return True
         task = active_run_tasks.get(rid)
-        if task is not None and not task.done():
-            task.cancel()
-            approvals.cancel_for_run(rid)
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
-            except Exception:
-                pass
+        if task is None or task.done():
+            active_session_runs.pop(session_id, None)
+            active_run_tasks.pop(rid, None)
+            return True
+        task.cancel()
+        approvals.cancel_for_run(rid)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except (asyncio.CancelledError, Exception):
+            pass
+        if task.done():
+            if active_session_runs.get(session_id) == rid:
+                active_session_runs.pop(session_id, None)
+            if active_run_tasks.get(rid) is task:
+                active_run_tasks.pop(rid, None)
+            return True
+        return False
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, Any]:
-        await _cancel_session_active_run(session_id)
-        ok = store.delete_session(session_id)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Session not found")
-        await docker_pool.release(session_id)
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法立即删除。"):
+            if not await _cancel_session_active_run(session_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话的活动任务尚未停止，请稍后再删除会话。",
+                )
+            ok = store.delete_session(session_id)
+            if not ok:
+                raise HTTPException(status_code=404, detail="Session not found")
+            await docker_pool.release(session_id)
+        _session_locks.pop(session_id, None)
         return {"session_id": session_id, "status": "deleted"}
 
     def _resolve_workspace_dir(raw_ws: str) -> Path:
@@ -1881,13 +2057,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         req: RunRecipeRequest,
         x_tenant_id: str = Header(default="default", alias="X-Tenant-Id"),
     ) -> dict[str, Any]:
-        allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
-        if not allowed:
-            raise HTTPException(
-                status_code=429,
-                detail=reason,
-                headers={"Retry-After": str(max(1, int(retry_after)))},
-            )
         ws = _resolve_workspace_dir(req.workspace)
         try:
             spec = RecipeRegistry(ws).get(req.recipe, allow_arbitrary_path=False)
@@ -1903,6 +2072,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # Deduct RPM/TPM only after recipe & provider validation succeeds so 400/404 never drains quotas
+        allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
+        if not allowed:
+            closer = getattr(llm, "aclose", None)
+            if callable(closer):
+                await closer()
+            raise HTTPException(
+                status_code=429,
+                detail=reason,
+                headers={"Retry-After": str(max(1, int(retry_after)))},
+            )
+
         sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
         sb = create_sandbox(
             mode=sandbox_mode,
@@ -1922,13 +2104,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         )
         active_run_tasks[recipe_task_id] = task
+        tokens_recorded = False
         try:
             result = await task
             rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
+            tokens_recorded = True
             return {"result": result.to_dict()}
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            if not tokens_recorded:
+                rate_limiter.record_token_usage(x_tenant_id, 0)
             active_run_tasks.pop(recipe_task_id, None)
             closer = getattr(llm, "aclose", None)
             if callable(closer):
@@ -1993,7 +2187,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             is_trunc = size > _PREVIEW_MAX_BYTES or len(raw_text) > 80_000
             return raw_text[:80_000], len(raw_text.splitlines()), is_trunc
 
-        content, line_count, is_truncated = await asyncio.to_thread(_read_preview)
+        try:
+            content, line_count, is_truncated = await asyncio.to_thread(_read_preview)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to read file: {exc}") from exc
         return {
             "path": target.relative_to(ws).as_posix(),
             "content": content,
@@ -2020,7 +2219,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         chunk = fh.read(_PREVIEW_MAX_BYTES + 1)
                     return chunk[:_PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
 
-                content = await asyncio.to_thread(_read_mem)
+                try:
+                    content = await asyncio.to_thread(_read_mem)
+                except PermissionError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
+                except OSError as exc:
+                    raise HTTPException(status_code=400, detail=f"Failed to read memory file: {exc}") from exc
                 return {
                     "workspace": str(ws),
                     "filename": fname,
@@ -2032,14 +2236,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.put("/api/workspace/memory")
     async def save_workspace_memory(req: SaveWorkspaceMemoryRequest) -> dict[str, Any]:
         ws = _resolve_workspace_dir(req.workspace)
-        ws.mkdir(parents=True, exist_ok=True)
-        target = resolve_safe_path(ws, "FORGE.md")
-        content = req.content.strip()
-        if not content:
-            if target.exists():
-                target.unlink()
-            return {"workspace": str(ws), "filename": "FORGE.md", "exists": False, "chars": 0}
-        target.write_text(req.content, encoding="utf-8")
+        try:
+            ws.mkdir(parents=True, exist_ok=True)
+            target = resolve_safe_path(ws, "FORGE.md")
+            content = req.content.strip()
+            if not content:
+                if target.exists():
+                    target.unlink()
+                return {"workspace": str(ws), "filename": "FORGE.md", "exists": False, "chars": 0}
+            target.write_text(req.content, encoding="utf-8")
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to save memory file: {exc}") from exc
         return {
             "workspace": str(ws),
             "filename": "FORGE.md",
@@ -2248,7 +2457,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws = _resolve_workspace_dir(workspace)
         try:
             target = Path(path).resolve()
-            for sid in active_session_runs:
+            for sid in list(active_session_runs):
+                if not _active_run_for_session(sid):
+                    continue
                 session = store.get_session(sid)
                 if session and Path(session["workspace"]).resolve().is_relative_to(target):
                     raise ValueError("该工作树仍有任务在运行")
@@ -2285,87 +2496,106 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        existing_rid = active_session_runs.get(session_id)
-        if existing_rid:
-            existing_task = active_run_tasks.get(existing_rid)
-            if existing_task is not None and not existing_task.done():
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，请等待完成后再手动压缩上下文。"):
+            if _active_run_for_session(session_id):
                 raise HTTPException(
                     status_code=409,
                     detail="该会话有任务正在运行，请等待完成或取消后再手动压缩上下文。",
                 )
-            active_session_runs.pop(session_id, None)
-        ws = Path(session["workspace"]).resolve()
-        old_prefix, _ = store.prefix_state(session_id)
-        old_scope = old_prefix.get("scope") if isinstance(old_prefix.get("scope"), list) else []
-        include_skills = not (
-            bool(old_scope and old_scope[0] == str(ws))
-            and old_prefix.get("complex_repo") is False
-        )
-        skills = _build_skill_registry(str(ws)) if include_skills else None
-        cm = ContextManager(
-            tool_output_max_chars=cfg.forge_tool_output_max_chars,
-            compact_threshold_tokens=_session_compact_threshold(session),
-            skills_catalog=skills.format_catalog() if skills is not None else "",
-        )
-        await asyncio.to_thread(cm.bind_session, store, session_id, ws, session["sandbox_mode"])
-        focus = (req.focus if req else "").strip()
-        use_llm = True if req is None else req.use_llm
-        condense_llm = None
-        if use_llm and llm_config.has_available_llm():
-            try:
-                condense_llm = llm_config.build_client(
-                    provider=session["provider"],
-                    provider_id=session.get("provider_id") or None,
-                    model=session["model"] or None,
+            ws = Path(session["workspace"]).resolve()
+            old_prefix, _ = store.prefix_state(session_id)
+            old_scope = old_prefix.get("scope") if isinstance(old_prefix.get("scope"), list) else []
+            include_skills = not (
+                bool(old_scope and old_scope[0] == str(ws))
+                and old_prefix.get("complex_repo") is False
+            )
+            skills = _build_skill_registry(str(ws)) if include_skills else None
+            cm = ContextManager(
+                tool_output_max_chars=cfg.forge_tool_output_max_chars,
+                compact_threshold_tokens=_session_compact_threshold(session),
+                skills_catalog=skills.format_catalog() if skills is not None else "",
+            )
+            await asyncio.to_thread(cm.bind_session, store, session_id, ws, session["sandbox_mode"])
+            focus = (req.focus if req else "").strip()
+            use_llm = True if req is None else req.use_llm
+            condense_llm = None
+            quota_consumed = False
+            if use_llm and llm_config.has_available_llm():
+                try:
+                    condense_llm = llm_config.build_client(
+                        provider=session["provider"],
+                        provider_id=session.get("provider_id") or None,
+                        model=session["model"] or None,
+                    )
+                except Exception:
+                    condense_llm = None
+            if condense_llm is not None:
+                allowed, retry_after, reason = rate_limiter.check_and_consume_request(
+                    tenant_id=x_tenant_id, estimated_tokens=2000
                 )
-            except Exception:
-                condense_llm = None
-        try:
-            info = await cm.maybe_compact_async(
-                store=store,
-                session_id=session_id,
-                workspace_root=ws,
-                sandbox_mode=session["sandbox_mode"],
-                force=True,
-                llm=condense_llm,
-                focus=focus,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        finally:
-            closer = getattr(condense_llm, "aclose", None)
-            if callable(closer):
-                await closer()
-        if info is None:
-            return {"compacted": False, "reason": "消息数过少，当前无需压缩。"}
-        manual_run_id = f"manual_{uuid.uuid4().hex[:8]}"
-        if usage := info.get("usage"):
-            store.add_trace(
-                session_id=session_id,
-                run_id=manual_run_id,
-                step=0,
-                kind="llm",
-                name=usage["model"],
-                status="ok",
-                latency_ms=usage["latency_ms"],
-                prompt_tokens=usage["prompt_tokens"],
-                completion_tokens=usage["completion_tokens"],
-                metadata={**usage, "purpose": "compaction"},
-            )
-            rate_limiter.record_token_usage(
-                x_tenant_id,
-                int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
-            )
-        store.add_trace(
-            session_id=session_id,
-            run_id=manual_run_id,
-            step=0,
-            kind="compaction",
-            name="manual_context_compaction",
-            status="ok",
-            metadata=info,
-        )
-        return {"compacted": True, **info}
+                if not allowed:
+                    closer = getattr(condense_llm, "aclose", None)
+                    if callable(closer):
+                        await closer()
+                    raise HTTPException(
+                        status_code=429,
+                        detail=reason,
+                        headers={"Retry-After": str(max(1, int(retry_after)))},
+                    )
+                quota_consumed = True
+            tokens_recorded = False
+            try:
+                try:
+                    info = await cm.maybe_compact_async(
+                        store=store,
+                        session_id=session_id,
+                        workspace_root=ws,
+                        sandbox_mode=session["sandbox_mode"],
+                        force=True,
+                        llm=condense_llm,
+                        focus=focus,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                if info is None:
+                    return {"compacted": False, "reason": "消息数过少，当前无需压缩。"}
+                manual_run_id = f"manual_{uuid.uuid4().hex[:8]}"
+                if usage := info.get("usage"):
+                    store.add_trace(
+                        session_id=session_id,
+                        run_id=manual_run_id,
+                        step=0,
+                        kind="llm",
+                        name=usage["model"],
+                        status="ok",
+                        latency_ms=usage["latency_ms"],
+                        prompt_tokens=usage["prompt_tokens"],
+                        completion_tokens=usage["completion_tokens"],
+                        metadata={**usage, "purpose": "compaction"},
+                    )
+                    if quota_consumed:
+                        rate_limiter.record_token_usage(
+                            x_tenant_id,
+                            int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0),
+                        )
+                        tokens_recorded = True
+                store.add_trace(
+                    session_id=session_id,
+                    run_id=manual_run_id,
+                    step=0,
+                    kind="compaction",
+                    name="manual_context_compaction",
+                    status="ok",
+                    metadata=info,
+                )
+                return {"compacted": True, **info}
+            finally:
+                if quota_consumed and not tokens_recorded:
+                    rate_limiter.record_token_usage(x_tenant_id, 0)
+                    tokens_recorded = True
+                closer = getattr(condense_llm, "aclose", None)
+                if callable(closer):
+                    await closer()
 
     @app.get("/api/sessions/{session_id}/export")
     async def export_session(
@@ -2453,7 +2683,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             is_trunc = size > _PREVIEW_MAX_BYTES or len(raw_text) > 80_000
             return raw_text[:80_000], len(raw_text.splitlines()), is_trunc
 
-        content, line_count, truncated = await asyncio.to_thread(_read_sess_preview)
+        try:
+            content, line_count, truncated = await asyncio.to_thread(_read_sess_preview)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to read file: {exc}") from exc
         return {
             "path": target.relative_to(ws).as_posix(),
             "content": content,
@@ -2487,7 +2722,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         snap = store.get_workspace_snapshot(snapshot_id)
         if not session or not snap or snap["session_id"] != session_id:
             raise HTTPException(status_code=404, detail="Workspace snapshot not found")
-        if session_id in active_session_runs or snap["restored"]:
+        if _active_run_for_session(session_id) or snap["restored"]:
             raise HTTPException(status_code=409, detail="任务正在运行或该快照已经恢复")
         return Path(session["workspace"]), snap
 
@@ -2501,24 +2736,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/snapshots/{snapshot_id}/restore")
     async def restore_session_snapshot(session_id: str, snapshot_id: str, req: SnapshotRestoreRequest) -> dict:
-        ws, snap = snapshot_context(session_id, snapshot_id)
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发恢复快照。"):
+            ws, snap = snapshot_context(session_id, snapshot_id)
 
-        def save_undo(current: str, projected: str) -> dict:
-            return store.record_workspace_snapshot(
-                session_id=session_id, run_id=snap["run_id"], step=snap["step"],
-                trigger_tool="undo_restore", label=f"撤销恢复 {snapshot_id}",
-                tree_sha=current, after_tree=projected,
-            )
+            def save_undo(current: str, projected: str) -> dict:
+                return store.record_workspace_snapshot(
+                    session_id=session_id, run_id=snap["run_id"], step=snap["step"],
+                    trigger_tool="undo_restore", label=f"撤销恢复 {snapshot_id}",
+                    tree_sha=current, after_tree=projected,
+                )
 
-        try:
-            result = await apply_restore(ws, snap["tree_sha"], snap["after_tree"],
-                                         req.preview_id, req.paths, save_undo)
-        except (ValueError, OSError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if not result["remaining"]:
-            snap = store.mark_workspace_snapshot_restored(snapshot_id)
-        return {"status": "restored", "message": f"已恢复 {len(result['paths'])} 个文件，已保存撤销快照",
-                "snapshot": snap, **result}
+            try:
+                result = await apply_restore(ws, snap["tree_sha"], snap["after_tree"],
+                                             req.preview_id, req.paths, save_undo)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if not result["remaining"]:
+                snap = store.mark_workspace_snapshot_restored(snapshot_id)
+            return {"status": "restored", "message": f"已恢复 {len(result['paths'])} 个文件，已保存撤销快照",
+                    "snapshot": snap, **result}
 
     # ==================== v0.54: WORKER HANDOFF PREVIEW / ADOPT / REJECT / UNDO / REVERIFY ====================
     def _handoff_context(session_id: str, handoff_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2552,102 +2788,106 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def adopt_session_handoff(
         session_id: str, handoff_id: str, req: WorkerHandoffAdoptRequest
     ) -> dict[str, Any]:
-        session, _ = _handoff_context(session_id, handoff_id)
-        if session_id in active_session_runs:
-            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再采纳交接")
-        ws = Path(session["workspace"])
-        sandbox = create_sandbox(
-            mode=session["sandbox_mode"],
-            workspace_root=str(ws),
-            docker_image=cfg.forge_docker_image,
-            session_id=session_id,
-            docker_pool=docker_pool,
-        )
-        verifier = PostToolHookRunner(post_hook_store)
-        try:
-            result = await adopt_worker_handoff(
-                store=store,
-                main_workspace=ws,
-                handoff_id=handoff_id,
-                preview_id=req.preview_id,
-                selected_paths=req.paths,
-                selected_hunks=req.hunks,
-                sandbox=sandbox,
-                verifier=verifier,
-                run_verification=req.run_verification,
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发采纳交接。"):
+            session, _ = _handoff_context(session_id, handoff_id)
+            if _active_run_for_session(session_id):
+                raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再采纳交接")
+            ws = Path(session["workspace"])
+            sandbox = create_sandbox(
+                mode=session["sandbox_mode"],
+                workspace_root=str(ws),
+                docker_image=cfg.forge_docker_image,
+                session_id=session_id,
+                docker_pool=docker_pool,
             )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, PermissionError, OSError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
-        return {
-            "status": "adopted",
-            "message": f"已采纳 {len(result['adopted_paths'])} 个文件，已保存撤销快照",
-            **result,
-        }
+            verifier = PostToolHookRunner(post_hook_store)
+            try:
+                result = await adopt_worker_handoff(
+                    store=store,
+                    main_workspace=ws,
+                    handoff_id=handoff_id,
+                    preview_id=req.preview_id,
+                    selected_paths=req.paths,
+                    selected_hunks=req.hunks,
+                    sandbox=sandbox,
+                    verifier=verifier,
+                    run_verification=req.run_verification,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (ValueError, PermissionError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
+            return {
+                "status": "adopted",
+                "message": f"已采纳 {len(result['adopted_paths'])} 个文件，已保存撤销快照",
+                **result,
+            }
 
     @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/reject")
     async def reject_session_handoff(session_id: str, handoff_id: str) -> dict[str, Any]:
-        session, _ = _handoff_context(session_id, handoff_id)
-        if session_id in active_session_runs:
-            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再操作")
-        try:
-            result = reject_worker_handoff(store=store, handoff_id=handoff_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        result["handoff"] = await enrich_handoff_current_acceptance(Path(session["workspace"]), result["handoff"])
-        return {"status": "rejected", "message": "已拒绝该 Worker 交接，主工作区未修改", **result}
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发拒绝交接。"):
+            session, _ = _handoff_context(session_id, handoff_id)
+            if _active_run_for_session(session_id):
+                raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再操作")
+            try:
+                result = reject_worker_handoff(store=store, handoff_id=handoff_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            result["handoff"] = await enrich_handoff_current_acceptance(Path(session["workspace"]), result["handoff"])
+            return {"status": "rejected", "message": "已拒绝该 Worker 交接，主工作区未修改", **result}
 
     @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/undo")
     async def undo_session_handoff(session_id: str, handoff_id: str) -> dict[str, Any]:
-        session, _ = _handoff_context(session_id, handoff_id)
-        if session_id in active_session_runs:
-            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再撤销")
-        ws = Path(session["workspace"])
-        try:
-            result = await undo_worker_handoff(store=store, main_workspace=ws, handoff_id=handoff_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, PermissionError, OSError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
-        return {
-            "status": "undone",
-            "message": f"已撤销 {len(result['restored_paths'])} 个文件的交接改动",
-            **result,
-        }
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发撤销交接。"):
+            session, _ = _handoff_context(session_id, handoff_id)
+            if _active_run_for_session(session_id):
+                raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再撤销")
+            ws = Path(session["workspace"])
+            try:
+                result = await undo_worker_handoff(store=store, main_workspace=ws, handoff_id=handoff_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (ValueError, PermissionError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
+            return {
+                "status": "undone",
+                "message": f"已撤销 {len(result['restored_paths'])} 个文件的交接改动",
+                **result,
+            }
 
     @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/reverify")
     async def reverify_session_handoff(session_id: str, handoff_id: str) -> dict[str, Any]:
-        session, _ = _handoff_context(session_id, handoff_id)
-        if session_id in active_session_runs:
-            raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再复验")
-        ws = Path(session["workspace"])
-        sandbox = create_sandbox(
-            mode=session["sandbox_mode"],
-            workspace_root=str(ws),
-            docker_image=cfg.forge_docker_image,
-            session_id=session_id,
-            docker_pool=docker_pool,
-        )
-        verifier = PostToolHookRunner(post_hook_store)
-        try:
-            result = await reverify_worker_handoff(
-                store=store,
-                main_workspace=ws,
-                handoff_id=handoff_id,
-                sandbox=sandbox,
-                verifier=verifier,
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发复验交接。"):
+            session, _ = _handoff_context(session_id, handoff_id)
+            if _active_run_for_session(session_id):
+                raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再复验")
+            ws = Path(session["workspace"])
+            sandbox = create_sandbox(
+                mode=session["sandbox_mode"],
+                workspace_root=str(ws),
+                docker_image=cfg.forge_docker_image,
+                session_id=session_id,
+                docker_pool=docker_pool,
             )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, OSError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
-        return result
+            verifier = PostToolHookRunner(post_hook_store)
+            try:
+                result = await reverify_worker_handoff(
+                    store=store,
+                    main_workspace=ws,
+                    handoff_id=handoff_id,
+                    sandbox=sandbox,
+                    verifier=verifier,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except (ValueError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
+            return result
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
     async def rollback_session_checkpoint(
@@ -2684,23 +2924,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/rewind")
     async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str, Any]:
-        session = store.get_session(session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
-        await _cancel_session_active_run(session_id)
-        rolled_files: list[dict[str, Any]] = []
-        if req.rollback_files:
-            messages = store.get_messages(session_id, include_compacted=True)
-            cutoff = next((m["created_at"] for m in messages if m["seq"] > req.up_to_seq), None)
-            cps = store.list_checkpoints(session_id, include_content=True)
-            selected = [cp for cp in cps if not cp["rolled_back"] and cp["tool_name"] != "undo_rollback"
-                        and (req.up_to_seq == 0 or (cutoff and cp["created_at"] >= cutoff))]
-            try:
-                rolled_files = rollback_batch(store, Path(session["workspace"]), selected)
-            except (ValueError, PermissionError) as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-        info = store.rewind_session(session_id, up_to_seq=req.up_to_seq)
-        return {**info, "rolled_back_files": rolled_files}
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发回溯。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            if not await _cancel_session_active_run(session_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话的活动任务尚未停止，请稍后再执行回溯。",
+                )
+            rolled_files: list[dict[str, Any]] = []
+            if req.rollback_files:
+                messages = store.get_messages(session_id, include_compacted=True)
+                cutoff = next((m["created_at"] for m in messages if m["seq"] > req.up_to_seq), None)
+                cps = store.list_checkpoints(session_id, include_content=True)
+                selected = [cp for cp in cps if not cp["rolled_back"] and cp["tool_name"] != "undo_rollback"
+                            and (req.up_to_seq == 0 or (cutoff and cp["created_at"] >= cutoff))]
+                try:
+                    rolled_files = rollback_batch(store, Path(session["workspace"]), selected)
+                except (ValueError, PermissionError) as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+            info = store.rewind_session(session_id, up_to_seq=req.up_to_seq)
+            return {**info, "rolled_back_files": rolled_files}
 
     @app.post("/api/sessions/{session_id}/fork")
     async def fork_session(session_id: str, req: ForkSessionRequest) -> dict[str, Any]:
@@ -2747,51 +2992,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        running_id = active_session_runs.get(session_id)
-        if running_id:
-            rtask = active_run_tasks.get(running_id)
-            if rtask is None or rtask.done():
-                active_session_runs.pop(session_id, None)
-                running_id = None
+        running_id = _active_run_for_session(session_id)
         return inspect_session_recovery(
             store, session_id, Path(session["workspace"]), active_run_id=running_id
         )
 
     @app.post("/api/sessions/{session_id}/reverify")
     async def reverify(session_id: str) -> dict[str, Any]:
-        session = store.get_session(session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
-        progress = store.run_progress(session_id)
-        if session_id in active_session_runs or not progress or progress["phase"] != "completed":
-            raise HTTPException(status_code=409, detail="Only an idle completed run can be checked again")
-        sandbox = create_sandbox(
-            mode=session["sandbox_mode"], workspace_root=session["workspace"],
-            docker_image=cfg.forge_docker_image, session_id=session_id, docker_pool=docker_pool,
-        )
-        rid = "check_" + uuid.uuid4().hex[:10]
-        task = asyncio.create_task(PostToolHookRunner(post_hook_store).run_stop_hooks(
-            workspace_root=sandbox.workspace_root, sandbox=sandbox,
-        ))
-        active_run_tasks[rid] = task
-        active_session_runs[session_id] = rid
-        try:
-            results = await task
-            if not results:
-                raise HTTPException(status_code=409, detail="请先在设置中配置 Stop 验收命令")
-            passed = all(r.passed for r in results)
-            acceptance = "verified" if passed else "failed"
-            metadata = {"hook_event": "Stop", "results": [r.to_dict() for r in results]}
-            store.add_trace(session_id, progress["run_id"], progress["step"], "hook",
-                            "reverify", "ok" if passed else "blocked", sum(r.latency_ms for r in results),
-                            metadata=metadata)
-            store.record_progress(session_id, progress["run_id"], "completed", progress["step"],
-                                  acceptance=acceptance, revision=results[0].revision if passed else "")
-            return {"acceptance": acceptance, **metadata}
-        finally:
-            active_run_tasks.pop(rid, None)
-            if active_session_runs.get(session_id) == rid:
-                active_session_runs.pop(session_id, None)
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发复验。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            progress = store.run_progress(session_id)
+            if _active_run_for_session(session_id) or not progress or progress["phase"] != "completed":
+                raise HTTPException(status_code=409, detail="Only an idle completed run can be checked again")
+            sandbox = create_sandbox(
+                mode=session["sandbox_mode"], workspace_root=session["workspace"],
+                docker_image=cfg.forge_docker_image, session_id=session_id, docker_pool=docker_pool,
+            )
+            rid = "check_" + uuid.uuid4().hex[:10]
+            task = asyncio.create_task(PostToolHookRunner(post_hook_store).run_stop_hooks(
+                workspace_root=sandbox.workspace_root, sandbox=sandbox,
+            ))
+            active_run_tasks[rid] = task
+            active_session_runs[session_id] = rid
+
+            def _cleanup_reverify(done_task: asyncio.Task[Any]) -> None:
+                if active_run_tasks.get(rid) is done_task:
+                    active_run_tasks.pop(rid, None)
+                if active_session_runs.get(session_id) == rid:
+                    active_session_runs.pop(session_id, None)
+
+            task.add_done_callback(_cleanup_reverify)
+            try:
+                results = await task
+                if not results:
+                    raise HTTPException(status_code=409, detail="请先在设置中配置 Stop 验收命令")
+                passed = all(r.passed for r in results)
+                acceptance = "verified" if passed else "failed"
+                metadata = {"hook_event": "Stop", "results": [r.to_dict() for r in results]}
+                store.add_trace(session_id, progress["run_id"], progress["step"], "hook",
+                                "reverify", "ok" if passed else "blocked", sum(r.latency_ms for r in results),
+                                metadata=metadata)
+                store.record_progress(session_id, progress["run_id"], "completed", progress["step"],
+                                      acceptance=acceptance, revision=results[0].revision if passed else "")
+                return {"acceptance": acceptance, **metadata}
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                raise
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                active_run_tasks.pop(rid, None)
+                if active_session_runs.get(session_id) == rid:
+                    active_session_runs.pop(session_id, None)
 
     @app.post("/api/sessions/{session_id}/runs")
     async def start_run(
@@ -2803,15 +3060,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        existing_rid = active_session_runs.get(session_id)
+        existing_rid = _active_run_for_session(session_id)
         if existing_rid:
-            existing_task = active_run_tasks.get(existing_rid)
-            if existing_task is not None and not existing_task.done():
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Session already has an active run ({existing_rid}). Cancel or wait for it to finish.",
-                )
-            active_session_runs.pop(session_id, None)
+            raise HTTPException(
+                status_code=409,
+                detail=f"Session already has an active run ({existing_rid}). Cancel or wait for it to finish.",
+            )
 
         # Validate optional multimodal image attachments (max 4, data:image/* only)
         safe_images: list[dict[str, str]] = []
@@ -2831,14 +3085,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         detail=f"当前模型 '{sess_model}' 不支持图片/视觉输入（来源: {known.source}），请切换支持多模态的模型或移除图片后重试。",
                     )
 
-        allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
-        if not allowed:
-            raise HTTPException(
-                status_code=429,
-                detail=reason,
-                headers={"Retry-After": str(max(1, int(retry_after)))},
-            )
-
+        # Validate LLM client configuration BEFORE consuming RPM/TPM so 400 errors never drain quotas
         try:
             llm = llm_config.build_client(
                 provider=session["provider"],
@@ -2850,154 +3097,211 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         run_id = ""
         worker_started = False
+        quota_consumed = False
         try:
-            sandbox = create_sandbox(
-                mode=session["sandbox_mode"],
-                workspace_root=session["workspace"],
-                docker_image=cfg.forge_docker_image,
-                session_id=session_id,
-                docker_pool=docker_pool,
-            )
-            harness, _ = assemble_harness(
-                cfg=cfg,
-                llm=llm,
-                sandbox=sandbox,
-                store=store,
-                approvals=approvals,
-                require_approval_for_edits=req.require_approval_for_edits,
-                plan_only=req.plan_only,
-                agent_mode=req.agent_mode,
-                permission_mode=req.permission_mode,
-                mcp_manager=mcp_manager,
-                enable_explorer=req.enable_explorer,
-                telemetry_exporter=telemetry,
-                permission_store=permission_store,
-                post_hook_store=post_hook_store,
-                session_id=session_id,
-            )
+            async with _session_exclusive(session_id, "该会话正在执行其他操作，请等待完成后再启动新任务。"):
+                if _active_run_for_session(session_id):
+                    raise HTTPException(status_code=409, detail="该会话已有任务在运行")
 
-            run_id = f"run_{uuid.uuid4().hex[:10]}"
-            channel = _RunChannel(run_id)
-            channels[run_id] = channel
-            _prune_completed_channels(channels)
+                allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
+                if not allowed:
+                    raise HTTPException(
+                        status_code=429,
+                        detail=reason,
+                        headers={"Retry-After": str(max(1, int(retry_after)))},
+                    )
+                quota_consumed = True
 
-            # Auto-title fresh sessions from their first prompt (just like ChatGPT / Claude)
-            if len(store.get_messages(session_id, include_compacted=True)) == 0:
-                ws_name = Path(session["workspace"]).name
-                if session["title"].startswith(f"{ws_name} (") or session["title"].startswith("Session "):
-                    clean_title = " ".join(req.prompt.strip().split())
-                    if len(clean_title) > 32:
-                        clean_title = clean_title[:32] + "…"
-                    if clean_title:
-                        store.update_session(session_id, title=clean_title)
+                sandbox = create_sandbox(
+                    mode=session["sandbox_mode"],
+                    workspace_root=session["workspace"],
+                    docker_image=cfg.forge_docker_image,
+                    session_id=session_id,
+                    docker_pool=docker_pool,
+                )
+                harness, _ = assemble_harness(
+                    cfg=cfg,
+                    llm=llm,
+                    sandbox=sandbox,
+                    store=store,
+                    approvals=approvals,
+                    require_approval_for_edits=req.require_approval_for_edits,
+                    plan_only=req.plan_only,
+                    agent_mode=req.agent_mode,
+                    permission_mode=req.permission_mode,
+                    mcp_manager=mcp_manager,
+                    enable_explorer=req.enable_explorer,
+                    telemetry_exporter=telemetry,
+                    permission_store=permission_store,
+                    post_hook_store=post_hook_store,
+                    session_id=session_id,
+                )
 
-            # Expand custom workspace/built-in `/cmd [args]` or MCP `/mcp__<server>__<prompt>` templates
-            effective_prompt = req.prompt
-            stripped_prompt = req.prompt.strip()
-            if stripped_prompt.startswith("/"):
-                parts = stripped_prompt.split(None, 1)
-                cmd_slug = parts[0][1:].lower()
-                cmd_args = parts[1] if len(parts) > 1 else ""
-                matched_cmd = SlashCommandRegistry(Path(session["workspace"])).get(cmd_slug)
-                if matched_cmd is not None:
-                    effective_prompt = matched_cmd.expand(cmd_args)
-                else:
-                    matched_mcp = mcp_manager.find_prompt_by_slash_name(cmd_slug)
-                    if matched_mcp is not None:
-                        arg_map: dict[str, str] = {}
-                        if cmd_args.strip() and matched_mcp.arguments:
-                            first_arg = str(matched_mcp.arguments[0].get("name") or "").strip()
-                            if first_arg:
-                                arg_map[first_arg] = cmd_args.strip()
-                        try:
-                            effective_prompt = _bound_mcp_prompt(
-                                await mcp_manager.get_prompt(
-                                    matched_mcp.server_name, matched_mcp.name, arg_map or None
+                run_id = f"run_{uuid.uuid4().hex[:10]}"
+                channel = _RunChannel(run_id)
+                channels[run_id] = channel
+                _prune_completed_channels(channels)
+
+                # Auto-title fresh sessions from their first prompt (just like ChatGPT / Claude)
+                if len(store.get_messages(session_id, include_compacted=True)) == 0:
+                    ws_name = Path(session["workspace"]).name
+                    if session["title"].startswith(f"{ws_name} (") or session["title"].startswith("Session "):
+                        clean_title = " ".join(req.prompt.strip().split())
+                        if len(clean_title) > 32:
+                            clean_title = clean_title[:32] + "…"
+                        if clean_title:
+                            store.update_session(session_id, title=clean_title)
+
+                # Expand custom workspace/built-in `/cmd [args]` or MCP `/mcp__<server>__<prompt>` templates
+                effective_prompt = req.prompt
+                stripped_prompt = req.prompt.strip()
+                if stripped_prompt.startswith("/"):
+                    parts = stripped_prompt.split(None, 1)
+                    cmd_slug = parts[0][1:].lower()
+                    cmd_args = parts[1] if len(parts) > 1 else ""
+                    matched_cmd = SlashCommandRegistry(Path(session["workspace"])).get(cmd_slug)
+                    if matched_cmd is not None:
+                        effective_prompt = matched_cmd.expand(cmd_args)
+                    else:
+                        matched_mcp = mcp_manager.find_prompt_by_slash_name(cmd_slug)
+                        if matched_mcp is not None:
+                            arg_map: dict[str, str] = {}
+                            if cmd_args.strip() and matched_mcp.arguments:
+                                first_arg = str(matched_mcp.arguments[0].get("name") or "").strip()
+                                if first_arg:
+                                    arg_map[first_arg] = cmd_args.strip()
+                            try:
+                                effective_prompt = _bound_mcp_prompt(
+                                    await mcp_manager.get_prompt(
+                                        matched_mcp.server_name, matched_mcp.name, arg_map or None
+                                    )
                                 )
-                            )
+                            except Exception:
+                                pass
+
+                async def publish_progress(event: AgentEvent) -> None:
+                    if not shutting_down and (
+                        event.type in {
+                            EventType.STEP_STARTED, EventType.TOOL_CALL_REQUESTED, EventType.TOOL_RESULT,
+                            EventType.APPROVAL_REQUIRED, EventType.APPROVAL_RESOLVED,
+                            EventType.RUN_COMPLETED, EventType.RUN_CANCELLED, EventType.RUN_FAILED,
+                        }
+                        or (
+                            event.type == EventType.POST_HOOK_RESULT
+                            and (event.payload.get("hook_event") == "Stop" or event.payload.get("tool_name") == "stop_gate")
+                        )
+                    ):
+                        data = event.payload
+                        phase = data.get("status", event.type.value) if event.type == EventType.RUN_COMPLETED else event.type.value
+                        store.record_progress(session_id, run_id, phase, event.step,
+                                              data.get("tool_name") or data.get("name") or "",
+                                              data.get("acceptance", ""), data.get("revision", ""))
+                    await channel.publish(event)
+
+                prev_recovery = inspect_session_recovery(
+                    store, session_id, Path(session["workspace"]), active_run_id=None
+                )
+
+                llm_closed = False
+                tokens_recorded = False
+
+                async def _close_llm_once() -> None:
+                    nonlocal llm_closed
+                    if llm_closed:
+                        return
+                    llm_closed = True
+                    closer = getattr(llm, "aclose", None)
+                    if callable(closer):
+                        try:
+                            await closer()
                         except Exception:
                             pass
 
-            async def publish_progress(event: AgentEvent) -> None:
-                if not shutting_down and (
-                    event.type in {
-                        EventType.STEP_STARTED, EventType.TOOL_CALL_REQUESTED, EventType.TOOL_RESULT,
-                        EventType.APPROVAL_REQUIRED, EventType.APPROVAL_RESOLVED,
-                        EventType.RUN_COMPLETED, EventType.RUN_CANCELLED, EventType.RUN_FAILED,
-                    }
-                    or (
-                        event.type == EventType.POST_HOOK_RESULT
-                        and (event.payload.get("hook_event") == "Stop" or event.payload.get("tool_name") == "stop_gate")
-                    )
-                ):
-                    data = event.payload
-                    phase = data.get("status", event.type.value) if event.type == EventType.RUN_COMPLETED else event.type.value
-                    store.record_progress(session_id, run_id, phase, event.step,
-                                          data.get("tool_name") or data.get("name") or "",
-                                          data.get("acceptance", ""), data.get("revision", ""))
-                await channel.publish(event)
+                async def _worker() -> None:
+                    nonlocal tokens_recorded
+                    try:
+                        result = await harness.run(
+                            session_id=session_id,
+                            user_input=effective_prompt,
+                            on_event=publish_progress,
+                            run_id=run_id,
+                            images=safe_images or None,
+                            required_task_ids=req.required_task_ids,
+                            require_verification=req.require_verification,
+                            recovery_context=prev_recovery,
+                        )
+                        rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
+                        tokens_recorded = True
+                    except asyncio.CancelledError:
+                        if not channel.done:
+                            await publish_progress(
+                                AgentEvent(
+                                    type=EventType.RUN_CANCELLED,
+                                    session_id=session_id,
+                                    run_id=run_id,
+                                    step=0,
+                                    payload={"reason": "Run cancelled."},
+                                )
+                            )
+                    except Exception as exc:
+                        if not channel.done:
+                            await publish_progress(
+                                AgentEvent(
+                                    type=EventType.RUN_FAILED,
+                                    session_id=session_id,
+                                    run_id=run_id,
+                                    step=0,
+                                    payload={"error": redact_text(f"{type(exc).__name__}: {exc}")},
+                                )
+                            )
+                    finally:
+                        if not tokens_recorded:
+                            rate_limiter.record_token_usage(x_tenant_id, 0)
+                            tokens_recorded = True
+                        if not channel.done:
+                            channel.close()
+                        active_run_tasks.pop(run_id, None)
+                        if active_session_runs.get(session_id) == run_id:
+                            active_session_runs.pop(session_id, None)
+                        await _close_llm_once()
 
-            prev_recovery = inspect_session_recovery(
-                store, session_id, Path(session["workspace"]), active_run_id=None
-            )
-
-            async def _worker() -> None:
                 try:
-                    result = await harness.run(
-                        session_id=session_id,
-                        user_input=effective_prompt,
-                        on_event=publish_progress,
-                        run_id=run_id,
-                        images=safe_images or None,
-                        required_task_ids=req.required_task_ids,
-                        require_verification=req.require_verification,
-                        recovery_context=prev_recovery,
-                    )
-                    rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
-                except asyncio.CancelledError:
-                    if not channel.done:
-                        await publish_progress(
-                            AgentEvent(
-                                type=EventType.RUN_CANCELLED,
-                                session_id=session_id,
-                                run_id=run_id,
-                                step=0,
-                                payload={"reason": "Run cancelled."},
-                            )
-                        )
-                except Exception as exc:
-                    if not channel.done:
-                        await publish_progress(
-                            AgentEvent(
-                                type=EventType.RUN_FAILED,
-                                session_id=session_id,
-                                run_id=run_id,
-                                step=0,
-                                payload={"error": redact_text(f"{type(exc).__name__}: {exc}")},
-                            )
-                        )
-                finally:
+                    store.begin_run(session_id, run_id, req.prompt, req.queue_id)
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                active_session_runs[session_id] = run_id
+                worker_task = asyncio.create_task(_worker())
+                active_run_tasks[run_id] = worker_task
+
+                # Safety-net callback: runs EVEN IF `worker_task` is cancelled before its first step enters `try/finally`
+                def _cleanup_run_task(done_task: asyncio.Task[Any]) -> None:
+                    nonlocal tokens_recorded
+                    if not tokens_recorded:
+                        rate_limiter.record_token_usage(x_tenant_id, 0)
+                        tokens_recorded = True
                     if not channel.done:
                         channel.close()
-                    active_run_tasks.pop(run_id, None)
+                    if active_run_tasks.get(run_id) is done_task:
+                        active_run_tasks.pop(run_id, None)
                     if active_session_runs.get(session_id) == run_id:
                         active_session_runs.pop(session_id, None)
-                    closer = getattr(llm, "aclose", None)
-                    if callable(closer):
-                        await closer()
+                    approvals.cancel_for_run(run_id)
+                    if not llm_closed:
+                        try:
+                            loop = asyncio.get_running_loop()
+                            close_t = loop.create_task(_close_llm_once())
+                            _bg_cleanup_tasks.add(close_t)
+                            close_t.add_done_callback(_bg_cleanup_tasks.discard)
+                        except RuntimeError:
+                            pass
 
-            if session_id in active_session_runs:
-                raise HTTPException(status_code=409, detail="该会话已有任务在运行")
-            try:
-                store.begin_run(session_id, run_id, req.prompt, req.queue_id)
-            except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            active_session_runs[session_id] = run_id
-            active_run_tasks[run_id] = asyncio.create_task(_worker())
-            worker_started = True
-            return {"run_id": run_id, "session_id": session_id, "tenant_id": x_tenant_id}
+                worker_task.add_done_callback(_cleanup_run_task)
+                worker_started = True
+                return {"run_id": run_id, "session_id": session_id, "tenant_id": x_tenant_id}
         finally:
             if not worker_started:
+                if quota_consumed:
+                    rate_limiter.record_token_usage(x_tenant_id, 0)
                 if run_id:
                     channels.pop(run_id, None)
                 closer = getattr(llm, "aclose", None)
@@ -3054,10 +3358,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         approval_id: str, req: ApprovalDecisionRequest
     ) -> dict[str, Any]:
         pending_req = approvals.get_request(approval_id)
-        saved_rule = ""
-        if pending_req is not None and req.approved and req.remember_rule:
-            saved_rule = derive_permission_rule(pending_req.tool_name, pending_req.arguments)
-            permission_store.add_rule("allow", saved_rule)
         ok = approvals.resolve(approval_id, approved=req.approved, comment=req.comment)
         if not ok:
             stored_apr = store.get_approval_request(approval_id)
@@ -3077,6 +3377,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 status_code=404, detail="Approval request not found or already resolved"
             )
+        # Only persist a permanent allow rule AFTER the live approval future succeeded!
+        saved_rule = ""
+        if pending_req is not None and req.approved and req.remember_rule:
+            saved_rule = derive_permission_rule(pending_req.tool_name, pending_req.arguments)
+            permission_store.add_rule("allow", saved_rule)
         return {
             "approval_id": approval_id,
             "approved": req.approved,
@@ -3195,7 +3500,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"run": data, "markdown": format_markdown_report(data)}
 
     @app.post("/api/eval/runs")
-    async def start_eval_run(req: StartEvalRequest) -> dict[str, Any]:
+    async def start_eval_run(
+        req: StartEvalRequest,
+        x_tenant_id: str = Header(default="default"),
+    ) -> dict[str, Any]:
         chosen_provider = req.provider or llm_config.provider
         if not llm_config.has_available_llm():
             raise HTTPException(
@@ -3206,14 +3514,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if sid not in EVAL_STRATEGIES:
                 raise HTTPException(status_code=400, detail=f"Unknown strategy: {sid}")
 
+        allowed, retry_after, reason = rate_limiter.check_and_consume_request(
+            tenant_id=x_tenant_id, estimated_tokens=2000
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=reason,
+                headers={"Retry-After": str(max(1, int(retry_after)))},
+            )
+
         eval_id = f"eval_{uuid.uuid4().hex[:10]}"
         ch = _EvalChannel(eval_id)
         eval_channels[eval_id] = ch
         _prune_completed_channels(eval_channels)
+        eval_tokens_settled = False
 
         async def _eval_worker() -> None:
+            nonlocal eval_tokens_settled
             try:
-                await eval_runner.run_benchmark(
+                eval_res = await eval_runner.run_benchmark(
                     strategy_ids=req.strategies,
                     task_ids=req.task_ids,
                     provider=chosen_provider,
@@ -3224,16 +3544,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     on_progress=ch.publish,
                     eval_id=eval_id,
                 )
+                total_eval_tokens = 0
+                if isinstance(eval_res, dict):
+                    for s_item in (eval_res.get("summary") or {}).values():
+                        if isinstance(s_item, dict):
+                            total_eval_tokens += int(s_item.get("total_tokens") or 0)
+                rate_limiter.record_token_usage(x_tenant_id, total_eval_tokens)
+                eval_tokens_settled = True
             except asyncio.CancelledError:
                 await ch.publish("eval_cancelled", {"eval_id": eval_id, "reason": "Evaluation cancelled by user."})
             except Exception as exc:
                 await ch.publish("eval_failed", {"eval_id": eval_id, "error": redact_text(f"{type(exc).__name__}: {exc}")})
             finally:
+                if not eval_tokens_settled:
+                    rate_limiter.record_token_usage(x_tenant_id, 0)
+                    eval_tokens_settled = True
                 if not ch.done:
                     ch.close()
                 active_eval_tasks.pop(eval_id, None)
 
-        active_eval_tasks[eval_id] = asyncio.create_task(_eval_worker())
+        eval_task = asyncio.create_task(_eval_worker())
+        active_eval_tasks[eval_id] = eval_task
+
+        def _cleanup_eval_task(done_task: asyncio.Task[Any]) -> None:
+            nonlocal eval_tokens_settled
+            if not eval_tokens_settled:
+                rate_limiter.record_token_usage(x_tenant_id, 0)
+                eval_tokens_settled = True
+            if not ch.done:
+                ch.close()
+            if active_eval_tasks.get(eval_id) is done_task:
+                active_eval_tasks.pop(eval_id, None)
+
+        eval_task.add_done_callback(_cleanup_eval_task)
         return {"eval_id": eval_id, "status": "started"}
 
     @app.post("/api/eval/runs/{eval_id}/cancel")

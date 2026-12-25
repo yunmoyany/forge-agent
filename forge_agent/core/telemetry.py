@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -38,7 +39,12 @@ class OTelSpanExporter:
         self.otlp_endpoint = otlp_endpoint.strip()
         self.service_name = service_name
         self.max_file_bytes = max(64 * 1024, int(max_file_bytes))
+        self._file_lock = threading.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._otlp_sem: asyncio.Semaphore | None = None
+        self._otlp_sem_loop: asyncio.AbstractEventLoop | None = None
+        self._max_otlp_concurrency = 8
+        self._max_bg_tasks = 64
         self._http_client: httpx.AsyncClient | None = None
 
     def build_otel_span(
@@ -97,6 +103,8 @@ class OTelSpanExporter:
         }
 
     def _rotate_if_oversized(self) -> None:
+        """Rotate JSONL file when oversized (caller must hold `self._file_lock`)."""
+        tmp: Path | None = None
         try:
             if not self.jsonl_path.exists():
                 return
@@ -110,11 +118,30 @@ class OTelSpanExporter:
             nl = tail.find(b"\n")
             if nl != -1:
                 tail = tail[nl + 1 :]
-            tmp = self.jsonl_path.with_suffix(".jsonl.tmp")
+            tmp = self.jsonl_path.with_name(f".{self.jsonl_path.name}.{uuid.uuid4().hex[:6]}.tmp")
             tmp.write_bytes(tail)
             tmp.replace(self.jsonl_path)
+            tmp = None
         except OSError:
             pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _append_span_locked(self, span: dict[str, Any]) -> None:
+        line = json.dumps(span, ensure_ascii=False) + "\n"
+        with self._file_lock:
+            try:
+                self._rotate_if_oversized()
+                self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.jsonl_path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+            except OSError:
+                # Disk/locking errors during telemetry writes must NEVER crash an active agent run.
+                pass
 
     @staticmethod
     def _to_otlp_attributes(attrs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -132,11 +159,9 @@ class OTelSpanExporter:
 
     def export_span(self, **kwargs: Any) -> dict[str, Any]:
         span = self.build_otel_span(**kwargs)
-        self._rotate_if_oversized()
-        with self.jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(span, ensure_ascii=False) + "\n")
+        self._append_span_locked(span)
 
-        if self.otlp_endpoint:
+        if self.otlp_endpoint and len(self._bg_tasks) < self._max_bg_tasks:
             try:
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(self._push_otlp(span))
@@ -164,20 +189,29 @@ class OTelSpanExporter:
             ]
         }
 
+    def _get_otlp_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._otlp_sem is None or self._otlp_sem_loop is not loop:
+            self._otlp_sem = asyncio.Semaphore(self._max_otlp_concurrency)
+            self._otlp_sem_loop = loop
+        return self._otlp_sem
+
     async def _push_otlp(self, span: dict[str, Any]) -> None:
         from forge_agent.core.providers import validate_provider_url_async
 
-        ok_url, _ = await validate_provider_url_async(self.otlp_endpoint)
-        if not ok_url:
-            return
-        otlp_payload = self._build_otlp_payload(span)
-        try:
-            if self._http_client is None or self._http_client.is_closed:
-                self._http_client = httpx.AsyncClient(timeout=3.0)
-            await self._http_client.post(self.otlp_endpoint, json=otlp_payload)
-        except Exception:
-            # Telemetry export must never disrupt agent execution
-            pass
+        sem = self._get_otlp_semaphore()
+        async with sem:
+            ok_url, _ = await validate_provider_url_async(self.otlp_endpoint)
+            if not ok_url:
+                return
+            otlp_payload = self._build_otlp_payload(span)
+            try:
+                if self._http_client is None or self._http_client.is_closed:
+                    self._http_client = httpx.AsyncClient(timeout=3.0)
+                await self._http_client.post(self.otlp_endpoint, json=otlp_payload)
+            except Exception:
+                # Telemetry export must never disrupt agent execution
+                pass
 
     async def aclose(self) -> None:
         if self._bg_tasks:
@@ -192,30 +226,31 @@ class OTelSpanExporter:
         self._http_client = None
 
     def read_recent_spans(self, limit: int = 50) -> list[dict[str, Any]]:
-        if not self.jsonl_path.exists():
-            return []
         want = max(1, int(limit))
-        try:
-            size = self.jsonl_path.stat().st_size
-            if size == 0:
+        with self._file_lock:
+            if not self.jsonl_path.exists():
                 return []
-            # Tail-read bounded bytes instead of loading arbitrarily large JSONL logs into memory
-            chunk_size = min(size, max(64 * 1024, want * 4096))
-            raw_bytes = b""
-            with self.jsonl_path.open("rb") as fh:
-                while True:
-                    offset = max(0, size - chunk_size)
-                    fh.seek(offset)
-                    raw_bytes = fh.read(chunk_size)
-                    if offset == 0 or raw_bytes.count(b"\n") >= want + 1 or chunk_size >= 4 * 1024 * 1024:
-                        break
-                    chunk_size = min(size, chunk_size * 2)
-                if offset > 0:
-                    nl = raw_bytes.find(b"\n")
-                    if nl != -1:
-                        raw_bytes = raw_bytes[nl + 1 :]
-        except OSError:
-            return []
+            try:
+                size = self.jsonl_path.stat().st_size
+                if size == 0:
+                    return []
+                # Tail-read bounded bytes instead of loading arbitrarily large JSONL logs into memory
+                chunk_size = min(size, max(64 * 1024, want * 4096))
+                raw_bytes = b""
+                with self.jsonl_path.open("rb") as fh:
+                    while True:
+                        offset = max(0, size - chunk_size)
+                        fh.seek(offset)
+                        raw_bytes = fh.read(chunk_size)
+                        if offset == 0 or raw_bytes.count(b"\n") >= want + 1 or chunk_size >= 4 * 1024 * 1024:
+                            break
+                        chunk_size = min(size, chunk_size * 2)
+                    if offset > 0:
+                        nl = raw_bytes.find(b"\n")
+                        if nl != -1:
+                            raw_bytes = raw_bytes[nl + 1 :]
+            except OSError:
+                return []
         lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
         out: list[dict[str, Any]] = []
         for raw in lines[-want:]:
