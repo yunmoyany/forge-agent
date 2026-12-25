@@ -12,6 +12,7 @@ immediately on the very next step without wasting extra discovery turns.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import json
 import re
 import shlex
@@ -55,14 +56,47 @@ def _clip_hook_output(text: str, max_chars: int = 4000) -> str:
     return text[:head_len] + marker + text[-tail_len:]
 
 
-def _quote_shell_path(raw_path: str) -> str:
+_PATH_PLACEHOLDER_RE = re.compile(r'(["\']?)\{path\}\1')
+_WIN_UNSAFE_CMD_CHARS_RE = re.compile(r'["\r\n\x00&|^<>%!]')
+
+
+def _quote_shell_path(raw_path: str, *, is_windows: bool | None = None) -> str:
     clean = str(raw_path or "").strip()
-    if not clean:
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00")):
         return ""
-    if sys.platform == "win32":
-        escaped = clean.replace('"', "")
-        return f'"{escaped}"' if any(c in escaped for c in " \t&|^<>()") else escaped
+    win_dialect = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    if win_dialect:
+        # Reject cmd.exe metacharacters / `%VAR%` / `!VAR!` expansion that could escape double quotes
+        if _WIN_UNSAFE_CMD_CHARS_RE.search(clean):
+            raise ValueError(f"Unsafe shell metacharacter in hook path '{clean}'")
+        return f'"{clean}"' if any(c in clean for c in " \t()") else clean
     return shlex.quote(clean)
+
+
+def _substitute_hook_path(command: str, rel_path: str, *, is_windows: bool) -> str:
+    """Safely substitute `{path}` (including `"{path}"` / `'{path}'`) without double-quote shell injection."""
+    if "{path}" not in command:
+        return command
+    quoted = _quote_shell_path(rel_path, is_windows=is_windows)
+    return _PATH_PLACEHOLDER_RE.sub(lambda _m: quoted, command)
+
+
+def _extract_tool_paths(tool_name: str, arguments: dict[str, Any]) -> list[str]:
+    """Extract all touched relative file paths across `write_file`/`edit_file`/`multi_edit`/`apply_patch`."""
+    rel_paths: list[str] = []
+    if tool_name == "apply_patch":
+        for line in str(arguments.get("patch", "")).splitlines():
+            if line.startswith("+++ "):
+                cand = line[4:].strip().split("\t", 1)[0].strip()
+                if cand.startswith("b/"):
+                    cand = cand[2:]
+                if cand and cand != "/dev/null" and cand not in rel_paths:
+                    rel_paths.append(cand)
+    else:
+        rp = str(arguments.get("path", "")).strip()
+        if rp:
+            rel_paths.append(rp)
+    return rel_paths
 
 
 @dataclass(slots=True)
@@ -109,12 +143,17 @@ class CustomPostHook:
         }
 
     def matches(self, tool_name: str) -> bool:
-        if not self.enabled or self.event != "PostToolUse" or not self.matcher.strip():
+        if not self.enabled or self.event != "PostToolUse":
             return False
+        m = self.matcher.strip()
+        if not m:
+            return False
+        if m == "*":
+            return True
         try:
-            return re.fullmatch(self.matcher.strip(), tool_name) is not None
+            return re.fullmatch(m, tool_name) is not None
         except re.error:
-            return tool_name in {p.strip() for p in self.matcher.split("|")}
+            return any(fnmatch.fnmatchcase(tool_name, p.strip()) for p in m.split("|") if p.strip())
 
     def matches_stop(self) -> bool:
         return self.enabled and self.event == "Stop"
@@ -138,20 +177,31 @@ class PostHookStore:
         for idx, item in enumerate(items or [], start=1):
             if not isinstance(item, dict):
                 continue
-            cmd = str(item.get("command", "")).strip()
+            cmd = str(item.get("command") or "").strip()
             if not cmd:
                 continue
             ev_kind = str(item.get("event") or "PostToolUse").strip()
             if ev_kind not in {"PostToolUse", "Stop"}:
                 ev_kind = "PostToolUse"
+            raw_timeout = item.get("timeout", 15)
+            try:
+                timeout_val = (
+                    int(raw_timeout)
+                    if raw_timeout is not None and not isinstance(raw_timeout, bool)
+                    else 15
+                )
+            except (TypeError, ValueError):
+                timeout_val = 15
+            raw_enabled = item.get("enabled", True)
+            enabled_val = raw_enabled if isinstance(raw_enabled, bool) else str(raw_enabled).strip().lower() not in {"false", "0", "no"}
             out.append(
                 CustomPostHook(
                     id=str(item.get("id") or f"hook_{idx}"),
                     name=str(item.get("name") or cmd[:28]).strip(),
-                    matcher=str(item.get("matcher") or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit")).strip(),
+                    matcher=str(item.get("matcher") or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit|apply_patch")).strip(),
                     command=cmd,
-                    timeout=min(60, max(2, int(item.get("timeout", 15)))),
-                    enabled=bool(item.get("enabled", True)),
+                    timeout=min(60, max(2, timeout_val)),
+                    enabled=enabled_val,
                     event=ev_kind,
                 )
             )
@@ -302,21 +352,9 @@ class PostToolHookRunner:
             return []
 
         results: list[PostHookResult] = []
+        rel_paths = _extract_tool_paths(tool_name, arguments)
         # 1. Built-in instant syntax check + lightweight LSP/static diagnostics after file mutations
         if self.enable_builtin_syntax and tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch"}:
-            rel_paths: list[str] = []
-            if tool_name == "apply_patch":
-                for line in str(arguments.get("patch", "")).splitlines():
-                    if line.startswith("+++ "):
-                        cand = line[4:].strip().split("\t", 1)[0].strip()
-                        if cand.startswith("b/"):
-                            cand = cand[2:]
-                        if cand and cand != "/dev/null" and cand not in rel_paths:
-                            rel_paths.append(cand)
-            else:
-                rp = str(arguments.get("path", "")).strip()
-                if rp:
-                    rel_paths.append(rp)
             for rel_path in rel_paths:
                 syn = validate_file_syntax(workspace_root, rel_path)
                 if syn is not None:
@@ -342,29 +380,43 @@ class PostToolHookRunner:
 
         # 2. Custom persisted PostToolUse shell hooks
         if self.hook_store is not None:
+            is_win_shell = bool(getattr(sandbox, "mode", "local") == "local" and sys.platform == "win32")
             for hook in self.hook_store.load():
                 if not hook.matches(tool_name):
                     continue
-                t0 = time.perf_counter()
-                cmd = hook.command.replace("{path}", _quote_shell_path(str(arguments.get("path", ""))))
-                res = await sandbox.run_command(cmd, timeout=hook.timeout)
-                ms = int((time.perf_counter() - t0) * 1000)
-                combined = redact_text(((res.stdout or "") + "\n" + (res.stderr or "")).strip())
-                snippet = _clip_hook_output(combined, max_chars=4000)
-                passed = res.exit_code == 0 and not res.timed_out
-                msg = (
-                    f"{hook.name}: OK ({ms}ms)"
-                    if passed
-                    else f"{hook.name}: FAILED (exit={res.exit_code})\n{snippet}"
-                )
-                results.append(
-                    PostHookResult(
-                        name=f"hook:{hook.name}",
-                        passed=passed,
-                        message=msg,
-                        latency_ms=ms,
+                target_paths = rel_paths if ("{path}" in hook.command and rel_paths) else [rel_paths[0] if rel_paths else ""]
+                for hp in target_paths:
+                    t0 = time.perf_counter()
+                    try:
+                        cmd = _substitute_hook_path(hook.command, hp, is_windows=is_win_shell)
+                    except ValueError as exc:
+                        results.append(
+                            PostHookResult(
+                                name=f"hook:{hook.name}",
+                                passed=False,
+                                message=f"{hook.name}: SKIPPED ({exc})",
+                                latency_ms=0,
+                            )
+                        )
+                        continue
+                    res = await sandbox.run_command(cmd, timeout=hook.timeout)
+                    ms = int((time.perf_counter() - t0) * 1000)
+                    combined = redact_text(((res.stdout or "") + "\n" + (res.stderr or "")).strip())
+                    snippet = _clip_hook_output(combined, max_chars=4000)
+                    passed = res.exit_code == 0 and not res.timed_out
+                    msg = (
+                        f"{hook.name}: OK ({ms}ms)"
+                        if passed
+                        else f"{hook.name}: FAILED (exit={res.exit_code})\n{snippet}"
                     )
-                )
+                    results.append(
+                        PostHookResult(
+                            name=f"hook:{hook.name}",
+                            passed=passed,
+                            message=msg,
+                            latency_ms=ms,
+                        )
+                    )
 
         return results
 

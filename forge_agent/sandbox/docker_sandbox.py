@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import re
 import time
 import uuid
@@ -64,7 +65,12 @@ class DockerSandbox:
         self.idle_timeout_sec = max(30, int(idle_timeout_sec))
 
         raw_tag = _SAFE_NAME_RE.sub("-", (session_id or uuid.uuid4().hex[:10])).strip("-") or "default"
-        self.container_name = f"forge-sb-{raw_tag[:40]}"
+        if len(raw_tag) > 40:
+            tag_hash = hashlib.sha1(raw_tag.encode("utf-8")).hexdigest()[:8]
+            safe_tag = f"{raw_tag[:31].rstrip('-')}-{tag_hash}"
+        else:
+            safe_tag = raw_tag
+        self.container_name = f"forge-sb-{safe_tag}"
         self._started: bool = False
         self._start_lock = asyncio.Lock()
         self.last_used_at: float = time.monotonic()
@@ -189,10 +195,12 @@ class DockerSandbox:
                     await asyncio.wait_for(proc.communicate(), timeout=2.0)
                 except Exception:
                     pass
+                await self._force_rm_container(self.container_name)
                 raise
             finally:
                 _close_proc_transport(proc)
             if proc.returncode != 0:
+                await self._force_rm_container(self.container_name)
                 return CommandResult(
                     exit_code=proc.returncode if proc.returncode is not None else 1,
                     stdout=stdout_b.decode("utf-8", errors="replace"),
@@ -205,32 +213,39 @@ class DockerSandbox:
             self.last_used_at = time.monotonic()
             return None
 
-    async def close(self) -> None:
-        """Stop and remove the warm session container if running."""
-        if not self._started:
+    @staticmethod
+    async def _force_rm_container(name: str) -> None:
+        if not name:
             return
-        self._started = False
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker",
                 "rm",
                 "-f",
-                self.container_name,
+                name,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.wait(), timeout=10.0)
+            await asyncio.wait_for(proc.wait(), timeout=8.0)
         except Exception:
             pass
         finally:
             _close_proc_transport(proc)
+
+    async def close(self) -> None:
+        """Stop and remove the warm session container if running."""
+        if not self._started:
+            return
+        self._started = False
+        await self._force_rm_container(self.container_name)
 
     async def run_command(
         self,
         command: str,
         timeout: int = 60,
         on_output: OutputCallback | None = None,
+        _retry_dead_container: bool = True,
     ) -> CommandResult:
         start = time.perf_counter()
         self.last_used_at = time.monotonic()
@@ -241,25 +256,16 @@ class DockerSandbox:
             if start_err is not None:
                 return start_err
             docker_args = self.build_exec_args(command, timeout=timeout)
+            # Allow in-container `timeout -k 5 <timeout>` to terminate cleanly & report exit 124
+            host_wait_timeout = max(1, int(timeout)) + 6
         else:
             ephemeral_name = f"forge-eph-{uuid.uuid4().hex[:10]}"
             docker_args = self.build_docker_args(command, container_name=ephemeral_name)
+            host_wait_timeout = max(1, int(timeout))
 
         async def _rm_ephemeral() -> None:
-            if not ephemeral_name:
-                return
-            rm_proc = None
-            try:
-                rm_proc = await asyncio.create_subprocess_exec(
-                    "docker", "rm", "-f", ephemeral_name,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(rm_proc.wait(), timeout=5.0)
-            except Exception:
-                pass
-            finally:
-                _close_proc_transport(rm_proc)
+            if ephemeral_name:
+                await self._force_rm_container(ephemeral_name)
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -363,14 +369,46 @@ class DockerSandbox:
                     _pump(proc.stderr, stderr_chunks),
                     proc.wait(),
                 ),
-                timeout=timeout,
+                timeout=host_wait_timeout,
             )
             stdout_str = "".join(stdout_chunks)
             stderr_str = "".join(stderr_chunks)
             self.last_used_at = time.monotonic()
-            duration_ms = int((time.perf_counter() - start) * 1000)
+            elapsed_sec = time.perf_counter() - start
+            duration_ms = int(elapsed_sec * 1000)
+            rc = proc.returncode if proc.returncode is not None else -1
+
+            # Auto-recover when a warm persistent container died (e.g. OOM-killed or stopped externally)
+            if self.persistent and rc != 0 and not stdout_str:
+                err_low = stderr_str.lower()
+                if "no such container" in err_low or "is not running" in err_low or "not running" in err_low:
+                    self._started = False
+                    if _retry_dead_container:
+                        return await self.run_command(
+                            command,
+                            timeout=timeout,
+                            on_output=on_output,
+                            _retry_dead_container=False,
+                        )
+
+            # In-container POSIX `timeout -k 5` exits with 124 (or 137 after grace kill) when timed out
+            in_container_timed_out = bool(
+                self.persistent and rc == 124 and elapsed_sec >= max(0.0, float(timeout) - 1.5)
+            )
+            if in_container_timed_out:
+                timeout_msg = f"Docker command timed out after {timeout}s."
+                sep = "" if (not stderr_str or stderr_str.endswith("\n")) else "\n"
+                stderr_str = f"{stderr_str}{sep}{timeout_msg}" if stderr_str else timeout_msg
+                return CommandResult(
+                    exit_code=rc,
+                    stdout=stdout_str,
+                    stderr=stderr_str,
+                    timed_out=True,
+                    duration_ms=duration_ms,
+                )
+
             return CommandResult(
-                exit_code=proc.returncode if proc.returncode is not None else -1,
+                exit_code=rc,
                 stdout=stdout_str,
                 stderr=stderr_str,
                 timed_out=False,
@@ -382,7 +420,11 @@ class DockerSandbox:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
-            await _rm_ephemeral()
+            if self.persistent:
+                # Recycle the warm container on cancellation so runaway processes inside do not leak forever
+                await self.close()
+            else:
+                await _rm_ephemeral()
             raise
         except asyncio.TimeoutError:
             try:
@@ -390,7 +432,10 @@ class DockerSandbox:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
-            await _rm_ephemeral()
+            if self.persistent:
+                await self.close()
+            else:
+                await _rm_ephemeral()
             duration_ms = int((time.perf_counter() - start) * 1000)
             partial_stderr = "".join(stderr_chunks)
             timeout_msg = f"Docker command timed out after {timeout}s."

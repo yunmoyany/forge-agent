@@ -44,6 +44,7 @@ class StuckDetector:
         self._pre_signatures: list[str] = []
         self._history: list[_ToolRecord] = []
         self._nudge_count: int = 0
+        self._consecutive_successes: int = 0
         self._last_error_nudge_at: int = 0
 
     @staticmethod
@@ -56,13 +57,16 @@ class StuckDetector:
         return hashlib.sha1(normalized.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
     def check_pre_call(self, tool_name: str, arguments: dict[str, Any]) -> StuckSignal | None:
-        """Inspect upcoming tool call BEFORE execution for exact repeats or A-B-A-B ping-pong."""
+        """Inspect upcoming tool call BEFORE execution for exact repeats or 2..4 step repeating cycles."""
         sig = self._signature(tool_name, arguments)
         self._pre_signatures.append(sig)
 
         # 1. Exact consecutive/window duplicate tool calls
         window = self._pre_signatures[-self.threshold :]
         if len(window) >= self.threshold and window.count(sig) >= self.threshold:
+            # Do not keep intercepted calls in the executed-signature stream so recovery isn't poisoned
+            self._pre_signatures.pop()
+            self._consecutive_successes = 0
             self._nudge_count += 1
             stage = "halt" if self._nudge_count > self.max_nudges else "nudge"
             msg = (
@@ -77,23 +81,28 @@ class StuckDetector:
                 nudge_count=self._nudge_count,
             )
 
-        # 2. Alternating A -> B -> A -> B ping-pong cycle
-        if len(self._pre_signatures) >= 4:
-            a1, b1, a2, b2 = self._pre_signatures[-4:]
-            if a1 == a2 and b1 == b2 and a1 != b1:
-                self._nudge_count += 1
-                stage = "halt" if self._nudge_count > self.max_nudges else "nudge"
-                msg = (
-                    f"Stuck ping-pong loop detected between '{a1.split(':', 1)[0]}' and '{b1.split(':', 1)[0]}'. "
-                    "Stop alternating between the same two actions—step back, inspect the root cause, or ask the user."
-                )
-                return StuckSignal(
-                    pattern="ping_pong",
-                    recovery_stage=stage,
-                    tool_name=tool_name,
-                    message=msg,
-                    nudge_count=self._nudge_count,
-                )
+        # 2. Alternating / multi-step repeating cycle (periods 2, 3, or 4: A-B-A-B, A-B-C-A-B-C, A-B-C-D-A-B-C-D)
+        for period in (2, 3, 4):
+            if len(self._pre_signatures) >= 2 * period:
+                prev_cycle = self._pre_signatures[-2 * period : -period]
+                curr_cycle = self._pre_signatures[-period:]
+                if prev_cycle == curr_cycle and len(set(curr_cycle)) > 1:
+                    self._pre_signatures.pop()
+                    self._consecutive_successes = 0
+                    self._nudge_count += 1
+                    stage = "halt" if self._nudge_count > self.max_nudges else "nudge"
+                    cycle_tools = " -> ".join(s.split(":", 1)[0] for s in curr_cycle)
+                    msg = (
+                        f"Stuck ping-pong loop detected ({period}-step cycle: {cycle_tools}). "
+                        "Stop repeating the same cycle—step back, inspect the root cause, or ask the user."
+                    )
+                    return StuckSignal(
+                        pattern="ping_pong",
+                        recovery_stage=stage,
+                        tool_name=tool_name,
+                        message=msg,
+                        nudge_count=self._nudge_count,
+                    )
 
         return None
 
@@ -105,7 +114,7 @@ class StuckDetector:
         is_error: bool,
         output: str,
     ) -> StuckSignal | None:
-        """Inspect completed tool result for consecutive error spirals (even with tweaked args)."""
+        """Inspect completed tool result for consecutive error spirals or repeating error observations."""
         rec = _ToolRecord(
             tool_name=tool_name,
             action_sig=self._signature(tool_name, arguments),
@@ -115,9 +124,15 @@ class StuckDetector:
         self._history.append(rec)
 
         if not is_error:
+            self._consecutive_successes += 1
+            # Decay nudge counter after sustained healthy progress so long tasks never falsely halt
+            if self._consecutive_successes >= self.threshold and self._nudge_count > 0:
+                self._nudge_count = 0
             return None
 
-        # Count trailing consecutive errors
+        self._consecutive_successes = 0
+
+        # 1. Count trailing consecutive errors
         consec_errors = 0
         for item in reversed(self._history):
             if item.is_error:
@@ -125,7 +140,6 @@ class StuckDetector:
             else:
                 break
 
-        # Trigger when consecutive error streak crosses threshold (and avoid firing on every single subsequent call)
         if consec_errors >= self.threshold and (len(self._history) - self._last_error_nudge_at) >= self.threshold:
             self._last_error_nudge_at = len(self._history)
             self._nudge_count += 1
@@ -133,6 +147,29 @@ class StuckDetector:
             msg = (
                 f"Stuck error spiral detected (repeat_error): {consec_errors} consecutive tool failures "
                 f"(latest: '{tool_name}'). Re-read the relevant file or error trace before trying another edit/command."
+            )
+            return StuckSignal(
+                pattern="repeat_error",
+                recovery_stage=stage,
+                tool_name=tool_name,
+                message=msg,
+                nudge_count=self._nudge_count,
+            )
+
+        # 2. Catch interleaved identical-error loops (e.g. `read_file -> bad edit -> read_file -> bad edit`)
+        recent_window = self._history[-(self.threshold * 3) :]
+        same_error_hits = sum(
+            1
+            for item in recent_window
+            if item.is_error and item.tool_name == tool_name and item.obs_hash == rec.obs_hash
+        )
+        if same_error_hits >= self.threshold and (len(self._history) - self._last_error_nudge_at) >= self.threshold:
+            self._last_error_nudge_at = len(self._history)
+            self._nudge_count += 1
+            stage = "halt" if self._nudge_count > self.max_nudges else "nudge"
+            msg = (
+                f"Stuck error spiral detected (repeat_error): '{tool_name}' produced the same failure "
+                f"{same_error_hits} times in recent steps despite intervening calls. Change strategy before retrying."
             )
             return StuckSignal(
                 pattern="repeat_error",

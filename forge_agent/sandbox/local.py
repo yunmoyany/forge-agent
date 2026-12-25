@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import ctypes
 import os
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from forge_agent.paths import is_frozen
 from forge_agent.sandbox.base import CommandResult, OutputCallback
@@ -29,52 +31,189 @@ _SCRUBBED_ENV_KEYS = frozenset(
 )
 
 
-async def kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """Terminate a subprocess and its entire child process tree across Windows and POSIX."""
-    if proc.returncode is not None:
-        return
+class _WindowsProcessJob:
+    """Lightweight Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to reap grandchild trees reliably."""
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        if sys.platform != "win32":
+            return
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            k32.SetInformationJobObject.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+
+            h_job = k32.CreateJobObjectW(None, None)
+            if not h_job:
+                return
+
+            class _BasicLimit(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _IOCounters(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _ExtendedLimit(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimit),
+                    ("IoInfo", _IOCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _ExtendedLimit()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(
+                h_job, 9, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if ok:
+                self._handle = int(h_job)
+            else:
+                k32.CloseHandle(h_job)
+        except Exception:
+            self._handle = None
+
+    def assign_pid(self, pid: int | None) -> bool:
+        if not self._handle or not pid or sys.platform != "win32":
+            return False
+        h_proc = None
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+            h_proc = k32.OpenProcess(0x0101, 0, int(pid))
+            if not h_proc:
+                return False
+            return bool(k32.AssignProcessToJobObject(ctypes.c_void_p(self._handle), h_proc))
+        except Exception:
+            return False
+        finally:
+            if h_proc:
+                try:
+                    ctypes.windll.kernel32.CloseHandle(h_proc)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle and sys.platform == "win32":
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                k32.CloseHandle.restype = ctypes.c_int
+                k32.CloseHandle(ctypes.c_void_p(handle))
+            except Exception:
+                pass
+
+
+def attach_windows_process_job(pid: int | None) -> _WindowsProcessJob | None:
+    """Create and attach a kill-on-close Windows Job Object to `pid` (no-op on non-Windows)."""
+    if sys.platform != "win32" or not pid:
+        return None
+    job = _WindowsProcessJob()
+    if job.assign_pid(pid):
+        return job
+    job.close()
+    return None
+
+
+async def kill_process_tree(
+    proc: asyncio.subprocess.Process,
+    *,
+    job: Any = None,
+) -> None:
+    """Terminate a subprocess and its entire child/grandchild process tree across Windows and POSIX.
+
+    Even when the top-level shell already exited (`proc.returncode is not None`), still terminates
+    orphaned grandchildren via POSIX `killpg` or Windows Job Object close.
+    """
+    if job is not None:
+        try:
+            job.close()
+        except Exception:
+            pass
+
     pid = proc.pid
     if pid is not None:
         if sys.platform == "win32":
-            try:
-                tk = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/F",
-                    "/T",
-                    "/PID",
-                    str(pid),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
+            if proc.returncode is None:
                 try:
-                    await asyncio.wait_for(tk.wait(), timeout=3.0)
-                finally:
-                    tr = getattr(tk, "_transport", None)
-                    if tr is not None:
-                        try:
-                            tr.close()
-                        except Exception:
-                            pass
-            except Exception:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+                    tk = await asyncio.create_subprocess_exec(
+                        "taskkill",
+                        "/F",
+                        "/T",
+                        "/PID",
+                        str(pid),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    try:
+                        await asyncio.wait_for(tk.wait(), timeout=3.0)
+                    finally:
+                        tr = getattr(tk, "_transport", None)
+                        if tr is not None:
+                            try:
+                                tr.close()
+                            except Exception:
+                                pass
+                except Exception:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
         else:
+            # Always kill the entire process group (pid == pgid under start_new_session=True)
+            # even if the parent shell already exited, so orphaned grandchildren are reaped.
             try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                os.killpg(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=2.5)
-    except Exception:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+    if proc.returncode is None:
         try:
-            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=2.5)
         except Exception:
-            pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 class LocalSandbox:
@@ -127,6 +266,7 @@ class LocalSandbox:
             stderr=asyncio.subprocess.PIPE,
             **popen_kwargs,  # type: ignore[arg-type]
         )
+        win_job = attach_windows_process_job(proc.pid)
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
         streamed_bytes = 0
@@ -230,10 +370,10 @@ class LocalSandbox:
                 duration_ms=duration_ms,
             )
         except asyncio.CancelledError:
-            await kill_process_tree(proc)
+            await kill_process_tree(proc, job=win_job)
             raise
         except asyncio.TimeoutError:
-            await kill_process_tree(proc)
+            await kill_process_tree(proc, job=win_job)
             duration_ms = int((time.perf_counter() - start) * 1000)
             partial_stderr = "".join(stderr_chunks)
             timeout_msg = f"Command timed out after {timeout}s."
@@ -250,6 +390,14 @@ class LocalSandbox:
                 duration_ms=duration_ms,
             )
         finally:
+            # Always reap any orphaned grandchild processes when the foreground command finishes
+            if win_job is not None:
+                win_job.close()
+            elif sys.platform != "win32" and proc.pid is not None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
             transport = getattr(proc, "_transport", None)
             if transport is not None:
                 try:

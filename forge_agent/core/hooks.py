@@ -323,6 +323,17 @@ class SecurityPolicyHook:
         re.compile(r"\b(?:rm|rmdir|del|erase|Remove-Item)\b", re.IGNORECASE),
         re.compile(r"\b(?:sudo|chmod|chown|docker|kubectl|terraform)\b", re.IGNORECASE),
         re.compile(r"\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod)\b", re.IGNORECASE),
+        re.compile(
+            r"^\s*(?:python(?:3(?:\.\d+)?)?|py|node|ruby|perl|php|bash|sh|zsh|pwsh|powershell)(?:\.exe)?"
+            r"\s+(?:.*\s)?(?:-c|-e|--eval|-Command|-EncodedCommand|-enc)\b",
+            re.IGNORECASE,
+        ),
+    )
+
+    # Git flags that turn read-only git inspection into arbitrary file writes or external program execution
+    _UNSAFE_GIT_READONLY_RE = re.compile(
+        r"(?:^|\s)(?:--output(?:=|\s|$)|--ext-diff\b|--textconv\b|--exec(?:=|\s|$))",
+        re.IGNORECASE,
     )
 
     def __init__(
@@ -460,10 +471,10 @@ class SecurityPolicyHook:
                 risk_level="low",
             )
 
-        # 2b. External MCP tools: allow if explicitly annotated readOnlyHint=true, else check user rules / require approval
+        # 2b. External MCP tools: allow if explicitly annotated readOnlyHint=true, else DENY in plan_only / require approval
         if tool_name.startswith("mcp__"):
             user_rule = self._check_user_permission_rules(tool_name, arguments)
-            if user_rule is not None:
+            if user_rule is not None and user_rule.action == HookAction.DENY:
                 return user_rule
             if tool_name in self.read_only_tools:
                 return HookDecision(
@@ -471,6 +482,14 @@ class SecurityPolicyHook:
                     reason=f"Read-only MCP tool '{tool_name}' auto-allowed by readOnlyHint.",
                     risk_level="low",
                 )
+            if self.plan_only:
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=f"Plan Mode is active (read-only): non-read-only MCP tool '{tool_name}' is disabled.",
+                    risk_level="high",
+                )
+            if user_rule is not None:
+                return user_rule
             if self.permission_mode == "turbo":
                 return HookDecision(
                     action=HookAction.ALLOW,
@@ -480,6 +499,14 @@ class SecurityPolicyHook:
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,
                 reason=f"External MCP tool '{tool_name}' may have side effects and requires human approval.",
+                risk_level="medium",
+            )
+
+        # 2c. Process termination is a mutating side effect: always denied in plan_only mode
+        if tool_name == "process_kill" and self.plan_only:
+            return HookDecision(
+                action=HookAction.DENY,
+                reason="Plan Mode is active (read-only): mutating tool 'process_kill' is disabled.",
                 risk_level="medium",
             )
 
@@ -572,6 +599,9 @@ class SecurityPolicyHook:
                 # Never auto-allow shell file-readers with wildcard globs, brace expansions, or `.forge` targets
                 if _has_unsafe_reader_target(c):
                     return False
+                # Never auto-allow git inspection flags that write files or invoke external commands
+                if c.lower().startswith("git ") and self._UNSAFE_GIT_READONLY_RE.search(c):
+                    return False
                 return True
 
             # Evaluate user DENY rules against both full command and every individual clause first
@@ -626,6 +656,10 @@ class SecurityPolicyHook:
                         for prefix in self.AUTO_DEV_BASH_PREFIXES
                     )
                     if not matched or _has_unsafe_reader_target(c):
+                        return False
+                    if c.lower().startswith("git ") and self._UNSAFE_GIT_READONLY_RE.search(c):
+                        return False
+                    if any(p.search(c) for p in self.AUTO_HIGH_RISK_PATTERNS):
                         return False
                     return True
 

@@ -857,7 +857,7 @@ def test_r3_real_subprocess_kill_and_restart_recovery(tmp_path: Path):
             p2,
             "POST",
             f"/api/sessions/{sid2}/runs",
-            {"prompt": "set N=99 and test", "require_approval_for_edits": False, "permission_mode": "auto"},
+            {"prompt": "set N=99 and test", "require_approval_for_edits": False, "permission_mode": "turbo"},
         )
         assert st == 200
         assert request_seen.wait(timeout=15), "Expected step 2 LLM call after write_file & run_bash returned"

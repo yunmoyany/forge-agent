@@ -8,6 +8,7 @@ and terminate processes via `process_kill`, with automatic cleanup when a run en
 from __future__ import annotations
 
 import asyncio
+import codecs
 import os
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from forge_agent.sandbox.local import LocalSandbox, kill_process_tree
+from forge_agent.sandbox.local import LocalSandbox, attach_windows_process_job, kill_process_tree
 
 
 @dataclass
@@ -32,6 +33,7 @@ class ManagedProcess:
     lines: deque[str] = field(default_factory=lambda: deque(maxlen=4000))
     total_lines: int = 0
     _reader_tasks: list[asyncio.Task[None]] = field(default_factory=list)
+    _job: Any = None
 
     def append_line(self, line: str) -> None:
         self.lines.append(line)
@@ -87,23 +89,33 @@ class BackgroundProcessManager:
             command,
             cwd=str(cwd.resolve()),
             env=self._build_env(),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **popen_kwargs,  # type: ignore[arg-type]
         )
+        win_job = attach_windows_process_job(proc.pid)
         proc_id = f"bg_{uuid.uuid4().hex[:8]}"
-        mp = ManagedProcess(id=proc_id, run_id=run_id, command=command, cwd=cwd.resolve(), proc=proc)
+        mp = ManagedProcess(
+            id=proc_id,
+            run_id=run_id,
+            command=command,
+            cwd=cwd.resolve(),
+            proc=proc,
+            _job=win_job,
+        )
 
         async def _pump(stream: asyncio.StreamReader | None, prefix: str = "") -> None:
             if stream is None:
                 return
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             pending = ""
             try:
                 while True:
                     raw = await stream.read(8192)
                     if not raw:
                         break
-                    text = pending + raw.decode("utf-8", errors="replace")
+                    text = pending + decoder.decode(raw, final=False)
                     lines = text.splitlines()
                     if text.endswith(("\n", "\r")):
                         pending = ""
@@ -114,10 +126,23 @@ class BackgroundProcessManager:
                     if len(pending) >= 4096:
                         mp.append_line(f"{prefix}{pending}")
                         pending = ""
-                if pending:
-                    mp.append_line(f"{prefix}{pending}")
+                tail = pending + decoder.decode(b"", final=True)
+                if tail:
+                    for ln in tail.splitlines():
+                        mp.append_line(f"{prefix}{ln}")
             except asyncio.CancelledError:
                 pass
+            finally:
+                # Reap dead transport once process exits naturally so Windows ProactorEventLoop does not leak pipes
+                if proc.returncode is not None and all(
+                    t.done() or t is asyncio.current_task() for t in mp._reader_tasks
+                ):
+                    tr = getattr(proc, "_transport", None)
+                    if tr is not None:
+                        try:
+                            tr.close()
+                        except Exception:
+                            pass
 
         mp._reader_tasks = [
             asyncio.create_task(_pump(proc.stdout)),
@@ -177,8 +202,8 @@ class BackgroundProcessManager:
         mp = self._procs.get(process_id)
         if mp is None:
             return False
-        if mp.running:
-            await kill_process_tree(mp.proc)
+        await kill_process_tree(mp.proc, job=mp._job)
+        mp._job = None
         for t in mp._reader_tasks:
             if not t.done():
                 t.cancel()

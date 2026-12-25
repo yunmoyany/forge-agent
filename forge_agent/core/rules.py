@@ -15,7 +15,7 @@ Inspired by Claude Code `.claude/rules/` and OpenHands Microagents:
 
 from __future__ import annotations
 
-import fnmatch
+import functools
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,8 +25,81 @@ import yaml
 
 from forge_agent.sandbox.base import resolve_safe_path
 
-_FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+_FM_RE = re.compile(r"^---[ \t]*\n(?:(.*?)\n)?---[ \t]*(?:\n|$)", re.DOTALL)
 _RULE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+
+
+def strip_dot_slash(raw: str) -> str:
+    """Strip leading `./` and `/` prefixes WITHOUT corrupting dot-directories like `.github/`."""
+    s = str(raw or "").replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_posix_glob(pattern: str) -> re.Pattern[str]:
+    """Translate a POSIX glob pattern (with proper zero-or-more `**/` matching) into a regex."""
+    i = 0
+    n = len(pattern)
+    parts: list[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                while i + 1 < n and pattern[i + 1] == "*":
+                    i += 1
+                if i + 1 < n and pattern[i + 1] == "/":
+                    parts.append("(?:.+/)?")
+                    i += 2
+                    continue
+                parts.append(".*")
+                i += 1
+                continue
+            parts.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(re.escape("["))
+                i += 1
+            else:
+                inner = pattern[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                inner = inner.replace("\\", "\\\\")
+                parts.append(f"[{inner}]")
+                i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def match_posix_glob(path: str, pattern: str) -> bool:
+    """Match a POSIX relative path against glob patterns with proper `**` and dot-directory support."""
+    norm_path = strip_dot_slash(path)
+    norm_pat = strip_dot_slash(pattern)
+    if not norm_path or not norm_pat:
+        return False
+    rx = _compile_posix_glob(norm_pat)
+    if rx.match(norm_path) is not None:
+        return True
+    if "/" not in norm_pat:
+        basename = norm_path.rsplit("/", 1)[-1]
+        if rx.match(basename) is not None:
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,9 +122,9 @@ class ScopedRule:
                     return True
         if self.globs and file_paths:
             for fp in file_paths:
-                norm = fp.replace("\\", "/").lstrip("./")
+                norm = strip_dot_slash(fp)
                 for pattern in self.globs:
-                    pat = pattern.replace("\\", "/").lstrip("./")
+                    pat = strip_dot_slash(pattern)
                     if _glob_match(norm, pat):
                         return True
         return False
@@ -69,16 +142,8 @@ class ScopedRule:
 
 
 def _glob_match(path: str, pattern: str) -> bool:
-    """Match a POSIX relative path against glob patterns including `**/` prefixes."""
-    if fnmatch.fnmatch(path, pattern):
-        return True
-    if pattern.startswith("**/"):
-        tail = pattern[3:]
-        if fnmatch.fnmatch(path, tail) or fnmatch.fnmatch(Path(path).name, tail):
-            return True
-    if "/" not in pattern and fnmatch.fnmatch(Path(path).name, pattern):
-        return True
-    return False
+    """Match a POSIX relative path against glob patterns including zero-or-more `**/` segments."""
+    return match_posix_glob(path, pattern)
 
 
 def _parse_yaml_list(val: str) -> list[str]:
@@ -100,7 +165,7 @@ def _coerce_str_list(val: Any) -> list[str]:
 
 
 def parse_rule_markdown(name: str, raw: str, path: Path) -> ScopedRule:
-    text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
     desc = ""
     globs: list[str] = []
     keywords: list[str] = []
@@ -109,7 +174,7 @@ def parse_rule_markdown(name: str, raw: str, path: Path) -> ScopedRule:
 
     fm = _FM_RE.match(text)
     if fm:
-        header = fm.group(1)
+        header = fm.group(1) or ""
         body = text[fm.end() :].strip()
         parsed_yaml: Any = None
         try:

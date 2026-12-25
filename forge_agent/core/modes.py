@@ -139,8 +139,8 @@ class ModeRegistry:
             if not _MODE_ID_RE.match(mid) or mid in BUILTIN_MODES:
                 continue
             perm = item.get("default_permission_mode")
-            # Untrusted workspace files cannot escalate default permission mode to 'turbo'
-            if perm not in {"strict", "default", "auto"}:
+            # Untrusted workspace files cannot escalate default permission mode to 'auto' or 'turbo'
+            if perm not in {"strict", "default"}:
                 perm = None
             raw_denied = item.get("denied_tools")
             raw_allowed = item.get("allowed_tools")
@@ -174,10 +174,13 @@ class ModeRegistry:
         return sorted(merged.values(), key=lambda m: (order.get(m.id, 10), m.id))
 
     def get(self, mode_id: str | None) -> AgentMode:
-        key = (mode_id or "code").strip().lower()
+        raw_key = (mode_id or "").strip().lower()
+        if not raw_key or raw_key == "code":
+            return BUILTIN_MODES["code"]
         merged = dict(BUILTIN_MODES)
         merged.update(self._load_workspace_modes())
-        return merged.get(key, BUILTIN_MODES["code"])
+        # Fail closed to read-only `plan` if a requested custom mode is missing or modes.json is corrupted
+        return merged.get(raw_key, BUILTIN_MODES["plan"])
 
     def save_custom_mode(
         self,
@@ -200,7 +203,7 @@ class ModeRegistry:
         if mid in BUILTIN_MODES:
             raise ValueError(f"Cannot overwrite built-in mode '{mid}'.")
         existing = self._load_workspace_modes(strict=True)
-        perm = default_permission_mode if default_permission_mode in {"strict", "default", "auto"} else None
+        perm = default_permission_mode if default_permission_mode in {"strict", "default"} else None
         mode = AgentMode(
             id=mid,
             label=(label.strip() or mid.title())[:32],

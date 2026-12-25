@@ -28,6 +28,7 @@ from forge_agent.core.rules import (
     ScopedRule,
     _glob_match,
     parse_rule_markdown,
+    strip_dot_slash,
 )
 from forge_agent.sandbox.base import resolve_safe_path
 
@@ -40,13 +41,13 @@ def _sha256_text(text: str) -> str:
 
 
 def _extract_prompt_paths(prompt: str) -> set[str]:
-    """Extract POSIX-like relative file/dir hints mentioned in a user prompt."""
+    """Extract POSIX-like relative file/dir hints mentioned in a user prompt (preserving dot-dirs like `.github/`)."""
     found: set[str] = set()
     if not prompt:
         return found
     normalized = prompt.replace("\\", "/")
     for match in _PATH_TOKEN_RE.finditer(normalized):
-        cand = match.group(1).strip().lstrip("./").rstrip(".,;:!?`\"')]:")
+        cand = strip_dot_slash(match.group(1).strip()).rstrip(".,;:!?`\"')]:")
         if cand and "://" not in cand:
             found.add(cand)
     return found
@@ -147,9 +148,9 @@ def _match_scoped_rule_reasons(
             if kw.lower() in low:
                 reasons.append(f"keyword:{kw}")
     if rule.globs and file_paths:
-        for fp in sorted({str(p).replace("\\", "/").lstrip("./") for p in file_paths if str(p).strip()}):
+        for fp in sorted({strip_dot_slash(str(p)) for p in file_paths if str(p).strip()}):
             for pat in rule.globs:
-                norm_pat = pat.replace("\\", "/").lstrip("./")
+                norm_pat = strip_dot_slash(pat)
                 if _glob_match(fp, norm_pat):
                     reasons.append(f"glob:{pat} -> {fp}")
                     break
@@ -555,7 +556,7 @@ def resolve_effective_rules(
     always_rules_block = "\n\n".join(always_parts) if len(always_parts) > 1 else ""
 
     # Layer 4: Conditional `.forge/rules/*.md` rules
-    effective_paths: set[str] = {str(p).replace("\\", "/").lstrip("./") for p in file_paths if str(p).strip()}
+    effective_paths: set[str] = {strip_dot_slash(str(p)) for p in file_paths if str(p).strip()}
     effective_paths.update(_extract_prompt_paths(prompt))
 
     matched_conditional: list[ScopedRule] = []
@@ -1221,16 +1222,23 @@ def verify_rules_in_messages(
             return f"### Directory Rule: {e.source_path}"
         return e.source_path
 
-    for entry in resolution.entries:
+    def _marker_present(entry: RuleSourceEntry, haystack: str) -> bool:
         marker = _entry_marker(entry)
+        if entry.layer in {"always_rule", "conditional_rule"}:
+            return re.search(rf"(?m)^{re.escape(marker)}(?:\s|\(|$)", haystack) is not None
+        if entry.layer == "directory_memory":
+            return re.search(rf"(?m)^{re.escape(marker)}(?:\s|$)", haystack) is not None
+        return marker in haystack
+
+    for entry in resolution.entries:
         if entry.status in {"loaded", "truncated"}:
             checked_active += 1
             haystack = ws_msg if entry.injection_target == "workspace_prefix" else tail_content
-            if marker not in haystack:
+            if not _marker_present(entry, haystack):
                 missing_active.append(entry.id)
         elif entry.status == "skipped":
             checked_skipped += 1
-            if marker in ws_msg or marker in current_turn_content:
+            if _marker_present(entry, ws_msg) or _marker_present(entry, current_turn_content):
                 unexpected_skipped.append(entry.id)
 
     return {

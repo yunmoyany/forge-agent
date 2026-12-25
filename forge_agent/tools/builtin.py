@@ -9,8 +9,10 @@ import fnmatch
 import hashlib
 import inspect
 import json
+import os
 import re
 import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.repomap import build_repo_map
+from forge_agent.core.rules import match_posix_glob
 from forge_agent.core.symbols import find_symbols
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.process_manager import get_process_manager
@@ -37,10 +40,84 @@ def _read_text_preserve_eol(target: Path) -> str:
         return fh.read()
 
 
+def _detect_dominant_eol(text: str) -> str:
+    """Detect dominant line ending so a single stray CRLF never flips an entire LF file."""
+    crlf = text.count("\r\n")
+    lf = text.count("\n") - crlf
+    return "\r\n" if (crlf > 0 and crlf >= lf) else "\n"
+
+
+def _adapt_local_eol(original: str, match_start: int, match_end: int, new_text: str) -> str:
+    """Normalize replacement line endings locally to match the replaced span (or file's dominant EOL)."""
+    if "\n" not in new_text and "\r" not in new_text:
+        return new_text
+    matched = original[match_start:match_end]
+    if "\r\n" in matched:
+        local_eol = "\r\n"
+    elif "\n" in matched:
+        local_eol = "\n"
+    else:
+        local_eol = _detect_dominant_eol(original)
+    return new_text.replace("\r\n", "\n").replace("\n", local_eol)
+
+
+def _find_lf_spans(original: str, needle: str) -> list[tuple[int, int]]:
+    """Find non-overlapping `(start, end)` char offsets in `original` matching `needle` modulo CRLF/LF."""
+    lf_to_orig: list[int] = []
+    orig_lf_chars: list[str] = []
+    i = 0
+    n = len(original)
+    while i < n:
+        if original[i] == "\r" and i + 1 < n and original[i + 1] == "\n":
+            lf_to_orig.append(i)
+            orig_lf_chars.append("\n")
+            i += 2
+        else:
+            lf_to_orig.append(i)
+            orig_lf_chars.append(original[i])
+            i += 1
+    lf_to_orig.append(n)
+    orig_lf = "".join(orig_lf_chars)
+    needle_lf = needle.replace("\r\n", "\n")
+    if not needle_lf:
+        return []
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        idx = orig_lf.find(needle_lf, pos)
+        if idx == -1:
+            break
+        end_idx = idx + len(needle_lf)
+        spans.append((lf_to_orig[idx], lf_to_orig[end_idx]))
+        pos = end_idx
+    return spans
+
+
+def _replace_spans_preserve_eol(original: str, spans: list[tuple[int, int]], new_text: str) -> str:
+    """Splice locally-EOL-adapted `new_text` at exact `(start, end)` spans without touching other lines."""
+    out: list[str] = []
+    cursor = 0
+    for s, e in spans:
+        out.append(original[cursor:s])
+        out.append(_adapt_local_eol(original, s, e, new_text))
+        cursor = e
+    out.append(original[cursor:])
+    return "".join(out)
+
+
 def _write_text_preserve_eol(target: Path, content: str) -> None:
-    """Write UTF-8 text preserving exact line endings."""
-    with target.open("w", encoding="utf-8", newline="") as fh:
-        fh.write(content)
+    """Atomically write UTF-8 text preserving exact line endings via temp-file replace."""
+    tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(content)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _check_resolved_secret_path(target: Path, rel_path: str) -> str | None:
@@ -328,10 +405,19 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     replacements_made = 1
 
     if occurrences == 1:
-        updated = original.replace(old_text, new_text, 1)
+        idx0 = original.find(old_text)
+        updated = _replace_spans_preserve_eol(original, [(idx0, idx0 + len(old_text))], new_text)
     elif occurrences > 1:
         if replace_all:
-            updated = original.replace(old_text, new_text)
+            spans: list[tuple[int, int]] = []
+            pos = 0
+            while True:
+                hit = original.find(old_text, pos)
+                if hit == -1:
+                    break
+                spans.append((hit, hit + len(old_text)))
+                pos = hit + len(old_text)
+            updated = _replace_spans_preserve_eol(original, spans, new_text)
             match_mode = "replace_all"
             replacements_made = occurrences
         else:
@@ -346,15 +432,11 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
             )
     else:
         if replace_all:
-            orig_lf = original.replace("\r\n", "\n")
-            old_lf = old_text.replace("\r\n", "\n")
-            lf_hits = orig_lf.count(old_lf)
-            if lf_hits >= 1:
-                eol = "\r\n" if "\r\n" in original else "\n"
-                new_lf = new_text.replace("\r\n", "\n")
-                updated = orig_lf.replace(old_lf, new_lf).replace("\n", eol)
+            lf_spans = _find_lf_spans(original, old_text)
+            if lf_spans:
+                updated = _replace_spans_preserve_eol(original, lf_spans, new_text)
                 match_mode = "replace_all"
-                replacements_made = lf_hits
+                replacements_made = len(lf_spans)
             else:
                 hint = _suggest_closest_line(original, old_text)
                 return ToolExecutionResult(
@@ -371,15 +453,10 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
                 )
             start_idx, end_idx, match_mode = fuzzy
             if match_mode == "line_ending_normalized":
-                eol = "\r\n" if "\r\n" in original else "\n"
-                orig_lf = original.replace("\r\n", "\n")
-                old_lf = old_text.replace("\r\n", "\n")
-                new_lf = new_text.replace("\r\n", "\n")
-                updated = orig_lf.replace(old_lf, new_lf, 1).replace("\n", eol)
+                lf_spans = _find_lf_spans(original, old_text)
+                updated = _replace_spans_preserve_eol(original, lf_spans[:1], new_text)
             else:
-                eol = "\r\n" if "\r\n" in original else "\n"
-                repl = new_text.replace("\r\n", "\n").replace("\n", eol)
-                updated = original[:start_idx] + repl + original[end_idx:]
+                updated = _replace_spans_preserve_eol(original, [(start_idx, end_idx)], new_text)
 
     _write_text_preserve_eol(target, updated)
     _record_fingerprint(target, ctx)
@@ -454,7 +531,8 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
             )
         occurrences = working.count(old_text)
         if occurrences == 1:
-            working = working.replace(old_text, new_text, 1)
+            idx0 = working.find(old_text)
+            working = _replace_spans_preserve_eol(working, [(idx0, idx0 + len(old_text))], new_text)
             modes.append("exact")
         elif occurrences > 1:
             return ToolExecutionResult(
@@ -475,16 +553,11 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
                     is_error=True,
                 )
             start_idx, end_idx, mode = fuzzy
-            eol = "\r\n" if "\r\n" in working else "\n"
             if mode == "line_ending_normalized":
-                working = (
-                    working.replace("\r\n", "\n")
-                    .replace(old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n"), 1)
-                    .replace("\n", eol)
-                )
+                lf_spans = _find_lf_spans(working, old_text)
+                working = _replace_spans_preserve_eol(working, lf_spans[:1], new_text)
             else:
-                repl = new_text.replace("\r\n", "\n").replace("\n", eol)
-                working = working[:start_idx] + repl + working[end_idx:]
+                working = _replace_spans_preserve_eol(working, [(start_idx, end_idx)], new_text)
             modes.append(mode)
 
     _write_text_preserve_eol(target, working)
@@ -552,6 +625,8 @@ def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
                         hl = lines[i]
                         if hl.startswith("@@ ") or hl.startswith("diff --git "):
                             break
+                        if hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+                            break
                         if hl.startswith("\\ No newline at end of file"):
                             i += 1
                             continue
@@ -592,15 +667,21 @@ def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
 def _apply_hunks_to_text(original: str, hunks: list[dict[str, Any]], rel_path: str) -> str:
     """Apply parsed unified diff hunks to text with small line-offset tolerance."""
     had_trailing_nl = original.endswith("\n") or original == ""
-    eol = "\r\n" if "\r\n" in original else "\n"
+    eol = _detect_dominant_eol(original)
     src_lines = original.replace("\r\n", "\n").splitlines()
     offset = 0
 
     for idx, hunk in enumerate(hunks, start=1):
         old_block = [hl[1:] for hl in hunk["lines"] if hl[0] in (" ", "-")]
         new_block = [hl[1:] for hl in hunk["lines"] if hl[0] in (" ", "+")]
-        expected = max(0, hunk["old_start"] - 1 + offset)
         block_len = len(old_block)
+        # In unified diff (`-U0`), pure insertions use `@@ -N,0 +N+1,K @@` meaning "insert AFTER line N"
+        # (so 0-based insert index is `N`, NOT `N - 1`; `N = 0` inserts at top index 0).
+        expected = (
+            max(0, hunk["old_start"] + offset)
+            if block_len == 0
+            else max(0, hunk["old_start"] - 1 + offset)
+        )
 
         match_pos: int | None = None
         if block_len == 0:
@@ -653,6 +734,7 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         )
 
     staged: list[tuple[str, Path, str, str]] = []  # (rel_path, target, original, updated)
+    staged_by_key: dict[str, int] = {}
     for fpatch in parsed:
         old_p = fpatch["old_path"]
         new_p = fpatch["new_path"]
@@ -668,7 +750,28 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         sec_err = _check_resolved_secret_path(target, rel_path)
         if sec_err:
             return ToolExecutionResult(output=sec_err, is_error=True)
-        if not is_create:
+
+        target_key = str(target.resolve())
+        prev_idx = staged_by_key.get(target_key)
+        if prev_idx is not None:
+            if is_create:
+                return ToolExecutionResult(
+                    output=f"Error: cannot create '{rel_path}' because an earlier patch section already targets it. Aborted atomically.",
+                    is_error=True,
+                )
+            _, _, orig_baseline, base_text = staged[prev_idx]
+        elif is_create:
+            if target.exists():
+                return ToolExecutionResult(
+                    output=(
+                        f"Error: cannot create '{rel_path}' via /dev/null patch because it already exists. "
+                        "Read the file and patch it normally (or use write_file after reading). Aborted atomically."
+                    ),
+                    is_error=True,
+                )
+            orig_baseline = ""
+            base_text = ""
+        else:
             if not target.exists() or target.is_dir():
                 return ToolExecutionResult(
                     output=f"Error: file '{rel_path}' not found. Aborted atomically.",
@@ -680,18 +783,21 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             stale_err = _check_stale_read(target, rel_path, ctx)
             if stale_err:
                 return ToolExecutionResult(output=stale_err, is_error=True)
-            original = _read_text_preserve_eol(target)
-        else:
-            original = ""
+            orig_baseline = _read_text_preserve_eol(target)
+            base_text = orig_baseline
 
         try:
-            updated = _apply_hunks_to_text(original, fpatch["hunks"], rel_path)
+            updated = _apply_hunks_to_text(base_text, fpatch["hunks"], rel_path)
         except ValueError as exc:
             return ToolExecutionResult(
                 output=f"Error: {exc} Aborted atomically — no files were modified.",
                 is_error=True,
             )
-        staged.append((rel_path, target, original, updated))
+        if prev_idx is not None:
+            staged[prev_idx] = (rel_path, target, orig_baseline, updated)
+        else:
+            staged_by_key[target_key] = len(staged)
+            staged.append((rel_path, target, orig_baseline, updated))
 
     # Commit all staged files atomically after all hunks validated
     diffs: list[str] = []
@@ -949,12 +1055,7 @@ def _match_glob_filter(rel_posix: str, glob_filter: str) -> bool:
     pat = glob_filter.strip().replace("\\", "/")
     if not pat:
         return True
-    name = rel_posix.rsplit("/", 1)[-1]
-    if "/" not in pat:
-        return fnmatch.fnmatchcase(name, pat) or fnmatch.fnmatchcase(rel_posix, pat)
-    return fnmatch.fnmatchcase(rel_posix, pat) or (
-        pat.startswith("**/") and fnmatch.fnmatchcase(rel_posix, pat[3:])
-    )
+    return match_posix_glob(rel_posix, pat)
 
 
 async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -1125,7 +1226,7 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     for rel_str, p in iter_workspace_files(root, base=base):
         rel_from_base = p.relative_to(base.resolve()).as_posix()
         matched = (
-            p.match(norm_pat) or fnmatch.fnmatchcase(rel_from_base, norm_pat)
+            match_posix_glob(rel_from_base, norm_pat)
             if match_full
             else fnmatch.fnmatchcase(p.name, norm_pat)
         )
@@ -1556,6 +1657,14 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         await asyncio.wait_for(proc.wait(), timeout=2.0)
     except FileNotFoundError:
         return ToolExecutionResult(output="Error: `git` CLI is not installed on this host.", is_error=True)
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+        raise
     except asyncio.TimeoutError:
         if proc is not None:
             try:

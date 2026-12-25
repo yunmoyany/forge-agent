@@ -28,6 +28,22 @@ _INTERPRETER_BINARIES = {
     "python", "python3", "py", "node", "sh", "bash", "zsh", "dash",
     "pwsh", "powershell", "cmd", "cmd.exe", "ruby", "perl", "php",
 }
+_INLINE_EXEC_FLAGS = frozenset({"-c", "-e", "--eval", "-command", "-encodedcommand", "-enc"})
+
+
+def _normalize_bash_cmd_for_match(cmd: str) -> str:
+    """Normalize leading Windows `.exe/.cmd/.bat` binary extension on the command verb."""
+    cleaned = cmd.strip()
+    if not cleaned:
+        return ""
+    parts = cleaned.split(None, 1)
+    head = parts[0]
+    low_head = head.lower()
+    for ext in (".exe", ".cmd", ".bat"):
+        if low_head.endswith(ext) and len(head) > len(ext):
+            head = head[: -len(ext)]
+            break
+    return f"{head} {parts[1]}" if len(parts) > 1 else head
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -111,13 +127,19 @@ def derive_permission_rule(tool_name: str, arguments: dict[str, Any]) -> str:
         if not cmd:
             return "run_bash:*"
         tokens = cmd.split()
-        first_low = Path(tokens[0]).name.lower()
+        first_name = Path(tokens[0]).name.lower()
+        first_stem = Path(tokens[0]).stem.lower()
+        is_interp = first_name in _INTERPRETER_BINARIES or first_stem in _INTERPRETER_BINARIES
+        # Never generalize inline code execution (`python.exe -c ...`, `node -e ...`, `pwsh -Command ...`)
+        # into an over-broad wildcard rule that would silently allow arbitrary future inline scripts.
+        if is_interp and len(tokens) >= 2 and tokens[1].lower() in _INLINE_EXEC_FLAGS:
+            return f"run_bash:{cmd}"
         # Preserve up to first 2-3 tokens for common multi-word runners (e.g., `python -m pytest`, `npm run test`)
         if len(tokens) >= 3 and tokens[1] in {"-m", "run", "exec"}:
             prefix = " ".join(tokens[:3])
         elif len(tokens) >= 2 and (
-            tokens[0] in {"git", "npm", "pnpm", "yarn", "uv", "cargo", "go", "docker", "pip", "pytest"}
-            or first_low in _INTERPRETER_BINARIES
+            first_stem in {"git", "npm", "pnpm", "yarn", "uv", "cargo", "go", "docker", "pip", "pytest"}
+            or is_interp
         ):
             # Never collapse interpreters (`python scripts/check.py`) to `python*`, which would allow `python -c ...`
             prefix = " ".join(tokens[:2])
@@ -185,6 +207,25 @@ def rule_matches(
             if pat.endswith("*") and "*" not in pat[:-1] and "?" not in pat[:-1]:
                 return t_host == pat[:-1].lower().rstrip(".")
             return fnmatch.fnmatchcase(t_host, pat.lower().rstrip("."))
+        # Match shell commands with word-boundary enforcement for trailing `*`, `.exe` normalization,
+        # and case-insensitive matching on Windows so `DEL foo` never bypasses `run_bash:del *`.
+        if tool_name == "run_bash":
+            norm_target = _normalize_bash_cmd_for_match(target)
+            norm_pat = _normalize_bash_cmd_for_match(pat)
+            cmp_target = norm_target.lower() if os.name == "nt" else norm_target
+            cmp_pat = norm_pat.lower() if os.name == "nt" else norm_pat
+            if (
+                cmp_pat.endswith("*")
+                and len(cmp_pat) > 1
+                and "*" not in cmp_pat[:-1]
+                and "?" not in cmp_pat[:-1]
+                and "[" not in cmp_pat[:-1]
+            ):
+                base = cmp_pat[:-1]
+                if base.endswith((" ", "\t", "/", "\\", ".", "=", ":")):
+                    return cmp_target.startswith(base)
+                return cmp_target == base or cmp_target.startswith(base + " ")
+            return fnmatch.fnmatchcase(cmp_target, cmp_pat)
         # Match both exact prefix without trailing args (e.g. `pytest*` matches `pytest` and `pytest -q`)
         return fnmatch.fnmatchcase(target, pat)
     return fnmatch.fnmatchcase(tool_name, clean)
