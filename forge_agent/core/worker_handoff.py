@@ -320,7 +320,12 @@ async def capture_worker_handoff(
             for code, old_p, new_p in _parse_name_status_z(ns_out):
                 old_norm = old_p.replace("\\", "/")
                 new_norm = new_p.replace("\\", "/")
-                if _is_ignored_rel(new_norm) and _is_ignored_rel(old_norm):
+                if (
+                    _is_ignored_rel(new_norm)
+                    or _is_ignored_rel(old_norm)
+                    or _is_secret_rel(new_norm)
+                    or _is_secret_rel(old_norm)
+                ):
                     continue
                 ctype = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed", "C": "added"}.get(code, "modified")
                 entries_by_path[new_norm] = (ctype, old_norm, new_norm)

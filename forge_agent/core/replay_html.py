@@ -19,11 +19,13 @@ def _esc(val: Any) -> str:
 
 
 def _render_diff_or_code(text: str) -> str:
-    lines = text.splitlines()
+    # Redact the full, unsplit string FIRST so multi-line PEM private keys and secrets are scrubbed before line splitting!
+    safe_text = redact_text(text)
+    lines = safe_text.splitlines()
     if any(ln.startswith(("@@ ", "+++ ", "--- ")) for ln in lines[:12]):
         rendered = []
         for ln in lines:
-            e = _esc(ln)
+            e = html.escape(ln, quote=True)
             if ln.startswith("+") and not ln.startswith("+++"):
                 rendered.append(f'<span class="d-add">{e}</span>')
             elif ln.startswith("-") and not ln.startswith("---"):
@@ -33,7 +35,7 @@ def _render_diff_or_code(text: str) -> str:
             else:
                 rendered.append(e)
         return "\n".join(rendered)
-    return _esc(text)
+    return html.escape(safe_text, quote=True)
 
 
 def render_session_replay_html(
@@ -78,7 +80,8 @@ def render_session_replay_html(
                 for tc in tcs:
                     fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
                     tname = _esc(fn.get("name") or "tool")
-                    targs = _esc(str(fn.get("arguments") or "")[:600])
+                    safe_args = redact_text(str(fn.get("arguments") or ""))
+                    targs = html.escape(safe_args[:600], quote=True)
                     pills.append(
                         f'<details class="tool-call"><summary><code>{tname}</code></summary>'
                         f'<pre class="code">{targs}</pre></details>'
@@ -93,25 +96,27 @@ def render_session_replay_html(
             )
         elif role == "tool":
             tname = _esc(m.get("name") or "tool")
-            clipped = content[:8000] + ("\n... [truncated]" if len(content) > 8000 else "")
+            safe_content = redact_text(content)
+            clipped = safe_content[:8000] + ("\n... [truncated]" if len(safe_content) > 8000 else "")
             timeline_blocks.append(
                 f'<details class="card card-tool">'
                 f'<summary><span class="badge tool">TOOL OUTPUT</span> <code>{tname}</code> '
-                f'<span class="muted">({len(content)} chars)</span></summary>'
+                f'<span class="muted">({len(safe_content)} chars)</span></summary>'
                 f'<pre class="code">{_render_diff_or_code(clipped)}</pre>'
                 f'</details>'
             )
         elif role == "system":
-            first_ln = content.splitlines()[0] if content else ""
+            safe_sys = redact_text(content)
+            first_ln = safe_sys.splitlines()[0] if safe_sys else ""
             timeline_blocks.append(
                 f'<details class="card card-sys">'
-                f'<summary><span class="badge sys">SYSTEM</span> {_esc(first_ln[:120])}</summary>'
-                f'<pre class="code">{_esc(content[:4000])}</pre>'
+                f'<summary><span class="badge sys">SYSTEM</span> {html.escape(first_ln[:120], quote=True)}</summary>'
+                f'<pre class="code">{html.escape(safe_sys[:4000], quote=True)}</pre>'
                 f'</details>'
             )
 
     # Build Trace waterfall rows
-    max_lat = max([int(t.get("latency_ms", 0) or 0) for t in traces] or [1])
+    max_lat = max(1, max((int(t.get("latency_ms", 0) or 0) for t in traces), default=1))
     trace_rows: list[str] = []
     for t in traces:
         lat = int(t.get("latency_ms", 0) or 0)

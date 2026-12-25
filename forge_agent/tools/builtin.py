@@ -44,16 +44,11 @@ def _write_text_preserve_eol(target: Path, content: str) -> None:
 
 
 def _check_resolved_secret_path(target: Path, rel_path: str) -> str | None:
-    """Defense-in-depth: block symlinks or canonical paths resolving to sensitive secret files."""
-    from forge_agent.core.hooks import SecurityPolicyHook
+    """Defense-in-depth: block symlinks, NTFS ADS, trailing-dot dirs, or canonical paths resolving to sensitive secret/control files."""
+    from forge_agent.core.hooks import matches_denied_secret_path
 
-    resolved_posix = target.resolve().as_posix()
-    for cand in (rel_path.strip(), resolved_posix):
-        if not cand:
-            continue
-        for pat in SecurityPolicyHook.DENY_PATH_PATTERNS:
-            if pat.search(cand):
-                return f"Error: access to sensitive secret path '{rel_path}' is blocked."
+    if matches_denied_secret_path(rel_path, resolved_path=target):
+        return f"Error: access to sensitive secret path '{rel_path}' is blocked."
     return None
 def _file_fingerprint(target: Path) -> tuple[int, str] | None:
     try:

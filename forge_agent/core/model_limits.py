@@ -58,19 +58,23 @@ def _to_pos_int(val: Any, *, lo: int = 1, hi: int = _MAX_VALID_CONTEXT) -> int |
 
 
 def normalize_base_url_key(base_url: str) -> str:
-    """Normalize a provider base_url into a stable lookup key."""
+    """Normalize a provider base_url into a stable lookup key (unifying optional trailing `/v1`)."""
     raw = (base_url or "").strip().rstrip("/")
     if not raw:
         return ""
     for tail in ("/chat/completions", "/completions", "/models"):
         if raw.lower().endswith(tail):
             raw = raw[: -len(tail)].rstrip("/")
+    if raw.lower().endswith("/v1"):
+        raw = raw[:-3].rstrip("/")
     try:
         parsed = urlparse(raw)
         if parsed.scheme and parsed.netloc:
             scheme = parsed.scheme.lower()
             netloc = parsed.netloc.lower()
             path = (parsed.path or "").rstrip("/")
+            if path.lower().endswith("/v1"):
+                path = path[:-3].rstrip("/")
             return f"{scheme}://{netloc}{path}"
     except ValueError:
         pass
@@ -122,15 +126,22 @@ class ModelLimits:
             return self.max_input_tokens
         return self.context_window if (self.context_window and self.context_window > 0) else None
 
-    def has_any_limit(self) -> bool:
+    def has_numeric_limits(self) -> bool:
         return bool(
             (self.context_window and self.context_window > 0)
             or (self.max_input_tokens and self.max_input_tokens > 0)
             or (self.max_output_tokens and self.max_output_tokens > 0)
-            or self.supports_vision is not None
+        )
+
+    def has_capabilities(self) -> bool:
+        return (
+            self.supports_vision is not None
             or self.supports_reasoning is not None
             or self.supports_tools is not None
         )
+
+    def has_any_limit(self) -> bool:
+        return self.has_numeric_limits() or self.has_capabilities()
 
     def has_complete_limits(self) -> bool:
         return bool(self.effective_context_window() and self.max_output_tokens)
@@ -416,17 +427,26 @@ def extract_limits_from_model_payload(
     # Disambiguate generic `max_tokens`:
     # - Alibaba Cloud MaaS / DashScope `extra_info.default_envs` exposes `max_tokens` as total context
     #   window alongside explicit `max_input_tokens` + `max_output_tokens` (e.g. 131072 / 129024 / 8192).
+    # - Gateways that expose `max_input_tokens` + `max_tokens` (without `max_output_tokens` or `context_length`)
+    #   where `max_tokens > max_input_tokens` use `max_tokens` as the total context window, NOT max output.
     # - Other gateways expose `max_tokens` as max_output when `context_length` or `max_input_tokens` is present.
+    used_max_tokens_as_ctx = False
     if ctx is None and max_out is not None:
         raw_ctx_mt = _pick_int(nested_dicts, ("max_tokens",), lo=_MIN_VALID_CONTEXT, hi=_MAX_VALID_CONTEXT)
         if raw_ctx_mt is not None and raw_ctx_mt > max_out and (max_in is None or raw_ctx_mt >= max_in):
             ctx = raw_ctx_mt
-    if max_out is None:
+            used_max_tokens_as_ctx = True
+    elif ctx is None and max_in is not None and max_out is None:
+        raw_ctx_mt = _pick_int(nested_dicts, ("max_tokens",), lo=_MIN_VALID_CONTEXT, hi=_MAX_VALID_CONTEXT)
+        if raw_ctx_mt is not None and raw_ctx_mt > max_in:
+            ctx = raw_ctx_mt
+            used_max_tokens_as_ctx = True
+    if max_out is None and not used_max_tokens_as_ctx:
         raw_mt = _pick_int(nested_dicts, ("max_tokens",), lo=_MIN_VALID_OUTPUT, hi=_MAX_VALID_OUTPUT)
         if raw_mt is not None:
             if ctx is not None and raw_mt <= ctx:
                 max_out = raw_mt
-            elif max_in is not None:
+            elif max_in is not None and raw_mt <= max_in:
                 max_out = raw_mt
 
     # Gemini-style: inputTokenLimit + outputTokenLimit without explicit context_length
@@ -694,6 +714,7 @@ class ModelLimitsRegistry:
         self._user_overrides: dict[tuple[str, str], ModelLimits] = {}
         self._calibrated: dict[tuple[str, str], ModelLimits] = {}
         self._probed: dict[tuple[str, str], ModelLimits] = {}
+        self._runtime_capabilities: dict[tuple[str, str], ModelLimits] = {}
         self._negative_probes: dict[tuple[str, str], float] = {}
         self._inflight: dict[tuple[str, str], asyncio.Task[ModelLimits | None]] = {}
         self._calibration_listeners: dict[str, Callable[[str, str, ModelLimits], None]] = {}
@@ -715,6 +736,7 @@ class ModelLimitsRegistry:
             self._user_overrides.clear()
             self._calibrated.clear()
             self._probed.clear()
+            self._runtime_capabilities.clear()
             self._negative_probes.clear()
             self._inflight.clear()
             self._calibration_listeners.clear()
@@ -746,6 +768,19 @@ class ModelLimitsRegistry:
                 )
 
     def record_calibration(self, base_url: str, model: str, limits: ModelLimits) -> ModelLimits:
+        # Capability-only observations (e.g. vision unsupported error without numeric token bounds)
+        # must stay in the separate `_runtime_capabilities` layer so they never block `/models` probes
+        # or overwrite an existing `api_probe` numeric source into `error_calibrated`.
+        if not limits.has_numeric_limits():
+            obs = self.record_runtime_capability(
+                base_url,
+                model,
+                supports_vision=limits.supports_vision,
+                supports_reasoning=limits.supports_reasoning,
+                supports_tools=limits.supports_tools,
+            )
+            return obs or limits
+
         key = self._key(base_url, model)
         with self._lock:
             prev = self._calibrated.get(key)
@@ -755,6 +790,19 @@ class ModelLimitsRegistry:
             merged.model = model
             merged.base_url = base_url
             self._calibrated[key] = merged
+            if limits.has_capabilities():
+                cap_patch = ModelLimits(
+                    supports_vision=limits.supports_vision,
+                    supports_reasoning=limits.supports_reasoning,
+                    supports_tools=limits.supports_tools,
+                    source="fallback_estimate",
+                    fetched_at=merged.fetched_at,
+                    model=model,
+                    base_url=base_url,
+                    detail="runtime capability observation",
+                )
+                prev_cap = self._runtime_capabilities.get(key)
+                self._runtime_capabilities[key] = merge_limits(cap_patch, prev_cap) or cap_patch
             self._negative_probes.pop(key, None)
             listeners = list(self._calibration_listeners.values())
         for cb in listeners:
@@ -773,14 +821,15 @@ class ModelLimitsRegistry:
         supports_reasoning: bool | None = None,
         supports_tools: bool | None = None,
     ) -> ModelLimits | None:
-        """Persist dynamically observed runtime capabilities (e.g. live reasoning stream or vision rejection)."""
+        """Persist dynamically observed runtime capabilities in a dedicated layer without altering numeric limit sources."""
         if supports_vision is None and supports_reasoning is None and supports_tools is None:
             return None
         key = self._key(base_url, model)
         if not key[1]:
             return None
+        now = time.time()
         with self._lock:
-            existing = self._calibrated.get(key) or self._probed.get(key)
+            existing = self._runtime_capabilities.get(key)
             if (
                 existing is not None
                 and (supports_vision is None or existing.supports_vision == supports_vision)
@@ -788,17 +837,30 @@ class ModelLimitsRegistry:
                 and (supports_tools is None or existing.supports_tools == supports_tools)
             ):
                 return existing
-        patch = ModelLimits(
-            supports_vision=supports_vision,
-            supports_reasoning=supports_reasoning,
-            supports_tools=supports_tools,
-            source="error_calibrated",
-            fetched_at=time.time(),
-            model=model,
-            base_url=base_url,
-            detail="runtime capability observation",
-        )
-        return self.record_calibration(base_url, model, patch)
+            patch = ModelLimits(
+                supports_vision=supports_vision,
+                supports_reasoning=supports_reasoning,
+                supports_tools=supports_tools,
+                source="fallback_estimate",
+                fetched_at=now,
+                model=model,
+                base_url=base_url,
+                detail="runtime capability observation",
+            )
+            merged_cap = merge_limits(patch, existing) or patch
+            merged_cap.source = "fallback_estimate"
+            merged_cap.fetched_at = now
+            merged_cap.model = model
+            merged_cap.base_url = base_url
+            merged_cap.detail = "runtime capability observation"
+            self._runtime_capabilities[key] = merged_cap
+            listeners = list(self._calibration_listeners.values())
+        for cb in listeners:
+            try:
+                cb(base_url, model, merged_cap)
+            except Exception:
+                pass
+        return merged_cap
 
     def record_probe(self, base_url: str, model: str, limits: ModelLimits | None) -> None:
         key = self._key(base_url, model)
@@ -822,15 +884,21 @@ class ModelLimitsRegistry:
         for mid, lim in limits_map.items():
             self.record_probe(base_url, mid, lim)
 
-    def sync_provider_limits(self, base_url: str, raw_model_limits: dict[str, Any] | None) -> None:
+    def sync_provider_limits(
+        self,
+        base_url: str,
+        raw_model_limits: dict[str, Any] | None,
+        *,
+        clear_existing_overrides: bool = True,
+    ) -> None:
         """Load persisted `model_limits_json` from a ProviderStore record into the registry."""
         url_key = normalize_base_url_key(base_url)
         if not url_key:
             return
         with self._lock:
-            # Clear stale user overrides for this base_url first so removed overrides take effect
-            for k in [k for k in self._user_overrides if k[0] == url_key]:
-                self._user_overrides.pop(k, None)
+            if clear_existing_overrides:
+                for k in [k for k in self._user_overrides if k[0] == url_key]:
+                    self._user_overrides.pop(k, None)
             if not isinstance(raw_model_limits, dict):
                 return
             for model_id, entry in raw_model_limits.items():
@@ -839,21 +907,69 @@ class ModelLimitsRegistry:
                     continue
                 if lim.source == "user_override":
                     self.set_user_override(base_url, str(model_id), lim)
+                elif not lim.has_numeric_limits() and lim.has_capabilities():
+                    key = self._key(base_url, str(model_id))
+                    prev_cap = self._runtime_capabilities.get(key)
+                    merged_cap = merge_limits(lim, prev_cap) or lim
+                    merged_cap.source = "fallback_estimate"
+                    self._runtime_capabilities[key] = merged_cap
                 elif lim.source == "error_calibrated":
                     self.record_calibration(base_url, str(model_id), lim)
                 elif lim.source == "api_probe":
                     self.record_probe(base_url, str(model_id), lim)
+
+    def evict_model(self, base_url: str, model: str) -> None:
+        """Remove a specific `(base_url, model)` across all layers (overrides, calibrated, probed, capabilities, negative)."""
+        url_key = normalize_base_url_key(base_url)
+        model_key = _normalize_model_key(model)
+        if not model_key:
+            return
+        origin = _origin_of(url_key) if url_key else ""
+        with self._lock:
+            for store in (
+                self._user_overrides,
+                self._calibrated,
+                self._probed,
+                self._runtime_capabilities,
+                self._negative_probes,
+            ):
+                to_drop = [
+                    k
+                    for k in store
+                    if k[1] == model_key
+                    and (
+                        k[0] == url_key
+                        or (not url_key)
+                        or (origin and _origin_of(k[0]) == origin)
+                    )
+                ]
+                for k in to_drop:
+                    store.pop(k, None)
 
     def clear_provider_limits(self, base_url: str) -> None:
         url_key = normalize_base_url_key(base_url)
         if not url_key:
             return
         with self._lock:
-            for store in (self._user_overrides, self._calibrated, self._probed):
+            for store in (
+                self._user_overrides,
+                self._calibrated,
+                self._probed,
+                self._runtime_capabilities,
+            ):
                 for k in [k for k in store if k[0] == url_key]:
                     store.pop(k, None)
             for k in [k for k in self._negative_probes if k[0] == url_key]:
                 self._negative_probes.pop(k, None)
+
+    def get_probed_limits(self, model: str, *, base_url: str = "") -> ModelLimits | None:
+        """Return fresh `api_probe` limits directly (without being masked by user_override or error_calibrated)."""
+        model_key = _normalize_model_key(model)
+        if not model_key:
+            return None
+        url_key = normalize_base_url_key(base_url)
+        with self._lock:
+            return self._lookup_layer(self._probed, url_key, model_key, ttl_sec=_POSITIVE_CACHE_TTL_SEC)
 
     def _lookup_layer(
         self,
@@ -899,7 +1015,7 @@ class ModelLimitsRegistry:
         return None
 
     def get_known_limits(self, model: str, *, base_url: str = "") -> ModelLimits | None:
-        """Return merged known limits (user_override > error_calibrated > api_probe), or None if unknown."""
+        """Return merged known limits (user_override > error_calibrated > api_probe) plus runtime capabilities."""
         model_key = _normalize_model_key(model)
         if not model_key:
             return None
@@ -908,11 +1024,48 @@ class ModelLimitsRegistry:
             u = self._lookup_layer(self._user_overrides, url_key, model_key)
             c = self._lookup_layer(self._calibrated, url_key, model_key)
             p = self._lookup_layer(self._probed, url_key, model_key, ttl_sec=_POSITIVE_CACHE_TTL_SEC)
-        # Merge in strict precedence order: user_override > error_calibrated > api_probe
+            cap = self._lookup_layer(self._runtime_capabilities, url_key, model_key)
+        # Merge numeric layers in strict precedence order: user_override > error_calibrated > api_probe
         combined: ModelLimits | None = None
         for layer_val in (u, c, p):
             combined = merge_limits(combined, layer_val)
-        return combined
+        if cap is None:
+            return combined
+        if combined is None:
+            return ModelLimits(
+                supports_vision=cap.supports_vision,
+                supports_reasoning=cap.supports_reasoning,
+                supports_tools=cap.supports_tools,
+                source="fallback_estimate",
+                fetched_at=cap.fetched_at,
+                model=cap.model or model,
+                base_url=cap.base_url or base_url,
+                detail=cap.detail or "runtime capability observation",
+            )
+        # Overlay runtime capability observations without altering the numeric `source`!
+        # User overrides take precedence over runtime observations; runtime observations take
+        # precedence over stale `api_probe` capabilities (e.g. a model emitting reasoning or rejecting images live).
+        def _pick_cap(attr: str) -> bool | None:
+            for src_obj in (u, cap, c, p):
+                if src_obj is not None:
+                    val = getattr(src_obj, attr)
+                    if val is not None:
+                        return val
+            return None
+
+        return ModelLimits(
+            context_window=combined.context_window,
+            max_input_tokens=combined.max_input_tokens,
+            max_output_tokens=combined.max_output_tokens,
+            supports_vision=_pick_cap("supports_vision"),
+            supports_reasoning=_pick_cap("supports_reasoning"),
+            supports_tools=_pick_cap("supports_tools"),
+            source=combined.source,
+            fetched_at=max(combined.fetched_at, cap.fetched_at),
+            model=combined.model or cap.model,
+            base_url=combined.base_url or cap.base_url,
+            detail=combined.detail,
+        )
 
     def has_fresh_probe_or_override(self, model: str, *, base_url: str = "") -> bool:
         model_key = _normalize_model_key(model)
@@ -921,11 +1074,14 @@ class ModelLimitsRegistry:
             return True
         now = time.time()
         with self._lock:
-            if self._lookup_layer(self._user_overrides, url_key, model_key) is not None:
+            u = self._lookup_layer(self._user_overrides, url_key, model_key)
+            if u is not None and u.effective_context_window() is not None:
                 return True
-            if self._lookup_layer(self._calibrated, url_key, model_key) is not None:
+            c = self._lookup_layer(self._calibrated, url_key, model_key)
+            if c is not None and c.effective_context_window() is not None:
                 return True
-            if self._lookup_layer(self._probed, url_key, model_key, ttl_sec=_POSITIVE_CACHE_TTL_SEC) is not None:
+            p = self._lookup_layer(self._probed, url_key, model_key, ttl_sec=_POSITIVE_CACHE_TTL_SEC)
+            if p is not None and p.has_numeric_limits():
                 return True
             neg_ts = self._negative_probes.get((url_key, model_key))
             if neg_ts is not None and (now - neg_ts) < _NEGATIVE_CACHE_TTL_SEC:
@@ -1186,9 +1342,14 @@ def resolve_model_limits(
     if known is not None and known.effective_context_window() is not None:
         return known
 
-    # If we only know e.g. `max_output_tokens` or capabilities from API/override, fill context_window via fallback
+    # If we only know e.g. `max_output_tokens` or capabilities from API/override/runtime, fill context_window via fallback
     fb_win = _fallback_win()
     if known is not None:
+        resolved_source: LimitSource = (
+            "user_override"
+            if (known.source == "user_override" and known.has_numeric_limits())
+            else "fallback_estimate"
+        )
         return ModelLimits(
             context_window=known.context_window or fb_win,
             max_input_tokens=known.max_input_tokens,
@@ -1196,11 +1357,15 @@ def resolve_model_limits(
             supports_vision=known.supports_vision,
             supports_reasoning=known.supports_reasoning,
             supports_tools=known.supports_tools,
-            source=known.source,
+            source=resolved_source,
             fetched_at=known.fetched_at,
             model=model,
             base_url=base_url,
-            detail=known.detail or "partial probe + fallback context",
+            detail=(
+                known.detail
+                if resolved_source == "user_override"
+                else (known.detail or "partial probe/capability + fallback context")
+            ),
         )
     return ModelLimits(
         context_window=fb_win,

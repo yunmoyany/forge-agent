@@ -593,9 +593,20 @@ class ContextManager:
         regular_turn_seqs: list[int | None] = []
         active_raw = [m for m in stored_messages if not m.get("is_compacted")]
         total_active = len(active_raw)
+        _SYNTHETIC_USER_NAMES = {
+            "scoped_rules",
+            "stuck_guard",
+            "continuation",
+            "stop_gate",
+            "mode_switch",
+        }
         last_user_idx = -1
         for idx in range(total_active - 1, -1, -1):
-            if active_raw[idx].get("role") == "user":
+            m_cand = active_raw[idx]
+            if (
+                m_cand.get("role") == "user"
+                and str(m_cand.get("name") or "") not in _SYNTHETIC_USER_NAMES
+            ):
                 last_user_idx = idx
                 break
         # Watermark-pinned batch Tier-1 pruning with hysteresis: advance the pruning frontier only
@@ -858,9 +869,20 @@ class ContextManager:
         prunable_tools = 0
         total_active = len(active_raw)
         pruned_wm = self._pruned_through_seq
+        _SYNTHETIC_USER_NAMES = {
+            "scoped_rules",
+            "stuck_guard",
+            "continuation",
+            "stop_gate",
+            "mode_switch",
+        }
         last_user_idx = -1
         for idx in range(total_active - 1, -1, -1):
-            if active_raw[idx].get("role") == "user":
+            m_cand = active_raw[idx]
+            if (
+                m_cand.get("role") == "user"
+                and str(m_cand.get("name") or "") not in _SYNTHETIC_USER_NAMES
+            ):
                 last_user_idx = idx
                 break
         for idx, m in enumerate(active_raw):
@@ -1478,10 +1500,13 @@ class ContextManager:
                 "focus": focus,
             }
 
-        # Stage B: Collapse the entire overflowing assistant+tool wave (preserving the initial user prompt)
+        # Stage B: Collapse the overflowing assistant+tool wave.
+        # Only preserve `non_summary[0]` when it is a user prompt; if Stage 1 already compacted
+        # earlier turns leaving `non_summary[0]` as an `assistant(tool_calls)` message, compact
+        # the whole wave together so we never leave an orphan `assistant(tool_calls)` behind.
         if len(non_summary) >= 2:
-            # Keep non_summary[0] (the user task) and summarize non_summary[1:] + any prior summaries
-            older = summaries + non_summary[1:]
+            keep_first_user = non_summary[0].get("role") == "user"
+            older = (summaries + non_summary[1:]) if keep_first_user else (summaries + non_summary)
             snapshot = self._task_snapshot(store, session_id, older)
             summary_text, files_read, files_edited = self._build_rule_summary(older, focus=focus)
             if snapshot:

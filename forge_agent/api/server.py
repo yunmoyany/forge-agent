@@ -71,10 +71,15 @@ from forge_agent.core.diagnostics import detect_available_providers, run_diagnos
 from forge_agent.core.diff_hunks import parse_diff_hunks, revert_single_hunk
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
-from forge_agent.core.hooks import SecurityPolicyHook
+from forge_agent.core.hooks import SecurityPolicyHook, matches_denied_secret_path
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.llm import describe_compact_threshold, resolve_session_compact_threshold
-from forge_agent.core.model_limits import ModelLimits, ensure_model_limits, resolve_model_limits
+from forge_agent.core.model_limits import (
+    ModelLimits,
+    ensure_model_limits,
+    get_model_limits_registry,
+    resolve_model_limits,
+)
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
@@ -85,6 +90,7 @@ from forge_agent.core.providers import (
     fetch_remote_models,
     probe_provider_connection,
     same_origin,
+    validate_provider_url,
 )
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
@@ -261,18 +267,17 @@ async def _run_git_cmd(cwd: Path, *args: str, timeout: float = 8.0) -> tuple[int
                     pass
 
 
-def _is_denied_secret_path(raw_path: str, resolved_target: Path | None = None) -> bool:
-    """Check raw + canonical resolved paths against SecurityPolicyHook.DENY_PATH_PATTERNS."""
-    cands = [raw_path.strip(), raw_path.strip().rstrip(". ")]
-    if resolved_target is not None:
-        try:
-            cands.append(resolved_target.resolve().as_posix())
-        except OSError:
-            pass
-    return any(
-        cand and pat.search(cand)
-        for cand in cands
-        for pat in SecurityPolicyHook.DENY_PATH_PATTERNS
+def _is_denied_secret_path(
+    raw_path: str,
+    resolved_target: Path | None = None,
+    *,
+    extra_deny_dirs: tuple[Path, ...] = (),
+) -> bool:
+    """Check raw + canonical resolved paths against SecurityPolicyHook.DENY_PATH_PATTERNS & Desktop data_dir."""
+    return matches_denied_secret_path(
+        raw_path,
+        resolved_path=resolved_target,
+        extra_deny_dirs=extra_deny_dirs,
     )
 
 
@@ -496,6 +501,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     data_dir = cfg.resolved_db_path().parent
     user_skills_dir = data_dir / "skills"
     user_mcp_path = data_dir / "mcp_servers.json"
+
+    def _is_secret_path(raw_path: str, resolved_target: Path | None = None) -> bool:
+        return _is_denied_secret_path(raw_path, resolved_target, extra_deny_dirs=(data_dir,))
+
+    def _effective_explicit_compact_tokens() -> int:
+        fields_set = getattr(cfg, "model_fields_set", set()) or set()
+        manual_override = (
+            "forge_compact_threshold_tokens" in fields_set
+            and "forge_auto_compact_threshold" not in fields_set
+        )
+        if cfg.forge_auto_compact_threshold and not manual_override:
+            return 0
+        return max(1000, int(cfg.forge_compact_threshold_tokens or 64000))
 
     disabled_skills_path = cfg.resolved_db_path().parent / "disabled_skills.json"
 
@@ -862,21 +880,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         target_key = (req.apiKey or "").strip()
         target_model = (req.model or "").strip()
         matched_prov = None
+        req_pid = (req.providerId or "").strip()
 
-        if req.providerId:
-            existing = llm_config.providers.get_provider(req.providerId, include_secret=True)
-            if existing:
-                if not target_url:
-                    target_url = str(existing.get("baseUrl") or "").strip()
-                if same_origin(target_url, str(existing.get("baseUrl") or "")):
-                    matched_prov = existing
-                    if not target_key:
-                        target_key = str(existing.get("apiKey") or "").strip()
-                if not target_model:
-                    target_model = str(existing.get("defaultModel") or "").strip()
+        if req_pid:
+            existing = llm_config.providers.get_provider(req_pid, include_secret=True)
+            if not existing:
+                raise HTTPException(status_code=404, detail="Provider not found")
+            if not target_url:
+                target_url = str(existing.get("baseUrl") or "").strip()
+            if same_origin(target_url, str(existing.get("baseUrl") or "")):
+                matched_prov = existing
+                if not target_key:
+                    target_key = str(existing.get("apiKey") or "").strip()
+            if not target_model:
+                target_model = str(existing.get("defaultModel") or "").strip()
 
         if not target_url or not target_model:
-            creds = llm_config.resolve_credentials(provider_id=req.providerId, model=target_model or None)
+            creds = llm_config.resolve_credentials(provider_id=req_pid or None, model=target_model or None)
             if not target_url:
                 target_url = str(creds.get("base_url") or "").strip()
             if not target_key and same_origin(target_url, str(creds.get("base_url") or "")):
@@ -890,6 +910,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         if not target_model:
             raise HTTPException(status_code=400, detail="请先指定模型名称后再探测上限。")
+        if target_url:
+            ok_url, url_err = validate_provider_url(target_url)
+            if not ok_url:
+                raise HTTPException(status_code=400, detail=url_err)
 
         limits = await ensure_model_limits(
             target_model,
@@ -898,15 +922,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             timeout=6.0,
             force_refresh=bool(req.forceRefresh),
         )
-        if limits.source == "api_probe" and matched_prov is not None:
+        probed_raw = get_model_limits_registry().get_probed_limits(target_model, base_url=target_url)
+        persist_lim = probed_raw if probed_raw is not None else (limits if limits.source == "api_probe" else None)
+        if persist_lim is not None and matched_prov is not None:
             llm_config.providers.update_provider_model_limits(
                 str(matched_prov["id"]),
-                {target_model: limits.to_storage_dict()},
+                {target_model: persist_lim.to_storage_dict()},
                 overwrite_user=False,
                 default_source="api_probe",
+                sync_to_registry=bool(matched_prov.get("enabled")),
             )
         compact_info = describe_compact_threshold(
             target_model,
+            explicit_tokens=_effective_explicit_compact_tokens(),
             ratio=cfg.forge_compact_threshold_ratio,
             base_url=target_url,
             limits=limits,
@@ -937,8 +965,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Provider not found")
         if req.clear:
             updated = llm_config.providers.update_provider_model_limits(
-                provider_id, {}, clear_models=[req.model], overwrite_user=True
+                provider_id, {}, clear_models=[req.model], overwrite_user=True, sync_to_registry=False
             )
+            prov_url = str(prov.get("baseUrl") or "")
+            get_model_limits_registry().evict_model(prov_url, req.model)
+            llm_config.providers.sync_url_limits_to_registry(prov_url)
         else:
             entry: dict[str, Any] = {"source": "user_override", "detail": "manual override"}
             if req.contextWindow is not None:
@@ -950,7 +981,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if len(entry) <= 2:
                 raise HTTPException(status_code=400, detail="请至少填写上下文窗口、最大输入或最大输出中的一项。")
             updated = llm_config.providers.update_provider_model_limits(
-                provider_id, {req.model: entry}, overwrite_user=True, default_source="user_override"
+                provider_id,
+                {req.model: entry},
+                overwrite_user=True,
+                merge_partial=True,
+                default_source="user_override",
             )
         return {"provider": updated, **_providers_state_payload()}
 
@@ -1048,20 +1083,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if alt_lim.source != "fallback_estimate":
                     limits_obj = alt_lim
             if limits_obj is not None:
-                if limits_obj.source == "api_probe":
+                reg = get_model_limits_registry()
+                probed_direct = (
+                    reg.get_probed_limits(probed_model or chosen_model, base_url=prov_url)
+                    or (reg.get_probed_limits(chosen_model, base_url=prov_url) if chosen_model else None)
+                )
+                persist_lim = (
+                    probed_direct
+                    if probed_direct is not None
+                    else (limits_obj if limits_obj.source == "api_probe" else None)
+                )
+                if persist_lim is not None:
                     persist_map: dict[str, Any] = {}
                     if probed_model:
-                        persist_map[probed_model] = limits_obj.to_storage_dict()
+                        persist_map[probed_model] = persist_lim.to_storage_dict()
                     if chosen_model and chosen_model != probed_model:
-                        persist_map[chosen_model] = limits_obj.to_storage_dict()
+                        persist_map[chosen_model] = persist_lim.to_storage_dict()
                     if persist_map:
                         llm_config.providers.update_provider_model_limits(
                             provider_id,
                             persist_map,
                             overwrite_user=False,
                             default_source="api_probe",
+                            sync_to_registry=bool(prov.get("enabled")),
                         )
                 resolved_eff = resolve_model_limits(probed_model or chosen_model, base_url=prov_url)
+                if (
+                    resolved_eff.source not in {"user_override", "error_calibrated"}
+                    and chosen_model
+                    and chosen_model != probed_model
+                ):
+                    alt_eff = resolve_model_limits(chosen_model, base_url=prov_url)
+                    if alt_eff.source in {"user_override", "error_calibrated"}:
+                        resolved_eff = alt_eff
                 effective_limits = (
                     resolved_eff
                     if resolved_eff.source in {"user_override", "error_calibrated"}
@@ -1069,7 +1123,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 compact_info = describe_compact_threshold(
                     probed_model or chosen_model,
-                    explicit_tokens=0 if cfg.forge_auto_compact_threshold else cfg.forge_compact_threshold_tokens,
+                    explicit_tokens=_effective_explicit_compact_tokens(),
                     ratio=cfg.forge_compact_threshold_ratio,
                     base_url=prov_url,
                     limits=effective_limits,
@@ -1384,7 +1438,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws.mkdir(parents=True, exist_ok=True)
         provider = req.provider or "openai"
         provider_id = (req.provider_id or "").strip() or llm_config.effective_default_provider_id()
-        model = (req.model or "").strip() or llm_config.effective_default_model()
+        raw_model = (req.model or "").strip()
+        if raw_model:
+            model = raw_model
+        else:
+            creds = llm_config.resolve_credentials(provider_id=provider_id, model=None)
+            model = str(creds.get("model") or "").strip() or llm_config.effective_default_model()
         sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
         session = store.create_session(
             workspace=str(ws),
@@ -1397,9 +1456,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"session": session}
 
     def _session_model_context(session: dict[str, Any]) -> tuple[str, str]:
-        sess_model = str(session.get("model") or "").strip() or llm_config.effective_default_model()
+        raw_model = str(session.get("model") or "").strip()
         sess_pid = str(session.get("provider_id") or "").strip() or None
-        creds = llm_config.resolve_credentials(provider_id=sess_pid, model=sess_model or None)
+        creds = llm_config.resolve_credentials(provider_id=sess_pid, model=raw_model or None)
+        sess_model = raw_model or str(creds.get("model") or "").strip() or llm_config.effective_default_model()
         return sess_model, str(creds.get("base_url") or "").strip()
 
     def _session_compact_threshold(session: dict[str, Any]) -> int:
@@ -1414,9 +1474,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not sess_model_name:
             return None
         resolved = resolve_model_limits(sess_model_name, base_url=sess_base_url)
+        explicit_toks = _effective_explicit_compact_tokens()
         ml = describe_compact_threshold(
             sess_model_name,
-            explicit_tokens=0 if cfg.forge_auto_compact_threshold else eff_compact_threshold,
+            explicit_tokens=explicit_toks if explicit_toks > 0 else 0,
             ratio=cfg.forge_compact_threshold_ratio,
             base_url=sess_base_url,
             limits=resolved,
@@ -1637,7 +1698,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return []
         files: list[dict[str, Any]] = []
         for rel_str, p in iter_workspace_files(ws):
-            if any(pat.search(rel_str) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+            if _is_secret_path(rel_str, p):
                 continue
             try:
                 sz = p.stat().st_size
@@ -1919,7 +1980,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             target = resolve_safe_path(ws, path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if _is_denied_secret_path(path, target):
+        if _is_secret_path(path, target):
             raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
@@ -1944,13 +2005,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def get_workspace_memory(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
         for fname in ("FORGE.md", "AGENTS.md"):
-            f = ws / fname
-            if f.is_file():
+            cand = ws / fname
+            if not cand.exists() and not cand.is_symlink():
+                continue
+            try:
+                target = resolve_safe_path(ws, fname)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            if _is_secret_path(fname, target):
+                raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
+            if target.is_file():
+                def _read_mem(p: Path = target) -> str:
+                    with p.open("rb") as fh:
+                        chunk = fh.read(_PREVIEW_MAX_BYTES + 1)
+                    return chunk[:_PREVIEW_MAX_BYTES].decode("utf-8", errors="replace")
+
+                content = await asyncio.to_thread(_read_mem)
                 return {
                     "workspace": str(ws),
                     "filename": fname,
                     "exists": True,
-                    "content": f.read_text(encoding="utf-8", errors="replace"),
+                    "content": content,
                 }
         return {"workspace": str(ws), "filename": "FORGE.md", "exists": False, "content": ""}
 
@@ -1997,7 +2072,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             found: list[dict[str, Any]] = []
             for item in _list_safe_workspace_files(ws, limit=300):
                 fpath = ws / item["path"]
-                if item["size"] > 500_000 or _is_denied_secret_path(item["path"], fpath):
+                if item["size"] > 500_000 or _is_secret_path(item["path"], fpath):
                     continue
                 try:
                     with fpath.open("rb") as fh:
@@ -2025,7 +2100,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         root = await resolve_git_root(ws)
         if root:
             try:
-                return await git_review.review(ws, root, _run_git_cmd, _is_denied_secret_path)
+                return await git_review.review(ws, root, _run_git_cmd, _is_secret_path)
             except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -2088,7 +2163,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             target = resolve_safe_path(ws, req.path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if _is_denied_secret_path(req.path, target):
+        if _is_secret_path(req.path, target):
             raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{req.path}' not found.")
@@ -2114,7 +2189,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not root:
             raise HTTPException(status_code=400, detail="当前工作区不在 Git 仓库内")
         try:
-            output = await git_review.commit(ws, root, req, _run_git_cmd, _is_denied_secret_path)
+            output = await git_review.commit(ws, root, req, _run_git_cmd, _is_secret_path)
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"status": "committed", "output": output}
@@ -2123,14 +2198,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def discard_workspace_git_file(req: WorkspaceGitDiscardRequest) -> dict[str, Any]:
         ws = _resolve_workspace_dir(req.workspace)
         raw_p = (req.path or "").strip()
-        if not raw_p or raw_p in {".", "./", ".\\"}:
+        if not raw_p or raw_p in {".", "./", ".\\"} or any(ord(ch) < 32 for ch in raw_p):
             raise HTTPException(status_code=400, detail="必须指定具体文件路径，禁止批量丢弃整个工作区改动。")
+        if raw_p.startswith(":(") or raw_p.startswith(":"):
+            raise HTTPException(status_code=400, detail="禁止在 git discard 中使用路径魔法语法（pathspec magic）。")
         try:
             target = resolve_safe_path(ws, raw_p)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         rel = target.relative_to(ws.resolve()).as_posix()
-        if not rel or rel == "." or target.is_dir():
+        if not rel or rel == "." or rel.startswith(":(") or target.is_dir():
             raise HTTPException(status_code=400, detail="仅支持丢弃单个文件的改动，不允许指定目录。")
         # Reject symlinks (leaf or intermediate) and sensitive secret paths
         probe = ws.resolve()
@@ -2138,9 +2215,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             probe = probe / part
             if probe.is_symlink():
                 raise HTTPException(status_code=403, detail="禁止对符号链接执行 git discard。")
-        if _is_denied_secret_path(raw_p, target):
+        if _is_secret_path(raw_p, target):
             raise HTTPException(status_code=403, detail="禁止对敏感凭据文件执行 git discard。")
-        rc, _, err = await _run_git_cmd(ws, "checkout", "--", rel, timeout=8.0)
+        rc, _, err = await _run_git_cmd(ws, "--literal-pathspecs", "checkout", "--", rel, timeout=8.0)
         if rc != 0:
             raise HTTPException(status_code=400, detail=err.strip() or "git checkout failed")
         return {"status": "discarded", "path": rel}
@@ -2363,7 +2440,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             target = resolve_safe_path(ws, path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-        if _is_denied_secret_path(path, target):
+        if _is_secret_path(path, target):
             raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{path}' not found.")

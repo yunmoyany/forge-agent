@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -576,12 +577,14 @@ class ExplorerSubagent:
         tool_output_max_chars: int = 30_000,
         doom_loop_threshold: int = 3,
         compact_threshold_tokens: int | None = None,
+        compact_threshold_ratio: float = 0.60,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
         self.max_steps = max_steps
         self.max_token_budget = max_token_budget
         self.doom_loop_threshold = max(2, int(doom_loop_threshold))
+        self.compact_threshold_ratio = float(compact_threshold_ratio or 0.60)
         self.tools = build_readonly_explorer_registry()
         self.hooks = HookEngine(
             [
@@ -589,6 +592,7 @@ class ExplorerSubagent:
                     require_approval_for_edits=True,
                     read_only_tools=self.tools.read_only_names(),
                     plan_only=True,
+                    is_windows=bool(sandbox.mode == "local" and sys.platform == "win32"),
                 )
             ]
         )
@@ -596,16 +600,23 @@ class ExplorerSubagent:
             compact_threshold_tokens is not None and compact_threshold_tokens > 0
         )
         init_model = _opt_str(llm, "model")
-        init_base_url = _opt_str(llm, "base_url")
+        init_base_url = _opt_str(llm, "raw_base_url") or _opt_str(llm, "base_url")
         resolved_compact = (
             int(compact_threshold_tokens)
             if self._compact_threshold_pinned
-            else (resolve_compact_threshold(init_model, base_url=init_base_url) if init_model else 64_000)
+            else (
+                resolve_compact_threshold(
+                    init_model, ratio=self.compact_threshold_ratio, base_url=init_base_url
+                )
+                if init_model
+                else 64_000
+            )
         )
         self.context = ContextManager(
             tool_output_max_chars=tool_output_max_chars,
             compact_threshold_tokens=resolved_compact,
             auto_compact_threshold=not self._compact_threshold_pinned,
+            compact_threshold_ratio=self.compact_threshold_ratio,
         )
 
     async def explore(
@@ -658,6 +669,7 @@ class ExplorerSubagent:
             tool_output_max_chars=self.context.tool_output_max_chars,
             compact_threshold_tokens=self.context.compact_threshold_tokens,
             auto_compact_threshold=not self._compact_threshold_pinned,
+            compact_threshold_ratio=self.compact_threshold_ratio,
         )
         current_model, init_url, init_key = _resolve_subagent_probe_info(self.llm)
         current_endpoint_key = normalize_base_url_key(init_url)
@@ -670,6 +682,7 @@ class ExplorerSubagent:
             served_url = (
                 _opt_str(resp, "endpoint")
                 or _opt_str(self.llm, "last_base_url")
+                or _opt_str(self.llm, "raw_base_url")
                 or _opt_str(self.llm, "base_url")
             )
             if not served_model:
@@ -701,7 +714,9 @@ class ExplorerSubagent:
                 current_model = served_model
                 if served_ep_key:
                     current_endpoint_key = served_ep_key
-            new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
+            new_thresh = resolve_compact_threshold(
+                served_model, ratio=self.compact_threshold_ratio, base_url=served_url
+            )
             if new_thresh != active_ctx.compact_threshold_tokens:
                 active_ctx.compact_threshold_tokens = new_thresh
 
@@ -730,11 +745,30 @@ class ExplorerSubagent:
             try:
                 return await self.llm.complete(messages=msgs, tools=tools)
             except Exception as exc:
-                err_ep = _opt_str(self.llm, "last_base_url") or _opt_str(self.llm, "base_url")
-                calibrated = calibrate_limits_from_error(exc, model=current_model, base_url=err_ep)
-                if calibrated is not None and not self._compact_threshold_pinned and current_model:
+                err_ep = (
+                    _opt_str(self.llm, "last_error_base_url")
+                    or _opt_str(self.llm, "last_base_url")
+                    or _opt_str(self.llm, "raw_base_url")
+                    or _opt_str(self.llm, "base_url")
+                )
+                err_model = _opt_str(self.llm, "last_error_model") or current_model
+                already_cal = bool(
+                    getattr(exc, "_forge_calibrated", False)
+                    or getattr(exc.__cause__, "_forge_calibrated", False)
+                )
+                calibrated = (
+                    None
+                    if already_cal
+                    else calibrate_limits_from_error(exc, model=err_model, base_url=err_ep)
+                )
+                if (
+                    (calibrated is not None or already_cal)
+                    and not self._compact_threshold_pinned
+                    and err_model
+                    and (not current_model or err_model == current_model)
+                ):
                     active_ctx.compact_threshold_tokens = resolve_compact_threshold(
-                        current_model, base_url=err_ep
+                        err_model, ratio=self.compact_threshold_ratio, base_url=err_ep
                     )
                 if not is_context_overflow_error(exc):
                     raise
@@ -773,7 +807,7 @@ class ExplorerSubagent:
                 except (asyncio.TimeoutError, Exception):
                     pass
                 active_ctx.compact_threshold_tokens = resolve_compact_threshold(
-                    current_model, base_url=init_url
+                    current_model, ratio=self.compact_threshold_ratio, base_url=init_url
                 )
             for step in range(1, self.max_steps + 1):
                 if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
@@ -831,6 +865,14 @@ class ExplorerSubagent:
                         )
                         max_out = lim.max_output_tokens if lim is not None else None
                         cap_hint = f" ({max_out} tokens)" if max_out and max_out > 0 else ""
+                        if messages and messages[-1].get("role") == "user":
+                            messages.append(
+                                {
+                                    "role": "assistant",
+                                    "content": (resp.content or "").strip()
+                                    or "[Previous tool call truncated at output limit.]",
+                                }
+                            )
                         messages.append(
                             {
                                 "role": "user",
@@ -1077,6 +1119,7 @@ def build_explorer_subagent_tool(
     tool_output_max_chars: int = 30_000,
     doom_loop_threshold: int = 3,
     compact_threshold_tokens: int | None = None,
+    compact_threshold_ratio: float = 0.60,
 ) -> Tool:
     """Expose `delegate_explore` as a read-only tool in the parent AgentHarness."""
 
@@ -1088,6 +1131,7 @@ def build_explorer_subagent_tool(
         tool_output_max_chars=tool_output_max_chars,
         doom_loop_threshold=doom_loop_threshold,
         compact_threshold_tokens=compact_threshold_tokens,
+        compact_threshold_ratio=compact_threshold_ratio,
     )
 
     async def _delegate_explore(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -1203,6 +1247,7 @@ class WorkerSubagent:
         tool_output_max_chars: int = 30_000,
         doom_loop_threshold: int = 3,
         compact_threshold_tokens: int | None = None,
+        compact_threshold_ratio: float = 0.60,
         store: SessionStore | None = None,
     ) -> None:
         self.llm = llm
@@ -1210,22 +1255,30 @@ class WorkerSubagent:
         self.max_steps = max_steps
         self.max_token_budget = max_token_budget
         self.doom_loop_threshold = max(2, int(doom_loop_threshold))
+        self.compact_threshold_ratio = float(compact_threshold_ratio or 0.60)
         self.store = store
         self.tools = build_worker_registry()
         self._compact_threshold_pinned = (
             compact_threshold_tokens is not None and compact_threshold_tokens > 0
         )
         init_model = _opt_str(llm, "model")
-        init_base_url = _opt_str(llm, "base_url")
+        init_base_url = _opt_str(llm, "raw_base_url") or _opt_str(llm, "base_url")
         resolved_compact = (
             int(compact_threshold_tokens)
             if self._compact_threshold_pinned
-            else (resolve_compact_threshold(init_model, base_url=init_base_url) if init_model else 64_000)
+            else (
+                resolve_compact_threshold(
+                    init_model, ratio=self.compact_threshold_ratio, base_url=init_base_url
+                )
+                if init_model
+                else 64_000
+            )
         )
         self.context = ContextManager(
             tool_output_max_chars=tool_output_max_chars,
             compact_threshold_tokens=resolved_compact,
             auto_compact_threshold=not self._compact_threshold_pinned,
+            compact_threshold_ratio=self.compact_threshold_ratio,
         )
 
     async def execute_task(
@@ -1319,6 +1372,11 @@ class WorkerSubagent:
                 )
 
             workspace_root: Path = active_sandbox.workspace_root
+            worker_deny_dirs = (
+                (self.store.db_path.parent,)
+                if (self.store is not None and getattr(self.store, "db_path", None) is not None)
+                else None
+            )
             hooks = HookEngine(
                 [
                     SecurityPolicyHook(
@@ -1326,6 +1384,8 @@ class WorkerSubagent:
                         read_only_tools=self.tools.read_only_names(),
                         plan_only=False,
                         permission_mode="auto",
+                        is_windows=bool(active_sandbox.mode == "local" and sys.platform == "win32"),
+                        deny_data_dirs=worker_deny_dirs,
                     )
                 ]
             )
@@ -1361,6 +1421,7 @@ class WorkerSubagent:
                 tool_output_max_chars=self.context.tool_output_max_chars,
                 compact_threshold_tokens=self.context.compact_threshold_tokens,
                 auto_compact_threshold=not self._compact_threshold_pinned,
+                compact_threshold_ratio=self.compact_threshold_ratio,
             )
             current_model, init_url, init_key = _resolve_subagent_probe_info(self.llm)
             current_endpoint_key = normalize_base_url_key(init_url)
@@ -1380,7 +1441,7 @@ class WorkerSubagent:
                 except (asyncio.TimeoutError, Exception):
                     pass
                 active_ctx.compact_threshold_tokens = resolve_compact_threshold(
-                    current_model, base_url=init_url
+                    current_model, ratio=self.compact_threshold_ratio, base_url=init_url
                 )
 
             async def _sync_failover_window(resp: LLMResponse) -> None:
@@ -1391,6 +1452,7 @@ class WorkerSubagent:
                 served_url = (
                     _opt_str(resp, "endpoint")
                     or _opt_str(self.llm, "last_base_url")
+                    or _opt_str(self.llm, "raw_base_url")
                     or _opt_str(self.llm, "base_url")
                 )
                 if not served_model:
@@ -1422,7 +1484,9 @@ class WorkerSubagent:
                     current_model = served_model
                     if served_ep_key:
                         current_endpoint_key = served_ep_key
-                new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
+                new_thresh = resolve_compact_threshold(
+                    served_model, ratio=self.compact_threshold_ratio, base_url=served_url
+                )
                 if new_thresh != active_ctx.compact_threshold_tokens:
                     active_ctx.compact_threshold_tokens = new_thresh
 
@@ -1441,13 +1505,32 @@ class WorkerSubagent:
                 try:
                     return await self.llm.complete(messages=msgs, tools=tools)
                 except Exception as exc:
-                    err_ep = _opt_str(self.llm, "last_base_url") or _opt_str(self.llm, "base_url")
-                    calibrated = calibrate_limits_from_error(
-                        exc, model=current_model, base_url=err_ep
+                    err_ep = (
+                        _opt_str(self.llm, "last_error_base_url")
+                        or _opt_str(self.llm, "last_base_url")
+                        or _opt_str(self.llm, "raw_base_url")
+                        or _opt_str(self.llm, "base_url")
                     )
-                    if calibrated is not None and not self._compact_threshold_pinned and current_model:
+                    err_model = _opt_str(self.llm, "last_error_model") or current_model
+                    already_cal = bool(
+                        getattr(exc, "_forge_calibrated", False)
+                        or getattr(exc.__cause__, "_forge_calibrated", False)
+                    )
+                    calibrated = (
+                        None
+                        if already_cal
+                        else calibrate_limits_from_error(
+                            exc, model=err_model, base_url=err_ep
+                        )
+                    )
+                    if (
+                        (calibrated is not None or already_cal)
+                        and not self._compact_threshold_pinned
+                        and err_model
+                        and (not current_model or err_model == current_model)
+                    ):
                         active_ctx.compact_threshold_tokens = resolve_compact_threshold(
-                            current_model, base_url=err_ep
+                            err_model, ratio=self.compact_threshold_ratio, base_url=err_ep
                         )
                     if not is_context_overflow_error(exc):
                         raise
@@ -1519,6 +1602,14 @@ class WorkerSubagent:
                         )
                         max_out = lim.max_output_tokens if lim is not None else None
                         cap_hint = f" ({max_out} tokens)" if max_out and max_out > 0 else ""
+                        if messages and messages[-1].get("role") == "user":
+                            messages.append(
+                                {
+                                    "role": "assistant",
+                                    "content": (resp.content or "").strip()
+                                    or "[Previous tool call truncated at output limit.]",
+                                }
+                            )
                         messages.append(
                             {
                                 "role": "user",
@@ -1696,6 +1787,7 @@ def build_worker_subagent_tool(
     tool_output_max_chars: int = 30_000,
     doom_loop_threshold: int = 3,
     compact_threshold_tokens: int | None = None,
+    compact_threshold_ratio: float = 0.60,
     store: SessionStore | None = None,
     post_hooks: PostToolHookRunner | None = None,
 ) -> Tool:
@@ -1709,6 +1801,7 @@ def build_worker_subagent_tool(
         tool_output_max_chars=tool_output_max_chars,
         doom_loop_threshold=doom_loop_threshold,
         compact_threshold_tokens=compact_threshold_tokens,
+        compact_threshold_ratio=compact_threshold_ratio,
         store=store,
     )
 

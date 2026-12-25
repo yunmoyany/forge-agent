@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+import httpx
 
 from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.context import ContextManager, count_workspace_files
-from forge_agent.core.hooks import HookEngine, SecurityPolicyHook
+from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient, resolve_session_compact_threshold
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.modes import ModeRegistry
@@ -25,6 +28,7 @@ from forge_agent.skills.loader import (
 )
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.builtin import build_default_registry, build_todo_write_tool
+from forge_agent.tools.web_fetch import build_web_fetch_tool
 
 
 def assemble_harness(
@@ -140,6 +144,7 @@ def assemble_harness(
         cfg.forge_enable_explorer_subagent if enable_explorer is None else enable_explorer
     ) and is_complex_repo
     use_explorer = pinned_explorer if pinned_explorer is not None else want_explorer
+    subagent_compact_threshold = None if dynamic_auto_compact else resolved_compact_threshold
     if use_explorer:
         registry.register(
             build_explorer_subagent_tool(
@@ -149,7 +154,8 @@ def assemble_harness(
                 max_token_budget=None,
                 tool_output_max_chars=cfg.forge_tool_output_max_chars,
                 doom_loop_threshold=effective_doom_threshold,
-                compact_threshold_tokens=resolved_compact_threshold,
+                compact_threshold_tokens=subagent_compact_threshold,
+                compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
             )
         )
         if enable_worker_subagent:
@@ -161,7 +167,8 @@ def assemble_harness(
                     max_token_budget=None,
                     tool_output_max_chars=cfg.forge_tool_output_max_chars,
                     doom_loop_threshold=effective_doom_threshold,
-                    compact_threshold_tokens=resolved_compact_threshold,
+                    compact_threshold_tokens=subagent_compact_threshold,
+                    compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
                     store=store if include_todo_tool else None,
                     post_hooks=post_hooks,
                 )
@@ -188,19 +195,40 @@ def assemble_harness(
             if sub_t not in effective_denied_tools:
                 effective_denied_tools.append(sub_t)
 
-    hooks = HookEngine(
-        [
-            SecurityPolicyHook(
-                require_approval_for_edits=require_approval_for_edits,
-                read_only_tools=registry.read_only_names(),
-                plan_only=effective_plan_only,
-                permission_store=effective_perm_store,
-                permission_mode=effective_permission_mode,
-                denied_tools=effective_denied_tools,
-                allowed_tools=active_mode.allowed_tools,
-            )
-        ]
+    is_windows_sandbox = bool(sandbox.mode == "local" and sys.platform == "win32")
+    data_dir = cfg.resolved_db_path().parent
+    security_hook = SecurityPolicyHook(
+        require_approval_for_edits=require_approval_for_edits,
+        read_only_tools=registry.read_only_names(),
+        plan_only=effective_plan_only,
+        permission_store=effective_perm_store,
+        permission_mode=effective_permission_mode,
+        denied_tools=effective_denied_tools,
+        allowed_tools=active_mode.allowed_tools,
+        is_windows=is_windows_sandbox,
+        deny_data_dirs=(data_dir,),
     )
+
+    def _check_web_fetch_redirect(original_url: str, next_url: str) -> tuple[bool, str]:
+        decision = security_hook.evaluate("web_fetch", {"url": next_url})
+        if decision.action == HookAction.DENY:
+            return False, decision.reason
+        if decision.action == HookAction.ALLOW:
+            return True, ""
+        # Allow same-host path redirects after an approved initial host, but block unapproved cross-host redirects.
+        try:
+            orig_host = (httpx.URL(original_url).host or "").lower()
+            next_host = (httpx.URL(next_url).host or "").lower()
+        except (httpx.InvalidURL, ValueError):
+            return False, f"Invalid redirect URL '{next_url}'."
+        if orig_host and orig_host == next_host:
+            return True, ""
+        return False, f"Cross-host redirect to '{next_host or next_url}' requires permission ({decision.reason})"
+
+    if registry.get("web_fetch") is not None:
+        registry.register(build_web_fetch_tool(redirect_policy_check=_check_web_fetch_redirect))
+
+    hooks = HookEngine([security_hook])
     context_mgr = ContextManager(
         tool_output_max_chars=cfg.forge_tool_output_max_chars,
         compact_threshold_tokens=resolved_compact_threshold,

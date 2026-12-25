@@ -7,9 +7,10 @@ import ipaddress
 import re
 import socket
 from html.parser import HTMLParser
-from typing import Any
-from urllib.parse import urljoin, urlparse
+from typing import Any, Callable
+from urllib.parse import urljoin
 
+import httpcore
 import httpx
 
 from forge_agent import __version__
@@ -50,17 +51,109 @@ def _is_unsafe_ip(ip_str: str) -> bool:
     )
 
 
+def _parse_public_url(raw: str) -> tuple[httpx.URL | None, str]:
+    """Parse and IDNA/UTS#46-normalize URLs via httpx.URL without ever raising on malformed inputs."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None, "URL is empty."
+    try:
+        parsed = httpx.URL(cleaned)
+    except (httpx.InvalidURL, ValueError) as exc:
+        return None, f"Blocked malformed URL: {exc}"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None, f"Blocked non-HTTP(S) URL scheme '{parsed.scheme}'."
+    try:
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return None, f"Blocked invalid URL port '{port}'."
+    except ValueError as exc:
+        return None, f"Blocked malformed URL port: {exc}"
+    host = (parsed.host or "").strip().lower().rstrip(".")
+    if not host:
+        return None, "URL is missing a valid hostname."
+    return parsed, ""
+
+
+def _resolve_and_validate_host_ips(host: str, port: int) -> tuple[list[str], str]:
+    """Resolve DNS once and verify EVERY returned IP is globally routable (fail-closed SSRF guard)."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return [], f"Blocked host '{host}': DNS resolution failed (fail-closed SSRF guard)."
+    if not infos:
+        return [], f"Blocked host '{host}': DNS returned no addresses (SSRF guard)."
+    ips: list[str] = []
+    for info in infos:
+        addr = info[4][0]
+        if _is_unsafe_ip(addr):
+            return [], f"Blocked host '{host}' resolving to private/internal IP '{addr}' (SSRF guard)."
+        if addr not in ips:
+            ips.append(addr)
+    return ips, ""
+
+
+class _SSRFPinnedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """DNS-rebinding-safe network backend: resolves DNS once, validates every IP, and dials the pinned IP directly."""
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+        self._inner = inner or httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.AsyncNetworkStream:
+        clean_host = (host or "").strip().lower().rstrip(".")
+        if clean_host in _BLOCKED_HOSTNAMES or clean_host.endswith(".local") or clean_host.endswith(".internal"):
+            raise ValueError(f"Blocked internal/metadata host '{clean_host}' (SSRF guard).")
+        try:
+            ip = ipaddress.ip_address(clean_host)
+            if _is_unsafe_ip(str(ip)):
+                raise ValueError(f"Blocked non-public IP address '{clean_host}' (SSRF guard).")
+            pinned_ips = [str(ip)]
+        except ValueError as exc:
+            if "SSRF guard" in str(exc):
+                raise
+            if _SHORTHAND_IPV4_RE.match(clean_host):
+                raise ValueError(f"Blocked numeric/shorthand IP literal '{clean_host}' (SSRF guard).")
+            pinned_ips, err = await asyncio.to_thread(_resolve_and_validate_host_ips, clean_host, int(port))
+            if err or not pinned_ips:
+                raise ValueError(err or f"Blocked host '{clean_host}' (SSRF guard).")
+
+        last_exc: Exception | None = None
+        for ip_addr in pinned_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    ip_addr,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options: Any = None
+    ) -> httpcore.AsyncNetworkStream:
+        raise ValueError("Unix domain sockets are blocked by SSRF guard.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
 def validate_public_url(url: str, *, resolve_dns: bool = False) -> tuple[bool, str]:
     """Validate that a URL uses http(s) and does not target private/loopback/CGNAT/metadata hosts (SSRF guard)."""
-    raw = (url or "").strip()
-    if not raw:
-        return False, "URL is empty."
-    parsed = urlparse(raw)
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return False, f"Blocked non-HTTP(S) URL scheme '{parsed.scheme}'."
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False, "URL is missing a valid hostname."
+    parsed, parse_err = _parse_public_url(url)
+    if parsed is None:
+        return False, parse_err
+    host = (parsed.host or "").strip().lower().rstrip(".")
     if host in _BLOCKED_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
         return False, f"Blocked internal/metadata host '{host}' (SSRF guard)."
 
@@ -77,18 +170,12 @@ def validate_public_url(url: str, *, resolve_dns: bool = False) -> tuple[bool, s
     if _SHORTHAND_IPV4_RE.match(host):
         return False, f"Blocked numeric/shorthand IP literal '{host}' (SSRF guard)."
 
-    # Optional DNS resolution check at fetch time (prevents DNS rebinding to 127.0.0.1 / 169.254.169.254 / 100.100.100.200)
+    # Optional DNS resolution check at fetch time
     if resolve_dns:
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
-        except OSError:
-            return False, f"Blocked host '{host}': DNS resolution failed (fail-closed SSRF guard)."
-        if not infos:
-            return False, f"Blocked host '{host}': DNS returned no addresses (SSRF guard)."
-        for info in infos:
-            addr = info[4][0]
-            if _is_unsafe_ip(addr):
-                return False, f"Blocked host '{host}' resolving to private/internal IP '{addr}' (SSRF guard)."
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        _ips, err = _resolve_and_validate_host_ips(host, int(port))
+        if err:
+            return False, err
 
     return True, ""
 
@@ -150,24 +237,34 @@ async def fetch_url_safely(
     max_redirects: int = _MAX_REDIRECTS,
     resolve_dns: bool = True,
     transport: httpx.AsyncBaseTransport | None = None,
+    redirect_policy_check: Callable[..., tuple[bool, str]] | None = None,
 ) -> tuple[str, str, str, bool]:
-    """Fetch a public URL with strict pre-hop redirect SSRF validation and bounded streaming download.
+    """Fetch a public URL with DNS-pinned SSRF protection, pre-hop redirect policy validation, and bounded streaming.
 
     Returns `(final_url, content_type, decoded_text, truncated_by_bytes)`.
-    Raises `ValueError` on SSRF violation / excessive redirects or `httpx.HTTPError` on network/HTTP failures.
+    Raises `ValueError` on SSRF/policy violation / excessive redirects or `httpx.HTTPError` on network/HTTP failures.
     """
-    current_url = (url or "").strip()
+    initial_url = (url or "").strip()
+    current_url = initial_url
     ok, reason = await _validate_public_url_async(current_url, resolve_dns=resolve_dns)
     if not ok:
         raise ValueError(reason)
+
+    effective_transport = transport
+    if effective_transport is None and resolve_dns:
+        # Pin validated DNS IP directly at the TCP dial layer to defeat DNS Rebinding (TOCTOU)
+        t = httpx.AsyncHTTPTransport()
+        if hasattr(t, "_pool") and hasattr(t._pool, "_network_backend"):
+            t._pool._network_backend = _SSRFPinnedNetworkBackend(t._pool._network_backend)
+        effective_transport = t
 
     client_kwargs: dict[str, Any] = {
         "timeout": 15.0,
         "follow_redirects": False,
         "headers": {"User-Agent": f"ForgeAgent/{__version__} (+https://github.com/yunmoyany/forge-agent)"},
     }
-    if transport is not None:
-        client_kwargs["transport"] = transport
+    if effective_transport is not None:
+        client_kwargs["transport"] = effective_transport
 
     async with httpx.AsyncClient(**client_kwargs) as client:
         for hop in range(max_redirects + 1):
@@ -183,6 +280,13 @@ async def fetch_url_safely(
                     ok_next, reason_next = await _validate_public_url_async(next_url, resolve_dns=resolve_dns)
                     if not ok_next:
                         raise ValueError(f"Redirect blocked before request — {reason_next}")
+                    if redirect_policy_check is not None:
+                        try:
+                            pol_ok, pol_reason = redirect_policy_check(initial_url, next_url)
+                        except TypeError:
+                            pol_ok, pol_reason = redirect_policy_check(next_url)
+                        if not pol_ok:
+                            raise ValueError(f"Redirect blocked by permission policy — {pol_reason}")
                     current_url = next_url
                     continue
 
@@ -207,12 +311,19 @@ async def fetch_url_safely(
     raise ValueError(f"Too many redirects (exceeded limit of {max_redirects}).")
 
 
-async def _web_fetch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+async def _web_fetch(
+    args: dict[str, Any],
+    ctx: ToolContext,
+    *,
+    redirect_policy_check: Callable[..., tuple[bool, str]] | None = None,
+) -> ToolExecutionResult:
     url = str(args.get("url", "")).strip()
     max_chars = min(150_000, max(500, int(args.get("max_chars", 24_000))))
 
     try:
-        final_url, ctype, raw_text, byte_truncated = await fetch_url_safely(url)
+        final_url, ctype, raw_text, byte_truncated = await fetch_url_safely(
+            url, redirect_policy_check=redirect_policy_check
+        )
     except ValueError as exc:
         return ToolExecutionResult(output=f"Error: {exc}", is_error=True)
     except Exception as exc:
@@ -227,7 +338,12 @@ async def _web_fetch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     )
 
 
-def build_web_fetch_tool() -> Tool:
+def build_web_fetch_tool(
+    *, redirect_policy_check: Callable[..., tuple[bool, str]] | None = None
+) -> Tool:
+    async def _handler(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+        return await _web_fetch(args, ctx, redirect_policy_check=redirect_policy_check)
+
     return Tool(
         name="web_fetch",
         description=(
@@ -247,6 +363,6 @@ def build_web_fetch_tool() -> Tool:
             },
             "required": ["url"],
         },
-        handler=_web_fetch,
+        handler=_handler,
         read_only=True,
     )

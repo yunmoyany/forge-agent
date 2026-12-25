@@ -900,6 +900,7 @@ class ProviderStore:
             if not targets and len(origin_matches) == 1:
                 targets = origin_matches
             storage_entry = limits.to_storage_dict()
+            is_cap_only = not limits.has_numeric_limits()
             for prov in targets:
                 target_model_key = clean_model
                 for m in [prov.get("defaultModel"), *(prov.get("models") or [])]:
@@ -911,7 +912,7 @@ class ProviderStore:
                     str(prov["id"]),
                     {target_model_key: storage_entry},
                     overwrite_user=False,
-                    default_source="error_calibrated",
+                    default_source="fallback_estimate" if is_cap_only else "error_calibrated",
                     sync_to_registry=False,
                 )
         except Exception:
@@ -989,14 +990,44 @@ class ProviderStore:
                 out[clean_mid] = lim.to_storage_dict()
         return out
 
+    def sync_url_limits_to_registry(self, base_url: str) -> None:
+        """Sync all enabled providers sharing `base_url` without sibling providers clobbering each other's overrides."""
+        from forge_agent.core.model_limits import get_model_limits_registry, normalize_base_url_key
+
+        url_key = normalize_base_url_key(base_url)
+        if not url_key:
+            return
+        reg = get_model_limits_registry()
+        enabled = [
+            p
+            for p in self.list_providers(include_disabled=False, include_secret=False)
+            if normalize_base_url_key(str(p.get("baseUrl") or "")) == url_key
+        ]
+        # Apply non-default providers first, then default provider last so default wins on exact conflict.
+        enabled.sort(key=lambda p: (bool(p.get("isDefault")), str(p.get("createdAt") or "")))
+        with self._suppress_calibration_listener():
+            if not enabled:
+                reg.clear_provider_limits(base_url)
+                return
+            reg.sync_provider_limits(base_url, {}, clear_existing_overrides=True)
+            for prov in enabled:
+                reg.sync_provider_limits(
+                    str(prov.get("baseUrl") or base_url),
+                    prov.get("modelLimits"),
+                    clear_existing_overrides=False,
+                )
+
     def sync_all_limits_to_registry(self) -> None:
         """Push all persisted provider model_limits into the global in-memory ModelLimitsRegistry."""
-        from forge_agent.core.model_limits import get_model_limits_registry
+        from forge_agent.core.model_limits import normalize_base_url_key
 
-        reg = get_model_limits_registry()
-        with self._suppress_calibration_listener():
-            for prov in self.list_providers(include_disabled=False, include_secret=False):
-                reg.sync_provider_limits(prov.get("baseUrl", ""), prov.get("modelLimits"))
+        seen_keys: set[str] = set()
+        for prov in self.list_providers(include_disabled=False, include_secret=False):
+            raw_url = str(prov.get("baseUrl") or "")
+            uk = normalize_base_url_key(raw_url)
+            if uk and uk not in seen_keys:
+                seen_keys.add(uk)
+                self.sync_url_limits_to_registry(raw_url)
 
     def _decrypt_stored_key(self, encrypted_value: str) -> tuple[str, bool]:
         raw = (encrypted_value or "").strip()
@@ -1187,10 +1218,7 @@ class ProviderStore:
             )
         created = self.get_provider(pid)
         if created and enabled:
-            from forge_agent.core.model_limits import get_model_limits_registry
-
-            with self._suppress_calibration_listener():
-                get_model_limits_registry().sync_provider_limits(created["baseUrl"], created.get("modelLimits"))
+            self.sync_url_limits_to_registry(created["baseUrl"])
         return created  # type: ignore[return-value]
 
     def update_provider(
@@ -1314,16 +1342,9 @@ class ProviderStore:
 
         updated = self.get_provider(provider_id)
         if updated:
-            from forge_agent.core.model_limits import get_model_limits_registry
-
-            reg = get_model_limits_registry()
             if origin_changed and old_url:
-                reg.clear_provider_limits(old_url)
-            if updated["enabled"]:
-                with self._suppress_calibration_listener():
-                    reg.sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
-            else:
-                reg.clear_provider_limits(updated["baseUrl"])
+                self.sync_url_limits_to_registry(old_url)
+            self.sync_url_limits_to_registry(updated["baseUrl"])
         return updated
 
     def update_provider_model_limits(
@@ -1333,6 +1354,7 @@ class ProviderStore:
         *,
         clear_models: list[str] | None = None,
         overwrite_user: bool = False,
+        merge_partial: bool = False,
         default_source: str = "user_override",
         sync_to_registry: bool = True,
     ) -> dict[str, Any] | None:
@@ -1355,11 +1377,42 @@ class ProviderStore:
                 existing = {}
 
             for rm_mid in clear_models or []:
-                existing.pop(str(rm_mid).strip(), None)
+                rm_low = str(rm_mid).strip().lower()
+                if not rm_low:
+                    continue
+                for k in [k for k in existing if str(k).strip().lower() == rm_low]:
+                    existing.pop(k, None)
 
             normalized = self._normalize_model_limits_map(limits_updates, default_source=default_source)
             for mid, entry in normalized.items():
-                prev = existing.get(mid)
+                # Match existing entry case-insensitively to avoid duplicate keys like `GPT-4o` vs `gpt-4o`
+                existing_key = mid
+                for k in existing:
+                    if str(k).strip().lower() == mid.lower():
+                        existing_key = k
+                        break
+                prev = existing.get(existing_key)
+                new_lim = ModelLimits.from_dict(
+                    entry, model=mid, default_source=default_source  # type: ignore[arg-type]
+                )
+                is_cap_only = new_lim is not None and not new_lim.has_numeric_limits()
+
+                # Capability-only runtime observations merge booleans ONLY without altering numeric source!
+                if is_cap_only and not overwrite_user:
+                    if isinstance(prev, dict):
+                        merged_dict = dict(prev)
+                        for cap_k in ("supportsVision", "supportsReasoning", "supportsTools"):
+                            if cap_k in entry:
+                                if prev.get("source") == "user_override" and cap_k in prev:
+                                    continue
+                                merged_dict[cap_k] = entry[cap_k]
+                        existing[existing_key] = merged_dict
+                    else:
+                        cap_entry = dict(entry)
+                        cap_entry["source"] = "fallback_estimate"
+                        existing[mid] = cap_entry
+                    continue
+
                 if (
                     not overwrite_user
                     and isinstance(prev, dict)
@@ -1367,19 +1420,35 @@ class ProviderStore:
                     and entry.get("source") != "user_override"
                 ):
                     continue
+
+                if overwrite_user and merge_partial and isinstance(prev, dict) and new_lim is not None:
+                    prev_lim = ModelLimits.from_dict(prev, model=mid)
+                    if prev_lim is not None:
+                        merged = merge_limits(new_lim, prev_lim)
+                        if merged is not None:
+                            if existing_key != mid:
+                                existing.pop(existing_key, None)
+                            existing[mid] = merged.to_storage_dict()
+                            continue
+
                 if not overwrite_user and isinstance(prev, dict) and prev.get("source") != "user_override":
                     prev_lim = ModelLimits.from_dict(prev, model=mid)
-                    new_lim = ModelLimits.from_dict(
-                        entry, model=mid, default_source=default_source  # type: ignore[arg-type]
-                    )
                     if prev_lim is not None and new_lim is not None:
-                        if new_lim.source == "api_probe" and prev_lim.source == "error_calibrated":
+                        if not prev_lim.has_numeric_limits() and new_lim.has_numeric_limits():
+                            # Existing entry was capability-only: new numeric probe/calibration sets source
+                            # while retaining observed capability booleans where not explicitly superseded.
+                            merged = merge_limits(new_lim, prev_lim)
+                        elif new_lim.source == "api_probe" and prev_lim.source == "error_calibrated":
                             merged = merge_limits(prev_lim, new_lim)
                         else:
                             merged = merge_limits(new_lim, prev_lim)
                         if merged is not None:
+                            if existing_key != mid:
+                                existing.pop(existing_key, None)
                             existing[mid] = merged.to_storage_dict()
                             continue
+                if existing_key != mid:
+                    existing.pop(existing_key, None)
                 existing[mid] = entry
 
             conn.execute(
@@ -1388,10 +1457,7 @@ class ProviderStore:
             )
         updated = self.get_provider(provider_id)
         if sync_to_registry and updated and updated["enabled"]:
-            from forge_agent.core.model_limits import get_model_limits_registry
-
-            with self._suppress_calibration_listener():
-                get_model_limits_registry().sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
+            self.sync_url_limits_to_registry(updated["baseUrl"])
         return updated
 
     def delete_provider(self, provider_id: str) -> bool:
@@ -1415,5 +1481,5 @@ class ProviderStore:
             from forge_agent.core.model_limits import get_model_limits_registry
 
             get_model_limits_registry().clear_provider_limits(deleted_url)
-            self.sync_all_limits_to_registry()
+            self.sync_url_limits_to_registry(deleted_url)
         return True

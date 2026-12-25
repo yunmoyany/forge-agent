@@ -609,8 +609,13 @@ class AgentHarness:
                 try:
                     llm_resp = await _invoke_llm(llm_messages)
                 except Exception as exc:
-                    err_endpoint = _opt_str(self.llm, "last_base_url") or _opt_str(self.llm, "base_url")
-                    err_model = _opt_str(self.llm, "model")
+                    err_endpoint = (
+                        _opt_str(self.llm, "last_error_base_url")
+                        or _opt_str(self.llm, "last_base_url")
+                        or _opt_str(self.llm, "raw_base_url")
+                        or _opt_str(self.llm, "base_url")
+                    )
+                    err_model = _opt_str(self.llm, "last_error_model") or _opt_str(self.llm, "model")
                     vision_exc = (
                         exc
                         if is_vision_unsupported_error(exc)
@@ -620,10 +625,23 @@ class AgentHarness:
                             else None
                         )
                     )
-                    calibrated = calibrate_limits_from_error(
-                        vision_exc or exc, model=err_model, base_url=err_endpoint
+                    already_cal = bool(
+                        getattr(exc, "_forge_calibrated", False)
+                        or getattr(exc.__cause__, "_forge_calibrated", False)
                     )
-                    if calibrated is not None and self.context.auto_compact_threshold and err_model:
+                    calibrated = (
+                        None
+                        if already_cal
+                        else calibrate_limits_from_error(
+                            vision_exc or exc, model=err_model, base_url=err_endpoint
+                        )
+                    )
+                    if (
+                        (calibrated is not None or already_cal)
+                        and self.context.auto_compact_threshold
+                        and err_model
+                        and (not active_model or err_model == active_model)
+                    ):
                         self.context.compact_threshold_tokens = resolve_compact_threshold(
                             err_model,
                             ratio=self.context.compact_threshold_ratio,
@@ -702,14 +720,36 @@ class AgentHarness:
                             llm_resp = await _invoke_llm(llm_messages)
                         except Exception as retry_exc:
                             exc = retry_exc
-                            calibrated = calibrate_limits_from_error(
-                                exc, model=err_model, base_url=err_endpoint
+                            retry_err_ep = (
+                                _opt_str(self.llm, "last_error_base_url")
+                                or _opt_str(self.llm, "last_base_url")
+                                or _opt_str(self.llm, "raw_base_url")
+                                or _opt_str(self.llm, "base_url")
                             )
-                            if calibrated is not None and self.context.auto_compact_threshold and err_model:
+                            retry_err_model = (
+                                _opt_str(self.llm, "last_error_model") or _opt_str(self.llm, "model")
+                            )
+                            retry_already_cal = bool(
+                                getattr(exc, "_forge_calibrated", False)
+                                or getattr(exc.__cause__, "_forge_calibrated", False)
+                            )
+                            calibrated = (
+                                None
+                                if retry_already_cal
+                                else calibrate_limits_from_error(
+                                    exc, model=retry_err_model, base_url=retry_err_ep
+                                )
+                            )
+                            if (
+                                (calibrated is not None or retry_already_cal)
+                                and self.context.auto_compact_threshold
+                                and retry_err_model
+                                and (not active_model or retry_err_model == active_model)
+                            ):
                                 self.context.compact_threshold_tokens = resolve_compact_threshold(
-                                    err_model,
+                                    retry_err_model,
                                     ratio=self.context.compact_threshold_ratio,
-                                    base_url=err_endpoint,
+                                    base_url=retry_err_ep,
                                 )
                     if llm_resp is None:
                         if not is_context_overflow_error(exc):
@@ -930,6 +970,18 @@ class AgentHarness:
                                     "max_output_tokens": max_out,
                                 },
                             )
+                            # Avoid consecutive `[user, user]` messages on strict alternating-role gateways
+                            # when the discarded truncated tool call happened right after a user message.
+                            tail_msgs = self.store.get_messages(session_id, include_compacted=False)
+                            if tail_msgs and tail_msgs[-1].get("role") == "user":
+                                self.store.append_message(
+                                    session_id=session_id,
+                                    role="assistant",
+                                    content=(
+                                        (llm_resp.content or "").strip()
+                                        or "[Previous tool call truncated at output limit.]"
+                                    ),
+                                )
                             self.store.append_message(
                                 session_id=session_id,
                                 role="user",

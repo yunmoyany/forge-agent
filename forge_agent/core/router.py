@@ -175,8 +175,10 @@ class ModelRouterClient:
     ) -> None:
         self.clients: list[LLMClient] = [primary, *(fallbacks or [])]
         self.model: str = primary.model
-        self.base_url: str = str(getattr(primary, "base_url", "") or "")
+        self.base_url: str = str(getattr(primary, "raw_base_url", "") or getattr(primary, "base_url", "") or "")
         self.last_base_url: str = self.base_url
+        self.last_error_model: str = ""
+        self.last_error_base_url: str = ""
         self.max_retries_per_provider = max(0, max_retries_per_provider)
         self.base_backoff_sec = base_backoff_sec
         self.circuit_failure_threshold = max(1, circuit_failure_threshold)
@@ -223,6 +225,8 @@ class ModelRouterClient:
         prompt_cache_key: str | None = None,
     ) -> LLMResponse:
         self.stats.total_calls += 1
+        self.last_error_model = ""
+        self.last_error_base_url = ""
         last_exc: Exception | None = None
         init_now = time.monotonic()
 
@@ -264,7 +268,7 @@ class ModelRouterClient:
                         call_kwargs["prompt_cache_key"] = prompt_cache_key
                     resp = await client.complete(**call_kwargs)
                     self._record_success(idx)
-                    client_ep = str(getattr(client, "base_url", "") or "")
+                    client_ep = str(getattr(client, "raw_base_url", "") or getattr(client, "base_url", "") or "")
                     if not getattr(resp, "endpoint", "") and client_ep:
                         resp.endpoint = client_ep
                     self.last_base_url = getattr(resp, "endpoint", "") or client_ep
@@ -272,6 +276,10 @@ class ModelRouterClient:
                         self.stats.failovers += 1
                     return resp
                 except Exception as exc:
+                    self.last_error_model = str(getattr(client, "model", "") or "")
+                    self.last_error_base_url = str(
+                        getattr(client, "raw_base_url", "") or getattr(client, "base_url", "") or ""
+                    )
                     category, retry_after = classify_llm_error(exc)
                     if streamed:
                         if on_stream_reset is None:

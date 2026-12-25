@@ -12,7 +12,7 @@ from forge_agent.core.providers import DEFAULT_COMPLETIONS_PATH
 class CreateSessionRequest(BaseModel):
     title: str | None = None
     workspace: str = Field(default="")
-    sandbox_mode: str | None = None
+    sandbox_mode: Literal["local", "docker"] | None = None
     provider: str | None = None
     provider_id: str | None = None
     model: str | None = None

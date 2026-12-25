@@ -1056,7 +1056,8 @@ class OpenAICompatibleClient:
             is_vision_unsupported_error,
         )
 
-        known_limits = get_model_limits_registry().get_known_limits(self.model, base_url=self.base_url)
+        limits_base_url = self.raw_base_url or self.base_url
+        known_limits = get_model_limits_registry().get_known_limits(self.model, base_url=limits_base_url)
         probed_max_out = known_limits.max_output_tokens if known_limits is not None else None
         resolved_max_tokens: int | None = None
         if (
@@ -1105,153 +1106,167 @@ class OpenAICompatibleClient:
             )
             kwargs["tool_choice"] = "auto"
 
-        try:
-            stream = await self._client.chat.completions.create(**kwargs)
-        except BadRequestError as exc:
-            # Self-calibrate exact model limits if the server disclosed context/input/output/vision bounds!
-            calibrated = calibrate_limits_from_error(exc, model=self.model, base_url=self.base_url)
-            # Never swallow context-overflow or vision-unsupported errors into a redundant stream_options retry;
-            # surface immediately so AgentHarness can run emergency compaction or strip images cleanly.
-            if is_context_overflow_error(exc) or is_vision_unsupported_error(exc):
-                raise
-            # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1/GPT-5),
-            # reasoning_content, prompt_cache_key, max_tokens/max_completion_tokens, or structured cache_control;
-            # retry cleanly and remember unsupported capabilities via sticky flags.
-            exc_body = getattr(exc, "body", None)
-            if isinstance(exc_body, dict):
-                err_low = f"{exc} {json.dumps(exc_body, ensure_ascii=False)}".lower()
-            elif isinstance(exc_body, str) and exc_body:
-                err_low = f"{exc} {exc_body}".lower()
-            else:
-                err_low = str(exc).lower()
+        stream: Any = None
+        for _attempt in range(4):
+            try:
+                stream = await self._client.chat.completions.create(**kwargs)
+                break
+            except BadRequestError as exc:
+                # Self-calibrate exact model limits if the server disclosed context/input/output/vision bounds!
+                calibrated = calibrate_limits_from_error(exc, model=self.model, base_url=limits_base_url)
+                try:
+                    setattr(exc, "_forge_calibrated", True)
+                except Exception:
+                    pass
+                # Never swallow context-overflow or vision-unsupported errors into a redundant stream_options retry;
+                # surface immediately so AgentHarness can run emergency compaction or strip images cleanly.
+                if is_context_overflow_error(exc) or is_vision_unsupported_error(exc):
+                    raise
+                if _attempt >= 3:
+                    raise
+                # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1/GPT-5),
+                # reasoning_content, prompt_cache_key, max_tokens/max_completion_tokens, or structured cache_control
+                # — and strict gateways often report only one unsupported parameter per 400 response.
+                # Adapt sequentially (bounded to 3 retries) and remember unsupported capabilities via sticky flags.
+                exc_body = getattr(exc, "body", None)
+                if isinstance(exc_body, dict):
+                    err_low = f"{exc} {json.dumps(exc_body, ensure_ascii=False)}".lower()
+                elif isinstance(exc_body, str) and exc_body:
+                    err_low = f"{exc} {exc_body}".lower()
+                else:
+                    err_low = str(exc).lower()
 
-            retried_change = False
-            # D1: Automatically adapt between `max_tokens` and `max_completion_tokens`
-            if "max_tokens" in kwargs and "max_completion_tokens" in err_low:
-                old_val = kwargs.pop("max_tokens")
-                self._use_max_completion_tokens = True
-                kwargs["max_completion_tokens"] = old_val
-                retried_change = True
-            elif (
-                self._use_max_completion_tokens
-                and "max_completion_tokens" in kwargs
-                and "max_completion_tokens" in err_low
-                and not (calibrated is not None and calibrated.max_output_tokens)
-                and any(
-                    tok in err_low
-                    for tok in (
-                        "unknown",
-                        "unsupported",
-                        "unrecognized",
-                        "not supported",
-                        "not allowed",
-                        "not permitted",
-                        "extra",
-                        "unexpected",
-                        "invalid parameter",
-                        "invalid field",
-                        "use 'max_tokens'",
-                        'use "max_tokens"',
-                        "use `max_tokens`",
+                retried_change = False
+                # D1: Automatically adapt between `max_tokens` and `max_completion_tokens`
+                if "max_tokens" in kwargs and "max_completion_tokens" in err_low:
+                    old_val = kwargs.pop("max_tokens")
+                    self._use_max_completion_tokens = True
+                    kwargs["max_completion_tokens"] = old_val
+                    retried_change = True
+                elif (
+                    self._use_max_completion_tokens
+                    and "max_completion_tokens" in kwargs
+                    and "max_completion_tokens" in err_low
+                    and not (calibrated is not None and calibrated.max_output_tokens)
+                    and any(
+                        tok in err_low
+                        for tok in (
+                            "unknown",
+                            "unsupported",
+                            "unrecognized",
+                            "not supported",
+                            "not allowed",
+                            "not permitted",
+                            "extra",
+                            "unexpected",
+                            "invalid parameter",
+                            "invalid field",
+                            "use 'max_tokens'",
+                            'use "max_tokens"',
+                            "use `max_tokens`",
+                        )
                     )
-                )
-            ):
-                old_val = kwargs.pop("max_completion_tokens")
-                self._use_max_completion_tokens = False
-                kwargs["max_tokens"] = old_val
-                retried_change = True
+                ):
+                    old_val = kwargs.pop("max_completion_tokens")
+                    self._use_max_completion_tokens = False
+                    kwargs["max_tokens"] = old_val
+                    retried_change = True
 
-            if calibrated is not None and calibrated.max_output_tokens:
-                for out_key in ("max_tokens", "max_completion_tokens"):
-                    if out_key in kwargs and int(kwargs[out_key]) > calibrated.max_output_tokens:
-                        kwargs[out_key] = calibrated.max_output_tokens
+                if calibrated is not None and calibrated.max_output_tokens:
+                    for out_key in ("max_tokens", "max_completion_tokens"):
+                        if out_key in kwargs and int(kwargs[out_key]) > calibrated.max_output_tokens:
+                            kwargs[out_key] = calibrated.max_output_tokens
+                            retried_change = True
+
+                # A retry for temperature or content format should still collect usage.
+                if (
+                    "stream_options" in err_low
+                    or "include_usage" in err_low
+                    or not any(
+                        key in err_low
+                        for key in (
+                            "temperature",
+                            "reasoning_content",
+                            "cache_control",
+                            "prompt_cache_key",
+                            "max_tokens",
+                            "max_completion_tokens",
+                        )
+                    )
+                ):
+                    if "stream_options" in kwargs:
+                        kwargs.pop("stream_options", None)
+                        self._disable_stream_options = True
                         retried_change = True
 
-            # A retry for temperature or content format should still collect usage.
-            if (
-                "stream_options" in err_low
-                or "include_usage" in err_low
-                or not any(
-                    key in err_low
-                    for key in (
-                        "temperature",
-                        "reasoning_content",
-                        "cache_control",
-                        "prompt_cache_key",
-                        "max_tokens",
-                        "max_completion_tokens",
+                if "temperature" in err_low and "temperature" in kwargs:
+                    kwargs.pop("temperature", None)
+                    self._disable_temperature = True
+                    retried_change = True
+
+                if "prompt_cache_key" in err_low and "extra_body" in kwargs:
+                    extra = dict(kwargs["extra_body"])
+                    if "prompt_cache_key" in extra:
+                        extra.pop("prompt_cache_key", None)
+                        if extra:
+                            kwargs["extra_body"] = extra
+                        else:
+                            kwargs.pop("extra_body", None)
+                        retried_change = True
+
+                disable_cache_now = use_anthropic_cache and (
+                    "cache_control" in err_low
+                    or (
+                        "temperature" not in err_low
+                        and "stream_options" not in err_low
+                        and "include_usage" not in err_low
+                        and "reasoning_content" not in err_low
+                        and "max_tokens" not in err_low
+                        and "max_completion_tokens" not in err_low
                     )
                 )
-            ):
-                if "stream_options" in kwargs:
-                    kwargs.pop("stream_options", None)
-                    self._disable_stream_options = True
+                if disable_cache_now:
+                    self._disable_anthropic_cache = True
+                    use_anthropic_cache = False
+                    kwargs["messages"] = sanitized_msgs
+                    if tools:
+                        kwargs["tools"] = tools
                     retried_change = True
 
-            if "temperature" in err_low and "temperature" in kwargs:
-                kwargs.pop("temperature", None)
-                self._disable_temperature = True
-                retried_change = True
-
-            if "prompt_cache_key" in err_low and "extra_body" in kwargs:
-                extra = dict(kwargs["extra_body"])
-                if "prompt_cache_key" in extra:
-                    extra.pop("prompt_cache_key", None)
-                    if extra:
-                        kwargs["extra_body"] = extra
-                    else:
-                        kwargs.pop("extra_body", None)
+                if "reasoning_content" in err_low:
+                    needs_reasoning = (
+                        "missing" in err_low
+                        or "required" in err_low
+                        or ("must" in err_low and "must not" not in err_low)
+                    )
+                    target_keep = bool(needs_reasoning)
+                    self._wire_reasoning_override = target_keep
+                    self._backfill_missing_reasoning = target_keep
+                    get_model_limits_registry().record_runtime_capability(
+                        limits_base_url,
+                        self.model,
+                        supports_reasoning=target_keep,
+                    )
+                    retried_msgs = _prepare_wire_messages(
+                        messages,
+                        keep_reasoning_content=target_keep,
+                        backfill_missing_reasoning=target_keep,
+                    )
+                    kwargs["messages"] = (
+                        inject_anthropic_cache_control(retried_msgs) if use_anthropic_cache else retried_msgs
+                    )
                     retried_change = True
 
-            disable_cache_now = use_anthropic_cache and (
-                "cache_control" in err_low
-                or (
-                    "temperature" not in err_low
-                    and "stream_options" not in err_low
-                    and "include_usage" not in err_low
-                    and "reasoning_content" not in err_low
-                    and "max_tokens" not in err_low
-                    and "max_completion_tokens" not in err_low
-                )
-            )
-            if disable_cache_now:
-                self._disable_anthropic_cache = True
-                use_anthropic_cache = False
-                kwargs["messages"] = sanitized_msgs
-                if tools:
-                    kwargs["tools"] = tools
-                retried_change = True
-
-            if "reasoning_content" in err_low:
-                needs_reasoning = (
-                    "missing" in err_low
-                    or "required" in err_low
-                    or ("must" in err_low and "must not" not in err_low)
-                )
-                target_keep = bool(needs_reasoning)
-                self._wire_reasoning_override = target_keep
-                self._backfill_missing_reasoning = target_keep
-                get_model_limits_registry().record_runtime_capability(
-                    self.base_url,
-                    self.model,
-                    supports_reasoning=target_keep,
-                )
-                retried_msgs = _prepare_wire_messages(
-                    messages,
-                    keep_reasoning_content=target_keep,
-                    backfill_missing_reasoning=target_keep,
-                )
-                kwargs["messages"] = (
-                    inject_anthropic_cache_control(retried_msgs) if use_anthropic_cache else retried_msgs
-                )
-                retried_change = True
-
-            if not retried_change:
+                if not retried_change:
+                    raise
+            except Exception as exc:
+                calibrate_limits_from_error(exc, model=self.model, base_url=limits_base_url)
+                try:
+                    setattr(exc, "_forge_calibrated", True)
+                except Exception:
+                    pass
                 raise
-            stream = await self._client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            calibrate_limits_from_error(exc, model=self.model, base_url=self.base_url)
-            raise
+        assert stream is not None
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
@@ -1414,7 +1429,7 @@ class OpenAICompatibleClient:
         if structured_reasoning_seen and reasoning_content and self._wire_reasoning_override is None:
             self._wire_reasoning_override = True
             get_model_limits_registry().record_runtime_capability(
-                self.base_url,
+                limits_base_url,
                 self.model,
                 supports_reasoning=True,
             )

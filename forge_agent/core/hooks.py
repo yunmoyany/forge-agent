@@ -6,13 +6,96 @@ import re
 import sys
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Protocol
 
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.tools.web_fetch import validate_public_url
 
-_WIN_ENV_VAR_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%|![A-Za-z_][A-Za-z0-9_]*!")
-_SHELL_GLOB_RE = re.compile(r"[*?\[\]]")
+_WIN_ENV_VAR_RE = re.compile(r"%[^%\s]+%|![^!\s]+!")
+_SHELL_GLOB_RE = re.compile(r"[*?\[\]{}]")
+
+
+def normalize_secret_check_path(raw: str) -> str:
+    """Normalize path segments to defeat Windows NTFS ADS (`::$DATA`), trailing-dot dirs (`.forge./`),
+    and trailing spaces before screening against `DENY_PATH_PATTERNS`.
+    """
+    s = (raw or "").strip().replace("\\", "/")
+    if not s:
+        return ""
+    parts = s.split("/")
+    cleaned: list[str] = []
+    for idx, seg in enumerate(parts):
+        if idx == 0 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":":
+            cleaned.append(seg)
+            continue
+        # Strip Windows NTFS Alternate Data Streams (e.g. `.env::$DATA` -> `.env`, `key.pem:stream` -> `key.pem`)
+        if ":" in seg:
+            seg = seg.split(":", 1)[0]
+        # Preserve `.` and `..` traversal markers, strip Windows trailing dots/spaces on normal names
+        if seg not in {".", ".."}:
+            seg = seg.rstrip(". ")
+        cleaned.append(seg)
+    return "/".join(cleaned)
+
+
+_DATA_DIR_SENSITIVE_FILENAMES = frozenset(
+    {
+        ".secret.key",
+        "llm_config.json",
+        "mcp_servers.json",
+        "forge.db",
+        "forge.db-wal",
+        "forge.db-shm",
+        "hooks.json",
+        "permissions.json",
+        "modes.json",
+    }
+)
+
+
+def matches_denied_secret_path(
+    raw_path: str,
+    *,
+    resolved_path: Path | None = None,
+    extra_deny_dirs: tuple[Path, ...] = (),
+) -> bool:
+    """Canonical defense-in-depth check against `DENY_PATH_PATTERNS` and Desktop `data_dir` control files."""
+    cands: list[str] = []
+    if raw_path:
+        stripped = raw_path.strip()
+        if stripped:
+            cands.append(stripped)
+            norm = normalize_secret_check_path(stripped)
+            if norm and norm != stripped:
+                cands.append(norm)
+    if resolved_path is not None:
+        try:
+            r_posix = resolved_path.resolve().as_posix()
+        except OSError:
+            r_posix = str(resolved_path).replace("\\", "/")
+        cands.append(r_posix)
+        r_norm = normalize_secret_check_path(r_posix)
+        if r_norm and r_norm != r_posix:
+            cands.append(r_norm)
+        if extra_deny_dirs:
+            try:
+                r_obj = resolved_path.resolve()
+                fname = normalize_secret_check_path(r_obj.name).lower()
+                if fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env"):
+                    for ddir in extra_deny_dirs:
+                        try:
+                            r_obj.relative_to(ddir.resolve())
+                            return True
+                        except (OSError, ValueError):
+                            continue
+            except OSError:
+                pass
+    for cand in cands:
+        for pat in SecurityPolicyHook.DENY_PATH_PATTERNS:
+            if pat.search(cand):
+                return True
+    return False
 
 
 @dataclass(slots=True)
@@ -69,7 +152,10 @@ def parse_shell_command(cmd: str, *, is_windows: bool | None = None) -> ParsedSh
             i += 1
             continue
         if not in_single:
-            if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+            if ch == "`" or (not win and ch == "$"):
+                # Catch $(...), $'...' ANSI-C quoting, ${var} expansion, and $var on POSIX
+                has_subst = True
+            elif win and ch == "$" and i + 1 < n and cmd[i + 1] == "(":
                 has_subst = True
             if win and not in_double and ch == "^":
                 # cmd.exe caret escape can smuggle `&`, `|`, `>`, or split secret filenames
@@ -100,6 +186,9 @@ def parse_shell_command(cmd: str, *, is_windows: bool | None = None) -> ParsedSh
         buf.append(ch)
         i += 1
     _flush()
+    if in_single or in_double or escape:
+        # Unbalanced quotes / trailing escape fail closed (prevents cross-dialect quote smuggling)
+        has_subst = True
     return ParsedShellCommand(
         clauses=clauses or ([cmd.strip()] if cmd.strip() else []),
         has_redirection=has_redir,
@@ -108,33 +197,37 @@ def parse_shell_command(cmd: str, *, is_windows: bool | None = None) -> ParsedSh
 
 
 def _extract_shell_secret_candidates(cmd: str) -> list[str]:
-    """Extract raw, de-quoted/de-escaped, and trailing-dot-stripped tokens for secret-file screening.
+    """Extract raw, de-quoted/de-escaped, ADS-stripped, and trailing-dot-stripped tokens for secret-file screening.
 
     Catches obfuscations like `cat .e''nv`, `cat .e""nv`, `cat .e\\nv`, `cat .e^nv`,
-    and Windows trailing-dot bypasses like `cat .forge/.secret.key.`.
+    Windows NTFS ADS `cat .env::$DATA`, and trailing-dot dirs like `cat .forge./.secret.key.`.
     """
     candidates: list[str] = []
+
+    def _add(tok: str) -> None:
+        if not tok:
+            return
+        candidates.append(tok)
+        norm = normalize_secret_check_path(tok)
+        if norm and norm != tok:
+            candidates.append(norm)
+
     # 1. Word-level split preserving intra-word quotes so `.e''nv` collapses to `.env`
     for word in re.split(r"[\s;|&<>(),=]+", cmd):
         if not word:
             continue
-        candidates.append(word)
-        candidates.append(word.rstrip(". "))
+        _add(word)
         unquoted = re.sub(r"[\"'^]", "", word)
         if unquoted:
-            candidates.append(unquoted)
-            candidates.append(unquoted.rstrip(". "))
+            _add(unquoted)
         # Also collapse POSIX backslash escapes inside a word (e.g. `.e\nv` -> `.env`)
         # without mangling Windows directory separators like `.forge\.secret.key`
         if "\\" in unquoted:
             bs_collapsed = re.sub(r"\\([A-Za-z0-9._-])", r"\1", unquoted)
-            candidates.append(bs_collapsed)
-            candidates.append(bs_collapsed.rstrip(". "))
+            _add(bs_collapsed)
     # 2. Classic separator split (for quoted arguments like open('.env'))
     for tok in re.split(r"[\s;|&<>\"'=(),]+", cmd):
-        if tok:
-            candidates.append(tok)
-            candidates.append(tok.rstrip(". "))
+        _add(tok)
     return candidates
 
 
@@ -167,11 +260,15 @@ class SecurityPolicyHook:
         re.compile(r"\b(?:curl|wget)\b.*\|\s*(?:sh|bash|zsh|pwsh|powershell)\b", re.IGNORECASE),
     ]
 
-    # Sensitive secret file patterns blocked from reading/writing
+    # Sensitive secret & control file patterns blocked from reading/writing
     DENY_PATH_PATTERNS = [
         re.compile(r"(^|[\\/])\.env(\.|$)", re.IGNORECASE),
         re.compile(r"(^|[\\/])id_(?:rsa|ed25519|ecdsa|dsa)(\.|$)|\.pem$|\.key$", re.IGNORECASE),
-        re.compile(r"(^|[\\/])\.forge[\\/](?:\.secret\.key|llm_config\.json|mcp_servers\.json|forge\.db(?:-(?:wal|shm))?)$", re.IGNORECASE),
+        re.compile(
+            r"(^|[\\/])\.forge[\\/](?:\.secret\.key|llm_config\.json|mcp_servers\.json|"
+            r"hooks\.json|permissions\.json|modes\.json|forge\.db(?:-(?:wal|shm))?)$",
+            re.IGNORECASE,
+        ),
         re.compile(r"(^|[\\/])\.(?:npmrc|netrc|pypirc)$", re.IGNORECASE),
     ]
 
@@ -237,6 +334,8 @@ class SecurityPolicyHook:
         permission_mode: str | None = None,
         denied_tools: set[str] | tuple[str, ...] | None = None,
         allowed_tools: set[str] | tuple[str, ...] | None = None,
+        is_windows: bool | None = None,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     ) -> None:
         self.require_approval_for_edits = require_approval_for_edits
         self.read_only_tools: set[str] = set(read_only_tools or set())
@@ -244,6 +343,8 @@ class SecurityPolicyHook:
         self.permission_store = permission_store
         self.denied_tools: set[str] = set(denied_tools or ())
         self.allowed_tools: set[str] = set(allowed_tools or ())
+        self.is_windows: bool | None = is_windows
+        self.deny_data_dirs: tuple[Path, ...] = tuple(Path(p) for p in (deny_data_dirs or ()))
         if permission_mode in {"strict", "default", "auto", "turbo"}:
             self.permission_mode = permission_mode
         else:
@@ -288,41 +389,38 @@ class SecurityPolicyHook:
             "grep_search", "lsp_diagnostics", "code_symbols", "git_inspect",
         }:
             raw_path = str(arguments.get("path", "")).strip()
-            norm_path = raw_path.rstrip(". ")
-            for cand in (raw_path, norm_path):
-                if not cand:
-                    continue
-                for pat in self.DENY_PATH_PATTERNS:
-                    if pat.search(cand):
-                        return HookDecision(
-                            action=HookAction.DENY,
-                            reason=f"Blocked access to sensitive secret path '{raw_path}'.",
-                            risk_level="high",
-                        )
+            if raw_path and matches_denied_secret_path(raw_path, extra_deny_dirs=self.deny_data_dirs):
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=f"Blocked access to sensitive secret path '{raw_path}'.",
+                    risk_level="high",
+                )
             if tool_name == "git_inspect":
                 raw_ref = str(arguments.get("ref", "")).strip()
                 if ":" in raw_ref:
-                    ref_parts = [p.strip().rstrip(". ") for p in raw_ref.split(":") if p.strip()]
-                    ref_parts.append(raw_ref.rsplit(":", 1)[1].strip().rstrip(". "))
+                    ref_parts = [p.strip() for p in raw_ref.split(":") if p.strip()]
+                    ref_parts.append(raw_ref.rsplit(":", 1)[1].strip())
                     for ref_target in ref_parts:
-                        for pat in self.DENY_PATH_PATTERNS:
-                            if pat.search(ref_target):
-                                return HookDecision(
-                                    action=HookAction.DENY,
-                                    reason=f"Blocked git_inspect ref targeting sensitive secret path '{raw_ref}'.",
-                                    risk_level="high",
-                                )
+                        if matches_denied_secret_path(ref_target, extra_deny_dirs=self.deny_data_dirs):
+                            return HookDecision(
+                                action=HookAction.DENY,
+                                reason=f"Blocked git_inspect ref targeting sensitive secret path '{raw_ref}'.",
+                                risk_level="high",
+                            )
             if tool_name == "grep_search":
                 raw_glob = str(arguments.get("glob", "") or "").strip()
                 if raw_glob:
                     glob_check = raw_glob.lstrip("!*").rstrip(". *")
-                    for cand in (raw_glob, glob_check):
-                        if any(pat.search(cand) for pat in self.DENY_PATH_PATTERNS) or ".forge" in cand.lower():
-                            return HookDecision(
-                                action=HookAction.DENY,
-                                reason=f"Blocked grep_search glob targeting sensitive secret pattern '{raw_glob}'.",
-                                risk_level="high",
-                            )
+                    if (
+                        matches_denied_secret_path(raw_glob, extra_deny_dirs=self.deny_data_dirs)
+                        or matches_denied_secret_path(glob_check, extra_deny_dirs=self.deny_data_dirs)
+                        or ".forge" in normalize_secret_check_path(raw_glob).lower()
+                    ):
+                        return HookDecision(
+                            action=HookAction.DENY,
+                            reason=f"Blocked grep_search glob targeting sensitive secret pattern '{raw_glob}'.",
+                            risk_level="high",
+                        )
         if tool_name == "apply_patch":
             patch_txt = str(arguments.get("patch", ""))
             for line in patch_txt.splitlines():
@@ -330,14 +428,12 @@ class SecurityPolicyHook:
                     cand = line[4:].strip().split("\t", 1)[0].strip()
                     if cand.startswith(("a/", "b/")):
                         cand = cand[2:]
-                    norm_cand = cand.rstrip(". ")
-                    for pat in self.DENY_PATH_PATTERNS:
-                        if pat.search(cand) or pat.search(norm_cand):
-                            return HookDecision(
-                                action=HookAction.DENY,
-                                reason=f"Blocked apply_patch targeting sensitive secret path '{cand}'.",
-                                risk_level="high",
-                            )
+                    if matches_denied_secret_path(cand, extra_deny_dirs=self.deny_data_dirs):
+                        return HookDecision(
+                            action=HookAction.DENY,
+                            reason=f"Blocked apply_patch targeting sensitive secret path '{cand}'.",
+                            risk_level="high",
+                        )
 
         # 2. Read-only inspection, progressive skill loading, isolated explorer subagent,
         #    and any explicitly registered read-only tools (excluding `web_fetch`, which has its own
@@ -446,18 +542,25 @@ class SecurityPolicyHook:
                         risk_level="high",
                     )
 
-            # Block shell commands that reference sensitive secret files (including quote/dot/escape obfuscations)
+            # Block shell commands that reference sensitive secret files (including quote/dot/escape/ADS obfuscations)
             for tok in _extract_shell_secret_candidates(cmd):
-                for pat in self.DENY_PATH_PATTERNS:
-                    if pat.search(tok):
-                        return HookDecision(
-                            action=HookAction.DENY,
-                            reason=f"Blocked shell command referencing sensitive secret file: '{cmd}'.",
-                            risk_level="high",
-                        )
+                if matches_denied_secret_path(tok, extra_deny_dirs=self.deny_data_dirs):
+                    return HookDecision(
+                        action=HookAction.DENY,
+                        reason=f"Blocked shell command referencing sensitive secret file: '{cmd}'.",
+                        risk_level="high",
+                    )
 
-            parsed = parse_shell_command(cmd)
+            parsed = parse_shell_command(cmd, is_windows=self.is_windows)
             clauses = parsed.clauses
+
+            def _has_unsafe_reader_target(c: str) -> bool:
+                low_c = c.lower()
+                if low_c.startswith(("cat ", "head ", "tail ", "type ")):
+                    rest = c.split(None, 1)[1] if " " in c else ""
+                    if _SHELL_GLOB_RE.search(rest) or ".forge" in low_c:
+                        return True
+                return False
 
             def _is_safe_clause(c: str) -> bool:
                 matched = any(
@@ -466,12 +569,9 @@ class SecurityPolicyHook:
                 )
                 if not matched:
                     return False
-                # Never auto-allow shell file-readers with wildcard globs or `.forge` targets (e.g. `cat .en*`)
-                low_c = c.lower()
-                if low_c.startswith(("cat ", "head ", "tail ")):
-                    rest = c.split(None, 1)[1] if " " in c else ""
-                    if _SHELL_GLOB_RE.search(rest) or ".forge" in low_c:
-                        return False
+                # Never auto-allow shell file-readers with wildcard globs, brace expansions, or `.forge` targets
+                if _has_unsafe_reader_target(c):
+                    return False
                 return True
 
             # Evaluate user DENY rules against both full command and every individual clause first
@@ -516,14 +616,18 @@ class SecurityPolicyHook:
             if (
                 self.permission_mode == "auto"
                 and clauses
+                and not parsed.has_redirection
                 and not parsed.has_substitution
                 and not any(p.search(cmd) for p in self.AUTO_HIGH_RISK_PATTERNS)
             ):
                 def _is_auto_dev_clause(c: str) -> bool:
-                    return any(
+                    matched = any(
                         c == prefix or c.startswith(prefix + " ") or (prefix.endswith(" ") and c.startswith(prefix))
                         for prefix in self.AUTO_DEV_BASH_PREFIXES
                     )
+                    if not matched or _has_unsafe_reader_target(c):
+                        return False
+                    return True
 
                 if all(_is_auto_dev_clause(c) for c in clauses):
                     return HookDecision(

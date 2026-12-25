@@ -72,18 +72,39 @@ def canonical_target_for_tool(tool_name: str, arguments: dict[str, Any]) -> str:
     if tool_name in _FILE_PATH_TOOLS:
         return _normalize_rel_path(str(arguments.get("path", "")))
     if tool_name == "web_fetch":
-        parsed = urlparse(str(arguments.get("url", "")).strip())
-        host = (parsed.hostname or "").lower().rstrip(".")
-        path = parsed.path or "/"
-        return f"{host}{path}" if host else str(arguments.get("url", "")).strip()
+        raw_url = str(arguments.get("url", "")).strip()
+        try:
+            import httpx
+
+            parsed = httpx.URL(raw_url)
+            host = (parsed.host or "").lower().rstrip(".")
+            path = parsed.path or "/"
+            return f"{host}{path}" if host else raw_url
+        except Exception:
+            try:
+                parsed_u = urlparse(raw_url)
+                host = (parsed_u.hostname or "").lower().rstrip(".")
+                path = parsed_u.path or "/"
+                return f"{host}{path}" if host else raw_url
+            except ValueError:
+                return raw_url
     return "*"
 
 
 def derive_permission_rule(tool_name: str, arguments: dict[str, Any]) -> str:
     """Derive a sensible, safe wildcard rule when the user clicks 'Always Allow' on an approval card."""
     if tool_name == "web_fetch":
-        parsed = urlparse(str(arguments.get("url", "")).strip())
-        host = (parsed.hostname or "").lower().rstrip(".")
+        raw_url = str(arguments.get("url", "")).strip()
+        host = ""
+        try:
+            import httpx
+
+            host = (httpx.URL(raw_url).host or "").lower().rstrip(".")
+        except Exception:
+            try:
+                host = (urlparse(raw_url).hostname or "").lower().rstrip(".")
+            except ValueError:
+                host = ""
         return f"web_fetch:{host}*" if host else "web_fetch:*"
     if tool_name == "run_bash":
         cmd = str(arguments.get("command", "")).strip()

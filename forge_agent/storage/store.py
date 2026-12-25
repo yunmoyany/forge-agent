@@ -807,7 +807,7 @@ class SessionStore:
                 SELECT seq, substr(content, 1, CASE WHEN length(content) > 1400 THEN 1000 ELSE 1400 END) AS head,
                        CASE WHEN length(content) > 1400 THEN substr(content, -400) ELSE '' END AS tail
                 FROM messages WHERE session_id = ? AND seq <= ? AND role = 'user'
-                AND COALESCE(name, '') NOT IN ('scoped_rules', 'stuck_guard')
+                AND COALESCE(name, '') NOT IN ('scoped_rules', 'stuck_guard', 'continuation')
                 AND content NOT LIKE '[Stop Completion Gate Blocked%'
                 AND content NOT LIKE 'Output limit reached. Continue exactly%'
             """
