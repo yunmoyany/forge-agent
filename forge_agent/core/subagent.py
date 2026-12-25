@@ -20,6 +20,12 @@ from forge_agent.core.llm import (
     is_context_overflow_error,
     resolve_compact_threshold,
 )
+from forge_agent.core.model_limits import (
+    calibrate_limits_from_error,
+    ensure_model_limits,
+    normalize_base_url_key,
+    resolve_model_limits,
+)
 from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.redaction import format_redaction_notice, redact_secrets, redact_text
 from forge_agent.core.stuck import StuckDetector
@@ -59,6 +65,58 @@ def _resolve_served_endpoint(client: LLMClient, response: LLMResponse) -> str:
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()
     return ""
+
+
+def _opt_str(obj: Any, attr: str) -> str:
+    val = getattr(obj, attr, "")
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _resolve_subagent_probe_info(
+    llm: Any,
+    *,
+    target_model: str = "",
+    target_endpoint: str = "",
+) -> tuple[str, str, str]:
+    """Extract `(model, probe_url, api_key)` from a primary or matching failover LLM client."""
+    raw_clients = getattr(llm, "clients", None)
+    clients = list(raw_clients) if isinstance(raw_clients, (list, tuple)) and raw_clients else [llm]
+    matched = clients[0]
+
+    if target_model or target_endpoint:
+        t_model = target_model.strip().lower()
+        t_ep_key = normalize_base_url_key(target_endpoint)
+        exact = None
+        ep_match = None
+        model_match = None
+        for c in clients:
+            c_model = _opt_str(c, "model").lower()
+            c_raw = _opt_str(c, "raw_base_url")
+            c_base = _opt_str(c, "base_url")
+            c_ep_keys = {normalize_base_url_key(u) for u in (c_raw, c_base) if u}
+            ep_ok = bool(t_ep_key and t_ep_key in c_ep_keys)
+            model_ok = bool(t_model and c_model == t_model)
+            if ep_ok and model_ok:
+                exact = c
+                break
+            if ep_ok and ep_match is None:
+                ep_match = c
+            if model_ok and model_match is None:
+                model_match = c
+        matched = exact or ep_match or model_match or clients[0]
+
+    model = target_model.strip() or _opt_str(matched, "model") or _opt_str(llm, "model")
+    matched_raw = _opt_str(matched, "raw_base_url")
+    matched_base = _opt_str(matched, "base_url")
+    probe_url = matched_raw or matched_base or target_endpoint.strip() or _opt_str(llm, "base_url")
+    t_ep_clean = target_endpoint.strip()
+    matched_keys = {normalize_base_url_key(u) for u in (matched_raw, matched_base) if u}
+    if t_ep_clean and matched_keys and normalize_base_url_key(t_ep_clean) not in matched_keys:
+        probe_url = t_ep_clean
+        api_key = ""
+    else:
+        api_key = _opt_str(matched, "_api_key")
+    return model, probe_url, api_key
 
 
 def _record_call(parent: ToolContext | None, sub_id: str, purpose: str,
@@ -537,9 +595,8 @@ class ExplorerSubagent:
         self._compact_threshold_pinned = (
             compact_threshold_tokens is not None and compact_threshold_tokens > 0
         )
-        raw_model = getattr(llm, "model", "")
-        init_model = raw_model.strip() if isinstance(raw_model, str) else ""
-        init_base_url = str(getattr(llm, "base_url", "") or "").strip()
+        init_model = _opt_str(llm, "model")
+        init_base_url = _opt_str(llm, "base_url")
         resolved_compact = (
             int(compact_threshold_tokens)
             if self._compact_threshold_pinned
@@ -602,25 +659,51 @@ class ExplorerSubagent:
             compact_threshold_tokens=self.context.compact_threshold_tokens,
             auto_compact_threshold=not self._compact_threshold_pinned,
         )
-        raw_primary_model = getattr(self.llm, "model", "")
-        current_model = raw_primary_model.strip() if isinstance(raw_primary_model, str) else ""
+        current_model, init_url, init_key = _resolve_subagent_probe_info(self.llm)
+        current_endpoint_key = normalize_base_url_key(init_url)
 
-        def _sync_failover_window(resp: LLMResponse) -> None:
-            nonlocal current_model
+        async def _sync_failover_window(resp: LLMResponse) -> None:
+            nonlocal current_model, current_endpoint_key
             if self._compact_threshold_pinned:
                 return
-            served_model = str(getattr(resp, "model", "") or "").strip()
-            served_url = str(
-                getattr(resp, "endpoint", "")
-                or getattr(self.llm, "last_base_url", "")
-                or getattr(self.llm, "base_url", "")
-                or ""
-            ).strip()
-            if served_model:
-                new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
-                if served_model != current_model or new_thresh != active_ctx.compact_threshold_tokens:
-                    current_model = served_model
-                    active_ctx.compact_threshold_tokens = new_thresh
+            served_model = _opt_str(resp, "model")
+            served_url = (
+                _opt_str(resp, "endpoint")
+                or _opt_str(self.llm, "last_base_url")
+                or _opt_str(self.llm, "base_url")
+            )
+            if not served_model:
+                return
+            served_ep_key = normalize_base_url_key(served_url)
+            if served_model != current_model or (
+                served_ep_key and served_ep_key != current_endpoint_key
+            ):
+                if served_url.lower().startswith(("http://", "https://")):
+                    _, probe_url, probe_key = _resolve_subagent_probe_info(
+                        self.llm,
+                        target_model=served_model,
+                        target_endpoint=served_url,
+                    )
+                    target_url = probe_url or served_url
+                    if target_url.lower().startswith(("http://", "https://")):
+                        try:
+                            await asyncio.wait_for(
+                                ensure_model_limits(
+                                    served_model,
+                                    base_url=target_url,
+                                    api_key=probe_key,
+                                    timeout=2.0,
+                                ),
+                                timeout=2.3,
+                            )
+                        except (asyncio.TimeoutError, Exception):
+                            pass
+                current_model = served_model
+                if served_ep_key:
+                    current_endpoint_key = served_ep_key
+            new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
+            if new_thresh != active_ctx.compact_threshold_tokens:
+                active_ctx.compact_threshold_tokens = new_thresh
 
         total_tokens = 0
         prompt_tokens = 0
@@ -635,6 +718,8 @@ class ExplorerSubagent:
         latency_ms: int | None = None
         stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
         stuck_halted = False
+        truncated_tool_retries = 0
+        max_truncated_tool_retries = 1
         prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
         last_prompt_tokens: int | None = None
 
@@ -645,6 +730,12 @@ class ExplorerSubagent:
             try:
                 return await self.llm.complete(messages=msgs, tools=tools)
             except Exception as exc:
+                err_ep = _opt_str(self.llm, "last_base_url") or _opt_str(self.llm, "base_url")
+                calibrated = calibrate_limits_from_error(exc, model=current_model, base_url=err_ep)
+                if calibrated is not None and not self._compact_threshold_pinned and current_model:
+                    active_ctx.compact_threshold_tokens = resolve_compact_threshold(
+                        current_model, base_url=err_ep
+                    )
                 if not is_context_overflow_error(exc):
                     raise
                 reduced = _prune_ephemeral_messages(
@@ -667,6 +758,23 @@ class ExplorerSubagent:
         )
 
         try:
+            if (
+                not self._compact_threshold_pinned
+                and current_model
+                and init_url.lower().startswith(("http://", "https://"))
+            ):
+                try:
+                    await asyncio.wait_for(
+                        ensure_model_limits(
+                            current_model, base_url=init_url, api_key=init_key, timeout=2.0
+                        ),
+                        timeout=2.3,
+                    )
+                except (asyncio.TimeoutError, Exception):
+                    pass
+                active_ctx.compact_threshold_tokens = resolve_compact_threshold(
+                    current_model, base_url=init_url
+                )
             for step in range(1, self.max_steps + 1):
                 if _exhausted(parent_ctx, total_tokens, self.max_token_budget):
                     status = "budget_exceeded"
@@ -687,7 +795,7 @@ class ExplorerSubagent:
                     last_prompt_tokens = resp.prompt_tokens
                     prune_state["pruned_delta"] = 0
                     prune_state["_last_observed_tokens"] = resp.prompt_tokens
-                _sync_failover_window(resp)
+                await _sync_failover_window(resp)
                 cost_usd = round(
                     cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, resp),
                     6,
@@ -708,6 +816,32 @@ class ExplorerSubagent:
                     break
 
                 if resp.finish_reason in {"length", "max_tokens", "content_filter"}:
+                    if (
+                        resp.finish_reason in {"length", "max_tokens"}
+                        and resp.tool_calls
+                        and truncated_tool_retries < max_truncated_tool_retries
+                        and step < self.max_steps
+                    ):
+                        truncated_tool_retries += 1
+                        served_ep = _resolve_served_endpoint(self.llm, resp)
+                        lim = (
+                            resolve_model_limits(current_model, base_url=served_ep)
+                            if current_model
+                            else None
+                        )
+                        max_out = lim.max_output_tokens if lim is not None else None
+                        cap_hint = f" ({max_out} tokens)" if max_out and max_out > 0 else ""
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"[Output Limit Reached] Your previous tool call was truncated by the model's "
+                                    f"output token limit{cap_hint} and was NOT executed. Issue a smaller, more "
+                                    f"concise tool call and keep reasoning brief, then retry."
+                                ),
+                            }
+                        )
+                        continue
                     status = "incomplete"
                     partial_note = (resp.content or "").strip()
                     inspected_str = ", ".join(files_inspected) or "none"
@@ -865,7 +999,7 @@ class ExplorerSubagent:
                     last_prompt_tokens = synth.prompt_tokens
                     prune_state["pruned_delta"] = 0
                     prune_state["_last_observed_tokens"] = synth.prompt_tokens
-                _sync_failover_window(synth)
+                await _sync_failover_window(synth)
                 cost_usd = round(
                     cost_usd + _record_call(parent_ctx, sub_id, "delegate_explore", self.llm, synth),
                     6,
@@ -1081,9 +1215,8 @@ class WorkerSubagent:
         self._compact_threshold_pinned = (
             compact_threshold_tokens is not None and compact_threshold_tokens > 0
         )
-        raw_model = getattr(llm, "model", "")
-        init_model = raw_model.strip() if isinstance(raw_model, str) else ""
-        init_base_url = str(getattr(llm, "base_url", "") or "").strip()
+        init_model = _opt_str(llm, "model")
+        init_base_url = _opt_str(llm, "base_url")
         resolved_compact = (
             int(compact_threshold_tokens)
             if self._compact_threshold_pinned
@@ -1229,29 +1362,75 @@ class WorkerSubagent:
                 compact_threshold_tokens=self.context.compact_threshold_tokens,
                 auto_compact_threshold=not self._compact_threshold_pinned,
             )
-            raw_primary_model = getattr(self.llm, "model", "")
-            current_model = raw_primary_model.strip() if isinstance(raw_primary_model, str) else ""
+            current_model, init_url, init_key = _resolve_subagent_probe_info(self.llm)
+            current_endpoint_key = normalize_base_url_key(init_url)
 
-            def _sync_failover_window(resp: LLMResponse) -> None:
-                nonlocal current_model
+            if (
+                not self._compact_threshold_pinned
+                and current_model
+                and init_url.lower().startswith(("http://", "https://"))
+            ):
+                try:
+                    await asyncio.wait_for(
+                        ensure_model_limits(
+                            current_model, base_url=init_url, api_key=init_key, timeout=2.0
+                        ),
+                        timeout=2.3,
+                    )
+                except (asyncio.TimeoutError, Exception):
+                    pass
+                active_ctx.compact_threshold_tokens = resolve_compact_threshold(
+                    current_model, base_url=init_url
+                )
+
+            async def _sync_failover_window(resp: LLMResponse) -> None:
+                nonlocal current_model, current_endpoint_key
                 if self._compact_threshold_pinned:
                     return
-                served_model = str(getattr(resp, "model", "") or "").strip()
-                served_url = str(
-                    getattr(resp, "endpoint", "")
-                    or getattr(self.llm, "last_base_url", "")
-                    or getattr(self.llm, "base_url", "")
-                    or ""
-                ).strip()
-                if served_model:
-                    new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
-                    if served_model != current_model or new_thresh != active_ctx.compact_threshold_tokens:
-                        current_model = served_model
-                        active_ctx.compact_threshold_tokens = new_thresh
+                served_model = _opt_str(resp, "model")
+                served_url = (
+                    _opt_str(resp, "endpoint")
+                    or _opt_str(self.llm, "last_base_url")
+                    or _opt_str(self.llm, "base_url")
+                )
+                if not served_model:
+                    return
+                served_ep_key = normalize_base_url_key(served_url)
+                if served_model != current_model or (
+                    served_ep_key and served_ep_key != current_endpoint_key
+                ):
+                    if served_url.lower().startswith(("http://", "https://")):
+                        _, probe_url, probe_key = _resolve_subagent_probe_info(
+                            self.llm,
+                            target_model=served_model,
+                            target_endpoint=served_url,
+                        )
+                        target_url = probe_url or served_url
+                        if target_url.lower().startswith(("http://", "https://")):
+                            try:
+                                await asyncio.wait_for(
+                                    ensure_model_limits(
+                                        served_model,
+                                        base_url=target_url,
+                                        api_key=probe_key,
+                                        timeout=2.0,
+                                    ),
+                                    timeout=2.3,
+                                )
+                            except (asyncio.TimeoutError, Exception):
+                                pass
+                    current_model = served_model
+                    if served_ep_key:
+                        current_endpoint_key = served_ep_key
+                new_thresh = resolve_compact_threshold(served_model, base_url=served_url)
+                if new_thresh != active_ctx.compact_threshold_tokens:
+                    active_ctx.compact_threshold_tokens = new_thresh
 
             worker_fingerprints: dict[str, tuple[int, str]] = {}
             stuck_detector = StuckDetector(threshold=self.doom_loop_threshold, max_nudges=2)
             stuck_halted = False
+            truncated_tool_retries = 0
+            max_truncated_tool_retries = 1
             prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
             last_prompt_tokens: int | None = None
 
@@ -1262,6 +1441,14 @@ class WorkerSubagent:
                 try:
                     return await self.llm.complete(messages=msgs, tools=tools)
                 except Exception as exc:
+                    err_ep = _opt_str(self.llm, "last_base_url") or _opt_str(self.llm, "base_url")
+                    calibrated = calibrate_limits_from_error(
+                        exc, model=current_model, base_url=err_ep
+                    )
+                    if calibrated is not None and not self._compact_threshold_pinned and current_model:
+                        active_ctx.compact_threshold_tokens = resolve_compact_threshold(
+                            current_model, base_url=err_ep
+                        )
                     if not is_context_overflow_error(exc):
                         raise
                     reduced = _prune_ephemeral_messages(
@@ -1306,7 +1493,7 @@ class WorkerSubagent:
                     last_prompt_tokens = resp.prompt_tokens
                     prune_state["pruned_delta"] = 0
                     prune_state["_last_observed_tokens"] = resp.prompt_tokens
-                _sync_failover_window(resp)
+                await _sync_failover_window(resp)
                 cost_usd = round(
                     cost_usd + _record_call(parent_ctx, sub_id, "delegate_task", self.llm, resp),
                     6,
@@ -1317,6 +1504,33 @@ class WorkerSubagent:
                     final_report = "Worker token budget reached."
                     break
                 if resp.finish_reason in {"length", "max_tokens", "content_filter"}:
+                    if (
+                        resp.finish_reason in {"length", "max_tokens"}
+                        and resp.tool_calls
+                        and truncated_tool_retries < max_truncated_tool_retries
+                        and step < self.max_steps
+                    ):
+                        truncated_tool_retries += 1
+                        served_ep = _resolve_served_endpoint(self.llm, resp)
+                        lim = (
+                            resolve_model_limits(current_model, base_url=served_ep)
+                            if current_model
+                            else None
+                        )
+                        max_out = lim.max_output_tokens if lim is not None else None
+                        cap_hint = f" ({max_out} tokens)" if max_out and max_out > 0 else ""
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"[Output Limit Reached] Your previous tool call was truncated by the model's "
+                                    f"output token limit{cap_hint} and was NOT executed. Split large file "
+                                    f"writes/edits into smaller incremental `write_file` / `edit_file` calls and "
+                                    f"keep reasoning concise, then retry."
+                                ),
+                            }
+                        )
+                        continue
                     status = "incomplete"
                     final_report = "Worker response was incomplete."
                     break

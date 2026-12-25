@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import platform
 from pathlib import Path
@@ -825,6 +826,10 @@ class ContextManager:
         workspace_root: Path,
         sandbox_mode: str,
         active_todos: list[dict[str, Any]] | None = None,
+        context_window: int | None = None,
+        effective_input_limit: int | None = None,
+        max_output_tokens: int | None = None,
+        limit_source: str = "",
     ) -> dict[str, Any]:
         """White-box `/context` token breakdown by component (Claude Code style)."""
         est = self.estimate_text_tokens
@@ -903,11 +908,30 @@ class ContextManager:
         total_est = sys_tok + ws_tok + conv_tok + tool_tok + compaction_tok
         limit = max(1, self.compact_threshold_tokens)
         pct = min(100, round((total_est / limit) * 100))
+        eff_win = (
+            int(effective_input_limit)
+            if isinstance(effective_input_limit, int)
+            and not isinstance(effective_input_limit, bool)
+            and effective_input_limit > 0
+            else (
+                int(context_window)
+                if isinstance(context_window, int)
+                and not isinstance(context_window, bool)
+                and context_window > 0
+                else None
+            )
+        )
+        win_pct = min(100, round((total_est / eff_win) * 100)) if eff_win else None
         return {
             "total_tokens_est": total_est,
             "compact_threshold_tokens": limit,
             "pressure_pct": pct,
             "free_tokens_est": max(0, limit - total_est),
+            "context_window": context_window,
+            "effective_input_limit": effective_input_limit,
+            "max_output_tokens": max_output_tokens,
+            "limit_source": limit_source,
+            "window_pressure_pct": win_pct,
             "active_messages": total_active,
             "compacted_messages": compacted_count,
             "prunable_tool_outputs": prunable_tools,
@@ -1254,11 +1278,32 @@ class ContextManager:
         usage = None
         # Use LLM semantic distillation whenever an LLM client is supplied
         if llm is not None:
-            transcript_cap = (
+            base_cap = (
                 12_000
                 if int(self.compact_threshold_tokens) <= 64_000
                 else min(64_000, max(16_000, int(self.compact_threshold_tokens) // 4))
             )
+            raw_m = getattr(llm, "model", "")
+            llm_model = raw_m.strip() if isinstance(raw_m, str) else ""
+            raw_last_url = getattr(llm, "last_base_url", "")
+            raw_base_url = getattr(llm, "base_url", "")
+            llm_url = (
+                raw_last_url.strip()
+                if isinstance(raw_last_url, str) and raw_last_url.strip()
+                else (raw_base_url.strip() if isinstance(raw_base_url, str) else "")
+            )
+            probed_max_out: int | None = None
+            transcript_cap = base_cap
+            if llm_model:
+                from forge_agent.core.model_limits import resolve_model_limits
+
+                lim = resolve_model_limits(llm_model, base_url=llm_url)
+                eff_in = lim.effective_input_limit()
+                if eff_in and eff_in > 0:
+                    cjk_safe_cap = max(2_000, int(eff_in * 0.55 * 1.5))
+                    transcript_cap = min(base_cap, cjk_safe_cap)
+                if lim.max_output_tokens and lim.max_output_tokens > 0:
+                    probed_max_out = int(lim.max_output_tokens)
             transcript = self._transcript(older, snapshot, max_chars=transcript_cap)
             focus_clause = (
                 f"\nUser preservation focus: prioritize retaining details about: {focus.strip()}"
@@ -1279,7 +1324,20 @@ class ContextManager:
                 {"role": "user", "content": f"Conversation history to condense:\n\n{transcript}"},
             ]
             try:
-                resp = await asyncio.wait_for(llm.complete(messages=condense_msgs, tools=[]), timeout=60.0)
+                complete_kwargs: dict[str, Any] = {"messages": condense_msgs, "tools": []}
+                if probed_max_out is not None:
+                    try:
+                        sig = inspect.signature(llm.complete)
+                        params = sig.parameters
+                        accepts_max_tokens = (
+                            "max_tokens" in params
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                        )
+                    except (TypeError, ValueError):
+                        accepts_max_tokens = False
+                    if accepts_max_tokens:
+                        complete_kwargs["max_tokens"] = min(4096, probed_max_out)
+                resp = await asyncio.wait_for(llm.complete(**complete_kwargs), timeout=60.0)
                 from forge_agent.core.llm import estimate_llm_cost_usd
 
                 model = resp.model or llm.model

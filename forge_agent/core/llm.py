@@ -117,13 +117,29 @@ _GATEWAY_ROUTING_SUFFIXES = frozenset({
 })
 
 
-def _split_model_id(model: str) -> tuple[str, str, bool, bool]:
+_OLLAMA_LOCAL_TAG_RE = re.compile(
+    r"^(?:"
+    r"latest"
+    r"|\d+(?:\.\d+)?[bm](?:$|[-_])"
+    r"|\d+[km](?:$|[-_])"
+    r"|i?q\d"
+    r"|(?:fp16|bf16|f16|f32|fp8|instruct|chat|base)(?:$|[-_])"
+    r")"
+    r"|(?:^|[-_])(?:i?q\d(?:_[a-z0-9]+)*|fp16|bf16|f16|f32)$",
+    re.IGNORECASE,
+)
+
+
+def _split_model_id(model: str, base_url: str = "") -> tuple[str, str, bool, bool]:
     """Split a model ID into `(base_id, tag_suffix, is_local_tag, is_free_tier)`.
 
     - Strips `provider/` path prefixes from `base_id` (e.g. `openai/o3` -> `o3`).
+    - Recognizes OpenAI fine-tune IDs (`ft:<base>:<org>:...`) as cloud models (`is_local_tag=False`).
     - Distinguishes gateway routing suffixes (`:free`, `:thinking`, `:nitro`, `:online`,
       `:extended`, `:floor`, `:exacto`, or any `provider/model:suffix` with `/` before `:`)
-      from local Ollama model tags (e.g. `qwen2.5-coder:7b`, `deepseek-v4:7b`, `llama3.1:128k`).
+      and cloud deployment tags (`ep-2025:v1`, `deepseek-v3:250324`) from local Ollama
+      model tags (e.g. `qwen2.5-coder:7b`, `deepseek-v4:7b`, `llama3.1:128k`, or any `:` tag
+      on a local endpoint).
     """
     raw = (model or "").strip().lower()
     if not raw:
@@ -131,13 +147,27 @@ def _split_model_id(model: str) -> tuple[str, str, bool, bool]:
     if raw.startswith(("arn:", "http")):
         base = raw.rsplit("/", 1)[-1] if raw.startswith("arn:") and "/" in raw else raw
         return base, "", False, False
+    if raw.startswith("ft:"):
+        parts = raw.split(":")
+        base_part = parts[1] if len(parts) >= 2 and parts[1] else raw
+        base = base_part.rsplit("/", 1)[-1] if "/" in base_part else base_part
+        suffix = ":".join(parts[2:]) if len(parts) > 2 else ""
+        return base, suffix, False, False
 
     if ":" in raw:
         head, suffix = raw.rsplit(":", 1)
         has_slash_before_colon = "/" in head
         is_routing = has_slash_before_colon or (suffix in _GATEWAY_ROUTING_SUFFIXES)
-        is_local_tag = not is_routing
         is_free_tier = suffix == "free"
+        if is_routing:
+            is_local_tag = False
+        else:
+            local_endpoint = False
+            if base_url:
+                from forge_agent.core.providers import is_local_base_url
+
+                local_endpoint = is_local_base_url(base_url)
+            is_local_tag = local_endpoint or bool(_OLLAMA_LOCAL_TAG_RE.search(suffix))
         base = head.rsplit("/", 1)[-1] if "/" in head else head
         return base, suffix, is_local_tag, is_free_tier
 
@@ -158,7 +188,7 @@ def estimate_llm_cost_usd(
 
     if base_url and is_local_base_url(base_url):
         return 0.0
-    m, _suffix, is_local_tag, is_free_tier = _split_model_id(model)
+    m, _suffix, is_local_tag, is_free_tier = _split_model_id(model, base_url=base_url)
     # Local Ollama model tags (e.g. qwen2.5-coder:7b, llama3.1:8b) and :free gateway tiers cost $0.00
     if is_local_tag or is_free_tier:
         return 0.0
@@ -228,7 +258,7 @@ def pricing_info(model: str, base_url: str = "") -> dict[str, Any]:
 
     if base_url and is_local_base_url(base_url):
         return {"status": "local", "reason": "local_endpoint"}
-    m, _suffix, is_local_tag, is_free_tier = _split_model_id(model)
+    m, _suffix, is_local_tag, is_free_tier = _split_model_id(model, base_url=base_url)
     if is_free_tier:
         return {"status": "known", "reason": "free_tier"}
     if is_local_tag:
@@ -265,7 +295,7 @@ def infer_model_context_window_fallback(model: str, *, base_url: str = "") -> in
     raw = (model or "").strip().lower()
     if not raw:
         return 128_000
-    base, _suffix, is_local_tag, _is_free = _split_model_id(raw)
+    base, _suffix, is_local_tag, _is_free = _split_model_id(raw, base_url=base_url)
 
     # Guard known output-cap suffixes (MiniMax-M1-80k / 40k have 1M context; 80k/40k is output budget)
     is_minimax_m1_outcap = "minimax-m1" in base and any(
@@ -403,6 +433,9 @@ def describe_compact_threshold(
             "max_input_tokens": max_in,
             "max_output_tokens": max_out,
             "effective_input_limit": input_ceiling,
+            "supports_vision": eff_limits.supports_vision,
+            "supports_reasoning": eff_limits.supports_reasoning,
+            "supports_tools": eff_limits.supports_tools,
             "source": eff_limits.source,
             "detail": eff_limits.detail,
             "policy": "explicit_override",
@@ -446,6 +479,9 @@ def describe_compact_threshold(
         "max_output_tokens": max_out,
         "effective_input_limit": input_ceiling,
         "output_reserve": output_reserve,
+        "supports_vision": eff_limits.supports_vision,
+        "supports_reasoning": eff_limits.supports_reasoning,
+        "supports_tools": eff_limits.supports_tools,
         "source": eff_limits.source,
         "detail": eff_limits.detail,
         "policy": policy,
@@ -525,6 +561,10 @@ class LLMClient(Protocol):
     ) -> LLMResponse: ...
 
 
+_DATA_IMAGE_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+(?:;base64)?,[a-z0-9+/=_-]+", re.IGNORECASE)
+_IMAGE_BLOCK_TYPES = frozenset({"image_url", "input_image", "image"})
+
+
 def _rough_tokens(text: str) -> int:
     """CJK-aware rough token estimator (~4 chars/token for ASCII, ~1.5 chars/token for non-ASCII)."""
     if not text:
@@ -532,6 +572,55 @@ def _rough_tokens(text: str) -> int:
     non_ascii = sum(1 for ch in text if ord(ch) > 127)
     ascii_chars = len(text) - non_ascii
     return max(1, int((ascii_chars / 4.0) + (non_ascii / 1.5)))
+
+
+def _rough_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    """Vision-safe fallback token estimator that counts image blocks/data URIs as 1024 tokens each."""
+    if not messages:
+        return 1
+    vision_tokens = 0
+    normalized: list[dict[str, Any]] | None = None
+
+    def _strip_data_images(val: str) -> str:
+        nonlocal vision_tokens
+        if "data:image/" not in val:
+            return val
+        cleaned, count = _DATA_IMAGE_URI_RE.subn("", val)
+        if count:
+            vision_tokens += count * 1024
+        return cleaned
+
+    for idx, msg in enumerate(messages):
+        content = msg.get("content")
+        if isinstance(content, list):
+            if normalized is None:
+                normalized = list(messages[:idx])
+            clean_blocks: list[Any] = []
+            for block in content:
+                if isinstance(block, dict):
+                    btype = str(block.get("type") or "").lower()
+                    if btype in _IMAGE_BLOCK_TYPES:
+                        vision_tokens += 1024
+                        clean_blocks.append({"type": "image_url"})
+                        continue
+                    text_val = block.get("text")
+                    if isinstance(text_val, str) and "data:image/" in text_val:
+                        clean_blocks.append({**block, "text": _strip_data_images(text_val)})
+                        continue
+                elif isinstance(block, str) and "data:image/" in block:
+                    clean_blocks.append(_strip_data_images(block))
+                    continue
+                clean_blocks.append(block)
+            normalized.append({**msg, "content": clean_blocks})
+        elif isinstance(content, str) and "data:image/" in content:
+            if normalized is None:
+                normalized = list(messages[:idx])
+            normalized.append({**msg, "content": _strip_data_images(content)})
+        elif normalized is not None:
+            normalized.append(msg)
+
+    raw = json.dumps(normalized if normalized is not None else messages, ensure_ascii=False)
+    return max(1, _rough_tokens(raw) + vision_tokens)
 
 
 _OVERFLOW_PATTERNS = (
@@ -713,7 +802,12 @@ def _is_direct_openai_url(base_url: str) -> bool:
 
 
 def supports_wire_reasoning_content(model: str, base_url: str = "") -> bool:
-    """True for explicit reasoning models that require `reasoning_content` preserved on tool-call turns."""
+    """True for explicit or dynamically observed reasoning models that preserve `reasoning_content` on tool-call turns."""
+    from forge_agent.core.model_limits import get_model_limits_registry
+
+    known = get_model_limits_registry().get_known_limits(model, base_url=base_url)
+    if known is not None and known.supports_reasoning is not None:
+        return bool(known.supports_reasoning)
     m = (model or "").lower()
     return any(tok in m for tok in ("reasoner", "r1", "qwq", "thinking"))
 
@@ -844,6 +938,7 @@ class OpenAICompatibleClient:
         from forge_agent.core.providers import (
             DEFAULT_COMPLETIONS_PATH,
             is_local_base_url,
+            is_reasoning_only_temp_model,
             resolve_openai_sdk_base_url,
         )
 
@@ -880,6 +975,7 @@ class OpenAICompatibleClient:
         self._disable_stream_options: bool = False
         self._disable_temperature: bool = False
         self._disable_anthropic_cache: bool = False
+        self._use_max_completion_tokens: bool = is_reasoning_only_temp_model(clean_model)
 
         stream_timeout = Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
         http_client = None
@@ -954,20 +1050,50 @@ class OpenAICompatibleClient:
             kwargs["temperature"] = self.temperature
 
         effective_max_tokens = max_tokens if max_tokens is not None else self.max_tokens
-        from forge_agent.core.model_limits import calibrate_limits_from_error, get_model_limits_registry
+        from forge_agent.core.model_limits import (
+            calibrate_limits_from_error,
+            get_model_limits_registry,
+            is_vision_unsupported_error,
+        )
 
         known_limits = get_model_limits_registry().get_known_limits(self.model, base_url=self.base_url)
         probed_max_out = known_limits.max_output_tokens if known_limits is not None else None
+        resolved_max_tokens: int | None = None
         if (
             isinstance(effective_max_tokens, int)
             and not isinstance(effective_max_tokens, bool)
             and effective_max_tokens > 0
         ):
+            resolved_max_tokens = effective_max_tokens
             if probed_max_out and probed_max_out > 0:
-                effective_max_tokens = min(effective_max_tokens, probed_max_out)
-            kwargs["max_tokens"] = effective_max_tokens
+                resolved_max_tokens = min(resolved_max_tokens, probed_max_out)
         elif effective_max_tokens is None and _is_direct_anthropic_url(self.base_url):
-            kwargs["max_tokens"] = min(probed_max_out, 32_768) if (probed_max_out and probed_max_out > 0) else 8192
+            resolved_max_tokens = (
+                min(probed_max_out, 32_768) if (probed_max_out and probed_max_out > 0) else 8192
+            )
+
+        if resolved_max_tokens is not None:
+            # D10: Pre-flight `input + max_tokens <= context_window` clamp for unified window pools
+            if (
+                known_limits is not None
+                and known_limits.context_window
+                and known_limits.context_window > 0
+                and not (
+                    known_limits.max_input_tokens
+                    and known_limits.max_input_tokens > 0
+                    and known_limits.max_input_tokens < known_limits.context_window
+                )
+            ):
+                est_in = _rough_messages_tokens(sanitized_msgs) + (
+                    _rough_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0
+                )
+                if est_in + resolved_max_tokens > known_limits.context_window:
+                    resolved_max_tokens = min(
+                        resolved_max_tokens,
+                        max(512, known_limits.context_window - est_in - 512),
+                    )
+            out_param = "max_completion_tokens" if self._use_max_completion_tokens else "max_tokens"
+            kwargs[out_param] = resolved_max_tokens
 
         clean_cache_key = (prompt_cache_key or "").strip() if isinstance(prompt_cache_key, str) else ""
         if clean_cache_key and _is_direct_openai_url(self.base_url):
@@ -982,14 +1108,14 @@ class OpenAICompatibleClient:
         try:
             stream = await self._client.chat.completions.create(**kwargs)
         except BadRequestError as exc:
-            # Self-calibrate exact model limits if the server disclosed context/input/output bounds!
+            # Self-calibrate exact model limits if the server disclosed context/input/output/vision bounds!
             calibrated = calibrate_limits_from_error(exc, model=self.model, base_url=self.base_url)
-            # Never swallow context-overflow errors into a redundant stream_options retry;
-            # surface immediately so AgentHarness can run emergency compaction & recover.
-            if is_context_overflow_error(exc):
+            # Never swallow context-overflow or vision-unsupported errors into a redundant stream_options retry;
+            # surface immediately so AgentHarness can run emergency compaction or strip images cleanly.
+            if is_context_overflow_error(exc) or is_vision_unsupported_error(exc):
                 raise
             # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1/GPT-5),
-            # reasoning_content, prompt_cache_key, max_tokens, or structured cache_control blocks;
+            # reasoning_content, prompt_cache_key, max_tokens/max_completion_tokens, or structured cache_control;
             # retry cleanly and remember unsupported capabilities via sticky flags.
             exc_body = getattr(exc, "body", None)
             if isinstance(exc_body, dict):
@@ -1000,14 +1126,46 @@ class OpenAICompatibleClient:
                 err_low = str(exc).lower()
 
             retried_change = False
-            if (
-                calibrated is not None
-                and calibrated.max_output_tokens
-                and "max_tokens" in kwargs
-                and int(kwargs["max_tokens"]) > calibrated.max_output_tokens
-            ):
-                kwargs["max_tokens"] = calibrated.max_output_tokens
+            # D1: Automatically adapt between `max_tokens` and `max_completion_tokens`
+            if "max_tokens" in kwargs and "max_completion_tokens" in err_low:
+                old_val = kwargs.pop("max_tokens")
+                self._use_max_completion_tokens = True
+                kwargs["max_completion_tokens"] = old_val
                 retried_change = True
+            elif (
+                self._use_max_completion_tokens
+                and "max_completion_tokens" in kwargs
+                and "max_completion_tokens" in err_low
+                and not (calibrated is not None and calibrated.max_output_tokens)
+                and any(
+                    tok in err_low
+                    for tok in (
+                        "unknown",
+                        "unsupported",
+                        "unrecognized",
+                        "not supported",
+                        "not allowed",
+                        "not permitted",
+                        "extra",
+                        "unexpected",
+                        "invalid parameter",
+                        "invalid field",
+                        "use 'max_tokens'",
+                        'use "max_tokens"',
+                        "use `max_tokens`",
+                    )
+                )
+            ):
+                old_val = kwargs.pop("max_completion_tokens")
+                self._use_max_completion_tokens = False
+                kwargs["max_tokens"] = old_val
+                retried_change = True
+
+            if calibrated is not None and calibrated.max_output_tokens:
+                for out_key in ("max_tokens", "max_completion_tokens"):
+                    if out_key in kwargs and int(kwargs[out_key]) > calibrated.max_output_tokens:
+                        kwargs[out_key] = calibrated.max_output_tokens
+                        retried_change = True
 
             # A retry for temperature or content format should still collect usage.
             if (
@@ -1015,7 +1173,14 @@ class OpenAICompatibleClient:
                 or "include_usage" in err_low
                 or not any(
                     key in err_low
-                    for key in ("temperature", "reasoning_content", "cache_control", "prompt_cache_key", "max_tokens")
+                    for key in (
+                        "temperature",
+                        "reasoning_content",
+                        "cache_control",
+                        "prompt_cache_key",
+                        "max_tokens",
+                        "max_completion_tokens",
+                    )
                 )
             ):
                 if "stream_options" in kwargs:
@@ -1045,6 +1210,8 @@ class OpenAICompatibleClient:
                     and "stream_options" not in err_low
                     and "include_usage" not in err_low
                     and "reasoning_content" not in err_low
+                    and "max_tokens" not in err_low
+                    and "max_completion_tokens" not in err_low
                 )
             )
             if disable_cache_now:
@@ -1064,6 +1231,11 @@ class OpenAICompatibleClient:
                 target_keep = bool(needs_reasoning)
                 self._wire_reasoning_override = target_keep
                 self._backfill_missing_reasoning = target_keep
+                get_model_limits_registry().record_runtime_capability(
+                    self.base_url,
+                    self.model,
+                    supports_reasoning=target_keep,
+                )
                 retried_msgs = _prepare_wire_messages(
                     messages,
                     keep_reasoning_content=target_keep,
@@ -1083,6 +1255,9 @@ class OpenAICompatibleClient:
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        structured_reasoning_seen = False
+        think_state = "init"  # "init" | "inside" | "done"
+        think_buf = ""
         tc_acc: dict[int, dict[str, str]] = {}
         next_slot = 0
         index_to_slot: dict[int, int] = {}
@@ -1092,6 +1267,20 @@ class OpenAICompatibleClient:
         cache_reported = False
         finish_reason = "stop"
         response_model = ""
+
+        async def _emit_content(text: str) -> None:
+            if not text:
+                return
+            content_parts.append(text)
+            if on_delta is not None:
+                await on_delta(text)
+
+        async def _emit_reasoning(text: str) -> None:
+            if not text:
+                return
+            reasoning_parts.append(text)
+            if on_reasoning_delta is not None:
+                await on_reasoning_delta(text)
 
         async for chunk in stream:
             chunk_model = getattr(chunk, "model", None)
@@ -1113,20 +1302,74 @@ class OpenAICompatibleClient:
                 finish_reason = choice.finish_reason
             delta = choice.delta
 
-            # Extract reasoning/thinking deltas across DeepSeek-R1 (`reasoning_content`), QwQ, OpenRouter (`reasoning`)
-            r_delta = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            # Extract reasoning/thinking deltas across DeepSeek-R1 (`reasoning_content`),
+            # QwQ/OpenRouter (`reasoning`), and Anthropic/Ollama/vLLM proxies (`thinking`).
+            r_delta = (
+                getattr(delta, "reasoning_content", None)
+                or getattr(delta, "reasoning", None)
+                or getattr(delta, "thinking", None)
+            )
             if not r_delta and hasattr(delta, "model_extra") and isinstance(delta.model_extra, dict):
-                r_delta = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
+                r_delta = (
+                    delta.model_extra.get("reasoning_content")
+                    or delta.model_extra.get("reasoning")
+                    or delta.model_extra.get("thinking")
+                )
+            if isinstance(r_delta, dict):
+                r_delta = r_delta.get("text") or r_delta.get("thinking") or r_delta.get("content") or ""
             if r_delta:
-                r_str = str(r_delta)
-                reasoning_parts.append(r_str)
-                if on_reasoning_delta is not None:
-                    await on_reasoning_delta(r_str)
+                structured_reasoning_seen = True
+                if think_state == "init" and think_buf:
+                    await _emit_content(think_buf)
+                    think_buf = ""
+                think_state = "done"
+                await _emit_reasoning(str(r_delta))
 
             if delta.content:
-                content_parts.append(delta.content)
-                if on_delta is not None:
-                    await on_delta(delta.content)
+                if think_state == "done":
+                    await _emit_content(delta.content)
+                elif think_state == "init":
+                    think_buf += delta.content
+                    stripped = think_buf.lstrip()
+                    if not stripped:
+                        if len(think_buf) > 16:
+                            await _emit_content(think_buf)
+                            think_buf = ""
+                            think_state = "done"
+                    elif "<think>".startswith(stripped) and len(stripped) < len("<think>"):
+                        pass
+                    elif stripped.startswith("<think>"):
+                        think_state = "inside"
+                        after_open = stripped[len("<think>") :]
+                        think_buf = after_open
+                        close_idx = think_buf.find("</think>")
+                        if close_idx != -1:
+                            thought_piece = think_buf[:close_idx]
+                            rest = think_buf[close_idx + len("</think>") :].lstrip("\r\n")
+                            think_buf = ""
+                            think_state = "done"
+                            await _emit_reasoning(thought_piece)
+                            await _emit_content(rest)
+                        elif len(think_buf) > 7:
+                            await _emit_reasoning(think_buf[:-7])
+                            think_buf = think_buf[-7:]
+                    else:
+                        await _emit_content(think_buf)
+                        think_buf = ""
+                        think_state = "done"
+                else:  # think_state == "inside"
+                    think_buf += delta.content
+                    close_idx = think_buf.find("</think>")
+                    if close_idx != -1:
+                        thought_piece = think_buf[:close_idx]
+                        rest = think_buf[close_idx + len("</think>") :].lstrip("\r\n")
+                        think_buf = ""
+                        think_state = "done"
+                        await _emit_reasoning(thought_piece)
+                        await _emit_content(rest)
+                    elif len(think_buf) > 7:
+                        await _emit_reasoning(think_buf[:-7])
+                        think_buf = think_buf[-7:]
 
             if delta.tool_calls:
                 for tc in delta.tool_calls:
@@ -1158,8 +1401,24 @@ class OpenAICompatibleClient:
                     if tc.function and tc.function.arguments:
                         entry["arguments"] += tc.function.arguments
 
+        if think_buf:
+            if think_state == "inside":
+                await _emit_reasoning(think_buf)
+            else:
+                await _emit_content(think_buf)
+
         content = "".join(content_parts)
         reasoning_content = "".join(reasoning_parts)
+
+        # D2: Dynamically learn structured reasoning capability when observed live
+        if structured_reasoning_seen and reasoning_content and self._wire_reasoning_override is None:
+            self._wire_reasoning_override = True
+            get_model_limits_registry().record_runtime_capability(
+                self.base_url,
+                self.model,
+                supports_reasoning=True,
+            )
+
         parsed_calls: list[ToolCall] = []
         for idx in sorted(tc_acc.keys()):
             entry = tc_acc[idx]
@@ -1194,7 +1453,7 @@ class OpenAICompatibleClient:
 
         latency_ms = int((time.perf_counter() - start) * 1000)
         if prompt_tokens == 0:
-            prompt_tokens = _rough_tokens(json.dumps(messages, ensure_ascii=False))
+            prompt_tokens = _rough_messages_tokens(messages)
             if tools:
                 prompt_tokens += _rough_tokens(json.dumps(tools, ensure_ascii=False))
         if completion_tokens == 0:

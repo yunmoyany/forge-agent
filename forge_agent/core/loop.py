@@ -23,7 +23,13 @@ from forge_agent.core.llm import (
     is_context_overflow_error,
     resolve_compact_threshold,
 )
-from forge_agent.core.model_limits import calibrate_limits_from_error, ensure_model_limits
+from forge_agent.core.model_limits import (
+    calibrate_limits_from_error,
+    ensure_model_limits,
+    is_vision_unsupported_error,
+    normalize_base_url_key,
+    resolve_model_limits,
+)
 from forge_agent.core.mentions import resolve_at_mentions
 from forge_agent.core.redaction import format_redaction_notice, redact_secrets, redact_text, redact_value
 from forge_agent.core.post_hooks import (
@@ -62,6 +68,58 @@ def _is_instruction_file_path(rel_path: str) -> bool:
     if not cleaned:
         return False
     return Path(cleaned).name in {"FORGE.md", "AGENTS.md"}
+
+
+def _opt_str(obj: Any, attr: str) -> str:
+    val = getattr(obj, attr, "")
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _resolve_client_probe_info(
+    llm: Any,
+    *,
+    target_model: str = "",
+    target_endpoint: str = "",
+) -> tuple[str, str, str]:
+    """Extract `(model, probe_url, api_key)` for the primary or matching failover LLM client."""
+    raw_clients = getattr(llm, "clients", None)
+    clients = list(raw_clients) if isinstance(raw_clients, (list, tuple)) and raw_clients else [llm]
+    matched = clients[0]
+
+    if target_model or target_endpoint:
+        t_model = target_model.strip().lower()
+        t_ep_key = normalize_base_url_key(target_endpoint)
+        exact = None
+        ep_match = None
+        model_match = None
+        for c in clients:
+            c_model = _opt_str(c, "model").lower()
+            c_raw = _opt_str(c, "raw_base_url")
+            c_base = _opt_str(c, "base_url")
+            c_ep_keys = {normalize_base_url_key(u) for u in (c_raw, c_base) if u}
+            ep_ok = bool(t_ep_key and t_ep_key in c_ep_keys)
+            model_ok = bool(t_model and c_model == t_model)
+            if ep_ok and model_ok:
+                exact = c
+                break
+            if ep_ok and ep_match is None:
+                ep_match = c
+            if model_ok and model_match is None:
+                model_match = c
+        matched = exact or ep_match or model_match or clients[0]
+
+    model = target_model.strip() or _opt_str(matched, "model") or _opt_str(llm, "model")
+    matched_raw = _opt_str(matched, "raw_base_url")
+    matched_base = _opt_str(matched, "base_url")
+    probe_url = matched_raw or matched_base or target_endpoint.strip() or _opt_str(llm, "base_url")
+    t_ep_clean = target_endpoint.strip()
+    matched_keys = {normalize_base_url_key(u) for u in (matched_raw, matched_base) if u}
+    if t_ep_clean and matched_keys and normalize_base_url_key(t_ep_clean) not in matched_keys:
+        probe_url = t_ep_clean
+        api_key = ""
+    else:
+        api_key = _opt_str(matched, "_api_key")
+    return model, probe_url, api_key
 
 
 @dataclass(slots=True)
@@ -325,26 +383,21 @@ class AgentHarness:
             return await finish("budget_exceeded", reason)
 
         partial = ""
-        continued = False
+        text_continuations = 0
+        max_text_continuations = 3
+        truncated_tool_retries = 0
+        max_truncated_tool_retries = 2
         current_step = 0
+        active_images: list[dict[str, str]] | None = list(images) if images else None
+        vision_fallback_used = False
         try:
             await asyncio.to_thread(self.context.bind_session, self.store, session_id, workspace_root, self.sandbox.mode)
+            init_model, init_url, init_key = _resolve_client_probe_info(self.llm)
+            active_model = init_model
+            active_endpoint_key = normalize_base_url_key(init_url)
             if self.context.auto_compact_threshold:
                 # Non-blocking live discovery of `(context_window, max_input, max_output)` via API
                 # (0ms when already cached, user-overridden, or error-calibrated; gracefully skipped on mock LLMs).
-                primary_client = (
-                    self.llm.clients[0]
-                    if hasattr(self.llm, "clients") and getattr(self.llm, "clients")
-                    else self.llm
-                )
-                init_model = str(getattr(primary_client, "model", "") or getattr(self.llm, "model", "") or "").strip()
-                init_url = str(
-                    getattr(primary_client, "raw_base_url", "")
-                    or getattr(primary_client, "base_url", "")
-                    or getattr(self.llm, "base_url", "")
-                    or ""
-                ).strip()
-                init_key = str(getattr(primary_client, "_api_key", "") or "").strip()
                 if init_model and init_url.lower().startswith(("http://", "https://")):
                     try:
                         await asyncio.wait_for(
@@ -520,7 +573,7 @@ class AgentHarness:
                     sandbox_mode=self.sandbox.mode,
                     active_todos=active_todos or None,
                     attached_context="",
-                    attached_images=images or None,
+                    attached_images=active_images or None,
                     interrupted_tool_notes=interrupted_tool_notes or None,
                     turn_checklist_seq=user_msg_seq,
                     turn_checklist_text=run_initial_checklist_text,
@@ -556,48 +609,80 @@ class AgentHarness:
                 try:
                     llm_resp = await _invoke_llm(llm_messages)
                 except Exception as exc:
-                    err_endpoint = str(
-                        getattr(self.llm, "last_base_url", "")
-                        or getattr(self.llm, "base_url", "")
-                        or ""
+                    err_endpoint = _opt_str(self.llm, "last_base_url") or _opt_str(self.llm, "base_url")
+                    err_model = _opt_str(self.llm, "model")
+                    vision_exc = (
+                        exc
+                        if is_vision_unsupported_error(exc)
+                        else (
+                            exc.__cause__
+                            if exc.__cause__ is not None and is_vision_unsupported_error(exc.__cause__)
+                            else None
+                        )
                     )
-                    err_model = str(getattr(self.llm, "model", "") or "").strip()
-                    calibrated = calibrate_limits_from_error(exc, model=err_model, base_url=err_endpoint)
+                    calibrated = calibrate_limits_from_error(
+                        vision_exc or exc, model=err_model, base_url=err_endpoint
+                    )
                     if calibrated is not None and self.context.auto_compact_threshold and err_model:
                         self.context.compact_threshold_tokens = resolve_compact_threshold(
                             err_model,
                             ratio=self.context.compact_threshold_ratio,
                             base_url=err_endpoint,
                         )
-                    if not is_context_overflow_error(exc):
-                        raise
-                    # Multi-stage Automatic Context-Overflow Recovery (Stage 1: standard force compact / tool condense;
-                    # Stage 2 if retry still overflows: collapse remaining overflowing tool wave).
                     llm_resp = None
-                    for stage_idx in range(2):
-                        emergency = self.context.emergency_overflow_compact(
-                            self.store,
-                            session_id,
-                            workspace_root,
-                            self.sandbox.mode,
-                            condense_all_tools=(stage_idx > 0),
-                            focus="emergency context-overflow recovery",
+                    if active_images and not vision_fallback_used and vision_exc is not None:
+                        vision_fallback_used = True
+                        omitted_count = len(active_images)
+                        active_images = None
+                        if not (user_input or "").strip():
+                            self._record_trace(
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=step,
+                                kind="guard",
+                                name="vision_fallback",
+                                status="blocked",
+                                metadata={
+                                    "model": err_model,
+                                    "image_count": omitted_count,
+                                    "reason": "vision_unsupported_no_text",
+                                },
+                            )
+                            return await finish(
+                                "incomplete",
+                                f"当前模型（{err_model or 'active model'}）不支持图片/视觉输入，且本轮消息未包含文本指令。请切换到支持视觉的多模态模型后重试。\n"
+                                f"The active model ({err_model or 'active model'}) does not support vision/image inputs and no text prompt was provided.",
+                            )
+                        self.context.anchor_turn_attachment(
+                            user_msg_seq,
+                            "[Note: Attached image(s) were omitted because the active model does not support vision/image inputs.]",
                         )
-                        if emergency is None:
-                            raise
                         self._record_trace(
                             session_id=session_id,
                             run_id=run_id,
                             step=step,
-                            kind="compaction",
-                            name="overflow_recovery_compact",
-                            status="ok",
-                            metadata={**emergency, "reason": "overflow_recovery", "stage": stage_idx + 1},
+                            kind="guard",
+                            name="vision_fallback",
+                            status="retrying",
+                            metadata={
+                                "model": err_model,
+                                "image_count": omitted_count,
+                                "reason": "vision_unsupported",
+                            },
                         )
                         await emit(
-                            EventType.CONTEXT_COMPACTED,
+                            EventType.DOOM_LOOP_WARNING,
                             step,
-                            {**emergency, "reason": "overflow_recovery", "stage": stage_idx + 1},
+                            {
+                                "message": (
+                                    f"模型 {err_model or 'active model'} 不支持图片/视觉输入，已省略 {omitted_count} 张附件图片并继续处理文本指令。"
+                                    " / Attached image(s) were omitted because the active model does not support vision; retrying text-only."
+                                ),
+                                "tool": "",
+                                "pattern": "vision_fallback",
+                                "recovery_stage": "nudge",
+                                "nudge_count": 1,
+                            },
                         )
                         stored_msgs = self.store.get_messages(session_id, include_compacted=False)
                         llm_messages = self.context.to_openai_messages(
@@ -606,7 +691,7 @@ class AgentHarness:
                             sandbox_mode=self.sandbox.mode,
                             active_todos=active_todos or None,
                             attached_context="",
-                            attached_images=images or None,
+                            attached_images=None,
                             interrupted_tool_notes=interrupted_tool_notes or None,
                             turn_checklist_seq=user_msg_seq,
                             turn_checklist_text=run_initial_checklist_text,
@@ -615,10 +700,67 @@ class AgentHarness:
                         rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
                         try:
                             llm_resp = await _invoke_llm(llm_messages)
-                            break
                         except Exception as retry_exc:
-                            if stage_idx == 1 or not is_context_overflow_error(retry_exc):
+                            exc = retry_exc
+                            calibrated = calibrate_limits_from_error(
+                                exc, model=err_model, base_url=err_endpoint
+                            )
+                            if calibrated is not None and self.context.auto_compact_threshold and err_model:
+                                self.context.compact_threshold_tokens = resolve_compact_threshold(
+                                    err_model,
+                                    ratio=self.context.compact_threshold_ratio,
+                                    base_url=err_endpoint,
+                                )
+                    if llm_resp is None:
+                        if not is_context_overflow_error(exc):
+                            raise
+                        # Multi-stage Automatic Context-Overflow Recovery (Stage 1: standard force compact / tool condense;
+                        # Stage 2 if retry still overflows: collapse remaining overflowing tool wave).
+                        for stage_idx in range(2):
+                            emergency = self.context.emergency_overflow_compact(
+                                self.store,
+                                session_id,
+                                workspace_root,
+                                self.sandbox.mode,
+                                condense_all_tools=(stage_idx > 0),
+                                focus="emergency context-overflow recovery",
+                            )
+                            if emergency is None:
                                 raise
+                            self._record_trace(
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=step,
+                                kind="compaction",
+                                name="overflow_recovery_compact",
+                                status="ok",
+                                metadata={**emergency, "reason": "overflow_recovery", "stage": stage_idx + 1},
+                            )
+                            await emit(
+                                EventType.CONTEXT_COMPACTED,
+                                step,
+                                {**emergency, "reason": "overflow_recovery", "stage": stage_idx + 1},
+                            )
+                            stored_msgs = self.store.get_messages(session_id, include_compacted=False)
+                            llm_messages = self.context.to_openai_messages(
+                                stored_msgs,
+                                workspace_root=workspace_root,
+                                sandbox_mode=self.sandbox.mode,
+                                active_todos=active_todos or None,
+                                attached_context="",
+                                attached_images=active_images or None,
+                                interrupted_tool_notes=interrupted_tool_notes or None,
+                                turn_checklist_seq=user_msg_seq,
+                                turn_checklist_text=run_initial_checklist_text,
+                                attached_images_seq=user_msg_seq,
+                            )
+                            rule_ctx_verify = verify_rules_in_messages(effective_rule_res, llm_messages)
+                            try:
+                                llm_resp = await _invoke_llm(llm_messages)
+                                break
+                            except Exception as retry_exc:
+                                if stage_idx == 1 or not is_context_overflow_error(retry_exc):
+                                    raise
                     assert llm_resp is not None
                 step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
                 total_tokens += step_tokens
@@ -628,14 +770,40 @@ class AgentHarness:
                     cache_prompt_tokens += llm_resp.prompt_tokens
                     total_cached_tokens += llm_resp.cached_tokens
                 last_prompt_tokens = llm_resp.prompt_tokens
-                served_endpoint = str(
-                    getattr(llm_resp, "endpoint", "")
-                    or getattr(self.llm, "last_base_url", "")
-                    or getattr(self.llm, "base_url", "")
-                    or ""
+                served_endpoint = (
+                    _opt_str(llm_resp, "endpoint")
+                    or _opt_str(self.llm, "last_base_url")
+                    or _opt_str(self.llm, "base_url")
                 )
-                served_model = (llm_resp.model or self.llm.model or "").strip()
+                served_model = _opt_str(llm_resp, "model") or _opt_str(self.llm, "model")
                 if self.context.auto_compact_threshold and served_model:
+                    served_ep_key = normalize_base_url_key(served_endpoint)
+                    if served_model != active_model or (
+                        served_ep_key and served_ep_key != active_endpoint_key
+                    ):
+                        if served_endpoint.lower().startswith(("http://", "https://")):
+                            _, failover_probe_url, failover_key = _resolve_client_probe_info(
+                                self.llm,
+                                target_model=served_model,
+                                target_endpoint=served_endpoint,
+                            )
+                            probe_target_url = failover_probe_url or served_endpoint
+                            if probe_target_url.lower().startswith(("http://", "https://")):
+                                try:
+                                    await asyncio.wait_for(
+                                        ensure_model_limits(
+                                            served_model,
+                                            base_url=probe_target_url,
+                                            api_key=failover_key,
+                                            timeout=2.0,
+                                        ),
+                                        timeout=2.3,
+                                    )
+                                except (asyncio.TimeoutError, Exception):
+                                    pass
+                        active_model = served_model
+                        if served_ep_key:
+                            active_endpoint_key = served_ep_key
                     expected_thresh = resolve_compact_threshold(
                         served_model,
                         ratio=self.context.compact_threshold_ratio,
@@ -725,22 +893,66 @@ class AgentHarness:
                     },
                 )
 
-                # Never persist or dispatch a partial tool call. A length-limited text
-                # response may continue once and still counts against the step budget.
+                # Never persist or dispatch a partial tool call.
+                # - `content_filter`: stop immediately as incomplete.
+                # - `length`/`max_tokens` with `tool_calls`: discard truncated tool calls, inject
+                #   synthetic continuation guidance, and retry up to `max_truncated_tool_retries` (2) times.
+                # - `length`/`max_tokens` plain text: allow up to `max_text_continuations` (3) continuations.
                 if exceeded := await check_budget():
                     if llm_resp.content and not llm_resp.tool_calls:
                         self.store.append_message(session_id=session_id, role="assistant", content=llm_resp.content)
                     return exceeded
                 if llm_resp.finish_reason in {"length", "max_tokens", "content_filter"}:
-                    if llm_resp.finish_reason == "content_filter" or llm_resp.tool_calls:
+                    if llm_resp.finish_reason == "content_filter":
+                        return await finish("incomplete", "Stopped before a complete response was received.")
+                    if llm_resp.tool_calls:
+                        if truncated_tool_retries < max_truncated_tool_retries and step < self.max_steps:
+                            truncated_tool_retries += 1
+                            lim = (
+                                resolve_model_limits(served_model, base_url=served_endpoint)
+                                if served_model
+                                else None
+                            )
+                            max_out = lim.max_output_tokens if lim is not None else None
+                            cap_hint = f" ({max_out} tokens)" if max_out and max_out > 0 else ""
+                            self._record_trace(
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=step,
+                                kind="guard",
+                                name="output_length_tool_recovery",
+                                status="retrying",
+                                metadata={
+                                    "finish_reason": llm_resp.finish_reason,
+                                    "attempt": truncated_tool_retries,
+                                    "max_attempts": max_truncated_tool_retries,
+                                    "truncated_tool_count": len(llm_resp.tool_calls),
+                                    "max_output_tokens": max_out,
+                                },
+                            )
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="user",
+                                name="continuation",
+                                content=(
+                                    f"[Output Limit Reached] Your previous tool call was truncated by the model's "
+                                    f"output token limit{cap_hint} and was NOT executed. Split large file "
+                                    f"writes/patches into smaller incremental `write_file` / `edit_file` steps "
+                                    f"and keep reasoning concise, then retry."
+                                ),
+                            )
+                            partial = ""
+                            continue
                         return await finish("incomplete", "Stopped before a complete response was received.")
                     self.store.append_message(session_id=session_id, role="assistant", content=llm_resp.content)
                     partial += llm_resp.content
-                    if continued or step == self.max_steps:
+                    if text_continuations >= max_text_continuations or step == self.max_steps:
                         return await finish("incomplete", partial or "Output limit reached.")
-                    continued = True
+                    text_continuations += 1
                     self.store.append_message(
-                        session_id=session_id, role="user",
+                        session_id=session_id,
+                        role="user",
+                        name="continuation",
                         content="Output limit reached. Continue exactly where you stopped, without repeating text.",
                     )
                     continue

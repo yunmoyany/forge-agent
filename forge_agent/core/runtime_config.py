@@ -325,10 +325,16 @@ class RuntimeLLMConfig:
         effective_thresh = resolve_session_compact_threshold(
             s, active_model, base_url=active_url
         )
+        fields_set = getattr(s, "model_fields_set", set()) or set()
+        manual_compact_override = (
+            "forge_compact_threshold_tokens" in fields_set
+            and "forge_auto_compact_threshold" not in fields_set
+        )
+        use_auto_compact = bool(s.forge_auto_compact_threshold) and not manual_compact_override
         active_limits_info = (
             describe_compact_threshold(
                 active_model,
-                explicit_tokens=0 if s.forge_auto_compact_threshold else effective_thresh,
+                explicit_tokens=0 if use_auto_compact else effective_thresh,
                 ratio=s.forge_compact_threshold_ratio,
                 base_url=active_url,
             )
@@ -430,7 +436,7 @@ class RuntimeLLMConfig:
 
         if "max_output_tokens" in updates:
             raw_mot = updates.get("max_output_tokens")
-            if raw_mot is None:
+            if raw_mot is None or raw_mot == "":
                 s.forge_max_output_tokens = None
             elif isinstance(raw_mot, int) and not isinstance(raw_mot, bool):
                 s.forge_max_output_tokens = min(4_000_000, raw_mot) if raw_mot > 0 else None

@@ -99,5 +99,9 @@ async def test_worker_stops_before_partial_edits(tmp_path, reason, tokens, statu
     worker = build_worker_subagent_tool(llm, sandbox, max_token_budget=100)
     result = await worker.handler({"task": "test"}, ToolContext(tmp_path, sandbox, "s", "r"))
     assert result.is_error and result.metadata["status"] == status
-    llm.complete.assert_awaited_once()
+    if reason == "length":
+        # Allows 1 bounded recovery retry on output-truncated tool calls while NEVER executing the partial edit
+        assert llm.complete.await_count == 2
+    else:
+        llm.complete.assert_awaited_once()
     assert not (tmp_path / "partial").exists()

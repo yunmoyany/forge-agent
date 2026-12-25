@@ -74,7 +74,7 @@ from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import SecurityPolicyHook
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.llm import describe_compact_threshold, resolve_session_compact_threshold
-from forge_agent.core.model_limits import ensure_model_limits
+from forge_agent.core.model_limits import ModelLimits, ensure_model_limits, resolve_model_limits
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
@@ -999,6 +999,86 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             model=chosen_model,
             provider_type=prov["providerType"],
         )
+        if res.get("ok"):
+            probed_model = str(res.get("model") or chosen_model or "").strip()
+            prov_url = str(prov.get("baseUrl") or "").strip()
+            prov_key = str(prov.get("apiKey") or "").strip()
+            limits_obj: ModelLimits | None = None
+            raw_res_limits = res.get("modelLimits")
+            if isinstance(raw_res_limits, dict):
+                parsed_single = ModelLimits.from_dict(
+                    raw_res_limits,
+                    model=probed_model,
+                    base_url=prov_url,
+                    default_source="api_probe",
+                )
+                if parsed_single is not None:
+                    limits_obj = parsed_single
+                elif probed_model and isinstance(raw_res_limits.get(probed_model), dict):
+                    limits_obj = ModelLimits.from_dict(
+                        raw_res_limits[probed_model],
+                        model=probed_model,
+                        base_url=prov_url,
+                        default_source="api_probe",
+                    )
+                elif chosen_model and isinstance(raw_res_limits.get(chosen_model), dict):
+                    limits_obj = ModelLimits.from_dict(
+                        raw_res_limits[chosen_model],
+                        model=chosen_model,
+                        base_url=prov_url,
+                        default_source="api_probe",
+                    )
+            if limits_obj is None and probed_model:
+                try:
+                    limits_obj = await ensure_model_limits(
+                        probed_model,
+                        base_url=prov_url,
+                        api_key=prov_key,
+                        timeout=3.5,
+                    )
+                except Exception:
+                    limits_obj = None
+            if (
+                limits_obj is not None
+                and limits_obj.source == "fallback_estimate"
+                and chosen_model
+                and chosen_model != probed_model
+            ):
+                alt_lim = resolve_model_limits(chosen_model, base_url=prov_url)
+                if alt_lim.source != "fallback_estimate":
+                    limits_obj = alt_lim
+            if limits_obj is not None:
+                if limits_obj.source == "api_probe":
+                    persist_map: dict[str, Any] = {}
+                    if probed_model:
+                        persist_map[probed_model] = limits_obj.to_storage_dict()
+                    if chosen_model and chosen_model != probed_model:
+                        persist_map[chosen_model] = limits_obj.to_storage_dict()
+                    if persist_map:
+                        llm_config.providers.update_provider_model_limits(
+                            provider_id,
+                            persist_map,
+                            overwrite_user=False,
+                            default_source="api_probe",
+                        )
+                resolved_eff = resolve_model_limits(probed_model or chosen_model, base_url=prov_url)
+                effective_limits = (
+                    resolved_eff
+                    if resolved_eff.source in {"user_override", "error_calibrated"}
+                    else limits_obj
+                )
+                compact_info = describe_compact_threshold(
+                    probed_model or chosen_model,
+                    explicit_tokens=0 if cfg.forge_auto_compact_threshold else cfg.forge_compact_threshold_tokens,
+                    ratio=cfg.forge_compact_threshold_ratio,
+                    base_url=prov_url,
+                    limits=effective_limits,
+                )
+                res = {
+                    **res,
+                    "modelLimits": effective_limits.to_dict(),
+                    "compactThresholdInfo": compact_info,
+                }
         return {"providerId": provider_id, **res}
 
     @app.get("/api/config/llm")
@@ -1036,7 +1116,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/config/settings")
     async def update_global_settings(req: UpdateGlobalSettingsRequest) -> dict[str, Any]:
         try:
-            updated = llm_config.update_full_settings(req.model_dump(exclude_none=True))
+            updates = req.model_dump(exclude_none=True)
+            if "max_output_tokens" in req.model_fields_set and req.max_output_tokens is None:
+                updates["max_output_tokens"] = None
+            updated = llm_config.update_full_settings(updates)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         # Live-apply governance & telemetry limits without restarting the server
@@ -1323,6 +1406,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sess_model, sess_url = _session_model_context(session)
         return resolve_session_compact_threshold(cfg, sess_model, base_url=sess_url)
 
+    def _session_model_limits_info(
+        session: dict[str, Any],
+        eff_compact_threshold: int,
+    ) -> dict[str, Any] | None:
+        sess_model_name, sess_base_url = _session_model_context(session)
+        if not sess_model_name:
+            return None
+        resolved = resolve_model_limits(sess_model_name, base_url=sess_base_url)
+        ml = describe_compact_threshold(
+            sess_model_name,
+            explicit_tokens=0 if cfg.forge_auto_compact_threshold else eff_compact_threshold,
+            ratio=cfg.forge_compact_threshold_ratio,
+            base_url=sess_base_url,
+            limits=resolved,
+        )
+        if "supports_vision" not in ml:
+            ml["supports_vision"] = resolved.supports_vision
+        if "supports_reasoning" not in ml:
+            ml["supports_reasoning"] = resolved.supports_reasoning
+        if "supports_tools" not in ml:
+            ml["supports_tools"] = resolved.supports_tools
+        return ml
+
+    def _attach_dual_pressure(
+        target: dict[str, Any],
+        ctx_est: int,
+        ml: dict[str, Any] | None,
+    ) -> None:
+        if not ml:
+            return
+        ctx_win = int(ml.get("context_window") or 0) or None
+        eff_in = int(ml.get("effective_input_limit") or ml.get("context_window") or 0) or None
+        max_out = ml.get("max_output_tokens")
+        target["model_limits"] = ml
+        target["context_window"] = ctx_win
+        target["effective_input_limit"] = eff_in
+        target["max_output_tokens"] = max_out
+        target["window_pressure_pct"] = (
+            min(100, round((max(0, int(ctx_est)) / max(1, eff_in)) * 100))
+            if eff_in
+            else 0
+        )
+
     def _inspect_session_context(
         session: dict[str, Any],
         all_msgs: list[dict[str, Any]],
@@ -1359,14 +1485,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         traces = store.get_traces(session_id)
         stats = store.get_session_stats(session_id)
         eff_compact_threshold = _session_compact_threshold(session)
-        sess_model_name, sess_base_url = _session_model_context(session)
-        if sess_model_name:
-            stats["model_limits"] = describe_compact_threshold(
-                sess_model_name,
-                explicit_tokens=0 if cfg.forge_auto_compact_threshold else eff_compact_threshold,
-                ratio=cfg.forge_compact_threshold_ratio,
-                base_url=sess_base_url,
-            )
+        ml_info = _session_model_limits_info(session, eff_compact_threshold)
         if active_msgs and not light:
             bd = await asyncio.to_thread(
                 _inspect_session_context, session, all_msgs, traces, eff_compact_threshold
@@ -1430,6 +1549,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stats["context_tokens_est"] = 0
             stats["compact_threshold_tokens"] = eff_compact_threshold
             stats["context_pressure_pct"] = 0
+        _attach_dual_pressure(stats, int(stats.get("context_tokens_est") or 0), ml_info)
         running_id = active_session_runs.get(session_id)
         if running_id:
             rtask = active_run_tasks.get(running_id)
@@ -2075,14 +2195,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bd = await asyncio.to_thread(
             _inspect_session_context, session, all_msgs, traces, eff_compact_threshold
         )
-        sess_model_name, sess_base_url = _session_model_context(session)
-        if sess_model_name:
-            bd["model_limits"] = describe_compact_threshold(
-                sess_model_name,
-                explicit_tokens=0 if cfg.forge_auto_compact_threshold else eff_compact_threshold,
-                ratio=cfg.forge_compact_threshold_ratio,
-                base_url=sess_base_url,
-            )
+        ml_info = _session_model_limits_info(session, eff_compact_threshold)
+        _attach_dual_pressure(bd, int(bd.get("total_tokens_est") or 0), ml_info)
         return bd
 
     @app.post("/api/sessions/{session_id}/compact")
@@ -2622,6 +2736,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             active_session_runs.pop(session_id, None)
 
+        # Validate optional multimodal image attachments (max 4, data:image/* only)
+        safe_images: list[dict[str, str]] = []
+        for img in (req.images or [])[:4]:
+            if isinstance(img, dict):
+                url = str(img.get("data_url") or "").strip()
+                if url.startswith("data:image/") and len(url) <= 6_000_000:
+                    safe_images.append({"name": str(img.get("name") or "image")[:80], "data_url": url})
+
+        if safe_images:
+            sess_model, sess_url = _session_model_context(session)
+            if sess_model:
+                known = resolve_model_limits(sess_model, base_url=sess_url)
+                if known.supports_vision is False:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"当前模型 '{sess_model}' 不支持图片/视觉输入（来源: {known.source}），请切换支持多模态的模型或移除图片后重试。",
+                    )
+
         allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
         if not allowed:
             raise HTTPException(
@@ -2708,14 +2840,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             )
                         except Exception:
                             pass
-
-            # Validate optional multimodal image attachments (max 4, data:image/* only)
-            safe_images: list[dict[str, str]] = []
-            for img in (req.images or [])[:4]:
-                if isinstance(img, dict):
-                    url = str(img.get("data_url") or "").strip()
-                    if url.startswith("data:image/") and len(url) <= 6_000_000:
-                        safe_images.append({"name": str(img.get("name") or "image")[:80], "data_url": url})
 
             async def publish_progress(event: AgentEvent) -> None:
                 if not shutting_down and (

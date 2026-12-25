@@ -146,6 +146,8 @@
               <span class="ctx-bd-title">上下文窗口构成</span>
               <span class="pill" id="ctxBdTotalBadge" style="font-family:var(--mono);font-size:11px;">0%</span>
             </div>
+            <div id="ctxBdDualPressure" style="display:none;flex-direction:column;gap:6px;padding:8px 9px;border-radius:9px;background:var(--bg-muted);border:1px solid var(--border);"></div>
+            <div id="ctxBdCapBar" style="display:none;"></div>
             <div class="ctx-stack-bar" id="ctxBdStackBar"></div>
             <div class="ctx-bd-rows" id="ctxBdRows"></div>
             <div class="ctx-bd-meta" id="ctxBdMeta"></div>
@@ -764,6 +766,13 @@
                   <div class="set-row-desc">关闭自动动态缩放时，估算 Token 达到该阈值触发结构化摘要压缩。</div>
                 </div>
                 <div class="set-row-ctrl"><input id="cfgCompactThreshold" type="number" min="1000" max="1000000" step="1000" /></div>
+              </div>
+              <div class="set-row">
+                <div class="set-row-info">
+                  <div class="set-row-title">单次最大输出 Token (max_output_tokens)</div>
+                  <div class="set-row-desc">留空表示自动沿用网关默认或 API 探测上限；填写正整数时作为单次回复上限（并自动按模型真实输出上限安全钳位）。</div>
+                </div>
+                <div class="set-row-ctrl"><input id="cfgMaxOutputTokens" type="number" min="0" max="4000000" step="1024" placeholder="自动（留空）" /></div>
               </div>
               <div class="set-row">
                 <div class="set-row-info">
@@ -3056,6 +3065,71 @@
       return '未探测（按兜底）';
     }
 
+    function formatCompactTokenK(n) {
+      const val = Number(n || 0);
+      if (!Number.isFinite(val) || val <= 0) return '';
+      if (val >= 1000000) {
+        const m = Math.round((val / 1000000) * 10) / 10;
+        return `${m % 1 === 0 ? m.toFixed(0) : m.toFixed(1)}M`;
+      }
+      if (val >= 1000) return `${Math.round(val / 1000)}k`;
+      return `${val}`;
+    }
+
+    function formatModelLimitsConcise(ml) {
+      if (!ml || typeof ml !== 'object') return '';
+      const ctxWin = Number(ml.contextWindow ?? ml.context_window ?? 0);
+      const maxIn = Number(ml.maxInputTokens ?? ml.max_input_tokens ?? 0);
+      const maxOut = Number(ml.maxOutputTokens ?? ml.max_output_tokens ?? 0);
+      const parts = [];
+      if (ctxWin > 0) parts.push(`窗口 ${formatCompactTokenK(ctxWin)}`);
+      if (maxIn > 0 && maxIn !== ctxWin) parts.push(`输入 ${formatCompactTokenK(maxIn)}`);
+      else if (maxIn > 0 && !ctxWin) parts.push(`输入 ${formatCompactTokenK(maxIn)}`);
+      if (maxOut > 0) parts.push(`输出 ${formatCompactTokenK(maxOut)}`);
+      if (ml.source) parts.push(`[${formatLimitSourceLabel(ml.source)}]`);
+      const sv = ml.supportsVision ?? ml.supports_vision;
+      const sr = ml.supportsReasoning ?? ml.supports_reasoning;
+      if (sv === true) parts.push('视觉');
+      if (sr === true) parts.push('推理');
+      return parts.join(' · ');
+    }
+
+    function buildModelLimitsBadgesHtml(ml) {
+      if (!ml || typeof ml !== 'object') return '';
+      const ctxWin = Number(ml.context_window ?? ml.contextWindow ?? 0);
+      const maxIn = Number(ml.max_input_tokens ?? ml.maxInputTokens ?? 0);
+      const maxOut = Number(ml.max_output_tokens ?? ml.maxOutputTokens ?? 0);
+      const parts = [];
+      if (ctxWin > 0) parts.push(`窗口 ${formatCompactTokenK(ctxWin)}`);
+      if (maxIn > 0 && maxIn !== ctxWin) parts.push(`输入 ${formatCompactTokenK(maxIn)}`);
+      else if (maxIn > 0 && !ctxWin) parts.push(`输入 ${formatCompactTokenK(maxIn)}`);
+      if (maxOut > 0) parts.push(`输出 ${formatCompactTokenK(maxOut)}`);
+      if (ml.source) parts.push(`[${formatLimitSourceLabel(ml.source)}]`);
+
+      const capPills = [];
+      const sv = ml.supports_vision ?? ml.supportsVision;
+      const sr = ml.supports_reasoning ?? ml.supportsReasoning;
+      const st = ml.supports_tools ?? ml.supportsTools;
+      if (sv === true) {
+        capPills.push('<span class="pill ok" style="font-size:10px;padding:1px 6px;" title="支持图片/多模态视觉输入">视觉</span>');
+      } else if (sv === false) {
+        capPills.push('<span class="pill" style="font-size:10px;padding:1px 6px;opacity:.75;" title="仅文本输入（不支持图片）">纯文本</span>');
+      }
+      if (sr === true) {
+        capPills.push('<span class="pill warm" style="font-size:10px;padding:1px 6px;" title="支持深度思考 / 推理链">推理</span>');
+      }
+      if (st === true) {
+        capPills.push('<span class="pill" style="font-size:10px;padding:1px 6px;" title="支持函数/工具调用">工具</span>');
+      }
+      if (!parts.length && !capPills.length) return '';
+      return `
+        <div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:11px;color:var(--ink-2);line-height:1.4;">
+          ${parts.length ? `<span style="font-family:var(--mono);color:var(--ink-2);">${esc(parts.join(' · '))}</span>` : ''}
+          ${capPills.join('')}
+        </div>
+      `;
+    }
+
     function commitWizardCurrentModelLimitsFromInputs(markUserOverride = true) {
       const m = (providerWizardState.defaultModel || '').trim();
       if (!m) return;
@@ -3323,11 +3397,31 @@
         });
         const ms = res.latencyMs ?? res.latency_ms ?? 0;
         if (res.ok) {
+          const limSummary = formatModelLimitsConcise(res.modelLimits || res.compactThresholdInfo);
+          const limSuffix = limSummary ? ` · ${limSummary}` : '';
           if (msgBox) {
             msgBox.className = 'provider-card-test-msg show ok';
-            msgBox.textContent = `✓ 连通成功 · 模型 ${res.model} · 耗时 ${ms} ms`;
+            msgBox.textContent = `✓ 连通成功 · 模型 ${res.model} · 耗时 ${ms} ms${limSuffix}`;
           }
-          showToast(`连通成功 (${res.model}, ${ms} ms)`, 'ok');
+          showToast(`连通成功 (${res.model}, ${ms} ms${limSuffix})`, 'ok');
+          if (res.modelLimits && res.modelLimits.source === 'api_probe') {
+            const pObj = (state.providers || []).find(x => x.id === providerId);
+            if (pObj && res.model) {
+              if (!pObj.modelLimits) pObj.modelLimits = {};
+              const prevLim = pObj.modelLimits[res.model];
+              if (!prevLim || prevLim.source !== 'user_override') {
+                pObj.modelLimits[res.model] = {
+                  ...(res.modelLimits.contextWindow ? { contextWindow: res.modelLimits.contextWindow } : {}),
+                  ...(res.modelLimits.maxInputTokens ? { maxInputTokens: res.modelLimits.maxInputTokens } : {}),
+                  ...(res.modelLimits.maxOutputTokens ? { maxOutputTokens: res.modelLimits.maxOutputTokens } : {}),
+                  ...(typeof res.modelLimits.supportsVision === 'boolean' ? { supportsVision: res.modelLimits.supportsVision } : {}),
+                  ...(typeof res.modelLimits.supportsReasoning === 'boolean' ? { supportsReasoning: res.modelLimits.supportsReasoning } : {}),
+                  ...(typeof res.modelLimits.supportsTools === 'boolean' ? { supportsTools: res.modelLimits.supportsTools } : {}),
+                  source: res.modelLimits.source,
+                };
+              }
+            }
+          }
         } else {
           if (msgBox) {
             msgBox.className = 'provider-card-test-msg show err';
@@ -4718,16 +4812,69 @@
         const limit = Math.max(1, Number(d.compact_threshold_tokens || 64000));
         const total = Number(d.total_tokens_est || 0);
         const pct = Number(d.pressure_pct || 0);
+        const ml = d.model_limits || state.stats?.model_limits || null;
+        const effIn = Number(
+          d.effective_input_limit || ml?.effective_input_limit || d.context_window || ml?.context_window || 0
+        );
+        const winPct = effIn > 0
+          ? Number(d.window_pressure_pct ?? Math.min(100, Math.round((total / Math.max(1, effIn)) * 100)))
+          : null;
         if (state.stats) {
           state.stats.context_tokens_est = total;
           state.stats.compact_threshold_tokens = limit;
           state.stats.context_pressure_pct = pct;
+          if (effIn > 0) {
+            state.stats.effective_input_limit = effIn;
+            state.stats.window_pressure_pct = winPct;
+          }
+          if (d.context_window) state.stats.context_window = d.context_window;
+          if (d.max_output_tokens !== undefined) state.stats.max_output_tokens = d.max_output_tokens;
+          if (d.model_limits) state.stats.model_limits = d.model_limits;
           renderContextGauge();
         }
         const badge = $('ctxBdTotalBadge');
         if (badge) {
           badge.textContent = `${pct}% · ${total.toLocaleString()} / ${limit.toLocaleString()} tok`;
           badge.className = `pill ${pct >= 85 ? 'err' : pct >= 60 ? 'warn' : 'ok'}`;
+        }
+        const dualBox = $('ctxBdDualPressure');
+        if (dualBox) {
+          const compactColor = pct >= 85 ? 'var(--rose)' : pct >= 60 ? '#d97706' : 'var(--emerald, #10b981)';
+          const compactWidth = Math.min(100, Math.max(total > 0 ? 2 : 0, pct));
+          let dualHtml = `
+            <div style="display:flex;flex-direction:column;gap:3px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;gap:8px;">
+                <span style="color:var(--ink-2);font-weight:550;">距自动压缩线</span>
+                <span style="font-family:var(--mono);color:var(--ink);font-variant-numeric:tabular-nums;">${total.toLocaleString()} / ${limit.toLocaleString()} (${pct}%)</span>
+              </div>
+              <div style="width:100%;height:5px;border-radius:999px;background:var(--bg-subtle);overflow:hidden;">
+                <div style="height:100%;width:${compactWidth}%;background:${compactColor};border-radius:999px;transition:width .22s ease;"></div>
+              </div>
+            </div>
+          `;
+          if (effIn > 0 && winPct !== null) {
+            const winColor = winPct >= 90 ? 'var(--rose)' : winPct >= 75 ? '#d97706' : '#6366f1';
+            const winWidth = Math.min(100, Math.max(total > 0 ? 2 : 0, winPct));
+            dualHtml += `
+              <div style="display:flex;flex-direction:column;gap:3px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;gap:8px;">
+                  <span style="color:var(--ink-2);font-weight:550;">距模型硬窗口</span>
+                  <span style="font-family:var(--mono);color:var(--ink);font-variant-numeric:tabular-nums;">${total.toLocaleString()} / ${effIn.toLocaleString()} (${winPct}%)</span>
+                </div>
+                <div style="width:100%;height:5px;border-radius:999px;background:var(--bg-subtle);overflow:hidden;">
+                  <div style="height:100%;width:${winWidth}%;background:${winColor};border-radius:999px;transition:width .22s ease;"></div>
+                </div>
+              </div>
+            `;
+          }
+          dualBox.innerHTML = dualHtml;
+          dualBox.style.display = 'flex';
+        }
+        const capBar = $('ctxBdCapBar');
+        if (capBar) {
+          const capHtml = buildModelLimitsBadgesHtml(ml);
+          capBar.innerHTML = capHtml;
+          capBar.style.display = capHtml ? 'block' : 'none';
         }
         const segs = d.segments || [];
         const barBase = Math.max(limit, total, 1);
@@ -4768,6 +4915,13 @@
       const est = Number(s.context_tokens_est || 0);
       const limit = Number(s.compact_threshold_tokens || 64000);
       const pct = Number(s.context_pressure_pct || 0);
+      const ml = s.model_limits || null;
+      const effIn = Number(
+        s.effective_input_limit || ml?.effective_input_limit || s.context_window || ml?.context_window || 0
+      );
+      const winPct = effIn > 0
+        ? Number(s.window_pressure_pct ?? Math.min(100, Math.round((est / Math.max(1, effIn)) * 100)))
+        : null;
       if ((state.activeView || 'chat') !== 'chat' || !state.activeSessionId || est <= 0) {
         pill.style.display = 'none';
         closeContextBreakdownPopover();
@@ -4775,15 +4929,24 @@
       }
       pill.style.display = 'inline-flex';
       pill.classList.remove('warn', 'crit');
-      if (pct >= 85) pill.classList.add('crit');
-      else if (pct >= 60) pill.classList.add('warn');
+      if (pct >= 85 || (winPct !== null && winPct >= 90)) pill.classList.add('crit');
+      else if (pct >= 60 || (winPct !== null && winPct >= 75)) pill.classList.add('warn');
       $('ctxGaugeFill').style.width = `${Math.max(4, Math.min(100, pct))}%`;
       const estLabel = est >= 1000 ? `${(est / 1000).toFixed(1)}k` : `${est}`;
       const limLabel = limit >= 1000 ? `${Math.round(limit / 1000)}k` : `${limit}`;
       $('ctxGaugeLabel').textContent = `${pct}% · ${estLabel}/${limLabel}`;
       const kv = cachePercent(s.cache_hit_rate);
       const cost = Number(s.estimated_cost_usd || 0).toFixed(4);
-      pill.title = `上下文占用 ${est.toLocaleString()} / ${limit.toLocaleString()} tok (${pct}%) · KV-Cache ${kv} · $${cost}（点击展开 /context 构成透视）`;
+      const tipLines = [
+        `距自动压缩线：${est.toLocaleString()} / ${limit.toLocaleString()} (${pct}%)`,
+      ];
+      if (effIn > 0 && winPct !== null) {
+        tipLines.push(`距模型硬窗口：${est.toLocaleString()} / ${effIn.toLocaleString()} (${winPct}%)`);
+      }
+      const capSummary = formatModelLimitsConcise(ml);
+      if (capSummary) tipLines.push(capSummary);
+      tipLines.push(`KV-Cache ${kv} · $${cost}（点击展开 /context 构成透视）`);
+      pill.title = tipLines.join('\n');
     }
 
     function renderTodoStrip() {
@@ -6154,6 +6317,11 @@
       );
       if ($('cfgCompactThresholdRatio')) $('cfgCompactThresholdRatio').value = compactRatio.toFixed(2);
       $('cfgCompactThreshold').value = cfg.compact_threshold_tokens ?? 64000;
+      if ($('cfgMaxOutputTokens')) {
+        $('cfgMaxOutputTokens').value = (cfg.max_output_tokens !== null && cfg.max_output_tokens !== undefined && Number(cfg.max_output_tokens) > 0)
+          ? String(cfg.max_output_tokens)
+          : '';
+      }
       const effTok = Number(cfg.effective_compact_threshold_tokens || cfg.compact_threshold_tokens || 64000);
       state._activeModelLimitsInfo = cfg.active_model_limits || null;
       syncCompactThresholdUi(effTok, state._activeModelLimitsInfo);
@@ -6277,6 +6445,8 @@
             body: JSON.stringify({ defaultModel: chosenModel, isDefault: true, enabled: true }),
           });
         }
+        const rawMaxOutStr = ($('cfgMaxOutputTokens')?.value ?? '').trim();
+        const rawMaxOutVal = rawMaxOutStr ? parseInt(rawMaxOutStr, 10) : 0;
         const payload = {
           temperature: parseFloat($('cfgTemp').value || '0.1'),
           fallback_base_url: $('cfgFbUrl').value.trim(),
@@ -6288,6 +6458,7 @@
           max_steps: parseInt($('cfgMaxSteps').value || '50', 10),
           max_token_budget: parseInt($('cfgMaxBudget').value === '' ? '5000000' : $('cfgMaxBudget').value, 10),
           max_cost_usd: parseFloat($('cfgMaxCostUsd')?.value || '0') || 0,
+          max_output_tokens: (Number.isFinite(rawMaxOutVal) && rawMaxOutVal > 0) ? rawMaxOutVal : null,
           auto_compact_threshold: $('cfgAutoCompact') ? Boolean($('cfgAutoCompact').checked) : true,
           compact_threshold_ratio: normalizeCompactRatio($('cfgCompactThresholdRatio')?.value ?? '0.60'),
           compact_threshold_tokens: parseInt($('cfgCompactThreshold').value || '64000', 10),

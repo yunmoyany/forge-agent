@@ -53,15 +53,40 @@ async def test_third_stop_is_verified(tmp_path, passes):
 
 @pytest.mark.parametrize("reason, status", [("length", "incomplete"), ("stop", "completed")])
 async def test_bounded_continuation(tmp_path, reason, status):
-    h, sid = harness(tmp_path, Script(LLMResponse("a", finish_reason="length"),
-                                     LLMResponse("b", finish_reason=reason)))
-    result = await h.run(sid, "test")
-    assert (result.status, result.final_answer, result.steps) == (status, "ab", 2)
+    if reason == "length":
+        h, sid = harness(
+            tmp_path,
+            Script(
+                LLMResponse("a", finish_reason="length"),
+                LLMResponse("b", finish_reason="length"),
+                LLMResponse("c", finish_reason="length"),
+                LLMResponse("d", finish_reason="length"),
+            ),
+        )
+        result = await h.run(sid, "test")
+        assert (result.status, result.final_answer, result.steps) == ("incomplete", "abcd", 4)
+    else:
+        h, sid = harness(
+            tmp_path,
+            Script(
+                LLMResponse("a", finish_reason="length"),
+                LLMResponse("b", finish_reason="stop"),
+            ),
+        )
+        result = await h.run(sid, "test")
+        assert (result.status, result.final_answer, result.steps) == ("completed", "ab", 2)
 
 
 async def test_partial_tool_is_never_called(tmp_path):
     call = ToolCall("t1", "read_file", {"path": "a"})
-    h, sid = harness(tmp_path, Script(LLMResponse("", tool_calls=[call], finish_reason="length")))
+    h, sid = harness(
+        tmp_path,
+        Script(
+            LLMResponse("", tool_calls=[call], finish_reason="length"),
+            LLMResponse("", tool_calls=[call], finish_reason="length"),
+            LLMResponse("", tool_calls=[call], finish_reason="length"),
+        ),
+    )
     h.tools.execute = AsyncMock()
     assert (await h.run(sid, "test")).status == "incomplete"
     h.tools.execute.assert_not_called()

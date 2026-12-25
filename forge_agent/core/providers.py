@@ -8,6 +8,7 @@ import json
 import re
 import socket
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -798,7 +799,26 @@ async def probe_provider_connection(
         reply = ""
         if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"]:
             msg = data["choices"][0].get("message") or {}
-            reply = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
+            reply = str(
+                msg.get("content")
+                or msg.get("reasoning_content")
+                or msg.get("reasoning")
+                or msg.get("thinking")
+                or ""
+            ).strip()
+        model_limits_dict: dict[str, Any] | None = None
+        try:
+            from forge_agent.core.model_limits import ensure_model_limits
+
+            lim = await ensure_model_limits(
+                actual_model or chosen_model,
+                base_url=base_url,
+                api_key=effective_key,
+                timeout=4.0,
+            )
+            model_limits_dict = lim.to_dict()
+        except Exception:
+            model_limits_dict = None
         return {
             "ok": True,
             "model": actual_model,
@@ -807,6 +827,7 @@ async def probe_provider_connection(
             "latency_ms": latency_ms,
             "reply": (reply or "OK")[:120],
             "endpoint": endpoint,
+            "modelLimits": model_limits_dict,
         }
     except Exception as exc:
         latency_ms = int((time.perf_counter() - start) * 1000)
@@ -830,8 +851,71 @@ class ProviderStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.cipher = SecretCipher(self.db_path.parent, master_key=master_key)
+        self._sync_guard = threading.local()
         self._init_db()
         self.sync_all_limits_to_registry()
+        self._register_calibration_listener()
+
+    @contextmanager
+    def _suppress_calibration_listener(self) -> Iterator[None]:
+        depth = getattr(self._sync_guard, "depth", 0)
+        self._sync_guard.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._sync_guard.depth = depth
+
+    def _register_calibration_listener(self) -> None:
+        from forge_agent.core.model_limits import get_model_limits_registry
+
+        listener_id = f"provider_store:{self.db_path.resolve()}"
+        get_model_limits_registry().register_calibration_listener(
+            listener_id,
+            self._on_runtime_calibration,
+        )
+
+    def _on_runtime_calibration(self, base_url: str, model: str, limits: Any) -> None:
+        """Persist runtime error/capability calibrations back into SQLite without clobbering user overrides."""
+        if getattr(self._sync_guard, "depth", 0) > 0:
+            return
+        clean_url = (base_url or "").strip()
+        clean_model = (model or "").strip()
+        if not clean_url or not clean_model or not self.db_path.exists():
+            return
+        try:
+            origin_matches = [
+                p
+                for p in self.list_providers(include_disabled=False, include_secret=False)
+                if same_origin(clean_url, str(p.get("baseUrl") or ""))
+            ]
+            if not origin_matches:
+                return
+            model_low = clean_model.lower()
+            targets = [
+                p
+                for p in origin_matches
+                if str(p.get("defaultModel") or "").strip().lower() == model_low
+                or any(str(m).strip().lower() == model_low for m in (p.get("models") or []))
+            ]
+            if not targets and len(origin_matches) == 1:
+                targets = origin_matches
+            storage_entry = limits.to_storage_dict()
+            for prov in targets:
+                target_model_key = clean_model
+                for m in [prov.get("defaultModel"), *(prov.get("models") or [])]:
+                    ms = str(m or "").strip()
+                    if ms and ms.lower() == model_low:
+                        target_model_key = ms
+                        break
+                self.update_provider_model_limits(
+                    str(prov["id"]),
+                    {target_model_key: storage_entry},
+                    overwrite_user=False,
+                    default_source="error_calibrated",
+                    sync_to_registry=False,
+                )
+        except Exception:
+            pass
 
     @contextmanager
     def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
@@ -910,8 +994,9 @@ class ProviderStore:
         from forge_agent.core.model_limits import get_model_limits_registry
 
         reg = get_model_limits_registry()
-        for prov in self.list_providers(include_disabled=False, include_secret=False):
-            reg.sync_provider_limits(prov.get("baseUrl", ""), prov.get("modelLimits"))
+        with self._suppress_calibration_listener():
+            for prov in self.list_providers(include_disabled=False, include_secret=False):
+                reg.sync_provider_limits(prov.get("baseUrl", ""), prov.get("modelLimits"))
 
     def _decrypt_stored_key(self, encrypted_value: str) -> tuple[str, bool]:
         raw = (encrypted_value or "").strip()
@@ -1104,7 +1189,8 @@ class ProviderStore:
         if created and enabled:
             from forge_agent.core.model_limits import get_model_limits_registry
 
-            get_model_limits_registry().sync_provider_limits(created["baseUrl"], created.get("modelLimits"))
+            with self._suppress_calibration_listener():
+                get_model_limits_registry().sync_provider_limits(created["baseUrl"], created.get("modelLimits"))
         return created  # type: ignore[return-value]
 
     def update_provider(
@@ -1234,7 +1320,8 @@ class ProviderStore:
             if origin_changed and old_url:
                 reg.clear_provider_limits(old_url)
             if updated["enabled"]:
-                reg.sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
+                with self._suppress_calibration_listener():
+                    reg.sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
             else:
                 reg.clear_provider_limits(updated["baseUrl"])
         return updated
@@ -1247,8 +1334,11 @@ class ProviderStore:
         clear_models: list[str] | None = None,
         overwrite_user: bool = False,
         default_source: str = "user_override",
+        sync_to_registry: bool = True,
     ) -> dict[str, Any] | None:
         """Merge or clear per-model limits on a provider without clobbering user_override on auto-probe."""
+        from forge_agent.core.model_limits import ModelLimits, merge_limits
+
         with self._connect(immediate=True) as conn:
             row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
             if not row:
@@ -1277,6 +1367,19 @@ class ProviderStore:
                     and entry.get("source") != "user_override"
                 ):
                     continue
+                if not overwrite_user and isinstance(prev, dict) and prev.get("source") != "user_override":
+                    prev_lim = ModelLimits.from_dict(prev, model=mid)
+                    new_lim = ModelLimits.from_dict(
+                        entry, model=mid, default_source=default_source  # type: ignore[arg-type]
+                    )
+                    if prev_lim is not None and new_lim is not None:
+                        if new_lim.source == "api_probe" and prev_lim.source == "error_calibrated":
+                            merged = merge_limits(prev_lim, new_lim)
+                        else:
+                            merged = merge_limits(new_lim, prev_lim)
+                        if merged is not None:
+                            existing[mid] = merged.to_storage_dict()
+                            continue
                 existing[mid] = entry
 
             conn.execute(
@@ -1284,10 +1387,11 @@ class ProviderStore:
                 (json.dumps(existing, ensure_ascii=False), _utc_now(), provider_id),
             )
         updated = self.get_provider(provider_id)
-        if updated and updated["enabled"]:
+        if sync_to_registry and updated and updated["enabled"]:
             from forge_agent.core.model_limits import get_model_limits_registry
 
-            get_model_limits_registry().sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
+            with self._suppress_calibration_listener():
+                get_model_limits_registry().sync_provider_limits(updated["baseUrl"], updated.get("modelLimits"))
         return updated
 
     def delete_provider(self, provider_id: str) -> bool:

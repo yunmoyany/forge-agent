@@ -99,6 +99,9 @@ class ModelLimits:
     context_window: int | None = None
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
+    supports_vision: bool | None = None
+    supports_reasoning: bool | None = None
+    supports_tools: bool | None = None
     source: LimitSource = "fallback_estimate"
     fetched_at: float = 0.0
     model: str = ""
@@ -124,6 +127,9 @@ class ModelLimits:
             (self.context_window and self.context_window > 0)
             or (self.max_input_tokens and self.max_input_tokens > 0)
             or (self.max_output_tokens and self.max_output_tokens > 0)
+            or self.supports_vision is not None
+            or self.supports_reasoning is not None
+            or self.supports_tools is not None
         )
 
     def has_complete_limits(self) -> bool:
@@ -137,6 +143,12 @@ class ModelLimits:
             "context_window": self.context_window,
             "max_input_tokens": self.max_input_tokens,
             "max_output_tokens": self.max_output_tokens,
+            "supportsVision": self.supports_vision,
+            "supportsReasoning": self.supports_reasoning,
+            "supportsTools": self.supports_tools,
+            "supports_vision": self.supports_vision,
+            "supports_reasoning": self.supports_reasoning,
+            "supports_tools": self.supports_tools,
             "source": self.source,
             "fetchedAt": self.fetched_at,
             "model": self.model,
@@ -153,6 +165,12 @@ class ModelLimits:
             out["maxInputTokens"] = int(self.max_input_tokens)
         if self.max_output_tokens is not None:
             out["maxOutputTokens"] = int(self.max_output_tokens)
+        if self.supports_vision is not None:
+            out["supportsVision"] = bool(self.supports_vision)
+        if self.supports_reasoning is not None:
+            out["supportsReasoning"] = bool(self.supports_reasoning)
+        if self.supports_tools is not None:
+            out["supportsTools"] = bool(self.supports_tools)
         if self.fetched_at:
             out["fetchedAt"] = round(float(self.fetched_at), 3)
         if self.detail:
@@ -183,7 +201,15 @@ class ModelLimits:
             lo=_MIN_VALID_OUTPUT,
             hi=_MAX_VALID_OUTPUT,
         )
-        if ctx is None and max_in is None and max_out is None:
+
+        def _opt_bool(camel: str, snake: str) -> bool | None:
+            v = raw.get(camel) if camel in raw else raw.get(snake)
+            return v if isinstance(v, bool) else None
+
+        sv = _opt_bool("supportsVision", "supports_vision")
+        sr = _opt_bool("supportsReasoning", "supports_reasoning")
+        st = _opt_bool("supportsTools", "supports_tools")
+        if ctx is None and max_in is None and max_out is None and sv is None and sr is None and st is None:
             return None
         src_raw = str(raw.get("source") or default_source).strip()
         src: LimitSource = (
@@ -200,6 +226,9 @@ class ModelLimits:
             context_window=ctx,
             max_input_tokens=max_in,
             max_output_tokens=max_out,
+            supports_vision=sv,
+            supports_reasoning=sr,
+            supports_tools=st,
             source=src,
             fetched_at=fetched_at,
             model=model or str(raw.get("model") or ""),
@@ -241,6 +270,9 @@ def merge_limits(primary: ModelLimits | None, secondary: ModelLimits | None) -> 
         context_window=merged_ctx,
         max_input_tokens=merged_in,
         max_output_tokens=primary.max_output_tokens if primary.max_output_tokens is not None else secondary.max_output_tokens,
+        supports_vision=primary.supports_vision if primary.supports_vision is not None else secondary.supports_vision,
+        supports_reasoning=primary.supports_reasoning if primary.supports_reasoning is not None else secondary.supports_reasoning,
+        supports_tools=primary.supports_tools if primary.supports_tools is not None else secondary.supports_tools,
         source=primary.source,
         fetched_at=max(primary.fetched_at, secondary.fetched_at),
         model=primary.model or secondary.model,
@@ -401,7 +433,76 @@ def extract_limits_from_model_payload(
     if ctx is None and max_in is not None:
         ctx = max_in
 
-    if ctx is None and max_in is None and max_out is None:
+    # Extract optional multimodal / reasoning / tool-calling capabilities from API metadata
+    supports_vision: bool | None = None
+    supports_reasoning: bool | None = None
+    supports_tools: bool | None = None
+
+    for d in nested_dicts:
+        if supports_vision is None:
+            for vk in ("supports_vision", "vision", "multimodal", "supports_image_input", "image_input"):
+                v = d.get(vk)
+                if isinstance(v, bool):
+                    supports_vision = v
+                    break
+        if supports_vision is None:
+            for mk in ("input_modalities", "modalities"):
+                mv = d.get(mk)
+                if isinstance(mv, list) and mv:
+                    lower_items = {str(x).strip().lower() for x in mv if x}
+                    if lower_items & {"image", "vision", "video", "multimodal"}:
+                        supports_vision = True
+                    elif lower_items == {"text"}:
+                        supports_vision = False
+                    break
+            if supports_vision is None and isinstance(d.get("modality"), str) and d["modality"].strip():
+                mod_str = d["modality"].strip().lower()
+                in_part = mod_str.split("->", 1)[0]
+                if "image" in in_part or "vision" in in_part:
+                    supports_vision = True
+                elif in_part.strip() == "text":
+                    supports_vision = False
+
+        if supports_reasoning is None:
+            for rk in ("supports_reasoning", "reasoning", "supports_thinking", "thinking"):
+                rv = d.get(rk)
+                if isinstance(rv, bool):
+                    supports_reasoning = rv
+                    break
+
+        if supports_tools is None:
+            for tk in ("supports_function_calling", "supports_tools", "tool_use", "function_calling"):
+                tv = d.get(tk)
+                if isinstance(tv, bool):
+                    supports_tools = tv
+                    break
+
+        caps_list = d.get("capabilities")
+        if isinstance(caps_list, list) and caps_list:
+            cap_set = {str(x).strip().lower() for x in caps_list if x}
+            if supports_vision is None and ("vision" in cap_set or "image" in cap_set):
+                supports_vision = True
+            if supports_reasoning is None and ("thinking" in cap_set or "reasoning" in cap_set):
+                supports_reasoning = True
+            if supports_tools is None and ("tools" in cap_set or "function_calling" in cap_set):
+                supports_tools = True
+
+        sp_list = d.get("supported_parameters")
+        if isinstance(sp_list, list) and sp_list:
+            sp_set = {str(x).strip().lower() for x in sp_list if x}
+            if supports_reasoning is None and (sp_set & {"reasoning", "include_reasoning"}):
+                supports_reasoning = True
+            if supports_tools is None and ("tools" in sp_set):
+                supports_tools = True
+
+    if (
+        ctx is None
+        and max_in is None
+        and max_out is None
+        and supports_vision is None
+        and supports_reasoning is None
+        and supports_tools is None
+    ):
         return None
 
     # Sanity guard: max_output_tokens cannot exceed context_window unless separate input/output pools
@@ -418,6 +519,9 @@ def extract_limits_from_model_payload(
         context_window=ctx,
         max_input_tokens=max_in,
         max_output_tokens=max_out,
+        supports_vision=supports_vision,
+        supports_reasoning=supports_reasoning,
+        supports_tools=supports_tools,
         source="api_probe",
         fetched_at=time.time(),
         model=resolved_model,
@@ -509,13 +613,30 @@ def _flatten_error_text(exc: BaseException) -> str:
     return "\n".join(parts)
 
 
+_ERR_VISION_UNSUPPORTED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"image_url[^.\n]{0,60}(?:not\s+supported|unsupported|unknown\s+variant|invalid)", re.IGNORECASE),
+    re.compile(r"(?:does\s+not|doesn't)\s+support\s+(?:image|vision|multimodal)", re.IGNORECASE),
+    re.compile(r"(?:vision|image\s+input|multimodal)[^.\n]{0,40}(?:not\s+supported|unsupported|disabled)", re.IGNORECASE),
+    re.compile(r"unknown\s+variant\s+[`'\" ]*image_url", re.IGNORECASE),
+    re.compile(r"(?:不支持|未启用)(?:图片|图像|视觉|多模态)", re.IGNORECASE),
+)
+
+
+def is_vision_unsupported_error(exc: BaseException) -> bool:
+    """Return True when a provider error indicates the target model does not accept image inputs."""
+    text = _flatten_error_text(exc)
+    if not text:
+        return False
+    return any(pat.search(text) for pat in _ERR_VISION_UNSUPPORTED_PATTERNS)
+
+
 def extract_limits_from_error_message(
     exc: BaseException,
     *,
     model: str = "",
     base_url: str = "",
 ) -> ModelLimits | None:
-    """Parse exact context_window / max_input_tokens / max_output_tokens revealed by an API error."""
+    """Parse exact context_window / max_input_tokens / max_output_tokens / vision support revealed by an API error."""
     text = _flatten_error_text(exc)
     if not text:
         return None
@@ -523,6 +644,7 @@ def extract_limits_from_error_message(
     max_in: int | None = None
     ctx: int | None = None
     max_out: int | None = None
+    supports_vision: bool | None = False if any(pat.search(text) for pat in _ERR_VISION_UNSUPPORTED_PATTERNS) else None
 
     for pat in _ERR_MAX_INPUT_PATTERNS:
         m = pat.search(text)
@@ -545,13 +667,14 @@ def extract_limits_from_error_message(
             if max_out is not None:
                 break
 
-    if ctx is None and max_in is None and max_out is None:
+    if ctx is None and max_in is None and max_out is None and supports_vision is None:
         return None
 
     return ModelLimits(
         context_window=ctx,
         max_input_tokens=max_in,
         max_output_tokens=max_out,
+        supports_vision=supports_vision,
         source="error_calibrated",
         fetched_at=time.time(),
         model=model,
@@ -573,6 +696,18 @@ class ModelLimitsRegistry:
         self._probed: dict[tuple[str, str], ModelLimits] = {}
         self._negative_probes: dict[tuple[str, str], float] = {}
         self._inflight: dict[tuple[str, str], asyncio.Task[ModelLimits | None]] = {}
+        self._calibration_listeners: dict[str, Callable[[str, str, ModelLimits], None]] = {}
+
+    def register_calibration_listener(
+        self, listener_id: str, callback: Callable[[str, str, ModelLimits], None]
+    ) -> None:
+        """Register a persistence callback invoked whenever runtime error/capability calibration occurs."""
+        with self._lock:
+            self._calibration_listeners[listener_id] = callback
+
+    def unregister_calibration_listener(self, listener_id: str) -> None:
+        with self._lock:
+            self._calibration_listeners.pop(listener_id, None)
 
     def reset(self) -> None:
         """Clear all cached entries (for test isolation)."""
@@ -582,6 +717,7 @@ class ModelLimitsRegistry:
             self._probed.clear()
             self._negative_probes.clear()
             self._inflight.clear()
+            self._calibration_listeners.clear()
 
     @staticmethod
     def _key(base_url: str, model: str) -> tuple[str, str]:
@@ -599,6 +735,9 @@ class ModelLimitsRegistry:
                     context_window=limits.context_window,
                     max_input_tokens=limits.max_input_tokens,
                     max_output_tokens=limits.max_output_tokens,
+                    supports_vision=limits.supports_vision,
+                    supports_reasoning=limits.supports_reasoning,
+                    supports_tools=limits.supports_tools,
                     source="user_override",
                     fetched_at=limits.fetched_at or time.time(),
                     model=model,
@@ -617,7 +756,49 @@ class ModelLimitsRegistry:
             merged.base_url = base_url
             self._calibrated[key] = merged
             self._negative_probes.pop(key, None)
-            return merged
+            listeners = list(self._calibration_listeners.values())
+        for cb in listeners:
+            try:
+                cb(base_url, model, merged)
+            except Exception:
+                pass
+        return merged
+
+    def record_runtime_capability(
+        self,
+        base_url: str,
+        model: str,
+        *,
+        supports_vision: bool | None = None,
+        supports_reasoning: bool | None = None,
+        supports_tools: bool | None = None,
+    ) -> ModelLimits | None:
+        """Persist dynamically observed runtime capabilities (e.g. live reasoning stream or vision rejection)."""
+        if supports_vision is None and supports_reasoning is None and supports_tools is None:
+            return None
+        key = self._key(base_url, model)
+        if not key[1]:
+            return None
+        with self._lock:
+            existing = self._calibrated.get(key) or self._probed.get(key)
+            if (
+                existing is not None
+                and (supports_vision is None or existing.supports_vision == supports_vision)
+                and (supports_reasoning is None or existing.supports_reasoning == supports_reasoning)
+                and (supports_tools is None or existing.supports_tools == supports_tools)
+            ):
+                return existing
+        patch = ModelLimits(
+            supports_vision=supports_vision,
+            supports_reasoning=supports_reasoning,
+            supports_tools=supports_tools,
+            source="error_calibrated",
+            fetched_at=time.time(),
+            model=model,
+            base_url=base_url,
+            detail="runtime capability observation",
+        )
+        return self.record_calibration(base_url, model, patch)
 
     def record_probe(self, base_url: str, model: str, limits: ModelLimits | None) -> None:
         key = self._key(base_url, model)
@@ -1005,13 +1186,16 @@ def resolve_model_limits(
     if known is not None and known.effective_context_window() is not None:
         return known
 
-    # If we only know e.g. `max_output_tokens` from API/override, fill context_window via fallback
+    # If we only know e.g. `max_output_tokens` or capabilities from API/override, fill context_window via fallback
     fb_win = _fallback_win()
     if known is not None:
         return ModelLimits(
             context_window=known.context_window or fb_win,
             max_input_tokens=known.max_input_tokens,
             max_output_tokens=known.max_output_tokens,
+            supports_vision=known.supports_vision,
+            supports_reasoning=known.supports_reasoning,
+            supports_tools=known.supports_tools,
             source=known.source,
             fetched_at=known.fetched_at,
             model=model,

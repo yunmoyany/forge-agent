@@ -11,8 +11,18 @@ from typing import Any
 import pytest
 
 from forge_agent.config import Settings
+from forge_agent.core.model_limits import get_model_limits_registry
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _reset_global_model_limits_registry() -> Any:
+    """Guarantee order-independent pytest isolation for the global ModelLimitsRegistry."""
+    reg = get_model_limits_registry()
+    reg.reset()
+    yield
+    reg.reset()
 
 
 @dataclass(frozen=True)
