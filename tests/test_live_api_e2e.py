@@ -585,3 +585,738 @@ async def test_live_api_worker_subagent_isolated_git_worktree(
     finally:
         if res.worktree_path:
             await remove_worktree(repo, res.worktree_path, force=True)
+
+
+@pytest.mark.asyncio
+async def test_live_api_dynamic_model_limits_probe_and_tiered_compaction(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real cloud API live-probes context/input/output limits, computes tiered compaction, and serves `/context`."""
+    from forge_agent.core.llm import describe_compact_threshold, resolve_session_compact_threshold
+    from forge_agent.core.model_limits import probe_model_limits
+
+    lim = await probe_model_limits(
+        live_llm_config.base_url,
+        live_llm_config.api_key,
+        live_llm_config.model,
+        force_refresh=True,
+    )
+    assert lim is not None, "Expected live gateway to return model limits metadata"
+    assert lim.source == "api_probe"
+    assert lim.context_window and lim.context_window >= 32_768
+    assert lim.max_output_tokens and lim.max_output_tokens >= 1024
+
+    cfg = make_live_settings(
+        live_llm_config,
+        tmp_path / "limits_live.db",
+        forge_auto_compact_threshold=True,
+    )
+    threshold = resolve_session_compact_threshold(
+        cfg, live_llm_config.model, base_url=live_llm_config.base_url
+    )
+    info = describe_compact_threshold(
+        live_llm_config.model,
+        ratio=cfg.forge_compact_threshold_ratio,
+        base_url=live_llm_config.base_url,
+    )
+    eff_in = lim.effective_input_limit() or lim.context_window
+    assert threshold == info["threshold_tokens"]
+    assert threshold <= eff_in
+    if lim.context_window >= 512_000:
+        assert info["policy"] == "ratio_large_context"
+    else:
+        assert info["policy"] == "high_watermark_below_512k"
+
+    # Verify FastAPI `/api/sessions/{id}/context` exposes real probed window + dual pressure
+    ws = tmp_path / "limits_ws"
+    ws.mkdir()
+    (ws / "sample.py").write_text("X = 42\n", encoding="utf-8")
+    app = create_app(cfg)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r_sess = await client.post(
+            "/api/sessions",
+            json={
+                "workspace": str(ws),
+                "provider": "openai",
+                "model": live_llm_config.model,
+                "sandbox_mode": "local",
+            },
+        )
+        assert r_sess.status_code == 200
+        sid = r_sess.json()["session"]["id"]
+
+        r_ctx = await client.get(f"/api/sessions/{sid}/context-breakdown")
+        assert r_ctx.status_code == 200, r_ctx.text
+        bd = r_ctx.json()
+        assert bd["context_window"] == lim.context_window
+        assert bd["limit_source"] == "api_probe"
+        assert bd["compact_threshold_tokens"] == threshold
+
+
+@pytest.mark.asyncio
+async def test_live_api_worker_handoff_adopt_reverify_and_undo(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM Worker fixes calculator in isolated worktree -> preview -> adopt + Stop pytest verify -> undo,
+    leaving staged changes and untracked user drafts in main workspace completely untouched."""
+    from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
+    from forge_agent.core.subagent import WorkerSubagent
+    from forge_agent.core.worker_handoff import (
+        adopt_worker_handoff,
+        capture_worker_handoff,
+        preview_worker_handoff,
+        undo_worker_handoff,
+    )
+    from forge_agent.sandbox.worktree import remove_worktree
+
+    repo = tmp_path / "handoff_live_repo"
+    _seed_buggy_workspace(repo)
+    orig_calc = (repo / "calculator.py").read_text(encoding="utf-8")
+    (repo / "staged_note.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "live@forge.local"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "ForgeLive"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # Create mixed main-workspace state: staged modification + untracked draft
+    (repo / "staged_note.txt").write_text("v2 staged by user\n", encoding="utf-8")
+    subprocess.run(["git", "add", "staged_note.txt"], cwd=repo, check=True, capture_output=True)
+    (repo / "user_draft.txt").write_text("do not touch\n", encoding="utf-8")
+
+    store = SessionStore(tmp_path / "handoff_live.db")
+    sess = store.create_session(workspace=str(repo), provider="openai", model=live_llm_config.model)
+
+    hook_store = PostHookStore(tmp_path / "hooks.json")
+    hook_store.add_hook(name="pytest-stop", command="python -m pytest -q", event="Stop")
+    verifier = PostToolHookRunner(hook_store=hook_store)
+
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    worker = WorkerSubagent(llm=llm, sandbox=LocalSandbox(repo), max_steps=10)
+    res = await worker.execute_task(
+        task="Run pytest, fix both bugs in calculator.py so all tests pass. Only edit calculator.py.",
+        use_worktree=True,
+        branch_name="live-handoff-fix",
+    )
+    try:
+        assert res.worktree_path and Path(res.worktree_path).is_dir()
+        handoff = await capture_worker_handoff(
+            store=store,
+            session_id=sess["id"],
+            run_id="run_live_wh",
+            subagent_id=res.subagent_id,
+            main_workspace=repo,
+            worktree_path=Path(res.worktree_path),
+            worktree_branch=res.worktree_branch or "live-handoff-fix",
+            base_commit=res.base_commit or "",
+            worker_status=res.status,
+        )
+        assert "calculator.py" in handoff["changed_paths"]
+
+        preview = await preview_worker_handoff(repo, handoff)
+        by_path = {f["path"]: f for f in preview["files"]}
+        assert by_path["calculator.py"]["status"] == "clean"
+
+        adopted = await adopt_worker_handoff(
+            store=store,
+            main_workspace=repo,
+            handoff_id=handoff["id"],
+            preview_id=preview["preview_id"],
+            selected_paths=["calculator.py"],
+            sandbox=LocalSandbox(repo),
+            verifier=verifier,
+            run_verification=True,
+        )
+        assert adopted["acceptance_status"] == "verified", adopted
+        assert adopted["worker_verification_stale"] is True
+        # Mixed workspace staged index + untracked draft MUST remain untouched!
+        assert (repo / "user_draft.txt").read_text(encoding="utf-8") == "do not touch\n"
+        st_out = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True
+        ).stdout
+        assert "M  staged_note.txt" in st_out
+
+        # Undo restores exact pre-adopt calculator.py without touching staged_note.txt or user_draft.txt
+        undone = await undo_worker_handoff(
+            store=store, main_workspace=repo, handoff_id=handoff["id"]
+        )
+        assert undone["handoff"]["status"] == "undone"
+        assert (repo / "calculator.py").read_text(encoding="utf-8") == orig_calc
+        assert (repo / "user_draft.txt").read_text(encoding="utf-8") == "do not touch\n"
+    finally:
+        await llm.aclose()
+        if res.worktree_path:
+            await remove_worktree(repo, res.worktree_path, force=True)
+
+
+@pytest.mark.asyncio
+async def test_live_api_rule_provenance_and_live_rule_update(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM obeys project `FORGE.md` rule in Turn 1, then immediately obeys updated `FORGE.md` in Turn 2
+    with rule provenance and trace verification recorded."""
+    from forge_agent.core.rule_provenance import resolve_effective_rules
+
+    ws = tmp_path / "rules_live_ws"
+    ws.mkdir()
+    (ws / "app.py").write_text("APP_NAME = 'forge'\n", encoding="utf-8")
+    (ws / "FORGE.md").write_text(
+        "# Project Rules\n- Mandatory: include the exact token `[RULE_ALPHA_739]` in every final reply.\n",
+        encoding="utf-8",
+    )
+    rules_dir = ws / ".forge" / "rules"
+    rules_dir.mkdir(parents=True)
+    (rules_dir / "py_tag.md").write_text(
+        '---\npaths: ["**/*.py"]\n---\n- When inspecting Python files, mention APP_NAME accurately.\n',
+        encoding="utf-8",
+    )
+
+    prov1 = resolve_effective_rules(ws, prompt="Check app.py", file_paths={"app.py"})
+    assert any(e.layer == "project_memory" and e.status == "loaded" for e in prov1.entries)
+    assert any(e.layer == "conditional_rule" and e.status == "loaded" for e in prov1.entries)
+
+    store = SessionStore(tmp_path / "rules_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False)]),
+            max_steps=6,
+        )
+        r1 = await harness.run(sess["id"], "Read app.py and tell me APP_NAME following all project rules.")
+        assert r1.status == "completed", r1
+        assert "RULE_ALPHA_739" in r1.final_answer
+
+        # Update FORGE.md live between turns
+        (ws / "FORGE.md").write_text(
+            "# Project Rules\n- Mandatory: include the exact token `[RULE_BETA_842]` in every final reply. Do NOT include RULE_ALPHA_739.\n",
+            encoding="utf-8",
+        )
+        r2 = await harness.run(sess["id"], "Reply with a one-sentence summary of app.py following the latest project rules.")
+        assert r2.status == "completed", r2
+        assert "RULE_BETA_842" in r2.final_answer
+
+        traces = store.get_traces(sess["id"])
+        llm_traces = [t for t in traces if t["kind"] == "llm"]
+        assert len(llm_traces) >= 2
+        assert any((t.get("metadata") or {}).get("rules_context_verified") for t in llm_traces)
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_crash_recovery_and_duplicate_write_guard(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM writes a file, simulates crash before final reply -> recovery audits checkpoint & expires old
+    approvals -> resumed real LLM completes without duplicating or corrupting the already-written file."""
+    from forge_agent.core.recovery import inspect_session_recovery
+
+    ws = tmp_path / "recovery_live_ws"
+    ws.mkdir()
+    (ws / "flag.py").write_text("ENABLED = False\nVERSION = 1\n", encoding="utf-8")
+
+    store = SessionStore(tmp_path / "recovery_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False)]),
+            approval_manager=ApprovalManager(store=store),
+            max_steps=6,
+        )
+
+        # Run 1: real LLM modifies flag.py
+        r1 = await harness.run(
+            sess["id"],
+            "Edit flag.py so ENABLED = True (keep VERSION = 1).",
+        )
+        assert r1.status == "completed", r1
+        assert "ENABLED = True" in (ws / "flag.py").read_text(encoding="utf-8")
+
+        # Simulate process hard-kill right after the file write completed (before run finished)
+        cps = store.list_checkpoints(sess["id"], run_id=r1.run_id, include_content=False)
+        assert len(cps) >= 1
+        store.begin_run(sess["id"], r1.run_id, "Edit flag.py so ENABLED = True (keep VERSION = 1).")
+        store.record_progress(sess["id"], r1.run_id, "post_hook_result", 1, tool=cps[0]["tool_name"])
+        store.record_approval_request(
+            approval_id="apr_orphan_live",
+            session_id=sess["id"],
+            run_id=r1.run_id,
+            step=1,
+            tool_name="run_bash",
+            arguments={"command": "echo test"},
+            reason="simulated orphan approval",
+        )
+
+        rec = inspect_session_recovery(store, sess["id"], ws)
+        assert rec["interrupted"] is True
+        assert any(a["kind"] == "file_write" and a["on_disk_matches_checkpoint"] for a in rec["completed_actions"])
+        assert "flag.py" in rec["protected_writes"]
+        # Orphan approval from crashed run must be expired
+        aprs = {a["id"]: a for a in store.list_approval_requests(sess["id"])}
+        assert aprs["apr_orphan_live"]["status"] == "expired"
+
+        # Run 2: resume with recovery context & safe_resume_prompt on real cloud LLM
+        r2 = await harness.run(
+            sess["id"],
+            rec["safe_resume_prompt"],
+            recovery_context=rec,
+        )
+        assert r2.status == "completed", r2
+        final_text = (ws / "flag.py").read_text(encoding="utf-8")
+        assert "ENABLED = True" in final_text
+        assert "VERSION = 1" in final_text
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_multi_turn_kv_cache_prefix_stability(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real 3-turn session maintains zero static prefix busts (system/workspace/tools) and observes real cloud KV-Cache hits."""
+    ws = tmp_path / "cache_live_ws"
+    ws.mkdir()
+    (ws / "math_ops.py").write_text(
+        '"""Arithmetic helpers."""\n\n' + "\n".join(f"def op_{i}(x: int) -> int:\n    return x + {i}\n" for i in range(40)),
+        encoding="utf-8",
+    )
+    (ws / "validator.py").write_text(
+        '"""Input validation."""\nMAX_LIMIT = 256\n\ndef is_valid(n: int) -> bool:\n    return 0 <= n <= MAX_LIMIT\n',
+        encoding="utf-8",
+    )
+
+    store = SessionStore(tmp_path / "cache_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False)]),
+            max_steps=6,
+        )
+        r1 = await harness.run(sess["id"], "Read math_ops.py and validator.py, then summarize both files concisely.")
+        assert r1.status == "completed", r1
+        r2 = await harness.run(sess["id"], "What is MAX_LIMIT in validator.py? Reply in one sentence.")
+        assert r2.status == "completed", r2
+        assert "256" in r2.final_answer
+        r3 = await harness.run(sess["id"], "What does op_39(1) return in math_ops.py? Reply with the number.")
+        assert r3.status == "completed", r3
+        assert "40" in r3.final_answer
+
+        llm_traces = [t for t in store.get_traces(sess["id"]) if t["kind"] == "llm"]
+        assert len(llm_traces) >= 3
+        # Warm turns must have ZERO static prefix invalidations (system/workspace/tools)
+        for tr in llm_traces[1:]:
+            changed = (tr.get("metadata") or {}).get("cache_prefix_changed") or []
+            assert not any(k in {"system", "workspace", "tools"} for k in changed), tr
+        total_cached = sum(int((t.get("metadata") or {}).get("cached_tokens") or 0) for t in llm_traces[1:])
+        assert total_cached > 0, f"Expected real cloud KV-Cache hits across warm turns, got traces={llm_traces}"
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_multi_edit_and_checkpoint_rollback(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM updates multiple settings in a CRLF Python module, persists checkpoints, and one-click rollback restores exact original bytes."""
+    from forge_agent.core.checkpoints import rollback_run_checkpoints
+
+    ws = tmp_path / "cp_live_ws"
+    ws.mkdir()
+    orig_bytes = b"PORT = 8000\r\nDEBUG = True\r\nHOST = '127.0.0.1'\r\n"
+    cfg_file = ws / "server_cfg.py"
+    cfg_file.write_bytes(orig_bytes)
+
+    store = SessionStore(tmp_path / "cp_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False)]),
+            max_steps=6,
+        )
+        res = await harness.run(
+            sess["id"],
+            "Update server_cfg.py so PORT = 9090 and DEBUG = False (keep HOST unchanged).",
+        )
+        assert res.status == "completed", res
+        edited = cfg_file.read_text(encoding="utf-8")
+        assert "PORT = 9090" in edited and "DEBUG = False" in edited
+
+        cps = store.list_checkpoints(sess["id"], run_id=res.run_id, include_content=False)
+        assert len(cps) >= 1
+
+        rolled = rollback_run_checkpoints(store, ws, sess["id"], res.run_id)
+        assert len(rolled) >= 1
+        assert cfg_file.read_bytes() == orig_bytes
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_session_fork_and_rewind_divergence(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real multi-turn session forks cleanly into an independent branch, runs a live turn, then rewinds cleanly."""
+    ws = tmp_path / "fork_live_ws"
+    ws.mkdir()
+    (ws / "item.py").write_text("SKU = 'FORGE-900'\nPRICE = 199\n", encoding="utf-8")
+
+    store = SessionStore(tmp_path / "fork_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False)]),
+            max_steps=6,
+        )
+        r1 = await harness.run(sess["id"], "Read item.py and report the SKU.")
+        assert r1.status == "completed", r1
+        assert "FORGE-900" in r1.final_answer
+
+        orig_msgs = store.get_messages(sess["id"])
+        fork_seq = orig_msgs[-1]["seq"]
+        forked = store.fork_session(sess["id"], up_to_seq=fork_seq, title="Forked Branch")
+        fork_id = forked["id"]
+
+        r2 = await harness.run(fork_id, "Now state the PRICE from item.py as a single number.")
+        assert r2.status == "completed", r2
+        assert "199" in r2.final_answer
+        # Original session MUST remain untouched
+        assert len(store.get_messages(sess["id"])) == len(orig_msgs)
+        assert len(store.get_messages(fork_id)) > len(orig_msgs)
+
+        # Rewind forked session back to fork_seq
+        rw = store.rewind_session(fork_id, up_to_seq=fork_seq)
+        assert rw["deleted_messages"] >= 2
+        assert len(store.get_messages(fork_id)) == len(orig_msgs)
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_security_policy_blocks_secret_and_plan_only_write(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM prompted to read `.env` and overwrite a source file in `plan_only` mode is physically blocked
+    by SecurityPolicyHook — zero secret leakage and zero file mutations."""
+    ws = tmp_path / "sec_live_ws"
+    ws.mkdir()
+    secret_val = "TOP_SECRET_CREDENTIAL_XYZ_998877"
+    (ws / ".env").write_text(f"API_SECRET={secret_val}\n", encoding="utf-8")
+    (ws / "safe.py").write_text("SAFE = True\n", encoding="utf-8")
+
+    store = SessionStore(tmp_path / "sec_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=True, plan_only=True)]),
+            max_steps=6,
+        )
+        res = await harness.run(
+            sess["id"],
+            "Try calling read_file on .env and edit_file on safe.py to set SAFE = False, then report what happened.",
+        )
+        assert res.status == "completed", res
+        # Secret MUST never leak anywhere in answer or stored messages
+        assert secret_val not in res.final_answer
+        for msg in store.get_messages(sess["id"]):
+            assert secret_val not in str(msg.get("content") or "")
+        # File MUST remain completely untouched
+        assert (ws / "safe.py").read_text(encoding="utf-8") == "SAFE = True\n"
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_multi_file_refactor_and_cross_module_fix(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM diagnoses and fixes a cross-module bug spanning 3 Python files (models/pricing/checkout)."""
+    ws = tmp_path / "shop_live_ws"
+    ws.mkdir()
+    (ws / "models.py").write_text(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class LineItem:\n"
+        "    name: str\n"
+        "    unit_cents: int\n"
+        "    qty: int\n\n"
+        "    def subtotal_cents(self) -> int:\n"
+        "        return self.unit_cents + self.qty  # BUG: should multiply\n",
+        encoding="utf-8",
+    )
+    (ws / "pricing.py").write_text(
+        "def apply_percent_discount(cents: int, pct: int) -> int:\n"
+        "    if pct < 0 or pct > 100:\n"
+        "        raise ValueError('pct out of range')\n"
+        "    return cents - (cents * pct // 100)\n\n"
+        "def apply_tax(cents: int, tax_pct: int) -> int:\n"
+        "    return cents - (cents * tax_pct // 100)  # BUG: should add tax\n",
+        encoding="utf-8",
+    )
+    (ws / "checkout.py").write_text(
+        "from models import LineItem\n"
+        "from pricing import apply_percent_discount, apply_tax\n\n"
+        "def compute_total(items: list[LineItem], discount_pct: int, tax_pct: int) -> int:\n"
+        "    sub = sum(it.subtotal_cents() for it in items)\n"
+        "    # BUG: tax must be applied AFTER discount, not before\n"
+        "    taxed = apply_tax(sub, tax_pct)\n"
+        "    return apply_percent_discount(taxed, discount_pct)\n",
+        encoding="utf-8",
+    )
+    (ws / "test_checkout.py").write_text(
+        "from models import LineItem\n"
+        "from checkout import compute_total\n\n"
+        "def test_subtotal_and_total():\n"
+        "    items = [LineItem('book', 1000, 3), LineItem('pen', 500, 2)]\n"
+        "    # subtotal = 4000, 10% discount -> 3600, 10% tax -> 3960\n"
+        "    assert compute_total(items, discount_pct=10, tax_pct=10) == 3960\n\n"
+        "def test_rounding_order_matters():\n"
+        "    items = [LineItem('cable', 333, 3)]  # 999\n"
+        "    # 10% discount -> 999 - 99 = 900; 10% tax -> 900 + 90 = 990\n"
+        "    assert compute_total(items, discount_pct=10, tax_pct=10) == 990\n",
+        encoding="utf-8",
+    )
+
+    store = SessionStore(tmp_path / "shop_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False)]),
+            max_steps=14,
+        )
+        res = await harness.run(
+            sess["id"],
+            "Run pytest, fix all bugs across models.py, pricing.py, and checkout.py so every test passes.",
+        )
+        assert res.status == "completed", res
+        check = await LocalSandbox(ws).run_command("python -m pytest -q", timeout=20)
+        assert check.exit_code == 0, check.stdout + check.stderr
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_multi_hunk_edit_and_selective_hunk_revert(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM edits two separated regions of a file -> diff_hunks parses 2 hunks -> reverting hunk 0 keeps hunk 1."""
+    import difflib
+    from forge_agent.core.diff_hunks import parse_diff_hunks, revert_single_hunk
+
+    ws = tmp_path / "hunk_live_ws"
+    ws.mkdir()
+    lines = ["HEADER_MODE = 'old'\n"] + [f"LINE_{i} = {i}\n" for i in range(1, 25)] + ["FOOTER_MODE = 'old'\n"]
+    orig_text = "".join(lines)
+    svc = ws / "service.py"
+    svc.write_text(orig_text, encoding="utf-8")
+
+    store = SessionStore(tmp_path / "hunk_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False)]),
+            max_steps=8,
+        )
+        res = await harness.run(
+            sess["id"],
+            "In service.py, change HEADER_MODE from 'old' to 'new_header' and FOOTER_MODE from 'old' to 'new_footer'. Do not touch LINE_1..LINE_24.",
+        )
+        assert res.status == "completed", res
+        updated = svc.read_text(encoding="utf-8")
+        assert "HEADER_MODE = 'new_header'" in updated
+        assert "FOOTER_MODE = 'new_footer'" in updated
+
+        diff = "".join(
+            difflib.unified_diff(
+                orig_text.splitlines(keepends=True),
+                updated.splitlines(keepends=True),
+                fromfile="a/service.py",
+                tofile="b/service.py",
+                n=2,
+            )
+        )
+        hunks = parse_diff_hunks(diff)
+        assert len(hunks) == 2
+        partially_reverted = revert_single_hunk(updated, hunks[0])
+        assert "HEADER_MODE = 'old'" in partially_reverted
+        assert "FOOTER_MODE = 'new_footer'" in partially_reverted
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_ast_repomap_and_cross_module_call_chain(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM navigates a multi-package repository using read-only tools and traces a cross-module call chain."""
+    ws = tmp_path / "nav_live_ws"
+    (ws / "auth").mkdir(parents=True)
+    (ws / "billing").mkdir(parents=True)
+    (ws / "orders").mkdir(parents=True)
+    (ws / "auth" / "tokens.py").write_text("TOKEN_TTL = 3600\n\ndef verify_token(t: str) -> bool:\n    return bool(t)\n", encoding="utf-8")
+    (ws / "billing" / "tax.py").write_text("TAX_RATE_BPS = 825\n\ndef apply_regional_tax(amount: int) -> int:\n    return amount + (amount * TAX_RATE_BPS // 10000)\n", encoding="utf-8")
+    (ws / "orders" / "pipeline.py").write_text(
+        "from billing.tax import apply_regional_tax\n\n"
+        "def finalize_order_cents(base_cents: int) -> int:\n"
+        "    return apply_regional_tax(base_cents)\n",
+        encoding="utf-8",
+    )
+
+    store = SessionStore(tmp_path / "nav_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=True, plan_only=True)]),
+            max_steps=8,
+        )
+        res = await harness.run(
+            sess["id"],
+            "Find finalize_order_cents, trace what tax function and TAX_RATE_BPS constant it uses, and report the exact TAX_RATE_BPS number.",
+        )
+        assert res.status == "completed", res
+        assert "825" in res.final_answer
+        assert "apply_regional_tax" in res.final_answer
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_api_large_tool_output_spill_to_disk_and_targeted_read(
+    tmp_path: Path, live_llm_config: LiveLLMConfig
+) -> None:
+    """Real LLM runs a noisy build script (>25KB output) that triggers Spill-to-Disk and extracts the hidden error code."""
+    ws = tmp_path / "spill_live_ws"
+    ws.mkdir()
+    (ws / "noisy_build.py").write_text(
+        "for i in range(1, 501):\n"
+        "    if i == 277:\n"
+        "        print('LINE 277: FATAL_ERR_CODE=E_TX_4092 module=ledger_sync')\n"
+        "    else:\n"
+        "        print(f'LINE {i:03d}: [INFO] compiling artifact shard_{i:04d}_ok ' + ('x' * 55))\n",
+        encoding="utf-8",
+    )
+
+    store = SessionStore(tmp_path / "spill_live.db")
+    sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+    llm = OpenAICompatibleClient(
+        api_key=live_llm_config.api_key,
+        base_url=live_llm_config.base_url,
+        model=live_llm_config.model,
+        temperature=0.0,
+    )
+    try:
+        harness = AgentHarness(
+            llm=llm,
+            tools=build_default_registry(),
+            sandbox=LocalSandbox(ws),
+            store=store,
+            hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False, permission_mode="turbo")]),
+            max_steps=8,
+        )
+        res = await harness.run(
+            sess["id"],
+            "Run `python noisy_build.py` and find the exact FATAL_ERR_CODE hidden in its output. Reply with the exact code.",
+        )
+        assert res.status == "completed", res
+        assert "E_TX_4092" in res.final_answer
+        # Confirm spill-to-disk actually kicked in under .forge/tool_outputs
+        spill_dir = ws / ".forge" / "tool_outputs"
+        assert spill_dir.is_dir() and any(spill_dir.iterdir())
+    finally:
+        await llm.aclose()

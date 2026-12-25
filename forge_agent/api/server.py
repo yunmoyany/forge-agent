@@ -1669,6 +1669,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         target["context_window"] = ctx_win
         target["effective_input_limit"] = eff_in
         target["max_output_tokens"] = max_out
+        target["limit_source"] = str(ml.get("source") or "")
         target["window_pressure_pct"] = (
             min(100, round((max(0, int(ctx_est)) / max(1, eff_in)) * 100))
             if eff_in

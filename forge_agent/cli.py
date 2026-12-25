@@ -785,7 +785,7 @@ async def handle_repl_command(
             sandbox_mode,
             active_todos=todos or None,
             context_window=lim.context_window if lim else None,
-            effective_input_limit=lim.effective_input_limit if lim else None,
+            effective_input_limit=lim.effective_input_limit() if lim else None,
             max_output_tokens=lim.max_output_tokens if lim else None,
             limit_source=lim.source if lim else "",
         )
