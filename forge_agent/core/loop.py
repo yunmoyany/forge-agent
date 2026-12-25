@@ -1496,59 +1496,196 @@ class AgentHarness:
                     # R3 Crash-Recovery Duplicate-Write Guard: prevent re-writing an already-persisted file
                     # from the immediately interrupted run if the proposed write is a duplicate no-op.
                     dup_guarded_result: ToolExecutionResult | None = None
-                    if protected_writes and tc.name in {"write_file", "edit_file"}:
-                        rel_target = str(tc.arguments.get("path", "")).strip().replace("\\", "/")
-                        pw = protected_writes.get(rel_target)
-                        if pw is not None and file_version(workspace_root, rel_target) == pw.get("after_version"):
+                    if protected_writes and tc.name in {"write_file", "edit_file", "multi_edit", "apply_patch"}:
+                        from forge_agent.core.diff_hunks import apply_selected_hunks, parse_diff_hunks
+                        from forge_agent.core.recovery import _clean_patch_path, _extract_apply_patch_paths
+                        from forge_agent.core.rules import strip_dot_slash
+
+                        # Normalize protected_writes keys lazily in case a caller passed ./-prefixed keys
+                        norm_pw: dict[str, dict[str, Any]] = {}
+                        for k_pw, v_pw in protected_writes.items():
+                            norm_pw[strip_dot_slash(k_pw)] = v_pw
+                        if set(norm_pw.keys()) != set(protected_writes.keys()):
+                            protected_writes.clear()
+                            protected_writes.update(norm_pw)
+
+                        def _read_norm_disk(rel_p: str) -> str | None:
                             try:
-                                safe_target = resolve_safe_path(workspace_root, rel_target)
-                                disk_text = (
-                                    safe_target.read_text(encoding="utf-8", errors="replace")
-                                    if safe_target.is_file()
-                                    else None
-                                )
+                                safe_target = resolve_safe_path(workspace_root, rel_p)
+                                if not safe_target.is_file():
+                                    return None
+                                return safe_target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
                             except (OSError, PermissionError):
-                                disk_text = None
-                            if disk_text is not None:
-                                norm_disk = disk_text.replace("\r\n", "\n")
-                                if tc.name == "write_file":
-                                    proposed = str(tc.arguments.get("content", "")).replace("\r\n", "\n")
-                                    if proposed == norm_disk:
-                                        dup_guarded_result = ToolExecutionResult(
-                                            output=(
-                                                f"Skipped duplicate write: '{rel_target}' already matches the content "
-                                                f"written before interruption (checkpoint {pw['checkpoint_id']})."
-                                            ),
-                                            is_error=False,
-                                            metadata={
-                                                "path": rel_target,
-                                                "duplicate_write_prevented": True,
-                                                "checkpoint_id": pw["checkpoint_id"],
-                                            },
-                                        )
-                                elif tc.name == "edit_file":
-                                    old_s = str(
-                                        tc.arguments.get("old_text") or tc.arguments.get("old_string") or ""
-                                    ).replace("\r\n", "\n")
-                                    new_s = str(
-                                        tc.arguments.get("new_text") or tc.arguments.get("new_string") or ""
-                                    ).replace("\r\n", "\n")
-                                    if old_s and new_s and old_s not in norm_disk and new_s in norm_disk:
-                                        dup_guarded_result = ToolExecutionResult(
-                                            output=(
-                                                f"Skipped duplicate edit: '{rel_target}' already contains the target change "
-                                                f"from before interruption (checkpoint {pw['checkpoint_id']})."
-                                            ),
-                                            is_error=False,
-                                            metadata={
-                                                "path": rel_target,
-                                                "duplicate_write_prevented": True,
-                                                "checkpoint_id": pw["checkpoint_id"],
-                                            },
-                                        )
-                            if dup_guarded_result is None:
-                                # Genuinely new modification to the same file -> allow & clear guard
-                                protected_writes.pop(rel_target, None)
+                                return None
+
+                        def _checkpoint_before_norm(pw_entry: dict[str, Any]) -> tuple[bool, str | None]:
+                            cp_row = self.store.get_checkpoint(str(pw_entry.get("checkpoint_id") or ""))
+                            if not cp_row:
+                                return False, None
+                            if not cp_row.get("existed"):
+                                return True, ""
+                            bc = cp_row.get("before_content")
+                            if bc is None:
+                                return False, None
+                            return True, str(bc).replace("\r\n", "\n")
+
+                        if tc.name in {"write_file", "edit_file", "multi_edit"}:
+                            rel_target = strip_dot_slash(str(tc.arguments.get("path", "")))
+                            pw = protected_writes.get(rel_target)
+                            if pw is not None and file_version(workspace_root, rel_target) == pw.get("after_version"):
+                                norm_disk = _read_norm_disk(rel_target)
+                                if norm_disk is not None:
+                                    if tc.name == "write_file":
+                                        proposed = str(tc.arguments.get("content", "")).replace("\r\n", "\n")
+                                        if proposed == norm_disk:
+                                            dup_guarded_result = ToolExecutionResult(
+                                                output=(
+                                                    f"Skipped duplicate write: '{rel_target}' already matches the content "
+                                                    f"written before interruption (checkpoint {pw['checkpoint_id']})."
+                                                ),
+                                                is_error=False,
+                                                metadata={
+                                                    "path": rel_target,
+                                                    "duplicate_write_prevented": True,
+                                                    "checkpoint_id": pw["checkpoint_id"],
+                                                },
+                                            )
+                                    elif tc.name == "edit_file":
+                                        old_s = str(
+                                            tc.arguments.get("old_text") or tc.arguments.get("old_string") or ""
+                                        ).replace("\r\n", "\n")
+                                        new_s = str(
+                                            tc.arguments.get("new_text") or tc.arguments.get("new_string") or ""
+                                        ).replace("\r\n", "\n")
+                                        has_before, before_norm = _checkpoint_before_norm(pw)
+                                        is_dup_edit = False
+                                        if old_s and has_before and before_norm is not None:
+                                            if old_s in before_norm:
+                                                if tc.arguments.get("replace_all"):
+                                                    simulated = before_norm.replace(old_s, new_s)
+                                                else:
+                                                    simulated = before_norm.replace(old_s, new_s, 1)
+                                                is_dup_edit = (simulated == norm_disk) or (
+                                                    old_s not in norm_disk and (not new_s or new_s in norm_disk)
+                                                )
+                                        elif old_s and new_s and old_s not in norm_disk and new_s in norm_disk:
+                                            is_dup_edit = True
+                                        if is_dup_edit:
+                                            dup_guarded_result = ToolExecutionResult(
+                                                output=(
+                                                    f"Skipped duplicate edit: '{rel_target}' already contains the target change "
+                                                    f"from before interruption (checkpoint {pw['checkpoint_id']})."
+                                                ),
+                                                is_error=False,
+                                                metadata={
+                                                    "path": rel_target,
+                                                    "duplicate_write_prevented": True,
+                                                    "checkpoint_id": pw["checkpoint_id"],
+                                                },
+                                            )
+                                    elif tc.name == "multi_edit":
+                                        edits_arg = tc.arguments.get("edits")
+                                        has_before, before_norm = _checkpoint_before_norm(pw)
+                                        if isinstance(edits_arg, list) and edits_arg and has_before and before_norm is not None:
+                                            sim = before_norm
+                                            all_applied = True
+                                            for ed in edits_arg:
+                                                if not isinstance(ed, dict):
+                                                    all_applied = False
+                                                    break
+                                                o_s = str(ed.get("old_text") or ed.get("old_string") or "").replace("\r\n", "\n")
+                                                n_s = str(ed.get("new_text") or ed.get("new_string") or "").replace("\r\n", "\n")
+                                                if not o_s or o_s not in sim:
+                                                    all_applied = False
+                                                    break
+                                                sim = sim.replace(o_s, n_s) if ed.get("replace_all") else sim.replace(o_s, n_s, 1)
+                                            if all_applied and sim == norm_disk:
+                                                dup_guarded_result = ToolExecutionResult(
+                                                    output=(
+                                                        f"Skipped duplicate multi_edit: '{rel_target}' already matches the edits "
+                                                        f"written before interruption (checkpoint {pw['checkpoint_id']})."
+                                                    ),
+                                                    is_error=False,
+                                                    metadata={
+                                                        "path": rel_target,
+                                                        "duplicate_write_prevented": True,
+                                                        "checkpoint_id": pw["checkpoint_id"],
+                                                    },
+                                                )
+                                if dup_guarded_result is None:
+                                    # Genuinely new modification to the same file -> allow & clear guard
+                                    protected_writes.pop(rel_target, None)
+                        elif tc.name == "apply_patch":
+                            patch_text = str(tc.arguments.get("patch") or tc.arguments.get("diff") or "")
+                            patch_paths = _extract_apply_patch_paths(tc.arguments)
+                            if patch_paths and all(
+                                p in protected_writes
+                                and file_version(workspace_root, p) == protected_writes[p].get("after_version")
+                                for p in patch_paths
+                            ):
+                                # Split unified diff sections by file header (`--- ` / `+++ `) and replay against each checkpoint's before_content
+                                p_lines = patch_text.replace("\r\n", "\n").splitlines()
+                                file_sections: list[tuple[str, str]] = []
+                                sec_path = ""
+                                sec_buf: list[str] = []
+                                idx_ln = 0
+                                while idx_ln < len(p_lines):
+                                    ln = p_lines[idx_ln]
+                                    if ln.startswith("--- ") and idx_ln + 1 < len(p_lines) and p_lines[idx_ln + 1].startswith("+++ "):
+                                        if sec_path and sec_buf:
+                                            file_sections.append((sec_path, "\n".join(sec_buf)))
+                                        cand_new = _clean_patch_path(p_lines[idx_ln + 1][4:])
+                                        cand_old = _clean_patch_path(ln[4:])
+                                        sec_path = cand_new or cand_old
+                                        sec_buf = [ln, p_lines[idx_ln + 1]]
+                                        idx_ln += 2
+                                        continue
+                                    sec_buf.append(ln)
+                                    idx_ln += 1
+                                if sec_path and sec_buf:
+                                    file_sections.append((sec_path, "\n".join(sec_buf)))
+
+                                all_match = bool(file_sections)
+                                matched_cp_ids: list[str] = []
+                                for fp_rel, sec_diff in file_sections:
+                                    pw_f = protected_writes.get(fp_rel)
+                                    norm_disk_f = _read_norm_disk(fp_rel)
+                                    if pw_f is None or norm_disk_f is None:
+                                        all_match = False
+                                        break
+                                    has_before_f, before_norm_f = _checkpoint_before_norm(pw_f)
+                                    if not has_before_f or before_norm_f is None:
+                                        all_match = False
+                                        break
+                                    hunks_f = parse_diff_hunks(sec_diff)
+                                    if not hunks_f:
+                                        all_match = False
+                                        break
+                                    try:
+                                        sim_f = apply_selected_hunks(before_norm_f, hunks_f, [h.index for h in hunks_f])
+                                    except ValueError:
+                                        all_match = False
+                                        break
+                                    if sim_f.replace("\r\n", "\n").rstrip("\n") != norm_disk_f.rstrip("\n"):
+                                        all_match = False
+                                        break
+                                    matched_cp_ids.append(str(pw_f["checkpoint_id"]))
+                                if all_match:
+                                    dup_guarded_result = ToolExecutionResult(
+                                        output=(
+                                            f"Skipped duplicate apply_patch: {', '.join(patch_paths)} already match "
+                                            f"the changes written before interruption (checkpoints: {', '.join(matched_cp_ids)})."
+                                        ),
+                                        is_error=False,
+                                        metadata={
+                                            "paths": patch_paths,
+                                            "duplicate_write_prevented": True,
+                                            "checkpoint_ids": matched_cp_ids,
+                                        },
+                                    )
+                                else:
+                                    for p in patch_paths:
+                                        protected_writes.pop(p, None)
 
                     if dup_guarded_result is not None:
                         await _record_tool_execution(tc, dup_guarded_result, 0, parallel_batch_size=1)

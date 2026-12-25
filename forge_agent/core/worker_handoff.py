@@ -32,7 +32,7 @@ from forge_agent.core.post_hooks import PostToolHookRunner
 from forge_agent.core.shadow_git import capture_workspace_snapshot
 from forge_agent.core.verification import workspace_revision
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
-from forge_agent.sandbox.worktree import _run_git, resolve_git_root
+from forge_agent.sandbox.worktree import _run_git, resolve_git_root, resolve_worktree_root
 from forge_agent.storage.store import SessionStore
 
 _MAX_HANDOFF_FILE_BYTES = 1_000_000
@@ -128,23 +128,99 @@ def _build_single_file_diff(old_path: str, new_path: str, base_text: str | None,
     return "".join(header + diff_lines)
 
 
+def _clear_readonly(path: Path) -> None:
+    try:
+        if path.exists():
+            st = path.stat()
+            if not (st.st_mode & stat.S_IWUSR):
+                path.chmod(st.st_mode | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
 def _atomic_write_file(path: Path, text: str | None) -> None:
     if text is None:
+        _clear_readonly(path)
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    if path.exists():
+        try:
+            orig_mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            orig_mode = None
+        _clear_readonly(path)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fh:
         tmp = Path(fh.name)
     try:
         tmp.write_bytes(text.encode("utf-8"))
-        if path.exists():
+        os.replace(tmp, path)
+        if orig_mode is not None:
             try:
-                tmp.chmod(stat.S_IMODE(path.stat().st_mode))
+                path.chmod(orig_mode)
             except OSError:
                 pass
-        os.replace(tmp, path)
     finally:
+        _clear_readonly(tmp)
         tmp.unlink(missing_ok=True)
+
+
+def _atomic_write_bytes(path: Path, raw: bytes | None) -> None:
+    if raw is None:
+        _clear_readonly(path)
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    if path.exists():
+        try:
+            orig_mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            orig_mode = None
+        _clear_readonly(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fh:
+        tmp = Path(fh.name)
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, path)
+        if orig_mode is not None:
+            try:
+                path.chmod(orig_mode)
+            except OSError:
+                pass
+    finally:
+        _clear_readonly(tmp)
+        tmp.unlink(missing_ok=True)
+
+
+async def _workspace_git_prefix(ws: Path) -> str:
+    """Return POSIX relative prefix of `ws` inside its worktree toplevel ('' when at toplevel)."""
+    wt_top = await resolve_worktree_root(ws)
+    if wt_top is None:
+        return ""
+    ws_res = ws.resolve()
+    try:
+        rel = ws_res.relative_to(wt_top).as_posix()
+    except ValueError:
+        return ""
+    return "" if rel in {"", "."} else rel.rstrip("/")
+
+
+def _strip_workspace_prefix(repo_rel: str, prefix: str) -> str | None:
+    """Strip worktree-relative `prefix` from a git-reported path; return None if outside `prefix`."""
+    norm = repo_rel.replace("\\", "/").lstrip("/")
+    if not prefix:
+        return norm
+    head = prefix + "/"
+    if norm.startswith(head):
+        return norm[len(head) :]
+    return None
+
+
+def _join_workspace_prefix(ws_rel: str, prefix: str) -> str:
+    norm = ws_rel.replace("\\", "/").lstrip("/")
+    return f"{prefix}/{norm}" if prefix else norm
 
 
 async def _git_show_bytes(cwd: Path, commit: str, rel_path: str) -> bytes | None:
@@ -307,19 +383,44 @@ async def capture_worker_handoff(
     main_ws = main_workspace.resolve()
     wt_root = worktree_path.resolve()
 
+    main_prefix = await _workspace_git_prefix(main_ws)
+    wt_prefix = await _workspace_git_prefix(wt_root)
+    if not wt_prefix and main_prefix and (wt_root / main_prefix).is_dir():
+        effective_wt_root = (wt_root / main_prefix).resolve()
+        effective_prefix = main_prefix
+    else:
+        effective_wt_root = wt_root
+        effective_prefix = wt_prefix
+
     resolved_base = base_commit.strip()
     if not resolved_base:
-        rc, out, _ = await _run_git(wt_root, "rev-parse", "--verify", "HEAD")
+        rc, out, _ = await _run_git(effective_wt_root, "rev-parse", "--verify", "HEAD")
         resolved_base = out.strip() if rc == 0 else ""
 
     # Collect tracked diffs (committed + uncommitted in worker tree) against base_commit
     entries_by_path: dict[str, tuple[str, str, str]] = {}  # new_path -> (change_type, old_path, new_path)
     if resolved_base:
-        rc, ns_out, _ = await _git_raw_stdout(wt_root, "diff", "--no-ext-diff", "--no-textconv", "-M", "--name-status", "-z", resolved_base)
+        rc, ns_out, _ = await _git_raw_stdout(
+            effective_wt_root, "diff", "--no-ext-diff", "--no-textconv", "-M", "--name-status", "-z", resolved_base
+        )
         if rc == 0 and ns_out:
             for code, old_p, new_p in _parse_name_status_z(ns_out):
-                old_norm = old_p.replace("\\", "/")
-                new_norm = new_p.replace("\\", "/")
+                old_norm = _strip_workspace_prefix(old_p, effective_prefix)
+                new_norm = _strip_workspace_prefix(new_p, effective_prefix)
+                if old_norm is None and new_norm is None:
+                    continue
+                if code == "R":
+                    if old_norm is None and new_norm is not None:
+                        ctype, old_norm = "added", new_norm
+                    elif new_norm is None and old_norm is not None:
+                        ctype, new_norm = "deleted", old_norm
+                    else:
+                        ctype = "renamed"
+                else:
+                    if new_norm is None:
+                        continue
+                    old_norm = old_norm or new_norm
+                    ctype = {"A": "added", "M": "modified", "D": "deleted", "C": "added"}.get(code, "modified")
                 if (
                     _is_ignored_rel(new_norm)
                     or _is_ignored_rel(old_norm)
@@ -327,14 +428,16 @@ async def capture_worker_handoff(
                     or _is_secret_rel(old_norm)
                 ):
                     continue
-                ctype = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed", "C": "added"}.get(code, "modified")
                 entries_by_path[new_norm] = (ctype, old_norm, new_norm)
 
     # Also capture untracked files newly created inside the worker worktree
-    rc_st, st_out, _ = await _git_raw_stdout(wt_root, "status", "--porcelain=v1", "-z", "-uall", "--no-renames")
+    rc_st, st_out, _ = await _git_raw_stdout(
+        effective_wt_root, "status", "--porcelain=v1", "-z", "-uall", "--no-renames"
+    )
     if rc_st == 0 and st_out:
-        for rel, flags in _parse_porcelain_z(st_out).items():
-            if flags == "??" and not _is_ignored_rel(rel) and rel not in entries_by_path:
+        for raw_rel, flags in _parse_porcelain_z(st_out).items():
+            rel = _strip_workspace_prefix(raw_rel, effective_prefix)
+            if rel and flags == "??" and not _is_ignored_rel(rel) and rel not in entries_by_path:
                 entries_by_path[rel] = ("added", rel, rel)
 
     files: list[dict[str, Any]] = []
@@ -344,14 +447,14 @@ async def capture_worker_handoff(
     for new_p in sorted(entries_by_path):
         ctype, old_p, dst_p = entries_by_path[new_p]
         base_bytes = (
-            await _git_show_bytes(wt_root, resolved_base, old_p)
+            await _git_show_bytes(effective_wt_root, resolved_base, _join_workspace_prefix(old_p, effective_prefix))
             if (resolved_base and ctype != "added")
             else None
         )
         worker_bytes: bytes | None = None
         worker_block = ""
         if ctype != "deleted":
-            worker_bytes, _, worker_block = _safe_read_regular_bytes(wt_root, dst_p)
+            worker_bytes, _, worker_block = _safe_read_regular_bytes(effective_wt_root, dst_p)
 
         base_text, base_bin = _decode_utf8_if_text(base_bytes)
         worker_text, worker_bin = _decode_utf8_if_text(worker_bytes)
@@ -410,6 +513,7 @@ async def _detect_main_renames(
     main_ws: Path,
     base_commit: str,
     porcelain: dict[str, str],
+    ws_prefix: str = "",
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
     """Detect user renames in `main_ws` since `base_commit` via Git rename detection + untracked content hash match."""
     git_renames: dict[str, str] = {}
@@ -424,7 +528,10 @@ async def _detect_main_renames(
             if rc == 0 and out:
                 for code, old_p, new_p in _parse_name_status_z(out):
                     if code == "R":
-                        git_renames[old_p.replace("\\", "/")] = new_p.replace("\\", "/")
+                        old_ws = _strip_workspace_prefix(old_p, ws_prefix)
+                        new_ws = _strip_workspace_prefix(new_p, ws_prefix)
+                        if old_ws and new_ws:
+                            git_renames[old_ws] = new_ws
 
     # Index untracked / newly added files in main_ws by canonical sha256 to catch plain `mv` renames not yet staged
     new_hash_to_paths: dict[str, list[str]] = {}
@@ -440,12 +547,20 @@ async def _detect_main_renames(
 
 
 async def _build_preview_unlocked(main_ws: Path, handoff: dict[str, Any]) -> dict[str, Any]:
+    main_prefix = await _workspace_git_prefix(main_ws)
     rc_head, main_head, _ = await _run_git(main_ws, "rev-parse", "--verify", "HEAD")
     main_head_sha = main_head.strip() if rc_head == 0 else ""
 
     rc_st, st_out, _ = await _git_raw_stdout(main_ws, "status", "--porcelain=v1", "-z", "-uall", "--no-renames")
-    porcelain = _parse_porcelain_z(st_out) if rc_st == 0 else {}
-    git_renames, new_hash_to_paths = await _detect_main_renames(main_ws, handoff.get("base_commit", ""), porcelain)
+    raw_porcelain = _parse_porcelain_z(st_out) if rc_st == 0 else {}
+    porcelain: dict[str, str] = {}
+    for raw_rel, flags in raw_porcelain.items():
+        stripped = _strip_workspace_prefix(raw_rel, main_prefix)
+        if stripped:
+            porcelain[stripped] = flags
+    git_renames, new_hash_to_paths = await _detect_main_renames(
+        main_ws, handoff.get("base_commit", ""), porcelain, ws_prefix=main_prefix
+    )
 
     main_revision = await workspace_revision(main_ws)
     preview_files: list[dict[str, Any]] = []
@@ -647,12 +762,6 @@ async def adopt_worker_handoff(
     - Zero LLM calls -> zero duplicate billing.
     """
     main_ws = main_workspace.resolve()
-    handoff = store.get_worker_handoff(handoff_id)
-    if handoff is None:
-        raise KeyError(f"Worker handoff '{handoff_id}' not found.")
-    if handoff["status"] not in {"pending", "undone"}:
-        raise ValueError(f"交接记录状态为 '{handoff['status']}'，不能重复采纳。")
-
     file_paths = list(dict.fromkeys(p.replace("\\", "/") for p in (selected_paths or [])))
     hunk_map = {
         k.replace("\\", "/"): sorted(set(int(i) for i in v))
@@ -666,6 +775,11 @@ async def adopt_worker_handoff(
         raise ValueError(f"同一文件不能同时按整文件和按修改块选择: {', '.join(sorted(overlap))}")
 
     async with _get_handoff_lock(main_ws):
+        handoff = store.get_worker_handoff(handoff_id)
+        if handoff is None:
+            raise KeyError(f"Worker handoff '{handoff_id}' not found.")
+        if handoff["status"] not in {"pending", "undone"}:
+            raise ValueError(f"交接记录状态为 '{handoff['status']}'，不能重复采纳。")
         preview = await _build_preview_unlocked(main_ws, handoff)
         if preview_id != preview["preview_id"]:
             raise ValueError("主工作区状态已变化，预览已过期，请重新预览后再采纳。")
@@ -775,19 +889,32 @@ async def adopt_worker_handoff(
             )
             undo_snap_id = snap["id"]
 
-        # 5. Mark old worktree verification EXPIRED (stale) immediately upon adoption
-        updated = store.update_worker_handoff(
-            handoff_id,
-            status="adopted",
-            adopted_paths=sorted(written_rels),
-            adopted_hunks=hunk_map,
-            undo_snapshot_id=undo_snap_id,
-            undo_state=pre_adopt_state,
-            worker_verification_stale=True,
-            acceptance_status="stale",
-            final_verification=[],
-            final_revision="",
-        )
+        # 5. Mark old worktree verification EXPIRED (stale) immediately upon adoption (atomic CAS on status!)
+        try:
+            updated = store.update_worker_handoff(
+                handoff_id,
+                expected_statuses=("pending", "undone"),
+                status="adopted",
+                adopted_paths=sorted(written_rels),
+                adopted_hunks=hunk_map,
+                undo_snapshot_id=undo_snap_id,
+                undo_state=pre_adopt_state,
+                worker_verification_stale=True,
+                acceptance_status="stale",
+                final_verification=[],
+                final_revision="",
+            )
+        except Exception:
+            for rel in reversed(written_rels):
+                st = pre_adopt_state[rel]
+                try:
+                    _atomic_write_file(
+                        resolve_safe_path(main_ws, rel),
+                        st["before_content"] if st["existed"] else None,
+                    )
+                except Exception:
+                    pass
+            raise
 
         # Invalidate session-level run_progress acceptance if it was previously verified
         prog = store.run_progress(handoff["session_id"])
@@ -854,43 +981,56 @@ async def undo_worker_handoff(
 ) -> dict[str, Any]:
     """Undo a previously adopted Worker handoff without touching unselected files or Git index."""
     main_ws = main_workspace.resolve()
-    handoff = store.get_worker_handoff(handoff_id)
-    if handoff is None:
-        raise KeyError(f"Worker handoff '{handoff_id}' not found.")
-    if handoff["status"] != "adopted":
-        raise ValueError(f"交接记录状态为 '{handoff['status']}'，无需或无法撤销。")
-    undo_state: dict[str, dict[str, Any]] = handoff.get("undo_state") or {}
-    if not undo_state:
-        raise ValueError("缺少采纳前快照状态，已停止撤销。")
 
     async with _get_handoff_lock(main_ws):
+        handoff = store.get_worker_handoff(handoff_id)
+        if handoff is None:
+            raise KeyError(f"Worker handoff '{handoff_id}' not found.")
+        if handoff["status"] != "adopted":
+            raise ValueError(f"交接记录状态为 '{handoff['status']}'，无需或无法撤销。")
+        undo_state: dict[str, dict[str, Any]] = handoff.get("undo_state") or {}
+        if not undo_state:
+            raise ValueError("缺少采纳前快照状态，已停止撤销。")
+
         # Pre-flight verify every touched file still matches its post-adopt hash (never clobber later user edits!)
+        post_adopt_bytes: dict[str, bytes | None] = {}
         for rel, st in undo_state.items():
-            raw_now, _, block = _safe_read_regular_bytes(main_ws, rel)
+            raw_now, exists_now, block = _safe_read_regular_bytes(main_ws, rel)
             if block:
                 raise ValueError(f"文件 {rel} 无法核对状态: {block}")
             txt_now, bin_now = _decode_utf8_if_text(raw_now)
             if _sha256_canonical(raw_now, txt_now, bin_now) != st.get("after_sha256"):
                 raise ValueError(f"文件 {rel} 在采纳后已被再次修改，已保留当前内容，请手动核对差异。")
+            post_adopt_bytes[rel] = raw_now if exists_now else None
 
         restored_paths: list[str] = []
-        for rel in sorted(undo_state):
-            st = undo_state[rel]
-            target = resolve_safe_path(main_ws, rel)
-            _atomic_write_file(target, st["before_content"] if st.get("existed") else None)
-            restored_paths.append(rel)
+        try:
+            for rel in sorted(undo_state):
+                st = undo_state[rel]
+                target = resolve_safe_path(main_ws, rel)
+                _atomic_write_file(target, st["before_content"] if st.get("existed") else None)
+                restored_paths.append(rel)
+
+            updated = store.update_worker_handoff(
+                handoff_id,
+                expected_statuses=("adopted",),
+                status="undone",
+                worker_verification_stale=True,
+                acceptance_status="stale",
+                final_revision="",
+            )
+        except Exception:
+            for rel in reversed(restored_paths):
+                try:
+                    _atomic_write_bytes(resolve_safe_path(main_ws, rel), post_adopt_bytes.get(rel))
+                except Exception:
+                    pass
+            raise
 
         snap_id = handoff.get("undo_snapshot_id") or ""
         if snap_id:
             store.mark_workspace_snapshot_restored(snap_id)
 
-        updated = store.update_worker_handoff(
-            handoff_id,
-            status="undone",
-            worker_verification_stale=True,
-            acceptance_status="stale",
-            final_revision="",
-        )
         store.add_trace(
             session_id=handoff["session_id"],
             run_id=handoff["run_id"],
@@ -912,6 +1052,7 @@ def reject_worker_handoff(*, store: SessionStore, handoff_id: str) -> dict[str, 
         raise ValueError(f"交接记录状态为 '{handoff['status']}'，不能拒绝。")
     updated = store.update_worker_handoff(
         handoff_id,
+        expected_statuses=("pending", "undone"),
         status="rejected",
         worker_verification_stale=True,
         acceptance_status="rejected",

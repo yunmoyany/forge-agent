@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import click
 import typer
 import uvicorn
 from rich.console import Console
@@ -27,6 +28,7 @@ from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.llm import resolve_compact_threshold, resolve_session_compact_threshold
+from forge_agent.core.model_limits import ensure_model_limits, resolve_model_limits
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
@@ -51,7 +53,27 @@ app.add_typer(eval_app, name="eval")
 app.add_typer(recipe_app, name="recipe")
 verify_app = typer.Typer(help="Run local browser checks or inspect a JUnit report")
 app.add_typer(verify_app, name="verify")
+def _configure_windows_console() -> None:
+    """Reconfigure Windows stdout/stderr to UTF-8 with replacement so Rich emoji never raise UnicodeEncodeError."""
+    if sys.platform != "win32":
+        return
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
+_configure_windows_console()
 console = Console()
+
+
+@app.callback()
+def _cli_root_callback() -> None:
+    _configure_windows_console()
 
 
 @verify_app.command("web")
@@ -146,27 +168,31 @@ def run(
         console.print(f"[red]Unsupported --output-format '{output_format}'. Use text, json, or stream-json.[/red]")
         raise typer.Exit(code=1)
 
-    exit_code = asyncio.run(
-        _run_async(
-            effective_prompt,
-            workspace,
-            provider,
-            model,
-            sandbox,
-            None if bare else mcp_config,
-            False if bare else (not no_explorer),
-            plan,
-            mode,
-            worktree,
-            resume,
-            auto_approve,
-            headless or fmt in {"json", "stream-json"},
-            fmt,
-            provider_id,
-            require_verification,
-            require_task,
+    try:
+        exit_code = asyncio.run(
+            _run_async(
+                effective_prompt,
+                workspace,
+                provider,
+                model,
+                sandbox,
+                None if bare else mcp_config,
+                False if bare else (not no_explorer),
+                plan,
+                mode,
+                worktree,
+                resume,
+                auto_approve,
+                headless or fmt in {"json", "stream-json"},
+                fmt,
+                provider_id,
+                require_verification,
+                require_task,
+            )
         )
-    )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted by user.[/yellow]")
+        raise typer.Exit(code=130)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
 
@@ -260,7 +286,7 @@ async def _run_async(
             llm=llm,
             sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
             store=store,
-            approvals=ApprovalManager(),
+            approvals=ApprovalManager(store=store),
             require_approval_for_edits=not auto_approve,
             plan_only=plan_only,
             agent_mode=agent_mode,
@@ -359,7 +385,11 @@ async def _run_async(
                     border_style="yellow",
                 )
             )
-            choice = typer.prompt("Decision [y=Approve / a=Always Allow / n=Reject]", default="y").strip().lower()
+            try:
+                choice = typer.prompt("Decision [y=Approve / a=Always Allow / n=Reject]", default="y").strip().lower()
+            except (KeyboardInterrupt, EOFError, click.Abort):
+                console.print("\n[yellow]Approval cancelled by user.[/yellow]")
+                raise asyncio.CancelledError("Approval cancelled by user")
             if choice in {"a", "always"}:
                 perm_store.add_rule("allow", derived)
                 console.print(f"[green]Saved permission rule:[/green] {derived}")
@@ -402,6 +432,8 @@ async def _run_async(
 
         if result.status == "completed":
             return 0
+        if result.status == "cancelled":
+            return 130
         if result.status in {"budget_exceeded", "max_steps_exceeded", "stuck"}:
             return 2
         return 1
@@ -681,16 +713,41 @@ async def handle_repl_command(
     compact_threshold: int = 0,
     provider_id: str = "",
     llm: Any = None,
+    base_url: str = "",
+    api_key: str = "",
 ) -> tuple[bool, str]:
     """Handle built-in `forge chat` REPL slash commands. Returns (should_exit, output_text)."""
-    effective_compact_threshold = (
-        compact_threshold
-        if compact_threshold and compact_threshold > 0
-        else (resolve_compact_threshold(model) if (model or "").strip() else 64000)
-    )
+    effective_base_url = (
+        base_url
+        or getattr(llm, "raw_base_url", "")
+        or getattr(llm, "base_url", "")
+        or ""
+    ).strip()
+    effective_api_key = (api_key or getattr(llm, "api_key", "") or "").strip()
     parts = raw_line.strip().split(None, 1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in {"/context", "/compact"} and (model or "").strip() and effective_base_url:
+        try:
+            await ensure_model_limits(
+                model,
+                base_url=effective_base_url,
+                api_key=effective_api_key,
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+
+    effective_compact_threshold = (
+        compact_threshold
+        if compact_threshold and compact_threshold > 0
+        else (
+            resolve_compact_threshold(model, base_url=effective_base_url)
+            if (model or "").strip()
+            else 64000
+        )
+    )
 
     if cmd in {"/exit", "/quit", "/q"}:
         return True, "Bye."
@@ -721,11 +778,27 @@ async def handle_repl_command(
         ctx_mgr = ContextManager(compact_threshold_tokens=effective_compact_threshold)
         msgs = store.get_messages(state.session_id, include_compacted=True)
         todos = store.get_todos(state.session_id)
-        bd = ctx_mgr.inspect_context_breakdown(msgs, state.workspace, sandbox_mode, active_todos=todos or None)
+        lim = resolve_model_limits(model, base_url=effective_base_url) if (model or "").strip() else None
+        bd = ctx_mgr.inspect_context_breakdown(
+            msgs,
+            state.workspace,
+            sandbox_mode,
+            active_todos=todos or None,
+            context_window=lim.context_window if lim else None,
+            effective_input_limit=lim.effective_input_limit if lim else None,
+            max_output_tokens=lim.max_output_tokens if lim else None,
+            limit_source=lim.source if lim else "",
+        )
         seg_str = ", ".join(f"{s['id']}={s['tokens']}" for s in bd.get("segments", []))
+        win_suffix = (
+            f" | window={bd['context_window']} ({bd.get('limit_source') or 'est'})"
+            if bd.get("context_window")
+            else ""
+        )
         return False, (
             f"Context Breakdown (session={state.session_id}): "
-            f"total~{bd['total_tokens_est']} / {bd['compact_threshold_tokens']} tok ({bd['pressure_pct']}%) | {seg_str}"
+            f"total~{bd['total_tokens_est']} / {bd['compact_threshold_tokens']} tok ({bd['pressure_pct']}%)"
+            f"{win_suffix} | {seg_str}"
         )
 
     if cmd == "/map":
@@ -843,7 +916,11 @@ def chat(
     auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
 ) -> None:
     """Start an interactive multi-turn terminal REPL session (`forge chat`)."""
-    asyncio.run(_chat_repl_async(workspace, provider, model, sandbox, mode, resume, auto_approve, provider_id))
+    try:
+        asyncio.run(_chat_repl_async(workspace, provider, model, sandbox, mode, resume, auto_approve, provider_id))
+    except KeyboardInterrupt:
+        console.print("\n[dim]Bye.[/dim]")
+        raise typer.Exit(code=130)
 
 
 async def _chat_repl_async(
@@ -911,6 +988,18 @@ async def _chat_repl_async(
                 continue
 
             if line.startswith("/"):
+                llm_base_url = (getattr(llm, "raw_base_url", "") or getattr(llm, "base_url", "") or "").strip()
+                llm_api_key = (getattr(llm, "api_key", "") or "").strip()
+                if line.split(None, 1)[0].lower() in {"/context", "/compact"} and chosen_model and llm_base_url:
+                    try:
+                        await ensure_model_limits(
+                            chosen_model,
+                            base_url=llm_base_url,
+                            api_key=llm_api_key,
+                            timeout=2.0,
+                        )
+                    except Exception:
+                        pass
                 should_exit, msg = await handle_repl_command(
                     line,
                     state=repl_state,
@@ -918,9 +1007,13 @@ async def _chat_repl_async(
                     provider=chosen_provider,
                     model=chosen_model,
                     sandbox_mode=chosen_sandbox,
-                    compact_threshold=resolve_session_compact_threshold(cfg, chosen_model),
+                    compact_threshold=resolve_session_compact_threshold(
+                        cfg, chosen_model, base_url=llm_base_url
+                    ),
                     provider_id=chosen_provider_id,
                     llm=llm,
+                    base_url=llm_base_url,
+                    api_key=llm_api_key,
                 )
                 if msg:
                     console.print(msg)
@@ -939,7 +1032,7 @@ async def _chat_repl_async(
                 llm=llm,
                 sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
                 store=store,
-                approvals=ApprovalManager(),
+                approvals=ApprovalManager(store=store),
                 require_approval_for_edits=not auto_approve,
                 agent_mode=repl_state.mode,
                 permission_store=perm_store,
@@ -960,7 +1053,11 @@ async def _chat_repl_async(
                 if auto_approve:
                     return ApprovalResult(approved=True)
                 console.print(f"[yellow]Approval required:[/yellow] {req['tool_name']} — {req['reason']}")
-                ans = console.input("[bold yellow]Approve? [y/N/a(always)]: [/bold yellow]").strip().lower()
+                try:
+                    ans = console.input("[bold yellow]Approve? [y/N/a(always)]: [/bold yellow]").strip().lower()
+                except (KeyboardInterrupt, EOFError, click.Abort):
+                    console.print("\n[yellow]Approval cancelled by user.[/yellow]")
+                    raise asyncio.CancelledError("Approval cancelled by user")
                 if ans in {"a", "always"}:
                     rule = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
                     perm_store.add_rule("allow", rule)

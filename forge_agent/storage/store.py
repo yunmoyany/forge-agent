@@ -38,17 +38,21 @@ class SessionStore:
             check_same_thread=False,
             isolation_level=None if immediate else "",
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        if immediate:
-            conn.execute("BEGIN IMMEDIATE")
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
             yield conn
-            conn.commit()
+            if conn.in_transaction:
+                conn.commit()
         except Exception:
             if conn.in_transaction:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             raise
         finally:
             conn.close()
@@ -242,7 +246,8 @@ class SessionStore:
                     ON approval_requests(session_id, created_at);
                 """
             )
-            # Safe schema migration for existing SQLite databases MUST run BEFORE creating indexes on migrated columns
+        # Run schema column migrations atomically under BEGIN IMMEDIATE so concurrent startups never race on ALTER TABLE
+        with self._connect(immediate=True) as conn:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "is_pinned" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0")
@@ -613,18 +618,36 @@ class SessionStore:
         is_pinned: bool | None = None,
         is_archived: bool | None = None,
     ) -> dict[str, Any] | None:
-        existing = self.get_session(session_id)
-        if not existing:
-            return None
-        new_provider = provider if provider is not None else existing["provider"]
-        new_provider_id = provider_id if provider_id is not None else existing.get("provider_id", "")
-        new_model = model if model is not None else existing["model"]
-        new_sandbox = sandbox_mode if sandbox_mode is not None else existing["sandbox_mode"]
-        new_title = title if title is not None else existing["title"]
-        new_archived = int(is_archived) if is_archived is not None else int(bool(existing.get("is_archived", False)))
-        new_pinned = int(is_pinned) if is_pinned is not None else int(bool(existing.get("is_pinned", False)))
-        if new_archived:
-            new_pinned = 0
+        sets: list[str] = []
+        params: list[Any] = []
+        if provider is not None:
+            sets.append("provider = ?")
+            params.append(provider)
+        if provider_id is not None:
+            sets.append("provider_id = ?")
+            params.append(provider_id)
+        if model is not None:
+            sets.append("model = ?")
+            params.append(model)
+        if sandbox_mode is not None:
+            sets.append("sandbox_mode = ?")
+            params.append(sandbox_mode)
+        if title is not None:
+            sets.append("title = ?")
+            params.append(title)
+        if is_archived is not None:
+            archived_int = int(bool(is_archived))
+            sets.append("is_archived = ?")
+            params.append(archived_int)
+            if archived_int:
+                sets.append("is_pinned = 0")
+            elif is_pinned is not None:
+                sets.append("is_pinned = ?")
+                params.append(int(bool(is_pinned)))
+        elif is_pinned is not None:
+            sets.append("is_pinned = CASE WHEN is_archived != 0 THEN 0 ELSE ? END")
+            params.append(int(bool(is_pinned)))
+
         # Toggling pin/archive alone should preserve chronological ordering among peers
         metadata_only = (
             provider is None
@@ -633,16 +656,23 @@ class SessionStore:
             and sandbox_mode is None
             and title is None
         )
-        new_updated = existing["updated_at"] if metadata_only else _utc_now()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE sessions
-                SET provider = ?, provider_id = ?, model = ?, sandbox_mode = ?, title = ?, is_pinned = ?, is_archived = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_provider, new_provider_id, new_model, new_sandbox, new_title, new_pinned, new_archived, new_updated, session_id),
-            )
+        if not metadata_only:
+            sets.append("updated_at = ?")
+            params.append(_utc_now())
+
+        with self._connect(immediate=True) as conn:
+            if not sets:
+                exists = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+                if not exists:
+                    return None
+            else:
+                params.append(session_id)
+                cur = conn.execute(
+                    f"UPDATE sessions SET {', '.join(sets)} WHERE id = ?",
+                    params,
+                )
+                if cur.rowcount == 0:
+                    return None
         return self.get_session(session_id)
 
     def delete_session(self, session_id: str) -> bool:
@@ -983,6 +1013,11 @@ class SessionStore:
                 (session_id, cutoff),
             ).fetchone()
             cutoff_ts = str(first_removed["created_at"]) if first_removed else None
+            last_kept = conn.execute(
+                "SELECT created_at FROM messages WHERE session_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+                (session_id, cutoff),
+            ).fetchone()
+            last_kept_ts = str(last_kept["created_at"]) if last_kept else None
             cur_msg = conn.execute(
                 "DELETE FROM messages WHERE session_id = ? AND seq > ?",
                 (session_id, cutoff),
@@ -1000,19 +1035,36 @@ class SessionStore:
                     restored_compacted=restored_compacted,
                     preserve_request=False,
                 )
-            if cur_msg.rowcount or cutoff == 0:
-                conn.execute("DELETE FROM run_progress WHERE session_id=?", (session_id,))
-                conn.execute("UPDATE prompt_queue SET draft=1 WHERE session_id=?", (session_id,))
             deleted_traces = 0
+            deleted_approvals = 0
             if cutoff == 0:
                 deleted_traces = conn.execute(
                     "DELETE FROM traces WHERE session_id = ?", (session_id,)
+                ).rowcount
+                deleted_approvals = conn.execute(
+                    "DELETE FROM approval_requests WHERE session_id = ?", (session_id,)
                 ).rowcount
             elif cutoff_ts:
                 deleted_traces = conn.execute(
                     "DELETE FROM traces WHERE session_id = ? AND created_at >= ?",
                     (session_id, cutoff_ts),
                 ).rowcount
+                deleted_approvals = conn.execute(
+                    "DELETE FROM approval_requests WHERE session_id = ? AND created_at >= ?",
+                    (session_id, cutoff_ts),
+                ).rowcount
+            elif last_kept_ts:
+                deleted_traces = conn.execute(
+                    "DELETE FROM traces WHERE session_id = ? AND created_at > ?",
+                    (session_id, last_kept_ts),
+                ).rowcount
+                deleted_approvals = conn.execute(
+                    "DELETE FROM approval_requests WHERE session_id = ? AND created_at > ?",
+                    (session_id, last_kept_ts),
+                ).rowcount
+            if cur_msg.rowcount or cutoff == 0 or deleted_traces or deleted_approvals:
+                conn.execute("DELETE FROM run_progress WHERE session_id=?", (session_id,))
+                conn.execute("UPDATE prompt_queue SET draft=1 WHERE session_id=?", (session_id,))
             conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
                 (now, session_id),
@@ -1022,6 +1074,7 @@ class SessionStore:
             "up_to_seq": cutoff,
             "deleted_messages": cur_msg.rowcount,
             "deleted_traces": deleted_traces,
+            "deleted_approvals": deleted_approvals,
             "cutoff_timestamp": cutoff_ts,
         }
 
@@ -1399,7 +1452,15 @@ class SessionStore:
         run_id: str | None = None,
         include_content: bool = False,
     ) -> list[dict[str, Any]]:
-        query = "SELECT * FROM file_checkpoints WHERE session_id = ?"
+        if include_content:
+            select_cols = "*"
+        else:
+            select_cols = (
+                "id, session_id, run_id, step, tool_name, rel_path, existed, "
+                "after_version, substr(diff_text, 1, 4000) AS diff_text, "
+                "rolled_back, created_at, rolled_back_at"
+            )
+        query = f"SELECT {select_cols} FROM file_checkpoints WHERE session_id = ?"
         params: list[Any] = [session_id]
         if run_id is not None:
             query += " AND run_id = ?"
@@ -1597,7 +1658,13 @@ class SessionStore:
             ).fetchall()
         return [self._decode_handoff_row(r) for r in rows]
 
-    def update_worker_handoff(self, handoff_id: str, **fields: Any) -> dict[str, Any] | None:
+    def update_worker_handoff(
+        self,
+        handoff_id: str,
+        *,
+        expected_statuses: tuple[str, ...] | set[str] | list[str] | None = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
         json_cols = {
             "changed_paths": "changed_paths_json",
             "files": "files_json",
@@ -1629,6 +1696,22 @@ class SessionStore:
         sets.append("updated_at = ?")
         params.append(_utc_now())
         params.append(handoff_id)
-        with self._connect() as conn:
-            conn.execute(f"UPDATE worker_handoffs SET {', '.join(sets)} WHERE id = ?", params)
+        where = "id = ?"
+        if expected_statuses is not None:
+            allowed = list(expected_statuses)
+            if not allowed:
+                raise ValueError("交接记录状态校验集合为空。")
+            placeholders = ",".join("?" for _ in allowed)
+            where += f" AND status IN ({placeholders})"
+            params.extend(allowed)
+        with self._connect(immediate=True) as conn:
+            cur = conn.execute(f"UPDATE worker_handoffs SET {', '.join(sets)} WHERE {where}", params)
+            if expected_statuses is not None and cur.rowcount == 0:
+                existing = conn.execute(
+                    "SELECT status FROM worker_handoffs WHERE id = ?",
+                    (handoff_id,),
+                ).fetchone()
+                if existing is not None:
+                    raise ValueError(f"交接记录状态已变更为 '{existing['status']}'，不能执行当前操作。")
+                return None
         return self.get_worker_handoff(handoff_id)

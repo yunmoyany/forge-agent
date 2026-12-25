@@ -68,10 +68,12 @@ def _is_synthetic_user_message(msg: dict[str, Any]) -> bool:
 
 
 def _clean_patch_path(raw: str) -> str:
+    from forge_agent.core.rules import strip_dot_slash
+
     cleaned = raw.strip().split("\t", 1)[0].strip().strip('"').strip("'")
     if cleaned.startswith(("a/", "b/")):
         cleaned = cleaned[2:]
-    cleaned = cleaned.replace("\\", "/").lstrip("./")
+    cleaned = strip_dot_slash(cleaned)
     if cleaned in {"", "/dev/null", "dev/null"}:
         return ""
     return cleaned
@@ -116,8 +118,10 @@ def _parse_args_json(raw: Any) -> dict[str, Any]:
 
 
 def _extract_tool_call_path(tc_name: str, tc_args: dict[str, Any]) -> str:
+    from forge_agent.core.rules import strip_dot_slash
+
     if tc_name in {"write_file", "edit_file", "multi_edit"}:
-        return str(tc_args.get("path") or "").strip().replace("\\", "/")
+        return strip_dot_slash(str(tc_args.get("path") or "").strip())
     if tc_name == "apply_patch":
         paths = _extract_apply_patch_paths(tc_args)
         return paths[0] if paths else ""
@@ -178,11 +182,21 @@ def inspect_session_recovery(
 
     rid = str(progress["run_id"])
     ws = workspace_root.resolve()
+    phase = str(progress.get("phase") or "")
+    last_tool = str(progress.get("tool") or "")
 
     run_traces = [t for t in store.get_traces(session_id) if t.get("run_id") == rid]
-    run_checkpoints = [
-        cp for cp in store.list_checkpoints(session_id, include_content=False) if cp.get("run_id") == rid
-    ]
+    # list_checkpoints returns newest-first (rowid DESC); reverse to chronological order
+    # so repeated edits to the same file match checkpoints oldest-to-newest.
+    run_checkpoints = list(
+        reversed(
+            [
+                cp
+                for cp in store.list_checkpoints(session_id, include_content=False)
+                if cp.get("run_id") == rid
+            ]
+        )
+    )
     run_snapshots = [
         s for s in store.list_workspace_snapshots(session_id) if s.get("run_id") == rid
     ]
@@ -197,6 +211,50 @@ def inspect_session_recovery(
             turn_start = idx
             break
     turn_msgs = active_msgs[turn_start:] if active_msgs else []
+
+    # If the interrupted run is still in `starting` with zero traces/checkpoints/snapshots/approvals
+    # for `rid`, avoid misattributing messages that clearly belong to a prior turn (e.g. a different
+    # prompt, a turn that already ended with a final assistant reply, or tool calls that already have
+    # completed tool results from an earlier run).
+    if (
+        phase == "starting"
+        and not run_traces
+        and not run_checkpoints
+        and not run_snapshots
+        and not run_approvals
+        and turn_msgs
+    ):
+        anchor_content = str(turn_msgs[0].get("content") or "").strip()
+        progress_prompt = str(progress.get("prompt") or "").strip()
+        prompt_mismatch = bool(
+            progress_prompt
+            and anchor_content
+            and anchor_content != progress_prompt
+            and not anchor_content.startswith(progress_prompt)
+        )
+        non_synth = [m for m in turn_msgs if not _is_synthetic_user_message(m)]
+        ended_with_final_reply = bool(
+            non_synth
+            and non_synth[-1].get("role") == "assistant"
+            and not non_synth[-1].get("tool_calls")
+        )
+        tc_ids_in_turn = [
+            str(tc.get("id") or "")
+            for m in turn_msgs
+            if m.get("role") == "assistant" and m.get("tool_calls")
+            for tc in m["tool_calls"]
+            if isinstance(tc, dict) and tc.get("id")
+        ]
+        tool_result_ids_in_turn = {
+            str(m.get("tool_call_id") or "")
+            for m in turn_msgs
+            if m.get("role") == "tool" and m.get("tool_call_id")
+        }
+        all_tools_already_finished = bool(
+            tc_ids_in_turn and all(tid in tool_result_ids_in_turn for tid in tc_ids_in_turn)
+        )
+        if prompt_mismatch or ended_with_final_reply or all_tools_already_finished:
+            turn_msgs = []
 
     tool_msgs_by_id: dict[str, dict[str, Any]] = {}
     assistant_tool_calls: list[dict[str, Any]] = []
@@ -224,11 +282,13 @@ def inspect_session_recovery(
         if tc_id:
             traces_by_tc_id[tc_id] = tr
 
-    # Index checkpoints by rel_path (and verify current disk hash vs after_version)
+    # Index checkpoints by normalized rel_path (and verify current disk hash vs after_version)
+    from forge_agent.core.rules import strip_dot_slash
+
     checkpoints_by_path: dict[str, list[dict[str, Any]]] = {}
     protected_writes: dict[str, dict[str, Any]] = {}
     for cp in run_checkpoints:
-        rel_p = str(cp.get("rel_path") or "").replace("\\", "/")
+        rel_p = strip_dot_slash(str(cp.get("rel_path") or ""))
         if not rel_p:
             continue
         cur_ver = file_version(ws, rel_p)
@@ -491,14 +551,16 @@ def inspect_session_recovery(
         )
 
     # Classify exact interruption scenario
-    phase = str(progress.get("phase") or "")
-    last_tool = str(progress.get("tool") or "")
     if phase == "approval_required" or any(u["kind"] == "expired_approval" for u in uncertain_actions):
         scenario = "awaiting_approval"
         scenario_label = "等待审批时中断"
     elif (
         last_tool in {"run_bash", "stop_gate"}
-        or phase == "post_hook_result"
+        or (
+            phase == "post_hook_result"
+            and last_tool not in _FILE_WRITE_TOOLS
+            and any(a["kind"] in {"command", "stop_verification"} for a in completed_actions)
+        )
         or (completed_actions and completed_actions[-1]["kind"] in {"command", "stop_verification"})
     ):
         scenario = "after_test_result"

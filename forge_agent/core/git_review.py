@@ -21,10 +21,13 @@ async def review(ws: Path, root: Path, git: Callable, denied: Callable) -> dict:
         return out
 
     rc, head, _ = await git(ws, "rev-parse", "--verify", "HEAD")
+    rc_top, top_out, _ = await git(ws, "rev-parse", "--show-toplevel")
+    ws_resolved = ws.resolve()
+    wt_root = Path(top_out.strip()).resolve() if (rc_top == 0 and top_out.strip()) else root.resolve()
     rows = await run("status", "--porcelain=v1", "--no-renames", "-z", "-uall", "--", ".")
     files = []
     versions = []
-    prefix = ws.relative_to(root)
+    prefix = ws_resolved.relative_to(wt_root) if ws_resolved.is_relative_to(wt_root) else ws.relative_to(root)
     for row in rows.split("\0"):
         if not row:
             continue
@@ -56,9 +59,16 @@ async def review(ws: Path, root: Path, git: Callable, denied: Callable) -> dict:
                 except ValueError:
                     reason = "无法预览二进制文件，请用 Git 审查"
             else:
+                numstat = await run(
+                    "diff", "--numstat", "--no-ext-diff", "--no-textconv", "--no-renames",
+                    "--relative", "HEAD", "--", rel,
+                )
+                is_binary = any(
+                    line.startswith("-\t-\t") for line in numstat.splitlines() if line
+                )
                 diff = await run("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
                                  "--relative", "HEAD", "--", rel)
-                if "Binary files " in diff:
+                if is_binary:
                     reason = "无法预览二进制文件，请用 Git 审查"
         versions.append([rel, flags, reason, hashlib.sha256(data).hexdigest() if data is not None else None,
                          hashlib.sha256(diff.encode()).hexdigest()])
@@ -98,4 +108,4 @@ async def commit(ws: Path, root: Path, request, git: Callable, denied: Callable)
             return out.strip()
         finally:
             if new and not committed:
-                await git(ws, "--literal-pathspecs", "reset", "--quiet", "--", *new)
+                await git(ws, "--literal-pathspecs", "rm", "--cached", "--quiet", "--ignore-unmatch", "--", *new)

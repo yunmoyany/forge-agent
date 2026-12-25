@@ -67,7 +67,8 @@ async def _run_git(cwd: Path, *args: str, timeout: float = 12.0) -> tuple[int, s
     )
 
 
-async def resolve_git_root(workspace: Path) -> Path | None:
+async def resolve_worktree_root(workspace: Path) -> Path | None:
+    """Return the current worktree's own toplevel directory."""
     if not workspace.exists():
         return None
     try:
@@ -77,6 +78,25 @@ async def resolve_git_root(workspace: Path) -> Path | None:
     if rc != 0 or not out:
         return None
     return Path(out).resolve()
+
+
+async def resolve_git_root(workspace: Path) -> Path | None:
+    """Return the main Git repository root even when `workspace` is inside a linked worktree."""
+    if not workspace.exists():
+        return None
+    try:
+        rc, out, _ = await _run_git(workspace, "rev-parse", "--git-common-dir")
+    except (FileNotFoundError, asyncio.TimeoutError, OSError):
+        return None
+    if rc == 0 and out:
+        common_path = Path(out)
+        if not common_path.is_absolute():
+            common_path = (workspace / common_path).resolve()
+        else:
+            common_path = common_path.resolve()
+        if common_path.name == ".git":
+            return common_path.parent.resolve()
+    return await resolve_worktree_root(workspace)
 
 
 async def list_worktrees(workspace: Path) -> tuple[Path | None, list[WorktreeInfo]]:
@@ -185,8 +205,12 @@ async def remove_worktree(workspace: Path, worktree_path: str, *, force: bool = 
     except ValueError as exc:
         raise PermissionError("Only Forge-managed worktrees under .forge/worktrees/ can be removed.") from exc
 
+    if not target.exists():
+        await _run_git(repo_root, "worktree", "prune")
+        return {"removed": str(target), "status": "removed", "pruned": True}
+
     if not force:
-        rc, changes, err = await _run_git(target, "status", "--porcelain", "--untracked-files=all", "--ignored")
+        rc, changes, err = await _run_git(target, "status", "--porcelain", "--untracked-files=all")
         if rc or changes:
             raise ValueError(f"工作树有未保存文件或无法核对状态，请先保存。{(changes or err)[:500]}")
     args = ["worktree", "remove"]
@@ -194,6 +218,14 @@ async def remove_worktree(workspace: Path, worktree_path: str, *, force: bool = 
         args.append("--force")
     args.append(str(target))
     rc, _, err = await _run_git(repo_root, *args)
+    if rc != 0 and not force:
+        # Git worktree remove may still complain if only gitignored build caches (e.g. __pycache__) remain;
+        # we already verified `git status --porcelain --untracked-files=all` has zero dirty/untracked files.
+        rc_recheck, changes_recheck, _ = await _run_git(
+            target, "status", "--porcelain", "--untracked-files=all"
+        )
+        if rc_recheck == 0 and not changes_recheck:
+            rc, _, err = await _run_git(repo_root, "worktree", "remove", "--force", str(target))
     if rc != 0:
         raise RuntimeError(err or "git worktree remove failed")
     return {"removed": str(target), "status": "removed"}

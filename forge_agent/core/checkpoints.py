@@ -47,19 +47,79 @@ def file_version(root: Path, rel: str) -> str | None:
     return version(snap[1]) if snap else None
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def _is_reparse_or_symlink(p: Path) -> bool:
+    try:
+        if p.is_symlink() or os.path.islink(str(p)):
+            return True
+        is_junc = getattr(p, "is_junction", None)
+        if callable(is_junc) and is_junc():
+            return True
+        st = os.lstat(p)
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _has_link_component(root: Path, rel: str) -> bool:
+    """Check every intermediate parent component and leaf under `root` for symlinks or Windows junctions."""
+    resolved_root = root.resolve()
+    rel_path = Path(rel)
+    if rel_path.is_absolute():
+        try:
+            rel_path = rel_path.relative_to(resolved_root)
+        except ValueError:
+            return True
+    cur = resolved_root
+    for part in rel_path.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
+def _clear_readonly(path: Path) -> None:
+    try:
+        if path.exists():
+            st = path.stat()
+            if not (st.st_mode & stat.S_IWUSR):
+                path.chmod(st.st_mode | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
 def _replace(path: Path, text: str | None) -> None:
     if text is None:
+        _clear_readonly(path)
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    if path.exists():
+        try:
+            orig_mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            orig_mode = None
+        _clear_readonly(path)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
     try:
         tmp.write_bytes(text.encode())
-        if path.exists():
-            tmp.chmod(stat.S_IMODE(path.stat().st_mode))
         os.replace(tmp, path)
+        if orig_mode is not None:
+            try:
+                path.chmod(orig_mode)
+            except OSError:
+                pass
     finally:
+        _clear_readonly(tmp)
         tmp.unlink(missing_ok=True)
 
 
@@ -74,9 +134,11 @@ def rollback_batch(store: SessionStore, root: Path, checkpoints: list[dict[str, 
         with store._connect(immediate=True) as conn:
             for cp in checkpoints:
                 rel = cp["rel_path"]
+                if _has_link_component(root, rel):
+                    raise ValueError(f"{rel} 包含软链接或挂载点，请手动检查后恢复")
                 path = resolve_safe_path(root, rel)
-                if (root / rel).is_symlink() or (path.exists() and path.stat().st_nlink > 1):
-                    raise ValueError(f"{rel} 是链接，请手动检查后恢复")
+                if path.exists() and path.stat().st_nlink > 1:
+                    raise ValueError(f"{rel} 是硬链接，请手动检查后恢复")
                 if path not in original:
                     snap = capture_pre_edit_snapshot(root, rel)
                     if not snap:
@@ -117,8 +179,13 @@ def rollback_batch(store: SessionStore, root: Path, checkpoints: list[dict[str, 
                 _replace(path, text)
                 written.append(path)
     except Exception:
+        resolved_root = root.resolve()
         for path in reversed(written):
-            if file_version(root, str(path)) == version(planned[path]):
+            try:
+                rel = path.relative_to(resolved_root).as_posix()
+            except ValueError:
+                rel = str(path)
+            if file_version(root, rel) == version(planned[path]):
                 _replace(path, original[path])
         raise
     return results

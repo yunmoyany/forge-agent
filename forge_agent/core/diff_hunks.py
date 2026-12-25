@@ -59,6 +59,8 @@ def parse_diff_hunks(diff_text: str) -> list[DiffHunk]:
             cur = lines[i]
             if _HUNK_RE.match(cur) or cur.startswith("diff --git "):
                 break
+            if cur.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+                break
             if cur.startswith("\\ No newline at end of file"):
                 i += 1
                 continue
@@ -103,8 +105,8 @@ def revert_single_hunk(current_text: str, hunk: DiffHunk) -> str:
     # and reverting replaces them with context + `-` lines.
     post_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "+")]
     pre_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "-")]
-    expected = max(0, hunk.new_start - 1)
     block_len = len(post_block)
+    expected = max(0, hunk.new_start) if block_len == 0 else max(0, hunk.new_start - 1)
 
     match_pos: int | None = None
     if block_len == 0:
@@ -172,10 +174,14 @@ def classify_hunk_against_text(current_text: str, hunk: DiffHunk) -> str:
     if pre_block and _locate_block(src_lines, pre_block, hunk.old_start - 1) is not None:
         return "clean"
     if not pre_block:
-        # Pure insertion into a previously empty or exact offset
+        # Pure insertion into a previously empty file or exact 0-context offset
+        if hunk.old_start == 0 and hunk.old_count == 0:
+            if post_block and src_lines == post_block:
+                return "already_applied"
+            return "clean" if len(src_lines) == 0 else "conflict"
         if post_block and _locate_block(src_lines, post_block, hunk.new_start - 1) is not None:
             return "already_applied"
-        return "clean" if len(src_lines) >= max(0, hunk.old_start - 1) else "conflict"
+        return "clean" if len(src_lines) >= max(0, hunk.old_start) else "conflict"
     if post_block and _locate_block(src_lines, post_block, hunk.new_start - 1) is not None:
         return "already_applied"
     return "conflict"
@@ -209,7 +215,18 @@ def apply_selected_hunks(
     for hunk in chosen:
         pre_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "-")]
         post_block = [ln[1:] for ln in hunk.lines if ln[0] in (" ", "+")]
-        pos = _locate_block(src_lines, pre_block, hunk.old_start - 1)
+        if not pre_block:
+            if hunk.old_start == 0 and hunk.old_count == 0 and len(src_lines) > 0:
+                raise ValueError(
+                    f"Hunk #{hunk.index} ({hunk.header}) conflicts with current workspace content."
+                )
+            if hunk.old_start > len(src_lines):
+                raise ValueError(
+                    f"Hunk #{hunk.index} ({hunk.header}) conflicts with current workspace content."
+                )
+            pos: int | None = max(0, hunk.old_start)
+        else:
+            pos = _locate_block(src_lines, pre_block, hunk.old_start - 1)
         if pos is None:
             raise ValueError(
                 f"Hunk #{hunk.index} ({hunk.header}) conflicts with current workspace content."

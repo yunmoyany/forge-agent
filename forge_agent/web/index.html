@@ -2269,7 +2269,10 @@
     };
 
     window.startNewDraftChat = (workspaceOverride = null) => {
+      ++state.sessionLoadSeq;
       setActiveView('chat');
+      closeContextBreakdownPopover();
+      closeAtMention();
       if (state.eventSource) {
         state.eventSource.close();
         state.eventSource = null;
@@ -2281,13 +2284,20 @@
       }
       state.activeSessionId = null;
       state.activeSession = null;
+      state.activeRunId = null;
       state.queuedPrompts = []; state.drafts = [];
+      state.attachedImages = [];
+      renderAttachmentStrip();
       renderQueueStrip();
       state.messages = [];
       state.traces = [];
       state.stats = {};
       state.todos = [];
       state.checkpoints = [];
+      state.snapshots = [];
+      state.handoffs = [];
+      state.recovery = null;
+      state.interruptedPrompt = null;
       state.pendingApprovals = [];
       setRunState(false);
       setThinkingIndicator(null);
@@ -3134,20 +3144,30 @@
       const m = (providerWizardState.defaultModel || '').trim();
       if (!m) return;
       if (!providerWizardState.modelLimits) providerWizardState.modelLimits = {};
+      const prev = providerWizardState.modelLimits[m] || null;
       const ctxVal = parseInt(($('provLimitContextInput')?.value || '').trim(), 10);
       const inVal = parseInt(($('provLimitInputInput')?.value || '').trim(), 10);
       const outVal = parseInt(($('provLimitOutputInput')?.value || '').trim(), 10);
-      const entry = {};
-      if (Number.isFinite(ctxVal) && ctxVal >= 1024) entry.contextWindow = ctxVal;
-      if (Number.isFinite(inVal) && inVal >= 1024) entry.maxInputTokens = inVal;
-      if (Number.isFinite(outVal) && outVal >= 64) entry.maxOutputTokens = outVal;
-      if (Object.keys(entry).length > 0) {
-        const prev = providerWizardState.modelLimits[m] || null;
+      const preservedCaps = {};
+      if (prev) {
+        if (typeof prev.supportsVision === 'boolean') preservedCaps.supportsVision = prev.supportsVision;
+        if (typeof prev.supportsReasoning === 'boolean') preservedCaps.supportsReasoning = prev.supportsReasoning;
+        if (typeof prev.supportsTools === 'boolean') preservedCaps.supportsTools = prev.supportsTools;
+      }
+      const entry = { ...preservedCaps };
+      let hasNumeric = false;
+      if (Number.isFinite(ctxVal) && ctxVal >= 1024) { entry.contextWindow = ctxVal; hasNumeric = true; }
+      if (Number.isFinite(inVal) && inVal >= 1024) { entry.maxInputTokens = inVal; hasNumeric = true; }
+      if (Number.isFinite(outVal) && outVal >= 64) { entry.maxOutputTokens = outVal; hasNumeric = true; }
+      if (hasNumeric) {
         const changed = !prev
           || (entry.contextWindow ?? null) !== (prev.contextWindow ?? null)
           || (entry.maxInputTokens ?? null) !== (prev.maxInputTokens ?? null)
           || (entry.maxOutputTokens ?? null) !== (prev.maxOutputTokens ?? null);
         entry.source = (markUserOverride || changed) ? 'user_override' : (prev.source || 'api_probe');
+        providerWizardState.modelLimits[m] = entry;
+      } else if (Object.keys(preservedCaps).length > 0) {
+        entry.source = prev?.source || 'api_probe';
         providerWizardState.modelLimits[m] = entry;
       } else {
         delete providerWizardState.modelLimits[m];
@@ -3196,10 +3216,17 @@
         const lim = res.limits || {};
         if (!providerWizardState.modelLimits) providerWizardState.modelLimits = {};
         if (lim.source && lim.source !== 'fallback_estimate') {
+          const prev = providerWizardState.modelLimits[model] || {};
           providerWizardState.modelLimits[model] = {
+            ...(typeof prev.supportsVision === 'boolean' ? { supportsVision: prev.supportsVision } : {}),
+            ...(typeof prev.supportsReasoning === 'boolean' ? { supportsReasoning: prev.supportsReasoning } : {}),
+            ...(typeof prev.supportsTools === 'boolean' ? { supportsTools: prev.supportsTools } : {}),
             ...(lim.contextWindow ? { contextWindow: lim.contextWindow } : {}),
             ...(lim.maxInputTokens ? { maxInputTokens: lim.maxInputTokens } : {}),
             ...(lim.maxOutputTokens ? { maxOutputTokens: lim.maxOutputTokens } : {}),
+            ...(typeof lim.supportsVision === 'boolean' ? { supportsVision: lim.supportsVision } : {}),
+            ...(typeof lim.supportsReasoning === 'boolean' ? { supportsReasoning: lim.supportsReasoning } : {}),
+            ...(typeof lim.supportsTools === 'boolean' ? { supportsTools: lim.supportsTools } : {}),
             source: lim.source,
           };
           syncWizardModelLimitsInputs();
@@ -3272,8 +3299,13 @@
           if (res.modelLimits && typeof res.modelLimits === 'object') {
             if (!providerWizardState.modelLimits) providerWizardState.modelLimits = {};
             for (const [mid, entry] of Object.entries(res.modelLimits)) {
-              if (!providerWizardState.modelLimits[mid] || providerWizardState.modelLimits[mid].source !== 'user_override') {
+              const cur = providerWizardState.modelLimits[mid];
+              if (!cur || cur.source !== 'user_override') {
                 providerWizardState.modelLimits[mid] = entry;
+              } else if (entry && typeof entry === 'object') {
+                if (typeof cur.supportsVision !== 'boolean' && typeof entry.supportsVision === 'boolean') cur.supportsVision = entry.supportsVision;
+                if (typeof cur.supportsReasoning !== 'boolean' && typeof entry.supportsReasoning === 'boolean') cur.supportsReasoning = entry.supportsReasoning;
+                if (typeof cur.supportsTools !== 'boolean' && typeof entry.supportsTools === 'boolean') cur.supportsTools = entry.supportsTools;
               }
             }
           }
@@ -5567,6 +5599,8 @@
       if (!state.activeSessionId) {
         await ensureSessionForDraft();
       }
+      const runSid = state.activeSessionId;
+      if (!runSid) return;
       if (explicitText === null) {
         $('promptInput').value = '';
         state.attachedImages = [];
@@ -5580,7 +5614,7 @@
       appendLiveNode(`<div class="turn-user">${imgPreviewHtml}<div class="md">${renderMarkdown(finalPrompt)}</div></div>`);
 
       try {
-        const res = await api(`/api/sessions/${state.activeSessionId}/runs`, {
+        const res = await api(`/api/sessions/${runSid}/runs`, {
           method: 'POST',
           body: JSON.stringify({
             prompt: finalPrompt, queue_id: queueId,
@@ -5594,9 +5628,11 @@
             images: attachedImgs,
           }),
         });
+        if (state.activeSessionId !== runSid) return;
         state.activeRunId = res.run_id;
-        listenRun(res.run_id);
+        listenRun(res.run_id, { runSessionId: runSid });
       } catch (e) {
+        if (state.activeSessionId !== runSid) return;
         appendLiveNode(`<div class="event-chip err">启动失败：${esc(e.message)}</div>`);
         setRunState(false);
       }
@@ -5628,7 +5664,7 @@
       const es = new EventSource(withAuthTokenUrl(`/api/runs/${runId}/events`));
       state.eventSource = es;
 
-      const runSession = state.activeSessionId;
+      const runSession = opts.runSessionId || state.activeSessionId;
       const isReattach = Boolean(opts.isReattach);
       const seenEventIds = new Set();
       const persistedToolCallIds = new Set(
@@ -5639,7 +5675,15 @@
       const persistedCpIds = new Set(
         isReattach ? (state.checkpoints || []).map(c => c.id) : []
       );
+      const persistedLlmSteps = new Set(
+        isReattach
+          ? (state.traces || [])
+              .filter(t => t && t.run_id === runId && t.kind === 'llm' && Number(t.step) > 0)
+              .map(t => Number(t.step))
+          : []
+      );
       const claimEvent = (ev) => {
+        if (state.eventSource !== es || state.activeSessionId !== runSession) return false;
         if (ev && ev.lastEventId) {
           if (seenEventIds.has(ev.lastEventId)) return false;
           seenEventIds.add(ev.lastEventId);
@@ -5688,6 +5732,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (persistedLlmSteps.has(Number(d.step))) return;
         setRunState(true, `Step ${d.step}/${d.payload.max_steps}`);
         setThinkingIndicator(`正在推理 · Step ${d.step}/${d.payload.max_steps}`, liveBody);
         liveMdNode = null;
@@ -5699,6 +5744,8 @@
 
       es.addEventListener('llm_stream_reset', (ev) => {
         if (!claimEvent(ev)) return;
+        const d = safeParseEventData(ev);
+        if (d && persistedLlmSteps.has(Number(d.step))) return;
         liveMdNode?.remove();
         liveMdNode = null;
         liveRawText = '';
@@ -5713,6 +5760,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (persistedLlmSteps.has(Number(d.step))) return;
         setThinkingIndicator(null);
         if (!liveReasonNode) {
           liveReasonStart = Date.now();
@@ -5744,6 +5792,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (d.payload?.tool_call_id && persistedToolCallIds.has(d.payload.tool_call_id)) return;
         setThinkingIndicator(`正在执行 ${d.payload.name}…`, liveBody);
       });
 
@@ -5793,6 +5842,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (persistedLlmSteps.has(Number(d.step))) return;
         setThinkingIndicator(null);
         finalizeReasoningCard();
         if (!liveMdNode) {
@@ -5809,6 +5859,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (persistedLlmSteps.has(Number(d.step))) return;
         finalizeReasoningCard();
         if (liveMdNode) {
           flushLiveMarkdown();
@@ -5836,6 +5887,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (persistedLlmSteps.has(Number(d.step))) return;
         appendLiveNode(`
           <div class="event-chip skill">
             <span>按需激活技能 <strong>${esc(d.payload.skill_name)}</strong> (${d.payload.skill_chars || 0} chars)</span>
@@ -5847,6 +5899,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (persistedLlmSteps.has(Number(d.step))) return;
         const worker = d.payload.role === 'worker';
         setRunState(true, worker ? 'Worker 执行中' : '子代理检索中');
         appendLiveNode(`
@@ -5860,6 +5913,7 @@
         if (!claimEvent(ev)) return;
         const d = safeParseEventData(ev);
         if (!d) return;
+        if (persistedLlmSteps.has(Number(d.step))) return;
         appendLiveNode(`
           <div class="event-chip subagent">
             <span>${d.payload.role === "worker" ? "Worker" : "Explorer"} · ${esc(d.payload.status || "completed")} · ${d.payload.steps} 步 · 隔离 ${d.payload.isolated_messages} 条消息 · ${d.payload.total_tokens} tok</span>

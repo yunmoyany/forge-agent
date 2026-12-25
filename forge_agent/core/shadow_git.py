@@ -41,6 +41,19 @@ target/
 *.sqlite3
 .env
 .env.*
+*.pem
+*.key
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+id_dsa
+id_dsa.*
+.npmrc
+.netrc
+.pypirc
 """
 
 
@@ -143,8 +156,17 @@ async def _ensure_shadow_repo(workspace_root: Path) -> Path | None:
     exclude_file = shadow_dir / "info" / "exclude"
     exclude_file.parent.mkdir(parents=True, exist_ok=True)
     existing_excl = exclude_file.read_text(encoding="utf-8", errors="ignore") if exclude_file.exists() else ""
-    if ".forge/" not in existing_excl:
-        exclude_file.write_text(_SHADOW_EXCLUDES, encoding="utf-8")
+    existing_lines = {ln.strip() for ln in existing_excl.splitlines() if ln.strip()}
+    required_lines = [ln.strip() for ln in _SHADOW_EXCLUDES.splitlines() if ln.strip()]
+    if any(req not in existing_lines for req in required_lines):
+        extra_custom = [
+            ln for ln in existing_excl.splitlines()
+            if ln.strip() and ln.strip() not in set(required_lines)
+        ]
+        merged = _SHADOW_EXCLUDES
+        if extra_custom:
+            merged += "\n".join(extra_custom) + "\n"
+        exclude_file.write_text(merged, encoding="utf-8")
     return shadow_dir
 
 
@@ -179,7 +201,7 @@ async def capture_workspace_change(root: Path, before: str) -> tuple[str | None,
     async with _get_workspace_lock(ws):
         try:
             after = await _capture(ws)
-            return after, await _git(ws, "diff", "--no-ext-diff", before, after)
+            return after, await _git(ws, "diff", "--no-ext-diff", "--no-textconv", before, after)
         except ValueError:
             return None, ""
 
@@ -203,6 +225,8 @@ async def _entries(ws: Path, sha: str) -> dict[str, str]:
 
 
 async def _plan(ws: Path, before: str, after: str | None) -> dict:
+    from forge_agent.core.hooks import matches_denied_secret_path
+
     current = await _capture(ws)
     target = await _entries(ws, before)
     existing = await _entries(ws, current)
@@ -214,7 +238,9 @@ async def _plan(ws: Path, before: str, after: str | None) -> dict:
             continue
         path = ws / name
         reason = ""
-        if not after:
+        if matches_denied_secret_path(name, resolved_path=path):
+            reason = "敏感凭据文件禁止通过快照恢复"
+        elif not after:
             reason = "旧快照缺少执行后版本"
         elif expected.get(name) != now:
             reason = "后续改动或新增文件"
