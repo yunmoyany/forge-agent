@@ -43,9 +43,9 @@ def get_live_llm_config() -> LiveLLMConfig | None:
     """Resolve a real cloud or local OpenAI-compatible LLM configuration.
 
     Priority:
-    1. Environment variables (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `FORGE_MODEL`).
-       Local endpoints (`localhost` / `127.0.0.1`, e.g. Ollama / vLLM / LM Studio) do not require a cloud key.
-    2. Local gitignored runtime config `<repo>/.forge/llm_config.json` (saved via Web Console / CLI).
+    1. Explicit process environment variables (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `FORGE_MODEL`).
+    2. Project `.env` via `Settings()` (keeps live tests aligned with the user's active cloud gateway & model).
+    3. Local gitignored runtime config `<repo>/.forge/llm_config.json` (saved via Web Console / CLI).
     """
     env_key = os.getenv("OPENAI_API_KEY", "").strip()
     env_base = os.getenv("OPENAI_BASE_URL", "").strip()
@@ -59,6 +59,22 @@ def get_live_llm_config() -> LiveLLMConfig | None:
             base_url=base_url,
             model=env_model or default_model,
         )
+
+    try:
+        s = Settings()
+        s_key = (s.openai_api_key or "").strip()
+        s_base = (s.openai_base_url or "").strip()
+        s_model = (s.forge_model or "").strip()
+        if s_key or _is_local_endpoint(s_base):
+            base_url = s_base or "https://api.openai.com/v1"
+            default_model = "deepseek-chat" if "deepseek" in base_url.lower() else "gpt-4o-mini"
+            return LiveLLMConfig(
+                api_key=s_key or "local-key",
+                base_url=base_url,
+                model=s_model or default_model,
+            )
+    except Exception:
+        pass
 
     cfg_path = REPO_ROOT / ".forge" / "llm_config.json"
     if cfg_path.is_file():
