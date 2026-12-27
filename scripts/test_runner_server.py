@@ -171,7 +171,9 @@ def list_run_records(
 def _build_pytest_cmd(suite: str, target: str = "", k: str = "") -> list[str]:
     base = [sys.executable, "-m", "pytest", "-v", "--tb=short"]
     if suite == "live":
-        base += ["-m", "live", target or "tests/test_live_api_e2e.py"]
+        base += ["-m", "live"]
+        if target:
+            base.append(target)
     elif suite == "offline":
         base += ["-m", "not live"]
         if target:
