@@ -435,16 +435,21 @@ class SecurityPolicyHook:
         if tool_name == "apply_patch":
             patch_txt = str(arguments.get("patch", ""))
             for line in patch_txt.splitlines():
+                cand = ""
                 if line.startswith(("--- ", "+++ ")):
                     cand = line[4:].strip().split("\t", 1)[0].strip()
                     if cand.startswith(("a/", "b/")):
                         cand = cand[2:]
-                    if matches_denied_secret_path(cand, extra_deny_dirs=self.deny_data_dirs):
-                        return HookDecision(
-                            action=HookAction.DENY,
-                            reason=f"Blocked apply_patch targeting sensitive secret path '{cand}'.",
-                            risk_level="high",
-                        )
+                elif line.startswith(("*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:")):
+                    cand = line.split(":", 1)[1].strip()
+                    if cand.startswith(("a/", "b/")):
+                        cand = cand[2:]
+                if cand and matches_denied_secret_path(cand, extra_deny_dirs=self.deny_data_dirs):
+                    return HookDecision(
+                        action=HookAction.DENY,
+                        reason=f"Blocked apply_patch targeting sensitive secret path '{cand}'.",
+                        risk_level="high",
+                    )
 
         # 2. Read-only inspection, progressive skill loading, isolated explorer subagent,
         #    and any explicitly registered read-only tools (excluding `web_fetch`, which has its own

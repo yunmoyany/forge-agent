@@ -176,6 +176,8 @@ class ModelRouterClient:
         self.clients: list[LLMClient] = [primary, *(fallbacks or [])]
         self.model: str = primary.model
         self.base_url: str = str(getattr(primary, "raw_base_url", "") or getattr(primary, "base_url", "") or "")
+        self.raw_base_url: str = self.base_url
+        self._api_key: str = str(getattr(primary, "_api_key", "") or getattr(primary, "api_key", "") or "")
         self.last_base_url: str = self.base_url
         self.last_error_model: str = ""
         self.last_error_base_url: str = ""
@@ -272,6 +274,11 @@ class ModelRouterClient:
                     if not getattr(resp, "endpoint", "") and client_ep:
                         resp.endpoint = client_ep
                     self.last_base_url = getattr(resp, "endpoint", "") or client_ep
+                    if self.last_base_url:
+                        self.raw_base_url = self.last_base_url
+                    client_key = str(getattr(client, "_api_key", "") or getattr(client, "api_key", "") or "")
+                    if client_key:
+                        self._api_key = client_key
                     if idx > 0:
                         self.stats.failovers += 1
                     return resp

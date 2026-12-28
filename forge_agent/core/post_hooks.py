@@ -86,12 +86,17 @@ def _extract_tool_paths(tool_name: str, arguments: dict[str, Any]) -> list[str]:
     rel_paths: list[str] = []
     if tool_name == "apply_patch":
         for line in str(arguments.get("patch", "")).splitlines():
+            cand = ""
             if line.startswith("+++ "):
                 cand = line[4:].strip().split("\t", 1)[0].strip()
-                if cand.startswith("b/"):
+                if cand.startswith(("a/", "b/")):
                     cand = cand[2:]
-                if cand and cand != "/dev/null" and cand not in rel_paths:
-                    rel_paths.append(cand)
+            elif line.startswith(("*** Update File:", "*** Add File:", "*** Move to:")):
+                cand = line.split(":", 1)[1].strip()
+                if cand.startswith(("a/", "b/")):
+                    cand = cand[2:]
+            if cand and cand not in {"/dev/null", "dev/null"} and cand not in rel_paths:
+                rel_paths.append(cand)
     else:
         rp = str(arguments.get("path", "")).strip()
         if rp:

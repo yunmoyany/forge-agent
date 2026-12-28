@@ -1308,11 +1308,15 @@ class ContextManager:
             raw_m = getattr(llm, "model", "")
             llm_model = raw_m.strip() if isinstance(raw_m, str) else ""
             raw_last_url = getattr(llm, "last_base_url", "")
+            raw_orig_url = getattr(llm, "raw_base_url", "")
             raw_base_url = getattr(llm, "base_url", "")
-            llm_url = (
-                raw_last_url.strip()
-                if isinstance(raw_last_url, str) and raw_last_url.strip()
-                else (raw_base_url.strip() if isinstance(raw_base_url, str) else "")
+            llm_url = next(
+                (
+                    u.strip()
+                    for u in (raw_last_url, raw_orig_url, raw_base_url)
+                    if isinstance(u, str) and u.strip()
+                ),
+                "",
             )
             probed_max_out: int | None = None
             transcript_cap = base_cap

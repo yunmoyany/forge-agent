@@ -536,3 +536,38 @@ async def test_e1_apply_patch_codex_numberless_hunks_and_no_silent_noop(tmp_path
     assert SecurityPolicyHook(permission_mode="default").evaluate("process_kill", {"process_id": "bg_1"}).action == HookAction.REQUIRE_APPROVAL
     assert SecurityPolicyHook(permission_mode="auto").evaluate("process_kill", {"process_id": "bg_1"}).action == HookAction.ALLOW
     assert SecurityPolicyHook(permission_mode="turbo").evaluate("process_kill", {"process_id": "bg_1"}).action == HookAction.ALLOW
+
+    # 5. Codex-style `*** Update File:` / `*** Add File:` secret-path blocking & PostToolUse path extraction
+    from forge_agent.core.post_hooks import _extract_tool_paths
+    from forge_agent.core.router import ModelRouterClient
+
+    assert (
+        SecurityPolicyHook(permission_mode="turbo").evaluate(
+            "apply_patch", {"patch": "*** Begin Patch\n*** Add File: .env\n+SECRET=1\n*** End Patch\n"}
+        ).action
+        == HookAction.DENY
+    )
+    assert (
+        SecurityPolicyHook(permission_mode="turbo").evaluate(
+            "apply_patch", {"patch": "*** Begin Patch\n*** Update File: .forge/llm_config.json\n@@\n-a\n+b\n*** End Patch\n"}
+        ).action
+        == HookAction.DENY
+    )
+    assert _extract_tool_paths(
+        "apply_patch",
+        {"patch": "*** Begin Patch\n*** Update File: app.py\n@@\n-a\n+b\n*** Add File: util.py\n+x=1\n*** End Patch\n"},
+    ) == ["app.py", "util.py"]
+
+    # 6. ModelRouterClient exposes raw_base_url & _api_key for CLI/context model-limits probing
+    class _FakePrimary:
+        model = "m1"
+        raw_base_url = "https://gateway.example/v1"
+        base_url = "https://gateway.example/v1"
+        _api_key = "sk-router-primary"
+
+        async def complete(self, messages, tools, **kwargs):  # pragma: no cover
+            raise NotImplementedError
+
+    router = ModelRouterClient(_FakePrimary())
+    assert router.raw_base_url == "https://gateway.example/v1"
+    assert router._api_key == "sk-router-primary"

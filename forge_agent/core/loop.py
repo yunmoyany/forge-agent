@@ -1616,6 +1616,8 @@ class AgentHarness:
                                     # Genuinely new modification to the same file -> allow & clear guard
                                     protected_writes.pop(rel_target, None)
                         elif tc.name == "apply_patch":
+                            from forge_agent.tools.builtin import _apply_hunks_to_text, _parse_unified_diff
+
                             patch_text = str(tc.arguments.get("patch") or tc.arguments.get("diff") or "")
                             patch_paths = _extract_apply_patch_paths(tc.arguments)
                             if patch_paths and all(
@@ -1623,46 +1625,25 @@ class AgentHarness:
                                 and file_version(workspace_root, p) == protected_writes[p].get("after_version")
                                 for p in patch_paths
                             ):
-                                # Split unified diff sections by file header (`--- ` / `+++ `) and replay against each checkpoint's before_content
-                                p_lines = patch_text.replace("\r\n", "\n").splitlines()
-                                file_sections: list[tuple[str, str]] = []
-                                sec_path = ""
-                                sec_buf: list[str] = []
-                                idx_ln = 0
-                                while idx_ln < len(p_lines):
-                                    ln = p_lines[idx_ln]
-                                    if ln.startswith("--- ") and idx_ln + 1 < len(p_lines) and p_lines[idx_ln + 1].startswith("+++ "):
-                                        if sec_path and sec_buf:
-                                            file_sections.append((sec_path, "\n".join(sec_buf)))
-                                        cand_new = _clean_patch_path(p_lines[idx_ln + 1][4:])
-                                        cand_old = _clean_patch_path(ln[4:])
-                                        sec_path = cand_new or cand_old
-                                        sec_buf = [ln, p_lines[idx_ln + 1]]
-                                        idx_ln += 2
-                                        continue
-                                    sec_buf.append(ln)
-                                    idx_ln += 1
-                                if sec_path and sec_buf:
-                                    file_sections.append((sec_path, "\n".join(sec_buf)))
-
-                                all_match = bool(file_sections)
+                                parsed_patches = _parse_unified_diff(patch_text)
+                                all_match = bool(parsed_patches)
                                 matched_cp_ids: list[str] = []
-                                for fp_rel, sec_diff in file_sections:
+                                for fp in parsed_patches:
+                                    raw_new = str(fp.get("new_path") or "")
+                                    raw_old = str(fp.get("old_path") or "")
+                                    fp_rel = _clean_patch_path(raw_new) or _clean_patch_path(raw_old)
+                                    hunks_f = fp.get("hunks") or []
                                     pw_f = protected_writes.get(fp_rel)
                                     norm_disk_f = _read_norm_disk(fp_rel)
-                                    if pw_f is None or norm_disk_f is None:
+                                    if pw_f is None or norm_disk_f is None or not hunks_f:
                                         all_match = False
                                         break
                                     has_before_f, before_norm_f = _checkpoint_before_norm(pw_f)
                                     if not has_before_f or before_norm_f is None:
                                         all_match = False
                                         break
-                                    hunks_f = parse_diff_hunks(sec_diff)
-                                    if not hunks_f:
-                                        all_match = False
-                                        break
                                     try:
-                                        sim_f = apply_selected_hunks(before_norm_f, hunks_f, [h.index for h in hunks_f])
+                                        sim_f = _apply_hunks_to_text(before_norm_f, hunks_f, fp_rel)
                                     except ValueError:
                                         all_match = False
                                         break
