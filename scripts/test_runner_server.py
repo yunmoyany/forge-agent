@@ -170,25 +170,22 @@ def list_run_records(
 
 def _build_pytest_cmd(suite: str, target: str = "", k: str = "") -> list[str]:
     base = [sys.executable, "-m", "pytest", "-v", "--tb=short"]
+    targets = [t.strip() for t in target.split(",") if t.strip()] if target else []
+    for t in targets:
+        if not _SAFE_TARGET_RE.fullmatch(t):
+            raise ValueError(f"Invalid pytest target path: {t}")
     if suite == "live":
-        base += ["-m", "live"]
-        if target:
-            base.append(target)
+        base += ["-m", "live", *targets]
     elif suite == "offline":
-        base += ["-m", "not live"]
-        if target:
-            base.append(target)
+        base += ["-m", "not live", *targets]
     elif suite == "all":
-        if target:
-            base.append(target)
+        base += targets
     elif suite == "custom":
-        if not target:
+        if not targets:
             raise ValueError("suite='custom' requires target (e.g. 'tests/test_live_api_e2e.py')")
-        base.append(target)
+        base += targets
     else:
         raise ValueError("suite must be one of: live, offline, all, custom")
-    if target and not _SAFE_TARGET_RE.fullmatch(target):
-        raise ValueError("Invalid pytest target path")
     if k:
         if len(k) > 200 or not _SAFE_K_RE.fullmatch(k):
             raise ValueError("Invalid pytest -k expression")
@@ -216,8 +213,10 @@ class RunManager:
         target: str = "",
         k: str = "",
         git_pull: bool = False,
+        timeout_s: int = 2400,
     ) -> dict[str, Any]:
         cmd = _build_pytest_cmd(suite, target=target, k=k)
+        timeout_s = max(60, min(7200, int(timeout_s or 2400)))
         async with self._lock:
             if self._active_run_id is not None:
                 raise RuntimeError(f"Another test run is already active: {self._active_run_id}")
@@ -231,8 +230,9 @@ class RunManager:
             meta: dict[str, Any] = {
                 "run_id": run_id,
                 "suite": suite,
-                "target": target or ("tests/test_live_api_e2e.py" if suite == "live" else "tests/"),
+                "target": target or "tests/",
                 "k": k,
+                "timeout_s": timeout_s,
                 "status": "running",
                 "started_at": _utc_now(),
                 "finished_at": None,
@@ -251,7 +251,7 @@ class RunManager:
             _save_meta(meta)
             self._active_run_id = run_id
             self._active_task = asyncio.create_task(
-                self._execute(run_id, cmd, meta, git_pull=git_pull)
+                self._execute(run_id, cmd, meta, git_pull=git_pull, timeout_s=timeout_s)
             )
             return meta
 
@@ -262,15 +262,17 @@ class RunManager:
         meta: dict[str, Any],
         *,
         git_pull: bool = False,
+        timeout_s: int = 2400,
     ) -> None:
         t0 = time.monotonic()
         lp = _log_path(run_id)
         cancelled = False
+        timed_out = False
         rc = -1
         try:
             with lp.open("a", encoding="utf-8", errors="replace") as log_fh:
                 log_fh.write(f"=== ForgeAgent Test Run {run_id} ===\n")
-                log_fh.write(f"host={meta['host']} commit={meta['git_commit']} model={meta['model']} suite={meta['suite']}\n")
+                log_fh.write(f"host={meta['host']} commit={meta['git_commit']} model={meta['model']} suite={meta['suite']} timeout_s={timeout_s}\n")
                 log_fh.flush()
 
                 if git_pull:
@@ -311,8 +313,25 @@ class RunManager:
                 )
                 self._active_proc = proc
                 assert proc.stdout is not None
+                deadline = t0 + timeout_s
                 while True:
-                    chunk = await proc.stdout.read(4096)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        log_fh.write(f"\n[watchdog timeout] exceeded {timeout_s}s, terminating process group...\n")
+                        log_fh.flush()
+                        try:
+                            if os.name != "nt":
+                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                            else:
+                                proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=min(5.0, remaining))
+                    except asyncio.TimeoutError:
+                        continue
                     if not chunk:
                         break
                     text = redact_text(chunk.decode("utf-8", errors="replace"))
@@ -332,10 +351,12 @@ class RunManager:
             meta["finished_at"] = _utc_now()
             meta["duration_s"] = dur
             meta["exit_code"] = rc
-            meta["summary"] = summary
+            meta["summary"] = (f"TIMED OUT after {timeout_s}s; " + summary).strip("; ") if timed_out else summary
             meta["counts"] = counts
             meta["log_bytes"] = lp.stat().st_size if lp.is_file() else 0
-            if cancelled or rc in (-15, -9, 130, 143):
+            if timed_out:
+                meta["status"] = "failed"
+            elif cancelled or rc in (-15, -9, 130, 143):
                 meta["status"] = "cancelled"
             else:
                 meta["status"] = "passed" if rc == 0 else "failed"
@@ -360,9 +381,10 @@ class RunManager:
 
 class TriggerRunRequest(BaseModel):
     suite: str = Field(default="live", description="live | offline | all | custom")
-    target: str = Field(default="", description="Optional pytest target under tests/")
+    target: str = Field(default="", description="Optional pytest target(s), comma-separated under tests/")
     k: str = Field(default="", description="Optional pytest -k filter expression")
     git_pull: bool = Field(default=False, description="Run git pull --ff-only before pytest")
+    timeout_s: int = Field(default=2400, ge=60, le=7200, description="Watchdog timeout in seconds")
 
 
 _DASHBOARD_HTML = """<!doctype html>
@@ -705,6 +727,7 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
                 target=req.target,
                 k=req.k,
                 git_pull=req.git_pull,
+                timeout_s=req.timeout_s,
             )
             return {"run": meta}
         except ValueError as exc:

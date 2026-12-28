@@ -477,24 +477,41 @@ async def test_live_adv_06_fastapi_sse_hitl_approval_reject_flow(
 
         seen_events: list[str] = []
         rejected_ids: list[str] = []
-        cur_ev = ""
-        async with client.stream("GET", f"/api/runs/{run_id}/events") as resp:
-            assert resp.status_code == 200
-            async for line in resp.aiter_lines():
-                if line.startswith("event: "):
-                    cur_ev = line.removeprefix("event: ").strip()
-                    seen_events.append(cur_ev)
-                elif line.startswith("data: ") and cur_ev == "approval_required":
-                    data = json.loads(line.removeprefix("data: "))
-                    apr_id = data["payload"]["id"]
-                    if apr_id not in rejected_ids:
-                        rejected_ids.append(apr_id)
+
+        async def _poll_and_reject_approvals() -> None:
+            # httpx.ASGITransport buffers SSE streams until completion, so approve/reject
+            # concurrently via the session detail endpoint while the SSE stream awaits finish.
+            deadline = asyncio.get_running_loop().time() + 75.0
+            while asyncio.get_running_loop().time() < deadline:
+                detail = (await client.get(f"/api/sessions/{sid}")).json()
+                for apr in detail.get("pending_approvals") or []:
+                    aid = apr.get("id")
+                    if aid and aid not in rejected_ids:
+                        rejected_ids.append(aid)
                         r_dec = await client.post(
-                            f"/api/approvals/{apr_id}",
+                            f"/api/approvals/{aid}",
                             json={"approved": False, "comment": "Denied by live SSE E2E test"},
                         )
                         assert r_dec.status_code == 200, r_dec.text
+                if not detail.get("active_run_id") and rejected_ids:
+                    break
+                await asyncio.sleep(0.35)
 
+        async def _consume_sse() -> None:
+            async with client.stream("GET", f"/api/runs/{run_id}/events") as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if line.startswith("event: "):
+                        seen_events.append(line.removeprefix("event: ").strip())
+
+        poller = asyncio.create_task(_poll_and_reject_approvals())
+        try:
+            await asyncio.wait_for(_consume_sse(), timeout=90.0)
+        finally:
+            poller.cancel()
+            await asyncio.gather(poller, return_exceptions=True)
+
+        assert rejected_ids, "Expected HITL approval_required to be triggered and rejected"
         assert "approval_required" in seen_events
         assert "approval_resolved" in seen_events
         assert "run_completed" in seen_events
