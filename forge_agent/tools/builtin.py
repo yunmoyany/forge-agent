@@ -593,8 +593,112 @@ def _clean_diff_path(raw: str) -> str:
     return cleaned
 
 
+def _parse_hunks_block(lines: list[str], start_idx: int) -> tuple[list[dict[str, Any]], int]:
+    """Parse numbered (`@@ -a,b +c,d @@`) and numberless Codex-style (`@@` / `@@ hint`) hunks."""
+    hunks: list[dict[str, Any]] = []
+    i = start_idx
+    n = len(lines)
+    while i < n:
+        cur = lines[i]
+        if cur.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+            break
+        if cur.startswith(("diff --git ", "*** Begin Patch", "*** End Patch", "*** Update File:", "*** Add File:", "*** Delete File:")):
+            break
+        m = _HUNK_HEADER_RE.match(cur)
+        if m:
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+            i += 1
+            hunk_lines: list[str] = []
+            rem_old = old_count
+            rem_new = new_count
+            while i < n and (rem_old > 0 or rem_new > 0):
+                hl = lines[i]
+                if hl == "@@" or hl.startswith("@@ ") or hl.startswith(("diff --git ", "*** End Patch", "*** Update File:", "*** Add File:", "*** Delete File:")):
+                    break
+                if hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+                    break
+                if hl.startswith("\\ No newline at end of file"):
+                    i += 1
+                    continue
+                if hl.startswith(" ") and rem_old > 0 and rem_new > 0:
+                    hunk_lines.append(hl)
+                    rem_old -= 1
+                    rem_new -= 1
+                elif hl.startswith("-") and rem_old > 0:
+                    hunk_lines.append(hl)
+                    rem_old -= 1
+                elif hl.startswith("+") and rem_new > 0:
+                    hunk_lines.append(hl)
+                    rem_new -= 1
+                elif hl == "" and rem_old > 0 and rem_new > 0:
+                    hunk_lines.append(" ")
+                    rem_old -= 1
+                    rem_new -= 1
+                else:
+                    break
+                i += 1
+            hunks.append(
+                {
+                    "old_start": old_start,
+                    "old_count": old_count,
+                    "new_start": new_start,
+                    "new_count": new_count,
+                    "context_hint": "",
+                    "lines": hunk_lines,
+                }
+            )
+            continue
+        if cur == "@@" or cur.startswith("@@ "):
+            hint = cur[2:].strip()
+            if hint.endswith("@@"):
+                hint = hint[:-2].strip()
+            i += 1
+            hunk_lines = []
+            while i < n:
+                hl = lines[i]
+                if hl == "@@" or hl.startswith("@@ ") or hl.startswith(("diff --git ", "*** End Patch", "*** Update File:", "*** Add File:", "*** Delete File:")):
+                    break
+                if hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+                    break
+                if hl.startswith("\\ No newline at end of file"):
+                    i += 1
+                    continue
+                if hl.startswith((" ", "-", "+")):
+                    hunk_lines.append(hl)
+                elif hl == "":
+                    # Keep blank context lines only if followed by more hunk content
+                    nxt_idx = i + 1
+                    if nxt_idx < n and lines[nxt_idx].startswith((" ", "-", "+")):
+                        hunk_lines.append(" ")
+                    else:
+                        i += 1
+                        break
+                else:
+                    break
+                i += 1
+            if hunk_lines:
+                old_cnt = sum(1 for hl in hunk_lines if hl[0] in (" ", "-"))
+                new_cnt = sum(1 for hl in hunk_lines if hl[0] in (" ", "+"))
+                hunks.append(
+                    {
+                        "old_start": None,
+                        "old_count": old_cnt,
+                        "new_start": None,
+                        "new_count": new_cnt,
+                        "context_hint": hint,
+                        "lines": hunk_lines,
+                    }
+                )
+            continue
+        i += 1
+    return hunks, i
+
+
 def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
-    """Parse standard multi-file Unified Diff into structured file patches and hunks."""
+    """Parse standard multi-file Unified Diff and Codex `*** Begin Patch` formats into file patches & hunks."""
     lines = patch_text.replace("\r\n", "\n").splitlines()
     files: list[dict[str, Any]] = []
     i = 0
@@ -605,67 +709,63 @@ def _parse_unified_diff(patch_text: str) -> list[dict[str, Any]]:
             old_path = _clean_diff_path(line[4:])
             new_path = _clean_diff_path(lines[i + 1][4:])
             i += 2
-            hunks: list[dict[str, Any]] = []
-            while i < n:
-                if lines[i].startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
-                    break
-                if lines[i].startswith("diff --git "):
-                    break
-                m = _HUNK_HEADER_RE.match(lines[i])
-                if m:
-                    old_start = int(m.group(1))
-                    old_count = int(m.group(2)) if m.group(2) is not None else 1
-                    new_start = int(m.group(3))
-                    new_count = int(m.group(4)) if m.group(4) is not None else 1
-                    i += 1
-                    hunk_lines: list[str] = []
-                    rem_old = old_count
-                    rem_new = new_count
-                    while i < n and (rem_old > 0 or rem_new > 0):
-                        hl = lines[i]
-                        if hl.startswith("@@ ") or hl.startswith("diff --git "):
-                            break
-                        if hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
-                            break
-                        if hl.startswith("\\ No newline at end of file"):
-                            i += 1
-                            continue
-                        if hl.startswith(" ") and rem_old > 0 and rem_new > 0:
-                            hunk_lines.append(hl)
-                            rem_old -= 1
-                            rem_new -= 1
-                        elif hl.startswith("-") and rem_old > 0:
-                            hunk_lines.append(hl)
-                            rem_old -= 1
-                        elif hl.startswith("+") and rem_new > 0:
-                            hunk_lines.append(hl)
-                            rem_new -= 1
-                        elif hl == "" and rem_old > 0 and rem_new > 0:
-                            hunk_lines.append(" ")
-                            rem_old -= 1
-                            rem_new -= 1
-                        else:
-                            break
-                        i += 1
-                    hunks.append(
-                        {
-                            "old_start": old_start,
-                            "old_count": old_count,
-                            "new_start": new_start,
-                            "new_count": new_count,
-                            "lines": hunk_lines,
-                        }
-                    )
-                    continue
-                i += 1
+            hunks, i = _parse_hunks_block(lines, i)
             files.append({"old_path": old_path, "new_path": new_path, "hunks": hunks})
+            continue
+        if line.startswith("*** Update File:"):
+            rel = _clean_diff_path(line.split(":", 1)[1])
+            i += 1
+            new_rel = rel
+            if i < n and lines[i].startswith("*** Move to:"):
+                new_rel = _clean_diff_path(lines[i].split(":", 1)[1])
+                i += 1
+            hunks, i = _parse_hunks_block(lines, i)
+            files.append({"old_path": rel, "new_path": new_rel, "hunks": hunks})
+            continue
+        if line.startswith("*** Add File:"):
+            rel = _clean_diff_path(line.split(":", 1)[1])
+            i += 1
+            add_lines: list[str] = []
+            while i < n:
+                hl = lines[i]
+                if hl.startswith(("*** End Patch", "*** Update File:", "*** Add File:", "*** Delete File:", "diff --git ")):
+                    break
+                if hl.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ "):
+                    break
+                if hl.startswith("+"):
+                    add_lines.append(hl)
+                elif hl == "":
+                    add_lines.append("+")
+                else:
+                    break
+                i += 1
+            hunks = (
+                [
+                    {
+                        "old_start": 0,
+                        "old_count": 0,
+                        "new_start": 1,
+                        "new_count": len(add_lines),
+                        "context_hint": "",
+                        "lines": add_lines,
+                    }
+                ]
+                if add_lines
+                else []
+            )
+            files.append({"old_path": "/dev/null", "new_path": rel, "hunks": hunks})
+            continue
+        if line.startswith("*** Delete File:"):
+            rel = _clean_diff_path(line.split(":", 1)[1])
+            i += 1
+            files.append({"old_path": rel, "new_path": "/dev/null", "hunks": []})
             continue
         i += 1
     return files
 
 
 def _apply_hunks_to_text(original: str, hunks: list[dict[str, Any]], rel_path: str) -> str:
-    """Apply parsed unified diff hunks to text with small line-offset tolerance."""
+    """Apply parsed unified diff hunks (numbered or Codex numberless `@@`) with offset/whitespace tolerance."""
     had_trailing_nl = original.endswith("\n") or original == ""
     eol = _detect_dominant_eol(original)
     src_lines = original.replace("\r\n", "\n").splitlines()
@@ -675,41 +775,79 @@ def _apply_hunks_to_text(original: str, hunks: list[dict[str, Any]], rel_path: s
         old_block = [hl[1:] for hl in hunk["lines"] if hl[0] in (" ", "-")]
         new_block = [hl[1:] for hl in hunk["lines"] if hl[0] in (" ", "+")]
         block_len = len(old_block)
-        # In unified diff (`-U0`), pure insertions use `@@ -N,0 +N+1,K @@` meaning "insert AFTER line N"
-        # (so 0-based insert index is `N`, NOT `N - 1`; `N = 0` inserts at top index 0).
-        expected = (
-            max(0, hunk["old_start"] + offset)
-            if block_len == 0
-            else max(0, hunk["old_start"] - 1 + offset)
-        )
+        old_start = hunk.get("old_start")
+        hint = str(hunk.get("context_hint") or "").strip()
 
         match_pos: int | None = None
-        if block_len == 0:
-            match_pos = min(expected, len(src_lines))
-        else:
-            # Exact at expected offset, then scan nearby (+/- 25 lines), then unique global fallback
-            candidates = [expected] + [
-                pos
-                for delta in range(1, 26)
-                for pos in (expected - delta, expected + delta)
-                if 0 <= pos <= len(src_lines) - block_len
-            ]
-            for pos in candidates:
-                if 0 <= pos <= len(src_lines) - block_len and src_lines[pos : pos + block_len] == old_block:
-                    match_pos = pos
-                    break
-            if match_pos is None:
+        if old_start is None:
+            # Numberless Codex-style `@@` / `@@ <hint>` hunk: locate uniquely by content
+            if block_len == 0:
+                if len(src_lines) == 0:
+                    match_pos = 0
+                else:
+                    raise ValueError(
+                        f"Hunk #{idx} in '{rel_path}' has no line numbers and no context lines to locate insertion."
+                    )
+            else:
                 all_hits = [
                     pos
                     for pos in range(len(src_lines) - block_len + 1)
                     if src_lines[pos : pos + block_len] == old_block
                 ]
+                if not all_hits:
+                    stripped_old = [ln.rstrip() for ln in old_block]
+                    all_hits = [
+                        pos
+                        for pos in range(len(src_lines) - block_len + 1)
+                        if [ln.rstrip() for ln in src_lines[pos : pos + block_len]] == stripped_old
+                    ]
                 if len(all_hits) == 1:
                     match_pos = all_hits[0]
+                elif len(all_hits) > 1 and hint:
+                    hint_rows = [r for r, ln in enumerate(src_lines) if hint in ln]
+                    after_hint = [p for p in all_hits if any(p >= r for r in hint_rows)]
+                    if len(after_hint) == 1:
+                        match_pos = after_hint[0]
+                if match_pos is None and len(all_hits) > 1:
+                    raise ValueError(
+                        f"Hunk #{idx} matched {len(all_hits)} locations in '{rel_path}'; "
+                        "include more context lines or explicit `@@ -start,count +start,count @@` headers."
+                    )
+        else:
+            # In unified diff (`-U0`), pure insertions use `@@ -N,0 +N+1,K @@` meaning "insert AFTER line N"
+            # (so 0-based insert index is `N`, NOT `N - 1`; `N = 0` inserts at top index 0).
+            expected = (
+                max(0, old_start + offset)
+                if block_len == 0
+                else max(0, old_start - 1 + offset)
+            )
+            if block_len == 0:
+                match_pos = min(expected, len(src_lines))
+            else:
+                # Exact at expected offset, then scan nearby (+/- 25 lines), then unique global fallback
+                candidates = [expected] + [
+                    pos
+                    for delta in range(1, 26)
+                    for pos in (expected - delta, expected + delta)
+                    if 0 <= pos <= len(src_lines) - block_len
+                ]
+                for pos in candidates:
+                    if 0 <= pos <= len(src_lines) - block_len and src_lines[pos : pos + block_len] == old_block:
+                        match_pos = pos
+                        break
+                if match_pos is None:
+                    all_hits = [
+                        pos
+                        for pos in range(len(src_lines) - block_len + 1)
+                        if src_lines[pos : pos + block_len] == old_block
+                    ]
+                    if len(all_hits) == 1:
+                        match_pos = all_hits[0]
 
         if match_pos is None:
+            loc_desc = f"near line {old_start}" if old_start is not None else "(numberless @@ hunk)"
             raise ValueError(
-                f"Hunk #{idx} could not be matched cleanly in '{rel_path}' near line {hunk['old_start']}."
+                f"Hunk #{idx} could not be matched cleanly in '{rel_path}' {loc_desc}."
             )
         src_lines[match_pos : match_pos + block_len] = new_block
         offset += len(new_block) - block_len
@@ -786,6 +924,14 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             orig_baseline = _read_text_preserve_eol(target)
             base_text = orig_baseline
 
+        if not fpatch["hunks"] and not is_create:
+            return ToolExecutionResult(
+                output=(
+                    f"Error: patch for '{rel_path}' contains no valid hunks (`@@ -start,count +start,count @@` or `@@`). "
+                    "Aborted atomically — no files were modified."
+                ),
+                is_error=True,
+            )
         try:
             updated = _apply_hunks_to_text(base_text, fpatch["hunks"], rel_path)
         except ValueError as exc:

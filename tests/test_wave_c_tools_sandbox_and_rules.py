@@ -484,3 +484,55 @@ async def test_e7_dot_dirs_doublestar_glob_bom_boundary_and_modes_fail_closed(tm
     )
     assert mreg.get("sneaky").default_permission_mode is None
     assert mreg.get("sneaky2").default_permission_mode is None
+
+
+@pytest.mark.asyncio
+async def test_e1_apply_patch_codex_numberless_hunks_and_no_silent_noop(tmp_path: Path) -> None:
+    from forge_agent.tools.builtin import _read_file
+
+    # 1. Bare `@@` numberless hunk (emitted by DeepSeek/Codex models) applies cleanly
+    f = tmp_path / "cb.py"
+    f.write_text("class CB:\n    def allow(self):\n        return False\n", encoding="utf-8")
+    ctx = _ctx(tmp_path)
+    await _read_file({"path": "cb.py"}, ctx)
+
+    bare_patch = (
+        "--- a/cb.py\n"
+        "+++ b/cb.py\n"
+        "@@\n"
+        "     def allow(self):\n"
+        "-        return False\n"
+        "+        return True\n"
+    )
+    res = await _apply_patch({"patch": bare_patch}, ctx)
+    assert res.is_error is False, res.output
+    assert "return True" in f.read_text(encoding="utf-8")
+
+    # 2. Codex `*** Begin Patch` / `*** Update File:` + `*** Add File:` format
+    codex_patch = (
+        "*** Begin Patch\n"
+        "*** Update File: cb.py\n"
+        "@@ def allow\n"
+        "     def allow(self):\n"
+        "-        return True\n"
+        "+        return 'ok'\n"
+        "*** Add File: created.py\n"
+        "+X = 1\n"
+        "*** End Patch\n"
+    )
+    res2 = await _apply_patch({"patch": codex_patch}, ctx)
+    assert res2.is_error is False, res2.output
+    assert "return 'ok'" in f.read_text(encoding="utf-8")
+    assert (tmp_path / "created.py").read_text(encoding="utf-8") == "X = 1\n"
+
+    # 3. File patch with zero hunks MUST return is_error=True (never silently claim success!)
+    empty_hunk_patch = "--- a/cb.py\n+++ b/cb.py\nnot a valid hunk header\n"
+    res3 = await _apply_patch({"patch": empty_hunk_patch}, ctx)
+    assert res3.is_error is True
+    assert "no valid hunks" in res3.output.lower()
+
+    # 4. process_kill permissions: plan_only=DENY, default=REQUIRE_APPROVAL, auto/turbo=ALLOW
+    assert SecurityPolicyHook(plan_only=True).evaluate("process_kill", {"process_id": "bg_1"}).action == HookAction.DENY
+    assert SecurityPolicyHook(permission_mode="default").evaluate("process_kill", {"process_id": "bg_1"}).action == HookAction.REQUIRE_APPROVAL
+    assert SecurityPolicyHook(permission_mode="auto").evaluate("process_kill", {"process_id": "bg_1"}).action == HookAction.ALLOW
+    assert SecurityPolicyHook(permission_mode="turbo").evaluate("process_kill", {"process_id": "bg_1"}).action == HookAction.ALLOW
