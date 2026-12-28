@@ -502,16 +502,9 @@ class SecurityPolicyHook:
                 risk_level="medium",
             )
 
-        # 2c. Process termination is a mutating side effect: always denied in plan_only mode
-        if tool_name == "process_kill" and self.plan_only:
-            return HookDecision(
-                action=HookAction.DENY,
-                reason="Plan Mode is active (read-only): mutating tool 'process_kill' is disabled.",
-                risk_level="medium",
-            )
-
-        # 3. File mutation tools, memory sedimentation & writable Worker Subagent require HITL approval in strict/default mode (or DENY in Plan-Only Mode)
-        if tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch", "delegate_task", "memory_write"}:
+        # 3. File mutation tools, process termination, memory sedimentation & writable Worker Subagent
+        # require HITL approval in strict/default mode, auto-allow in auto/turbo, and DENY in Plan-Only Mode
+        if tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch", "delegate_task", "memory_write", "process_kill"}:
             if self.plan_only:
                 return HookDecision(
                     action=HookAction.DENY,
@@ -527,9 +520,10 @@ class SecurityPolicyHook:
                     reason=f"Tool '{tool_name}' auto-approved in '{self.permission_mode}' permission mode.",
                     risk_level="medium",
                 )
+            target_hint = arguments.get("path") or arguments.get("process_id") or str(arguments.get("task", ""))[:48]
             return HookDecision(
                 action=HookAction.REQUIRE_APPROVAL,
-                reason=f"Tool '{tool_name}' on '{arguments.get('path', arguments.get('task', '')[:48])}' requires approval.",
+                reason=f"Tool '{tool_name}' on '{target_hint}' requires approval.",
                 risk_level="medium",
             )
 

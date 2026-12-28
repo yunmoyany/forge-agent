@@ -554,9 +554,12 @@ async def test_live_adv_07_background_process_manager_live_log_and_kill(
             hooks=HookEngine([SecurityPolicyHook(require_approval_for_edits=False, permission_mode="turbo")]),
             max_steps=10,
         )
-        res = await harness.run(
-            sess["id"],
-            "Start `python heartbeat.py` in the background using process_start, inspect its output with process_output to read BOOT_TOKEN, stop it with process_kill, and report the exact BOOT_TOKEN.",
+        res = await asyncio.wait_for(
+            harness.run(
+                sess["id"],
+                "Start `python heartbeat.py` in the background using run_bash with background=true, inspect its output with process_output to read BOOT_TOKEN, stop it with process_kill, and report the exact BOOT_TOKEN.",
+            ),
+            timeout=120.0,
         )
         assert res.status == "completed", res
         assert "BG_7741" in res.final_answer
