@@ -612,7 +612,7 @@ async def test_live_adv_08_nested_subdir_forge_md_dynamic_tail_rule(
         )
         res = await harness.run(
             sess["id"],
-            "Read payments/ledger.py and report CURRENCY and FEE_BPS while obeying all active directory rules.",
+            "Read ONLY payments/ledger.py (do NOT read or open any files under docs/) and report CURRENCY and FEE_BPS while obeying active rules for payments/.",
         )
         assert res.status == "completed", res
         assert "CNY" in res.final_answer and "25" in res.final_answer

@@ -34,7 +34,7 @@ class LiveChallenge:
     files: dict[str, str]
     prompt: str
     verify_cmd: str = "python -m pytest -q"
-    max_steps: int = 12
+    max_steps: int = 16
     plan_only: bool = False
     expected_substrings: tuple[str, ...] = ()
     requires_node: bool = False

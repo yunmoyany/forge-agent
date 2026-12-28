@@ -331,3 +331,78 @@ def test_assemble_harness_pins_adaptive_toolset_for_existing_session(tmp_path: P
         session_id=sid,
     )
     assert h2.tools.list_names() == h1.tools.list_names()
+
+
+@pytest.mark.asyncio
+async def test_second_llm_compaction_does_not_duplicate_earlier_summary_notes_or_thrash(tmp_path: Path) -> None:
+    ws = tmp_path / "multi_cmp"
+    ws.mkdir()
+    (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+    store = SessionStore(tmp_path / "multi_cmp.db")
+    sid = store.create_session(workspace=str(ws), model="stub")["id"]
+
+    class _StubCondenser:
+        model = "stub"
+        base_url = ""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            return SimpleNamespace(
+                model="stub",
+                endpoint="",
+                content=f"## Goal\nCondensed round {self.calls}\n## Verified Facts & Findings\n- fact-{self.calls}\n",
+                finish_reason="stop",
+                prompt_tokens=100,
+                completion_tokens=40,
+                cached_tokens=0,
+                has_cache_usage=False,
+                latency_ms=10,
+            )
+
+    cm = ContextManager(compact_threshold_tokens=1000, keep_recent_messages=2)
+    condenser = _StubCondenser()
+
+    # Round 1
+    store.append_message(sid, "user", "inspect a.py")
+    for i in range(4):
+        store.append_message(
+            sid,
+            "assistant",
+            f"step {i}",
+            tool_calls=[{"id": f"c{i}", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.py"}'}}],
+        )
+        store.append_message(sid, "tool", "content " + ("x" * 600), tool_call_id=f"c{i}", name="read_file")
+    info1 = await cm.maybe_compact_async(store, sid, ws, "local", force=True, llm=condenser, focus="keep-facts")
+    assert info1 is not None and info1["compaction_mode"] == "llm_semantic"
+
+    # Immediately trying non-forced compaction with only 1 tiny new message must NOT thrash even if observed >> 1.3x threshold.
+    store.append_message(sid, "user", "tiny ping")
+    store.append_message(sid, "assistant", "tiny pong")
+    info_skip = await cm.maybe_compact_async(store, sid, ws, "local", observed_prompt_tokens=9999, llm=condenser)
+    assert info_skip is None
+
+    # Round 2 with substantial new turns
+    for i in range(4, 8):
+        store.append_message(
+            sid,
+            "assistant",
+            f"step {i}",
+            tool_calls=[{"id": f"c{i}", "type": "function", "function": {"name": "edit_file", "arguments": '{"path":"a.py"}'}}],
+        )
+        store.append_message(sid, "tool", "edited " + ("y" * 600), tool_call_id=f"c{i}", name="edit_file")
+    info2 = await cm.maybe_compact_async(store, sid, ws, "local", force=True, llm=condenser, focus="keep-facts")
+    assert info2 is not None and info2["compaction_mode"] == "llm_semantic"
+
+    active = store.get_messages(sid, include_compacted=False)
+    summary_msgs = [m for m in active if m["role"] == "system" and m.get("name") == "context_compaction"]
+    assert len(summary_msgs) == 1
+    body = summary_msgs[0]["content"]
+    assert "Condensed round 2" in body
+    assert "Files inspected: a.py" in body
+    assert "Files modified: a.py" in body
+    assert "Earlier summary notes:" not in body
+    assert "Preservation focus:" not in body
+

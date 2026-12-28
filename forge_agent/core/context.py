@@ -1084,6 +1084,23 @@ class ContextManager:
         return "\n".join(summary_sections), files_read, files_edited
 
     @staticmethod
+    def _extract_rule_metadata_tail(rule_summary: str) -> str:
+        """Keep only deterministic metadata sections (files/errors/spills) when appending to an LLM summary,
+        preventing `Earlier summary notes:` or `Preservation focus:` from being duplicated on Compaction #2+."""
+        before_timeline = rule_summary.split("Condensed timeline:", 1)[0]
+        markers = (
+            "Files inspected:",
+            "Files modified:",
+            "Observed errors/failures:",
+            "Spilled full outputs:",
+        )
+        lines = before_timeline.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith(markers):
+                return "\n".join(lines[idx:]).strip()
+        return ""
+
+    @staticmethod
     def _task_snapshot(store: SessionStore, session_id: str, older: list[dict[str, Any]]) -> str:
         # Exclude context_compaction rows whose late-inserted MAX(seq)+1 exceeds retained active user turns!
         non_summary_seqs = [
@@ -1228,6 +1245,10 @@ class ContextManager:
             older_turns = active[:split_idx]
             reclaimed_est = self.estimate_tokens(older_turns)
             min_reclaim = max(350, int(self.compact_threshold_tokens * 0.12))
+            # Never thrash by re-compacting an existing summary plus only 1-2 small messages (<400 tok),
+            # even if static prefix + tools overhead sits above compact_threshold_tokens.
+            if summaries and reclaimed_est < 400 and len(older_turns) < 3:
+                return None
             if (
                 reclaimed_est < min_reclaim
                 and len(older_turns) < 4
@@ -1390,11 +1411,12 @@ class ContextManager:
                     else ""
                 )
                 if llm_out:
+                    meta_tail = self._extract_rule_metadata_tail(rule_summary)
                     summary_text = (
                         "[Context Compaction Summary — LLM semantic handoff]\n"
                         + (f"Focus: {focus.strip()}\n" if focus.strip() else "")
                         + llm_out
-                        + "\n" + rule_summary.split("Condensed timeline:", 1)[0].split("\n", 1)[-1]
+                        + (f"\n{meta_tail}" if meta_tail else "")
                     )
                     mode = "llm_semantic"
             except Exception:
