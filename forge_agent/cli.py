@@ -723,7 +723,12 @@ async def handle_repl_command(
         or getattr(llm, "base_url", "")
         or ""
     ).strip()
-    effective_api_key = (api_key or getattr(llm, "api_key", "") or "").strip()
+    effective_api_key = (
+        api_key
+        or getattr(llm, "_api_key", "")
+        or getattr(llm, "api_key", "")
+        or ""
+    ).strip()
     parts = raw_line.strip().split(None, 1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -734,7 +739,7 @@ async def handle_repl_command(
                 model,
                 base_url=effective_base_url,
                 api_key=effective_api_key,
-                timeout=2.0,
+                timeout=4.0,
             )
         except Exception:
             pass
@@ -989,14 +994,14 @@ async def _chat_repl_async(
 
             if line.startswith("/"):
                 llm_base_url = (getattr(llm, "raw_base_url", "") or getattr(llm, "base_url", "") or "").strip()
-                llm_api_key = (getattr(llm, "api_key", "") or "").strip()
+                llm_api_key = (getattr(llm, "_api_key", "") or getattr(llm, "api_key", "") or "").strip()
                 if line.split(None, 1)[0].lower() in {"/context", "/compact"} and chosen_model and llm_base_url:
                     try:
                         await ensure_model_limits(
                             chosen_model,
                             base_url=llm_base_url,
                             api_key=llm_api_key,
-                            timeout=2.0,
+                            timeout=4.0,
                         )
                     except Exception:
                         pass
