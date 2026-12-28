@@ -922,7 +922,11 @@ async def test_live_adv_12_cli_repl_context_live_probe_and_html_replay_export(
             sandbox_mode="local",
             llm=llm,
         )
-        assert "window=" in ctx_out and "api_probe" in ctx_out
+        assert "window=" in ctx_out
+        if "deepseek-v4" in live_llm_config.model.lower():
+            assert "window=1000000" in ctx_out or "window=1048576" in ctx_out, ctx_out
+        else:
+            assert ("api_probe" in ctx_out or "fallback_estimate" in ctx_out), ctx_out
 
         _, map_out = await cli_mod.handle_repl_command(
             "/map",

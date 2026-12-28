@@ -251,16 +251,16 @@ class ModelLimits:
 def merge_limits(primary: ModelLimits | None, secondary: ModelLimits | None) -> ModelLimits | None:
     """Merge two ModelLimits where `primary` fields win and `secondary` fills missing fields.
 
-    Important: when an authoritative `user_override` explicitly sets `context_window` without
-    `max_input_tokens`, never inherit a stale lower-priority `max_input_tokens` that would
-    silently cap the user's override.
+    Important: when an authoritative `user_override` or `error_calibrated` explicitly sets
+    `context_window` without `max_input_tokens`, never inherit a stale lower-priority
+    `max_input_tokens` that would silently cap the authoritative limit.
     """
     if primary is None:
         return secondary
     if secondary is None:
         return primary
     inherit_max_in = not (
-        primary.source == "user_override"
+        primary.source in {"user_override", "error_calibrated"}
         and primary.context_window is not None
         and primary.max_input_tokens is None
     )
@@ -277,6 +277,14 @@ def merge_limits(primary: ModelLimits | None, secondary: ModelLimits | None) -> 
         and merged_ctx < primary.max_input_tokens
     ):
         merged_ctx = primary.max_input_tokens
+    if (
+        primary.source == "error_calibrated"
+        and primary.context_window is not None
+        and merged_in is not None
+        and primary.max_input_tokens is None
+        and merged_in < primary.context_window
+    ):
+        merged_in = None
     return ModelLimits(
         context_window=merged_ctx,
         max_input_tokens=merged_in,
@@ -321,14 +329,15 @@ def extract_limits_from_model_payload(
         return None
 
     # Gather primary + nested capability dicts in breadth-first priority order (up to depth 3),
-    # supporting OpenRouter `top_provider`, LiteLLM `model_info`, Alibaba Cloud MaaS `extra_info.default_envs`,
-    # OneAPI/NewAPI `limits`/`meta`, etc.
+    # supporting OpenRouter `top_provider`, LiteLLM `model_info`, OneAPI/NewAPI `limits`/`meta`, etc.
+    # IMPORTANT: Explicitly skip generation/sampling default preset dicts (e.g. Alibaba Cloud MaaS
+    # `extra_info.default_envs` containing `seed`, `temperature`, `top_p`, `num_beams`, `stop_words_list`
+    # alongside a stale boilerplate `131072/129024/8192` template across 1M-context models).
     _priority_subkeys = (
         "top_provider",
         "limits",
         "model_info",
         "extra_info",
-        "default_envs",
         "capabilities",
         "architecture",
         "meta",
@@ -338,7 +347,55 @@ def extract_limits_from_model_payload(
         "parameters",
         "data",
     )
-    _skip_subkeys = {"pricing", "permission", "permissions", "rates", "costs"}
+    _skip_subkeys = {
+        "pricing",
+        "permission",
+        "permissions",
+        "rates",
+        "costs",
+        "default_envs",
+        "default_params",
+        "default_parameters",
+        "generation_config",
+        "default_generation_config",
+        "sampling_params",
+    }
+    _sampling_preset_keys = {
+        "temperature",
+        "top_p",
+        "top_k",
+        "do_sample",
+        "num_beams",
+        "seed",
+        "repetition_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "length_penalty",
+        "stop_words_list",
+        "early_stopping",
+        "best_of",
+    }
+    _hard_capacity_keys = {
+        "loaded_context_length",
+        "context_length",
+        "max_context_length",
+        "max_model_len",
+        "context_window",
+        "n_ctx",
+        "max_seq_len",
+        "max_sequence_length",
+        "max_total_tokens",
+        "context_size",
+        "inputtokenlimit",
+        "input_token_limit",
+    }
+
+    def _is_sampling_preset_dict(d: dict[str, Any]) -> bool:
+        low_keys = {str(k).lower() for k in d.keys()}
+        if low_keys & _hard_capacity_keys:
+            return False
+        return len(low_keys & _sampling_preset_keys) >= 2
+
     nested_dicts: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
     queue: list[tuple[dict[str, Any], int]] = [(entry, 0)]
@@ -347,10 +404,14 @@ def extract_limits_from_model_payload(
         if id(cur) in seen_ids:
             continue
         seen_ids.add(id(cur))
+        if depth > 0 and _is_sampling_preset_dict(cur):
+            continue
         nested_dicts.append(cur)
         if depth >= 3:
             continue
         for sub_key in _priority_subkeys:
+            if sub_key.lower() in _skip_subkeys:
+                continue
             sub = cur.get(sub_key)
             if isinstance(sub, dict) and id(sub) not in seen_ids:
                 queue.append((sub, depth + 1))
@@ -425,8 +486,9 @@ def extract_limits_from_model_payload(
                 ctx = runtime_ctx
 
     # Disambiguate generic `max_tokens`:
-    # - Alibaba Cloud MaaS / DashScope `extra_info.default_envs` exposes `max_tokens` as total context
-    #   window alongside explicit `max_input_tokens` + `max_output_tokens` (e.g. 131072 / 129024 / 8192).
+    # - Gateways that expose `max_tokens` as total context window alongside explicit `max_input_tokens`
+    #   + `max_output_tokens` (where `max_tokens >= max_input_tokens > max_output_tokens`) use
+    #   `max_tokens` as total context window.
     # - Gateways that expose `max_input_tokens` + `max_tokens` (without `max_output_tokens` or `context_length`)
     #   where `max_tokens > max_input_tokens` use `max_tokens` as the total context window, NOT max output.
     # - Other gateways expose `max_tokens` as max_output when `context_length` or `max_input_tokens` is present.
@@ -589,29 +651,29 @@ def extract_model_limits_map(
 
 # ---- Runtime error self-calibration patterns ----
 _ERR_MAX_INPUT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # DashScope / Aliyun Qwen: "Range of input length should be [1, 258048]"
-    re.compile(r"range\s+of\s+input\s+length\s+should\s+be\s*\[\s*\d+\s*,\s*(\d+)\s*\]", re.IGNORECASE),
-    re.compile(r"input\s+(?:token\s+)?length[^0-9]{0,40}(?:max|limit|exceeds?)[^0-9]{0,20}(\d{4,8})", re.IGNORECASE),
-    re.compile(r"输入(?:长度|token)[^0-9]{0,20}(?:不能超过|超过最大限制|上限为?)[^0-9]{0,12}(\d{4,8})", re.IGNORECASE),
+    # DashScope / Aliyun Qwen: "Range of input length should be [1, 1048576]"
+    re.compile(r"range\s+of\s+input\s+length\s+should\s+be\s*\[\s*[\d,]+\s*,\s*([\d,]+)\s*\]", re.IGNORECASE),
+    re.compile(r"input\s+(?:token\s+)?length[^0-9]{0,40}(?:max|limit|exceeds?)[^0-9]{0,20}([\d,]{4,12})", re.IGNORECASE),
+    re.compile(r"输入(?:长度|token)[^0-9]{0,20}(?:不能超过|超过最大限制|上限为?)[^0-9]{0,12}([\d,]{4,12})", re.IGNORECASE),
 )
 
 _ERR_CONTEXT_WINDOW_PATTERNS: tuple[re.Pattern[str], ...] = (
     # OpenAI / DeepSeek / vLLM / SGLang / OpenRouter / Kimi / Anthropic / llama.cpp
-    re.compile(r"maximum\s+context\s+(?:length|window|size)\s*(?:is|of|:|=)?\s*(\d{4,8})\s*(?:tokens)?", re.IGNORECASE),
-    re.compile(r"max_model_len\s*(?:is|=|:|\()?\s*(\d{4,8})", re.IGNORECASE),
-    re.compile(r"exceeds?\s+(?:the\s+)?available\s+context\s+size\s*\(\s*(\d{4,8})\s*\)", re.IGNORECASE),
-    re.compile(r"exceeded\s+model\s+token\s+limit\s*[:(\s]+(\d{4,8})", re.IGNORECASE),
-    re.compile(r"prompt\s+is\s+too\s+long\s*:\s*\d+\s+tokens?\s*>\s*(\d{4,8})\s*maximum", re.IGNORECASE),
-    re.compile(r"exceeds?\s+(?:the\s+)?maximum\s+number\s+of\s+tokens(?:\s+allowed)?\s*[:(\s]+(\d{4,8})", re.IGNORECASE),
-    re.compile(r"context\s+limit\s+(?:is|of|:)\s*(\d{4,8})", re.IGNORECASE),
+    re.compile(r"maximum\s+context\s+(?:length|window|size)\s*(?:is|of|:|=)?\s*([\d,]{4,12})\s*(?:tokens)?", re.IGNORECASE),
+    re.compile(r"max_model_len\s*(?:is|=|:|\()?\s*([\d,]{4,12})", re.IGNORECASE),
+    re.compile(r"exceeds?\s+(?:the\s+)?available\s+context\s+size\s*\(\s*([\d,]{4,12})\s*\)", re.IGNORECASE),
+    re.compile(r"exceeded\s+model\s+token\s+limit\s*[:(\s]+([\d,]{4,12})", re.IGNORECASE),
+    re.compile(r"prompt\s+is\s+too\s+long\s*:\s*[\d,]+\s+tokens?\s*>\s*([\d,]{4,12})\s*maximum", re.IGNORECASE),
+    re.compile(r"exceeds?\s+(?:the\s+)?maximum\s+number\s+of\s+tokens(?:\s+allowed)?\s*[:(\s]+([\d,]{4,12})", re.IGNORECASE),
+    re.compile(r"context\s+limit\s+(?:is|of|:)\s*([\d,]{4,12})", re.IGNORECASE),
 )
 
 _ERR_MAX_OUTPUT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # e.g. "max_tokens must be <= 8192", "Range of max_tokens should be [1, 16384]", "max_completion_tokens cannot exceed 32768"
-    re.compile(r"range\s+of\s+(?:max_tokens|max_completion_tokens|max_output_tokens)\s+should\s+be\s*\[\s*\d+\s*,\s*(\d+)\s*\]", re.IGNORECASE),
+    # e.g. "max_tokens must be <= 8192", "Range of max_tokens should be [1, 393216]", "max_completion_tokens cannot exceed 32768"
+    re.compile(r"range\s+of\s+(?:max_tokens|max_completion_tokens|max_output_tokens)\s+should\s+be\s*\[\s*[\d,]+\s*,\s*([\d,]+)\s*\]", re.IGNORECASE),
     re.compile(
         r"(?:max_tokens|max_completion_tokens|max_output_tokens)[^0-9]{0,40}"
-        r"(?:must\s+be\s*<=|cannot\s+exceed|exceeds?\s+(?:the\s+)?(?:limit|maximum)|at\s+most|less\s+than\s+or\s+equal\s+to|<=|max(?:imum)?\s*(?:is|of|:))\s*(\d{3,7})",
+        r"(?:must\s+be\s*<=|cannot\s+exceed|exceeds?\s+(?:the\s+)?(?:limit|maximum)|at\s+most|less\s+than\s+or\s+equal\s+to|<=|max(?:imum)?\s*(?:is|of|:))\s*([\d,]{3,9})",
         re.IGNORECASE,
     ),
 )
@@ -862,16 +924,25 @@ class ModelLimitsRegistry:
                 pass
         return merged_cap
 
-    def record_probe(self, base_url: str, model: str, limits: ModelLimits | None) -> None:
+    def record_probe(
+        self,
+        base_url: str,
+        model: str,
+        limits: ModelLimits | None,
+        *,
+        clear_stale: bool = False,
+    ) -> None:
         key = self._key(base_url, model)
         if not key[1]:
             return
         now = time.time()
         with self._lock:
             if limits is None or not limits.has_any_limit():
+                if clear_stale:
+                    self._probed.pop(key, None)
                 self._negative_probes[key] = now
                 return
-            prev = self._probed.get(key)
+            prev = None if clear_stale else self._probed.get(key)
             merged = merge_limits(limits, prev) or limits
             merged.source = "api_probe"
             merged.fetched_at = limits.fetched_at or now
@@ -879,6 +950,115 @@ class ModelLimitsRegistry:
             merged.base_url = base_url
             self._probed[key] = merged
             self._negative_probes.pop(key, None)
+
+    def observe_runtime_usage(
+        self,
+        base_url: str,
+        model: str,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> ModelLimits | None:
+        """Self-heal stale probed/calibrated limits when a real API response succeeds with larger usage.
+
+        Example: if a proxy `/models` endpoint reported an outdated 128k/8k cap, yet a live
+        call succeeds with `prompt_tokens=162036` or `completion_tokens=12000`, immediately
+        invalidate the contradicted lower bound (never overriding explicit `user_override`).
+        """
+        key = self._key(base_url, model)
+        if not key[1] or (prompt_tokens <= 0 and completion_tokens <= 0):
+            return None
+        changed = False
+        now = time.time()
+        with self._lock:
+            url_key, model_key = key
+            origin = _origin_of(url_key) if url_key else ""
+            if self._lookup_layer(self._user_overrides, url_key, model_key) is not None:
+                return None
+
+            def _prune_layer(layer: dict[tuple[str, str], ModelLimits]) -> bool:
+                any_hit = False
+                for lk, lim in list(layer.items()):
+                    if lk[1] != model_key:
+                        continue
+                    if (
+                        lk[0] != url_key
+                        and lk[0] != ""
+                        and not (origin and _origin_of(lk[0]) == origin)
+                    ):
+                        continue
+                    item_hit = False
+                    new_ctx = lim.context_window
+                    new_in = lim.max_input_tokens
+                    new_out = lim.max_output_tokens
+                    if prompt_tokens > 0:
+                        if new_in is not None and prompt_tokens > new_in:
+                            new_in = None
+                            item_hit = True
+                        if new_ctx is not None and prompt_tokens > new_ctx:
+                            new_ctx = None
+                            item_hit = True
+                    if completion_tokens > 0 and new_out is not None and completion_tokens > new_out:
+                        new_out = None
+                        item_hit = True
+                    if item_hit:
+                        any_hit = True
+                        updated = ModelLimits(
+                            context_window=new_ctx,
+                            max_input_tokens=new_in,
+                            max_output_tokens=new_out,
+                            supports_vision=lim.supports_vision,
+                            supports_reasoning=lim.supports_reasoning,
+                            supports_tools=lim.supports_tools,
+                            source=lim.source,
+                            fetched_at=now,
+                            model=lim.model or model,
+                            base_url=lim.base_url or base_url,
+                            detail=f"{lim.detail}; invalidated stale bound by live usage" if lim.detail else "invalidated stale bound by live usage",
+                        )
+                        if updated.has_any_limit():
+                            layer[lk] = updated
+                        else:
+                            layer.pop(lk, None)
+                return any_hit
+
+            if _prune_layer(self._probed):
+                changed = True
+            if _prune_layer(self._calibrated):
+                changed = True
+
+            # If even fallback context is smaller than observed prompt_tokens, record observed floor!
+            from forge_agent.core.llm import infer_model_context_window_fallback
+
+            fb_win = infer_model_context_window_fallback(model, base_url=base_url)
+            if prompt_tokens > 0 and prompt_tokens > fb_win:
+                existing_cal = self._calibrated.get(key)
+                if existing_cal is None or (existing_cal.effective_input_limit() or 0) < prompt_tokens:
+                    floor_lim = ModelLimits(
+                        context_window=prompt_tokens,
+                        max_input_tokens=prompt_tokens,
+                        max_output_tokens=existing_cal.max_output_tokens if existing_cal else None,
+                        source="error_calibrated",
+                        fetched_at=now,
+                        model=model,
+                        base_url=base_url,
+                        detail=f"runtime observed prompt_tokens={prompt_tokens}",
+                    )
+                    self._calibrated[key] = floor_lim
+                    changed = True
+
+            if not changed:
+                return None
+            resolved = self.get_known_limits(model, base_url=base_url)
+            listeners = list(self._calibration_listeners.values())
+
+        effective = resolved or resolve_model_limits(model, base_url=base_url)
+        for cb in listeners:
+            try:
+                cb(base_url, model, effective)
+            except Exception:
+                pass
+        return effective
 
     def record_probe_batch(self, base_url: str, limits_map: dict[str, ModelLimits]) -> None:
         for mid, lim in limits_map.items():
@@ -1168,7 +1348,7 @@ async def probe_model_limits(
                 if parsed is not None:
                     best = merge_limits(best, parsed)
                     if best is not None and best.has_complete_limits():
-                        reg.record_probe(clean_url, clean_model, best)
+                        reg.record_probe(clean_url, clean_model, best, clear_stale=force_refresh)
                         return best
                 break
 
@@ -1270,7 +1450,7 @@ async def probe_model_limits(
             except Exception:
                 pass
 
-    reg.record_probe(clean_url, clean_model, best)
+    reg.record_probe(clean_url, clean_model, best, clear_stale=force_refresh)
     return reg.get_known_limits(clean_model, base_url=clean_url) or best
 
 
@@ -1390,3 +1570,19 @@ def calibrate_limits_from_error(
     if extracted is None:
         return None
     return get_model_limits_registry().record_calibration(base_url, model, extracted)
+
+
+def observe_limits_from_usage(
+    base_url: str,
+    model: str,
+    *,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+) -> ModelLimits | None:
+    """Invalidate/upgrade stale cached limits if a live API call succeeded with larger real usage."""
+    return get_model_limits_registry().observe_runtime_usage(
+        base_url,
+        model,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )

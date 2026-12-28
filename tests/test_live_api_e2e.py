@@ -591,20 +591,23 @@ async def test_live_api_worker_subagent_isolated_git_worktree(
 async def test_live_api_dynamic_model_limits_probe_and_tiered_compaction(
     tmp_path: Path, live_llm_config: LiveLLMConfig
 ) -> None:
-    """Real cloud API live-probes context/input/output limits, computes tiered compaction, and serves `/context`."""
+    """Real cloud API live-probes context/input/output limits (without trusting stale `default_envs` presets),
+    computes tiered compaction, and serves `/context-breakdown`."""
     from forge_agent.core.llm import describe_compact_threshold, resolve_session_compact_threshold
-    from forge_agent.core.model_limits import probe_model_limits
+    from forge_agent.core.model_limits import ensure_model_limits
 
-    lim = await probe_model_limits(
-        live_llm_config.base_url,
-        live_llm_config.api_key,
+    lim = await ensure_model_limits(
         live_llm_config.model,
+        base_url=live_llm_config.base_url,
+        api_key=live_llm_config.api_key,
         force_refresh=True,
     )
-    assert lim is not None, "Expected live gateway to return model limits metadata"
-    assert lim.source == "api_probe"
+    assert lim is not None
+    assert lim.source in {"api_probe", "fallback_estimate", "error_calibrated"}
     assert lim.context_window and lim.context_window >= 32_768
-    assert lim.max_output_tokens and lim.max_output_tokens >= 1024
+    if "deepseek-v4" in live_llm_config.model.lower():
+        # Must NOT be downgraded to 128k/8k by stale Alibaba Cloud MaaS `extra_info.default_envs`!
+        assert lim.context_window >= 1_000_000, f"1M model wrongly downgraded: {lim}"
 
     cfg = make_live_settings(
         live_llm_config,
@@ -624,10 +627,11 @@ async def test_live_api_dynamic_model_limits_probe_and_tiered_compaction(
     assert threshold <= eff_in
     if lim.context_window >= 512_000:
         assert info["policy"] == "ratio_large_context"
+        assert threshold >= 500_000
     else:
         assert info["policy"] == "high_watermark_below_512k"
 
-    # Verify FastAPI `/api/sessions/{id}/context` exposes real probed window + dual pressure
+    # Verify FastAPI `/api/sessions/{id}/context-breakdown` exposes resolved window + dual pressure
     ws = tmp_path / "limits_ws"
     ws.mkdir()
     (ws / "sample.py").write_text("X = 42\n", encoding="utf-8")
@@ -651,7 +655,7 @@ async def test_live_api_dynamic_model_limits_probe_and_tiered_compaction(
         assert r_ctx.status_code == 200, r_ctx.text
         bd = r_ctx.json()
         assert bd["context_window"] == lim.context_window
-        assert bd["limit_source"] == "api_probe"
+        assert bd["limit_source"] == lim.source
         assert bd["compact_threshold_tokens"] == threshold
 
 

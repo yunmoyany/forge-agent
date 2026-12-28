@@ -341,7 +341,10 @@ def infer_model_context_window_fallback(model: str, *, base_url: str = "") -> in
         or "qwen-long" in base
         or "qwen-turbo" in base
         or "qwen-plus" in base
+        or "qwen-flash" in base
+        or "qwen-doc-turbo" in base
         or "qwen3-coder-plus" in base
+        or "qwen3-coder-flash" in base
         or "minimax-text-01" in base
         or "minimax-m1" in base
     ):
@@ -1054,6 +1057,7 @@ class OpenAICompatibleClient:
             calibrate_limits_from_error,
             get_model_limits_registry,
             is_vision_unsupported_error,
+            observe_limits_from_usage,
         )
 
         limits_base_url = self.raw_base_url or self.base_url
@@ -1467,6 +1471,14 @@ class OpenAICompatibleClient:
             )
 
         latency_ms = int((time.perf_counter() - start) * 1000)
+        # Self-heal stale probed/calibrated limits using server-reported usage (before client rough estimates)
+        if prompt_tokens > 0 or completion_tokens > 0:
+            observe_limits_from_usage(
+                limits_base_url,
+                self.model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
         if prompt_tokens == 0:
             prompt_tokens = _rough_messages_tokens(messages)
             if tools:

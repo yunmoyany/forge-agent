@@ -29,7 +29,9 @@ from forge_agent.core.model_limits import (
     extract_limits_from_model_payload,
     extract_model_limits_map,
     get_model_limits_registry,
+    observe_limits_from_usage,
     probe_model_limits,
+    resolve_model_limits,
 )
 from forge_agent.core.providers import ProviderStore, fetch_remote_models
 from forge_agent.sandbox.local import LocalSandbox
@@ -100,13 +102,19 @@ def test_payload_extraction_across_major_gateways():
     assert litellm_map["corp-pro"].max_input_tokens == 200000
     assert litellm_map["corp-pro"].max_output_tokens == 32768
 
-    # 6. Alibaba Cloud MaaS `extra_info.default_envs` format
+    # 6. Alibaba Cloud MaaS `extra_info.default_envs` is a boilerplate generation preset
+    #    (temperature/top_p/seed/num_beams + stale 131072/129024/8192 across 1M models) and MUST NOT
+    #    be mistaken for authoritative model hardware limits!
     maas_lim = extract_limits_from_model_payload(
         {
             "id": "deepseek-v4.1-flash-1214",
             "object": "model",
             "extra_info": {
                 "default_envs": {
+                    "temperature": 1.0,
+                    "top_p": 0.8,
+                    "seed": 1234,
+                    "num_beams": 1,
                     "max_tokens": 131072,
                     "max_input_tokens": 129024,
                     "max_output_tokens": 8192,
@@ -114,10 +122,24 @@ def test_payload_extraction_across_major_gateways():
             },
         }
     )
-    assert maas_lim is not None
-    assert maas_lim.context_window == 131072
-    assert maas_lim.max_input_tokens == 129024
-    assert maas_lim.max_output_tokens == 8192
+    assert maas_lim is None
+
+    # Arbitrary nested sampling preset dict without explicit hardware capacity keys is also skipped
+    preset_lim = extract_limits_from_model_payload(
+        {
+            "id": "deepseek-v4.1-flash",
+            "extra_info": {
+                "runtime_defaults": {
+                    "temperature": 0.7,
+                    "top_p": 0.9,
+                    "max_tokens": 131072,
+                    "max_input_tokens": 129024,
+                    "max_output_tokens": 8192,
+                }
+            },
+        }
+    )
+    assert preset_lim is None
 
 
 def test_tiered_compaction_policy_above_and_below_512k():
@@ -358,3 +380,100 @@ def test_api_endpoints_probe_and_patch_model_limits(tmp_path: Path):
         assert r_set2["active_model_limits"]["context_window"] == 600_000
         assert r_set2["active_model_limits"]["policy"] == "ratio_large_context"
         assert r_set2["active_model_limits"]["threshold_tokens"] == 360_000  # 60% of 600k
+
+
+@pytest.mark.asyncio
+async def test_stale_default_envs_never_caps_1m_model_and_runtime_usage_self_heals():
+    base_url = "https://maas.example.test/compatible-mode/v1"
+    model = "deepseek-v4.1-flash-1214"
+
+    # 1. Gateway returning only boilerplate `extra_info.default_envs` must NOT cap 1M model to 128k/8k
+    async def _fake_maas_request(client, method, url, *, headers, json_body=None):
+        if url.endswith(f"/models/{model}"):
+            payload = {
+                "id": model,
+                "object": "model",
+                "extra_info": {
+                    "default_envs": {
+                        "num_beams": 1,
+                        "seed": 1234,
+                        "temperature": 1.0,
+                        "top_p": 0.8,
+                        "max_tokens": 131072,
+                        "max_input_tokens": 129024,
+                        "max_output_tokens": 8192,
+                    }
+                },
+            }
+            return 200, json.dumps(payload).encode("utf-8"), url
+        if url.endswith("/models"):
+            return 200, json.dumps({"data": [{"id": model, "object": "model"}]}).encode("utf-8"), url
+        return 404, b"{}", url
+
+    with (
+        patch("forge_agent.core.providers.validate_provider_url_async", new=AsyncMock(return_value=(True, ""))),
+        patch("forge_agent.core.providers._safe_provider_request", side_effect=_fake_maas_request),
+    ):
+        lim = await ensure_model_limits(model, base_url=base_url, api_key="sk-test", force_refresh=True)
+        assert lim.context_window == 1_000_000
+        assert lim.max_output_tokens is None  # not falsely clamped to 8192
+        info = describe_compact_threshold(model, ratio=0.60, base_url=base_url)
+        assert info["policy"] == "ratio_large_context"
+        assert info["threshold_tokens"] == 600_000
+
+    # 2. If a stale api_probe (129024 / 8192) somehow exists, real usage exceeding it immediately self-heals!
+    reg = get_model_limits_registry()
+    reg.record_probe(
+        base_url,
+        model,
+        ModelLimits(context_window=131_072, max_input_tokens=129_024, max_output_tokens=8_192, source="api_probe"),
+    )
+    assert resolve_model_limits(model, base_url=base_url).effective_input_limit() == 129_024
+
+    notified: list[ModelLimits] = []
+    reg.register_calibration_listener("test-listener", lambda u, m, l: notified.append(l))
+    healed = observe_limits_from_usage(base_url, model, prompt_tokens=162_036, completion_tokens=12_000)
+    assert healed is not None
+    assert len(notified) == 1
+    after = resolve_model_limits(model, base_url=base_url)
+    assert after.context_window == 1_000_000
+    assert after.max_output_tokens is None
+
+    # 3. Comma-formatted error calibration + merge_limits must NOT inherit stale smaller max_input_tokens!
+    reg.record_probe(
+        base_url,
+        "proxy-1m-model",
+        ModelLimits(context_window=131_072, max_input_tokens=129_024, max_output_tokens=8_192, source="api_probe"),
+    )
+    cal = calibrate_limits_from_error(
+        RuntimeError("maximum context length is 1,048,576 tokens"),
+        model="proxy-1m-model",
+        base_url=base_url,
+    )
+    assert cal is not None and cal.context_window == 1_048_576
+    resolved_proxy = resolve_model_limits("proxy-1m-model", base_url=base_url)
+    assert resolved_proxy.effective_input_limit() == 1_048_576  # NOT re-capped to 129,024!
+
+    # 4. DashScope 1M error calibration parses exact 1,048,576 input limit
+    cal_ds = calibrate_limits_from_error(
+        RuntimeError("Range of input length should be [1, 1048576]"),
+        model=model,
+        base_url=base_url,
+    )
+    assert cal_ds is not None and cal_ds.max_input_tokens == 1_048_576
+    assert describe_compact_threshold(model, ratio=0.60, base_url=base_url)["threshold_tokens"] == 629_145
+
+    # 5. force_refresh=True clears stale _probed entry if endpoint no longer returns authoritative limits
+    reg.reset()
+    reg.record_probe(
+        base_url,
+        model,
+        ModelLimits(context_window=131_072, max_input_tokens=129_024, max_output_tokens=8_192, source="api_probe"),
+    )
+    with (
+        patch("forge_agent.core.providers.validate_provider_url_async", new=AsyncMock(return_value=(True, ""))),
+        patch("forge_agent.core.providers._safe_provider_request", side_effect=_fake_maas_request),
+    ):
+        await probe_model_limits(base_url, "sk-test", model, force_refresh=True)
+    assert resolve_model_limits(model, base_url=base_url).context_window == 1_000_000
+
