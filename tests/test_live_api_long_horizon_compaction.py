@@ -142,7 +142,7 @@ LONG_HORIZON_SCENARIOS: list[LongHorizonScenario] = [
             ),
         },
         turns=(
-            "Run `python generate_logs.py`. Its output is large and may spill to disk; locate ALL three ERROR lines (`code=ERR_...`) and list all 3 exact error codes.",
+            "Run the exact command `python generate_logs.py` with NO piping, redirecting, or grep so the full output is captured. When the large output spills to `.forge/tool_outputs/`, read/search the spilled file to locate ALL three ERROR lines (`code=ERR_...`) and list all 3 exact error codes.",
             "Read parser.py, aggregator.py, and test_etl.py (read-only) and explain why test_etl.py fails.",
             "Fix parser.py (and aggregator.py if needed) so `python -m pytest -q` passes 100%.",
             "Confirm pytest passes and repeat all 3 exact error codes (`code=ERR_...`) discovered in Turn 1.",
