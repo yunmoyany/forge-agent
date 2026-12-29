@@ -234,6 +234,8 @@ class ReviewSelfHealPipeline:
             sandbox=active_sandbox,
             max_steps=self.review_max_steps,
             store=self.store,
+            permission_store=self.permission_store,
+            deny_data_dirs=self.deny_data_dirs,
         )
 
         rounds: list[ReviewFixRound] = []

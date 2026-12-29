@@ -18,10 +18,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from forge_agent.core.diagnostics import analyze_python_ast
-from forge_agent.core.hooks import SecurityPolicyHook
+from forge_agent.core.hooks import SecurityPolicyHook, matches_denied_secret_path
 from forge_agent.core.ignore import iter_workspace_files
+from forge_agent.core.redaction import redact_text
 from forge_agent.core.repomap import build_repo_map
-from forge_agent.sandbox.base import resolve_safe_path
+from forge_agent.sandbox.base import SAFE_GIT_DIFF_FLAGS, SAFE_GIT_GLOBAL_FLAGS, resolve_safe_path
 
 # Matches `@path/to/file.ext` or `@file.py:10-40` preceded by start-of-string or whitespace/punctuation
 _MENTION_RE = re.compile(
@@ -88,7 +89,7 @@ class MentionResolutionResult:
 def _run_git_text(ws: Path, args: list[str], timeout: float = 4.0) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", *SAFE_GIT_GLOBAL_FLAGS, *args],
             cwd=str(ws),
             capture_output=True,
             text=True,
@@ -113,7 +114,7 @@ def _resolve_special_provider(name: str, ws: Path, max_chars: int | None = None)
             return "(Workspace is not a Git repository.)"
         _, status = _run_git_text(ws, ["status", "--short"])
         _, log = _run_git_text(ws, ["log", "-n", "8", "--oneline"])
-        text = (
+        text = redact_text(
             f"Branch: {branch}\n"
             f"Status:\n{status or '(clean working tree)'}\n\n"
             f"Recent commits:\n{log or '(no commits)'}"
@@ -124,11 +125,12 @@ def _resolve_special_provider(name: str, ws: Path, max_chars: int | None = None)
         ok_b, _ = _run_git_text(ws, ["rev-parse", "--is-inside-work-tree"])
         if not ok_b:
             return "(Workspace is not a Git repository.)"
-        _, diff_out = _run_git_text(ws, ["diff", "HEAD"])
+        _, diff_out = _run_git_text(ws, ["diff", *SAFE_GIT_DIFF_FLAGS, "HEAD"])
         if not diff_out:
-            _, diff_out = _run_git_text(ws, ["diff"])
+            _, diff_out = _run_git_text(ws, ["diff", *SAFE_GIT_DIFF_FLAGS])
         if not diff_out:
             return "(No uncommitted diff.)"
+        diff_out = redact_text(diff_out)
         return diff_out[:effective_max] + ("\n... [truncated]" if len(diff_out) > effective_max else "")
 
     if name == "problems":
@@ -189,7 +191,7 @@ def resolve_at_mentions(
 
         # Security invariant: NEVER expand secret files (.env, .pem, .key, id_rsa) — check raw AND resolved target
         norm_raw = raw_path.rstrip(". ")
-        if any(pat.search(raw_path) or pat.search(norm_raw) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+        if matches_denied_secret_path(raw_path) or matches_denied_secret_path(norm_raw):
             result.skipped.append(f"{raw_path} (blocked secret path)")
             continue
 
@@ -201,10 +203,7 @@ def resolve_at_mentions(
 
         resolved_posix = target.resolve().as_posix()
         rel_resolved = target.resolve().relative_to(ws).as_posix()
-        if any(
-            pat.search(resolved_posix) or pat.search(rel_resolved)
-            for pat in SecurityPolicyHook.DENY_PATH_PATTERNS
-        ):
+        if matches_denied_secret_path(resolved_posix) or matches_denied_secret_path(rel_resolved):
             result.skipped.append(f"{raw_path} (blocked secret symlink target)")
             continue
 
@@ -274,7 +273,7 @@ def resolve_at_mentions(
                     e_line = line_count
                     truncated = False
                 else:
-                    numbered = "\n".join(selected_numbered)
+                    numbered = redact_text("\n".join(selected_numbered))
                     e_line = actual_end
                     truncated = len(numbered) > remaining_budget or not reached_eof or e_line < line_count
                     if len(numbered) > remaining_budget:
@@ -319,7 +318,7 @@ def resolve_at_mentions(
             max(s_line, end_raw if end_raw is not None else min(total_lines, s_line + _DEFAULT_LINE_WINDOW - 1)),
         )
         selected = lines[s_line - 1 : e_line]
-        numbered = "\n".join(f"{idx:>4} | {ln}" for idx, ln in enumerate(selected, start=s_line))
+        numbered = redact_text("\n".join(f"{idx:>4} | {ln}" for idx, ln in enumerate(selected, start=s_line)))
 
         remaining_budget = max(400, min(max_chars_per_file, max_total_chars - used_chars))
         truncated = len(numbered) > remaining_budget or e_line < total_lines

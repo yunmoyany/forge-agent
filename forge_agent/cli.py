@@ -825,7 +825,7 @@ async def handle_repl_command(
 
         try:
             p = subprocess.run(
-                ["git", "diff", "--stat"],
+                ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "diff", "--stat", "--no-ext-diff", "--no-textconv"],
                 cwd=str(state.workspace),
                 capture_output=True,
                 text=True,

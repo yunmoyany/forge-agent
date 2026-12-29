@@ -224,6 +224,10 @@ async def _git_show_bytes(cwd: Path, commit: str, rel_path: str) -> bytes | None
     """Read exact raw bytes of `rel_path` at `commit` via `git show`."""
     proc = await asyncio.create_subprocess_exec(
         "git",
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
         "show",
         f"{commit}:{rel_path}",
         cwd=str(cwd),
@@ -248,8 +252,12 @@ async def _git_raw_stdout(cwd: Path, *args: str, timeout: float = 12.0) -> tuple
     """Run git preserving exact raw stdout (critical for `-z` NUL-delimited output)."""
     proc = await asyncio.create_subprocess_exec(
         "git",
+        "--no-pager",
+        "--no-optional-locks",
         "-c",
         "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
         "--literal-pathspecs",
         *args,
         cwd=str(cwd),

@@ -13,6 +13,7 @@ import inspect
 import json
 import re
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -190,7 +191,14 @@ def collect_workspace_git_diff(workspace_root: Path, *, max_chars: int = 80_000)
     def _run_git(args: list[str]) -> str:
         try:
             proc = subprocess.run(
-                ["git", *args],
+                [
+                    "git",
+                    "--no-pager",
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    *args,
+                ],
                 cwd=str(ws),
                 capture_output=True,
                 text=True,
@@ -203,12 +211,12 @@ def collect_workspace_git_diff(workspace_root: Path, *, max_chars: int = 80_000)
             return ""
 
     # Prefer `git diff HEAD` (covers both staged and unstaged against HEAD); fallback to unstaged + cached on unborn HEAD
-    diff_head = _run_git(["diff", "HEAD", "--no-color"])
+    diff_head = _run_git(["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--no-color"])
     if diff_head.strip():
         chunks.append(diff_head)
     else:
-        cached = _run_git(["diff", "--cached", "--no-color"])
-        unstaged = _run_git(["diff", "--no-color"])
+        cached = _run_git(["diff", "--no-ext-diff", "--no-textconv", "--cached", "--no-color"])
+        unstaged = _run_git(["diff", "--no-ext-diff", "--no-textconv", "--no-color"])
         if cached.strip():
             chunks.append(cached)
         if unstaged.strip():
@@ -357,17 +365,29 @@ class ReviewerSubagent:
         max_steps: int = 6,
         tool_output_max_chars: int = 24_000,
         store: SessionStore | None = None,
+        permission_store: Any = None,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+        allow_container_secrets: bool = False,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
         self.max_steps = max(2, min(12, int(max_steps)))
         self.tool_output_max_chars = tool_output_max_chars
         self.store = store
+        merged_deny_dirs: list[Path] = [Path(p) for p in (deny_data_dirs or ())]
+        if self.store is not None and getattr(self.store, "db_path", None) is not None:
+            db_parent = Path(self.store.db_path).parent
+            if db_parent not in merged_deny_dirs:
+                merged_deny_dirs.append(db_parent)
         self.tools = self._build_readonly_tools()
         self._policy = SecurityPolicyHook(
             require_approval_for_edits=False,
             read_only_tools=set(self.tools.read_only_names()),
             plan_only=True,
+            permission_store=permission_store,
+            deny_data_dirs=tuple(merged_deny_dirs),
+            is_windows=bool(sandbox.mode == "local" and sys.platform == "win32"),
+            allow_container_secrets=allow_container_secrets,
         )
 
     @staticmethod
@@ -628,6 +648,9 @@ def build_reviewer_subagent_tool(
     max_steps: int = 6,
     tool_output_max_chars: int = 24_000,
     store: SessionStore | None = None,
+    permission_store: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    allow_container_secrets: bool = False,
 ) -> Tool:
     """Expose `review_diff` as a read-only automated code review gate tool."""
     reviewer = ReviewerSubagent(
@@ -636,6 +659,9 @@ def build_reviewer_subagent_tool(
         max_steps=max_steps,
         tool_output_max_chars=tool_output_max_chars,
         store=store,
+        permission_store=permission_store,
+        deny_data_dirs=deny_data_dirs,
+        allow_container_secrets=allow_container_secrets,
     )
 
     async def _review_diff(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:

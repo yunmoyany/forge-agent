@@ -219,12 +219,18 @@ class ParallelWorkerOrchestrator:
         doom_loop_threshold: int = 3,
         compact_threshold_tokens: int | None = None,
         compact_threshold_ratio: float = 0.60,
+        permission_store: Any = None,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+        allow_container_secrets: bool = False,
     ) -> None:
         self.llm = llm
         self.reviewer_llm = reviewer_llm or llm
         self.sandbox = sandbox
         self.store = store
         self.post_hooks = post_hooks
+        self.permission_store = permission_store
+        self.deny_data_dirs = tuple(Path(p) for p in (deny_data_dirs or ()))
+        self.allow_container_secrets = bool(allow_container_secrets)
         self.max_steps = max_steps
         self.max_concurrency = max(1, min(6, int(max_concurrency)))
         self.tool_output_max_chars = tool_output_max_chars
@@ -326,6 +332,9 @@ class ParallelWorkerOrchestrator:
                     compact_threshold_tokens=self.compact_threshold_tokens,
                     compact_threshold_ratio=self.compact_threshold_ratio,
                     store=self.store,
+                    permission_store=self.permission_store,
+                    deny_data_dirs=self.deny_data_dirs,
+                    allow_container_secrets=self.allow_container_secrets,
                 )
                 branch = item.branch_name.strip() or f"{batch_id}-{item.id}"
                 try:
@@ -378,6 +387,9 @@ class ParallelWorkerOrchestrator:
                 max_steps=5,
                 tool_output_max_chars=min(24_000, self.tool_output_max_chars),
                 store=self.store,
+                permission_store=self.permission_store,
+                deny_data_dirs=self.deny_data_dirs,
+                allow_container_secrets=self.allow_container_secrets,
             )
 
             async def _review_outcome(o: ParallelWorkerOutcome) -> tuple[ParallelWorkerOutcome, ReviewReport | None]:
@@ -432,6 +444,9 @@ def build_parallel_workers_tool(
     doom_loop_threshold: int = 3,
     compact_threshold_tokens: int | None = None,
     compact_threshold_ratio: float = 0.60,
+    permission_store: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    allow_container_secrets: bool = False,
 ) -> Tool:
     """Expose `delegate_workers_parallel` for multi-worker isolated Git Worktree DAG execution."""
     orchestrator = ParallelWorkerOrchestrator(
@@ -446,6 +461,9 @@ def build_parallel_workers_tool(
         doom_loop_threshold=doom_loop_threshold,
         compact_threshold_tokens=compact_threshold_tokens,
         compact_threshold_ratio=compact_threshold_ratio,
+        permission_store=permission_store,
+        deny_data_dirs=deny_data_dirs,
+        allow_container_secrets=allow_container_secrets,
     )
 
     async def _run_parallel(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:

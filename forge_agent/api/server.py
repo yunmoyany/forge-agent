@@ -273,8 +273,11 @@ async def _run_git_cmd(cwd: Path, *args: str, timeout: float = 8.0) -> tuple[int
     try:
         proc = await asyncio.create_subprocess_exec(
             "git",
+            "--no-pager",
             "-c",
             "core.quotepath=false",
+            "-c",
+            "core.fsmonitor=false",
             *args,
             cwd=str(cwd),
             stdout=asyncio.subprocess.PIPE,

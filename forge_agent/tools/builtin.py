@@ -1914,7 +1914,13 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     # `--no-pager` prevents external pager execution; `--no-optional-locks` keeps this read-only tool
     # from taking/writing `.git/index.lock`; `--no-ext-diff`/`--no-textconv` prevent repo-configured
     # external diff/textconv commands from executing arbitrary scripts in Plan/read-only mode.
-    cmd: list[str] = ["git", "--no-pager", "--no-optional-locks", "-c", "pager.diff=false", "-C", str(ctx.workspace_root)]
+    # `-c core.fsmonitor=false` is mandatory: `git status` executes a repo-configured fsmonitor hook
+    # even with `--no-optional-locks`, which would be a zero-approval RCE via read-only git_inspect.
+    cmd: list[str] = [
+        "git", "--no-pager", "--no-optional-locks",
+        "-c", "pager.diff=false", "-c", "core.fsmonitor=false",
+        "-C", str(ctx.workspace_root),
+    ]
     if action == "status":
         cmd.extend(["status", "--short", "--branch"])
         if safe_rel:

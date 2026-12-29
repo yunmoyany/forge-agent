@@ -8,6 +8,21 @@ from typing import Awaitable, Callable, Protocol
 
 OutputCallback = Callable[[str], Awaitable[None]]
 
+# Global flags for read-only Git invocations:
+# - --no-pager: never spawn external pager processes
+# - --no-optional-locks: avoid mutating .git/index.lock during read-only queries
+# - core.fsmonitor=false: repo-controlled core.fsmonitor hook otherwise executes arbitrary
+#   shell commands on `git status` even with --no-optional-locks
+SAFE_GIT_GLOBAL_FLAGS: tuple[str, ...] = (
+    "--no-pager",
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+# Patch-emitting git diff/show/log-p flags preventing repo-configured external diff/textconv RCE.
+SAFE_GIT_DIFF_FLAGS: tuple[str, ...] = ("--no-ext-diff", "--no-textconv")
+
 
 @dataclass(slots=True)
 class CommandResult:

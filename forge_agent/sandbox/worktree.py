@@ -39,6 +39,9 @@ class WorktreeInfo:
 async def _run_git(cwd: Path, *args: str, timeout: float = 12.0) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         "git",
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
         *args,
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,

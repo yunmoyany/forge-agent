@@ -168,6 +168,12 @@ def assemble_harness(
     eff_explorer_llm = explorer_llm or llm
     eff_reviewer_llm = reviewer_llm or llm
     eff_worker_llm = worker_llm or llm
+    data_dir = cfg.resolved_db_path().parent
+    subagent_perm_store = (
+        permission_store or PermissionRuleStore(data_dir / "permissions.json")
+        if use_user_permissions
+        else None
+    )
     if use_explorer:
         registry.register(
             build_explorer_subagent_tool(
@@ -188,6 +194,9 @@ def assemble_harness(
                 max_steps=6,
                 tool_output_max_chars=min(24_000, cfg.forge_tool_output_max_chars),
                 store=store,
+                permission_store=subagent_perm_store,
+                deny_data_dirs=(data_dir,),
+                allow_container_secrets=allow_container_secrets,
             )
         )
         if enable_worker_subagent:
@@ -203,6 +212,9 @@ def assemble_harness(
                     compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
                     store=store if include_todo_tool else None,
                     post_hooks=post_hooks,
+                    permission_store=subagent_perm_store,
+                    deny_data_dirs=(data_dir,),
+                    allow_container_secrets=allow_container_secrets,
                 )
             )
             registry.register(
@@ -218,6 +230,9 @@ def assemble_harness(
                     doom_loop_threshold=effective_doom_threshold,
                     compact_threshold_tokens=subagent_compact_threshold,
                     compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
+                    permission_store=subagent_perm_store,
+                    deny_data_dirs=(data_dir,),
+                    allow_container_secrets=allow_container_secrets,
                 )
             )
 
@@ -231,11 +246,7 @@ def assemble_harness(
     effective_plan_only = bool(plan_only or active_mode.read_only)
     effective_permission_mode = permission_mode or active_mode.default_permission_mode
 
-    effective_perm_store = (
-        permission_store or PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
-        if use_user_permissions
-        else None
-    )
+    effective_perm_store = subagent_perm_store
     effective_denied_tools = list(active_mode.denied_tools)
     if register_episodic_tool and not enable_episodic_memory and "memory_recall" not in effective_denied_tools:
         effective_denied_tools.append("memory_recall")
@@ -245,7 +256,6 @@ def assemble_harness(
                 effective_denied_tools.append(sub_t)
 
     is_windows_sandbox = bool(sandbox.mode == "local" and sys.platform == "win32")
-    data_dir = cfg.resolved_db_path().parent
     security_hook = SecurityPolicyHook(
         require_approval_for_edits=require_approval_for_edits,
         read_only_tools=registry.read_only_names(),

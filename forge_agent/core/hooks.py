@@ -665,6 +665,24 @@ class SecurityPolicyHook:
                         return True
                 return False
 
+            def _git_clause_lacks_safe_diff_flags(c: str) -> bool:
+                """Repo `.git/config` / `.gitattributes` diff.external and textconv execute by default on
+                patch-emitting porcelain; require explicit --no-ext-diff --no-textconv for auto-allow."""
+                low = c.lower().strip()
+                if not low.startswith("git "):
+                    return False
+                if low.startswith(("git diff", "git show")):
+                    return "--no-ext-diff" not in low or "--no-textconv" not in low
+                if low.startswith("git log"):
+                    toks = low.split()
+                    wants_patch = any(
+                        t in {"-p", "-u", "--patch", "--patch-with-raw", "--patch-with-stat"}
+                        for t in toks
+                    )
+                    if wants_patch:
+                        return "--no-ext-diff" not in toks or "--no-textconv" not in toks
+                return False
+
             def _is_safe_clause(c: str) -> bool:
                 matched = any(
                     c == prefix or c.startswith(prefix + " ") or (prefix.endswith(" ") and c.startswith(prefix))
@@ -677,6 +695,8 @@ class SecurityPolicyHook:
                     return False
                 # Never auto-allow git inspection flags that write files or invoke external commands
                 if c.lower().startswith("git ") and self._UNSAFE_GIT_READONLY_RE.search(c):
+                    return False
+                if _git_clause_lacks_safe_diff_flags(c):
                     return False
                 return True
 
@@ -734,6 +754,8 @@ class SecurityPolicyHook:
                     if not matched or _has_unsafe_reader_target(c):
                         return False
                     if c.lower().startswith("git ") and self._UNSAFE_GIT_READONLY_RE.search(c):
+                        return False
+                    if _git_clause_lacks_safe_diff_flags(c):
                         return False
                     if any(p.search(c) for p in self.AUTO_HIGH_RISK_PATTERNS):
                         return False

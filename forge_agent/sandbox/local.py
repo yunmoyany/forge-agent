@@ -67,6 +67,20 @@ def build_scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not _is_secret_env_key(k)}
     if extra:
         env.update({str(k): str(v) for k, v in extra.items()})
+    # Disable repo-configured core.fsmonitor hook execution and external pagers for any `git`
+    # subprocess launched from this environment (appended via GIT_CONFIG_COUNT so user entries survive).
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+        if count < 0:
+            count = 0
+    except ValueError:
+        count = 0
+    for key, val in (("core.fsmonitor", "false"), ("core.pager", "cat")):
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = val
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    env["GIT_PAGER"] = "cat"
     return env
 
 

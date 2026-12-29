@@ -1255,6 +1255,9 @@ class WorkerSubagent:
         compact_threshold_tokens: int | None = None,
         compact_threshold_ratio: float = 0.60,
         store: SessionStore | None = None,
+        permission_store: Any = None,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+        allow_container_secrets: bool = False,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
@@ -1263,6 +1266,9 @@ class WorkerSubagent:
         self.doom_loop_threshold = max(2, int(doom_loop_threshold))
         self.compact_threshold_ratio = float(compact_threshold_ratio or 0.60)
         self.store = store
+        self.permission_store = permission_store
+        self.extra_deny_data_dirs = tuple(Path(p) for p in (deny_data_dirs or ()))
+        self.allow_container_secrets = bool(allow_container_secrets)
         self.tools = build_worker_registry()
         self._compact_threshold_pinned = (
             compact_threshold_tokens is not None and compact_threshold_tokens > 0
@@ -1378,11 +1384,11 @@ class WorkerSubagent:
                 )
 
             workspace_root: Path = active_sandbox.workspace_root
-            worker_deny_dirs = (
-                (self.store.db_path.parent,)
-                if (self.store is not None and getattr(self.store, "db_path", None) is not None)
-                else None
-            )
+            worker_deny_dirs: list[Path] = list(self.extra_deny_data_dirs)
+            if self.store is not None and getattr(self.store, "db_path", None) is not None:
+                db_parent = Path(self.store.db_path).parent
+                if db_parent not in worker_deny_dirs:
+                    worker_deny_dirs.append(db_parent)
             hooks = HookEngine(
                 [
                     SecurityPolicyHook(
@@ -1390,8 +1396,10 @@ class WorkerSubagent:
                         read_only_tools=self.tools.read_only_names(),
                         plan_only=False,
                         permission_mode="auto",
+                        permission_store=self.permission_store,
                         is_windows=bool(active_sandbox.mode == "local" and sys.platform == "win32"),
-                        deny_data_dirs=worker_deny_dirs,
+                        deny_data_dirs=tuple(worker_deny_dirs) if worker_deny_dirs else None,
+                        allow_container_secrets=self.allow_container_secrets,
                     )
                 ]
             )
@@ -1801,6 +1809,9 @@ def build_worker_subagent_tool(
     compact_threshold_ratio: float = 0.60,
     store: SessionStore | None = None,
     post_hooks: PostToolHookRunner | None = None,
+    permission_store: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    allow_container_secrets: bool = False,
 ) -> Tool:
     """Expose `delegate_task` as a writable worker subagent tool (supports optional isolated Git Worktree)."""
 
@@ -1814,6 +1825,9 @@ def build_worker_subagent_tool(
         compact_threshold_tokens=compact_threshold_tokens,
         compact_threshold_ratio=compact_threshold_ratio,
         store=store,
+        permission_store=permission_store,
+        deny_data_dirs=deny_data_dirs,
+        allow_container_secrets=allow_container_secrets,
     )
 
     async def _delegate_task(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:

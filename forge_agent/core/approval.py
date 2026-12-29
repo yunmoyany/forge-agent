@@ -139,9 +139,18 @@ class ApprovalManager:
                     if not fut.done():
                         fut.set_result(ApprovalResult(approved=False, comment="Approval no longer pending."))
                     return False
-            except Exception:
-                # If persistence fails transiently on lookup/update, only proceed when future is still live.
-                pass
+            except Exception as exc:
+                # Fail-closed: if terminal status could not be persisted (e.g. SQLite locked), never
+                # wake the run with an executable approval that storage still records as pending.
+                self._pending.pop(approval_id, None)
+                if not fut.done():
+                    fut.set_result(
+                        ApprovalResult(
+                            approved=False,
+                            comment=f"Approval persistence failed (fail-closed): {type(exc).__name__}",
+                        )
+                    )
+                return False
 
         self._pending.pop(approval_id, None)
         if fut.done():
