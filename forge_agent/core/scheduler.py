@@ -1076,6 +1076,29 @@ class JobScheduler:
         status = "completed" if exit_code == 0 else "failed"
         error = "" if exit_code == 0 else f"ci_gate_exit_{exit_code}"
         session_id = review.get("session_id")
+        try:
+            from forge_agent.core.audit import record_audit_event
+
+            payload_dict = outcome.payload if isinstance(outcome.payload, dict) else {}
+            record_audit_event(
+                self.store,
+                event_type="ci_gate_result",
+                actor="scheduler",
+                session_id=str(session_id) if session_id else "",
+                resource="ci_review",
+                outcome="ok" if outcome.passed else "denied",
+                detail={
+                    "exit_code": exit_code,
+                    "passed": bool(outcome.passed),
+                    "fail_on": str(payload.get("fail_on", "high") or "high").lower(),
+                    "base": str(payload.get("base", "") or ""),
+                    "matching_findings_count": int(payload_dict.get("matching_findings_count") or 0),
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": cost_usd,
+                },
+            )
+        except Exception:
+            pass
         return JobRunOutcome(
             status=status,
             exit_code=exit_code,

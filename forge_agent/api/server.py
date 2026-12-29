@@ -15,6 +15,7 @@ import tempfile
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
@@ -545,6 +546,11 @@ def _reconcile_breakdown_with_llm(
     }
 
 
+_SPEND_PATH_RE = re.compile(
+    r"^/api/(?:sessions/[^/]+/runs|recipes/run|eval/runs|schedules/[^/]+/run-now)$"
+)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     store = SessionStore(cfg.resolved_db_path())
@@ -552,6 +558,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from forge_agent.core.scheduler import JobNotFoundError, JobScheduler, SchedulerError
 
     scheduler = JobScheduler(store=store, settings=cfg)
+
+    def _audit_safe(**kwargs: Any) -> None:
+        try:
+            from forge_agent.core.audit import record_audit_event
+
+            record_audit_event(store, **kwargs)
+        except Exception:
+            pass
+
     approvals = ApprovalManager(store=store)
     mcp_manager = MCPManager()
     docker_pool = DockerSandboxPool()
@@ -906,6 +921,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 else (request.headers.get("x-forge-token", "").strip() or request.query_params.get("token", "").strip())
             )
             if not supplied or not hmac.compare_digest(supplied, api_token):
+                try:
+                    from forge_agent.core.audit import record_audit_event
+
+                    record_audit_event(
+                        store,
+                        event_type="auth_failed",
+                        actor="server",
+                        resource=request.url.path,
+                        outcome="denied",
+                        detail={
+                            "method": request.method,
+                            "path": request.url.path,
+                            "reason": "missing_or_invalid_token",
+                            "client": request.client.host if request.client else "",
+                        },
+                    )
+                except Exception:
+                    pass
                 return JSONResponse(
                     {"detail": "Unauthorized: missing or invalid ForgeAgent API token."},
                     status_code=401,
@@ -957,6 +990,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         {"detail": f"Blocked cross-origin mutating request from '{origin}' (CSRF guard)."},
                         status_code=403,
                     )
+
+        # 4. Hard daily tenant/project USD cost quota for billable LLM-spending endpoints.
+        # Runs after authentication and before call_next so an over-quota request never builds
+        # an LLM client or creates a run/usage record.
+        quota = float(getattr(cfg, "forge_tenant_daily_cost_usd", 0.0) or 0.0)
+        if request.method == "POST" and _SPEND_PATH_RE.match(request.url.path) and quota > 0:
+            now = datetime.now(timezone.utc)
+            day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+            spent = float(await asyncio.to_thread(store.sum_usage_cost_since, day_start) or 0.0)
+            if spent >= quota - 1e-12:
+                try:
+                    from forge_agent.core.audit import record_audit_event
+
+                    record_audit_event(
+                        store,
+                        event_type="quota_exceeded",
+                        actor="server",
+                        resource=request.url.path,
+                        outcome="denied",
+                        detail={
+                            "spent_usd": round(spent, 6),
+                            "quota_usd": quota,
+                            "tenant_id": request.headers.get("x-tenant-id", "default"),
+                        },
+                    )
+                except Exception:
+                    pass
+                next_utc_midnight = (now + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                retry_after = max(1, int((next_utc_midnight - now).total_seconds()))
+                return JSONResponse(
+                    {"detail": f"Daily tenant cost quota exceeded: ${spent:.4f} >= ${quota:.4f}."},
+                    status_code=429,
+                    headers={"Retry-After": str(retry_after)},
+                )
 
         response: Response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -1976,6 +2045,127 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "count": len(runs),
         }
 
+    # ==================== HASH-CHAINED AUDIT LEDGER (v0.68.0) ====================
+    def _audit_filters(
+        *,
+        event_type: str,
+        session_id: str,
+        actor: str,
+        outcome: str,
+        since: str,
+        until: str,
+    ) -> dict[str, str | None]:
+        return {
+            "event_type": event_type.strip() or None,
+            "session_id": session_id.strip() or None,
+            "actor": actor.strip() or None,
+            "outcome": outcome.strip() or None,
+            "since": since.strip() or None,
+            "until": until.strip() or None,
+        }
+
+    @app.get("/api/audit")
+    async def list_audit(
+        event_type: str = "",
+        session_id: str = "",
+        actor: str = "",
+        outcome: str = "",
+        since: str = "",
+        until: str = "",
+        limit: int = 50,
+        offset: int = 0,
+        ascending: bool = False,
+    ) -> dict[str, Any]:
+        lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
+        filters = _audit_filters(
+            event_type=event_type,
+            session_id=session_id,
+            actor=actor,
+            outcome=outcome,
+            since=since,
+            until=until,
+        )
+        entries = await asyncio.to_thread(
+            lambda: store.list_audit_entries(
+                **filters,
+                limit=lim,
+                offset=off,
+                ascending=bool(ascending),
+            )
+        )
+        total = await asyncio.to_thread(
+            lambda: store.count_audit_entries(**filters)
+        )
+        entries = entries or []
+        return {
+            "entries": entries,
+            "count": len(entries),
+            "total": int(total or 0),
+            "limit": lim,
+            "offset": off,
+        }
+
+    @app.get("/api/audit/verify")
+    async def verify_audit() -> dict[str, Any]:
+        from forge_agent.core.audit import verify_audit_chain
+
+        try:
+            return await asyncio.to_thread(verify_audit_chain, store)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.get("/api/audit/export")
+    async def export_audit_entries(
+        format: str = "jsonl",
+        event_type: str = "",
+        session_id: str = "",
+        actor: str = "",
+        outcome: str = "",
+        since: str = "",
+        until: str = "",
+        limit: int = 100000,
+    ) -> Response:
+        from forge_agent.core.audit import AuditError, export_audit
+
+        fmt = (format or "").strip().lower()
+        if fmt not in {"jsonl", "csv"}:
+            raise HTTPException(status_code=400, detail="Unsupported audit export format")
+        lim = max(1, min(int(limit), 100000))
+        filters = _audit_filters(
+            event_type=event_type,
+            session_id=session_id,
+            actor=actor,
+            outcome=outcome,
+            since=since,
+            until=until,
+        )
+        try:
+            entries = await asyncio.to_thread(
+                lambda: store.list_audit_entries(
+                    **filters,
+                    ascending=True,
+                    limit=lim,
+                    offset=0,
+                )
+            )
+            content = await asyncio.to_thread(export_audit, entries or [], fmt)
+        except (AuditError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        media_type = (
+            "application/x-ndjson; charset=utf-8"
+            if fmt == "jsonl"
+            else "text/csv; charset=utf-8"
+        )
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="forge_audit.{fmt}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
     @app.get("/api/mcp/servers")
     async def list_mcp_servers() -> dict[str, Any]:
         return {"servers": mcp_manager.status_summary()}
@@ -2082,7 +2272,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     mcp_manager.set_server_policy(name, prev_policy)
                 except (KeyError, ValueError):
                     pass
+            _audit_safe(
+                event_type="mcp_policy_changed",
+                actor="server",
+                resource=name,
+                outcome="error",
+                detail={
+                    "server": name,
+                    "previous_policy": prev_policy,
+                    "new_policy": pol,
+                    "error": str(exc),
+                },
+            )
             raise HTTPException(status_code=500, detail="Failed to persist MCP policy.") from exc
+        _audit_safe(
+            event_type="mcp_policy_changed",
+            actor="server",
+            resource=name,
+            outcome="ok",
+            detail={"server": name, "previous_policy": prev_policy, "new_policy": pol},
+        )
         return {"server": name, "policy": pol, "servers": mcp_manager.status_summary()}
 
     @app.post("/api/mcp/servers/{name}/reset-circuit")
@@ -3775,6 +3984,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for h in result["handoffs"]
             ]
             result["handoffs"] = enriched
+            adopted_ids = list(result.get("handoff_ids") or req.handoff_ids)
+            _audit_safe(
+                event_type="handoff_adopted",
+                actor="server",
+                session_id=session_id,
+                resource=f"batch:{len(adopted_ids)}",
+                outcome="ok",
+                detail={
+                    "handoff_ids": adopted_ids,
+                    "adopted_paths": list(result.get("adopted_paths") or []),
+                    "run_verification": req.run_verification,
+                },
+            )
             return {
                 "status": "adopted",
                 "message": f"已原子批量采纳 {len(result['handoff_ids'])} 份交接（共 {len(result['adopted_paths'])} 个文件），已保存整批撤销快照",
@@ -3817,6 +4039,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
+            _audit_safe(
+                event_type="handoff_adopted",
+                actor="server",
+                session_id=session_id,
+                resource=f"handoff:{handoff_id}",
+                outcome="ok",
+                detail={
+                    "handoff_id": handoff_id,
+                    "adopted_paths": list(result.get("adopted_paths") or []),
+                    "run_verification": req.run_verification,
+                },
+            )
             return {
                 "status": "adopted",
                 "message": f"已采纳 {len(result['adopted_paths'])} 个文件，已保存撤销快照",

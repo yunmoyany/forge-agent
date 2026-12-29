@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.67.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.68.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,16 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.68.0 企业级哈希链审计日志、Bearer 鉴权与远程守护模式
+
+新增防篡改哈希链审计账本（`forge_agent/core/audit.py`）、可选 Bearer 鉴权与租户日费用配额、远程 SSE CLI 客户端（`forge_agent/core/remote_client.py`），并接入 SQLite、REST、CLI 与真实云端 `@pytest.mark.live` 题库（**150 → 154 题**）：
+
+- **防篡改审计链**：`record_audit_event` 以 `SHA-256(prev_hash + canonical_json)` 逐条链接写入，`verify_audit_chain` 重算全链并把任何事后篡改精准定位到 `seq`；支持 JSONL / CSV 导出，CSV 对以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前置单引号，防 Excel/Sheets 公式注入；导出与落库前统一脱敏。
+- **SQLite 审计账本**：`SessionStore` 新增 `audit_log` 表，提供低层单事务原子追加（防并发分叉）、按时间/事件类型/会话分页查询与当日费用汇总；`detail_json` 入库前强制 `redact_value()`。
+- **Bearer 鉴权与日费用配额**：`forge_agent/config.py` 新增 `forge_api_token` 与 `forge_tenant_daily_cost_usd`；启用 `FORGE_API_TOKEN` 后除 `/api/health` 最小存活外的全部 `/api/*` 强制 `hmac.compare_digest` Bearer 校验，未配置时保持本机零配置兼容；超出租户日费用配额的新请求返回 HTTP 429，不产生新的 LLM 费用。
+- **REST、审计埋点与 CLI 远程模式**：新增 `GET /api/audit`、`GET /api/audit/verify`、`GET /api/audit/export?format=jsonl|csv`；在 `approval_decided`、`policy_denied`、`file_mutated`、`mcp_policy_changed`、`handoff_adopted`、`ci_gate_result`、`run_completed`、`quota_exceeded` 关键事件写入审计链；新增 `RemoteForgeClient`（SSE 流式事件、SSRF/TLS 校验、Bearer 鉴权、断线清晰报错），CLI 支持 `forge run --remote`（`FORGE_REMOTE_URL` + `FORGE_API_TOKEN`）及 `forge audit verify | export`。
+- **真 API 验收**：新增 `tests/test_live_api_v68_audit_auth_and_remote.py` 4 道真实阿里云 API 验收题（真实会话审计链与篡改 `seq` 定位、Bearer 401/放行与日配额 429、带 Token 的远程 SSE 流式真实 LLM 任务、CSV 公式注入转义与 JSONL/脱敏导出），题库 **150 → 154 题**；本地真阿里云 API 验收结果：v68 整文件实现阶段两轮 **4 passed in 14.28s** / **4 passed in 21.24s**、最终独立复验 **4 passed in 16.99s**（实现阶段首跑逐题：01=4.45s、02=1.32s、03=2.25s、04=10.50s）；回归 v67 **4 passed in 53.50s**、v66 **4 passed in 86.61s**、v65+v64+v63 **12 passed in 136.83s**、v62 **4 passed in 69.14s**、v58 **4 passed in 58.11s**（1 条测试线程 GBK 解码 warning，不影响通过）；回归累计 **32 passed / 421.18s**；live 收集 **154/522（368 deselected）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
 
 ## v0.67.0 持久化定时自治调度器与后台作业引擎（Scheduler）
 

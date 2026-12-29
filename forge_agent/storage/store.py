@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from forge_agent.storage.tasks import validate_dependencies
 
@@ -390,6 +390,24 @@ class SessionStore:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs(job_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT UNIQUE NOT NULL,
+                    ts TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT 'local',
+                    session_id TEXT DEFAULT '',
+                    event_type TEXT NOT NULL,
+                    resource TEXT NOT NULL DEFAULT '',
+                    outcome TEXT NOT NULL DEFAULT 'ok',
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    prev_hash TEXT NOT NULL,
+                    entry_hash TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_log(event_type, ts DESC);
                 """
             )
         with self._connect() as conn:
@@ -3081,3 +3099,223 @@ class SessionStore:
             )
             updated = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows)
         return int(updated)
+
+    # ------------------------------------------------------------------
+    # Tamper-evident hash-chained audit log (v0.68.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_audit_entry(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        raw_detail = item.get("detail_json", "{}")
+        try:
+            parsed = json.loads(raw_detail) if raw_detail else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        item["seq"] = int(item.get("seq") or 0)
+        item["detail"] = parsed if isinstance(parsed, dict) else {}
+        return item
+
+    def append_audit_entry(
+        self,
+        build_row: Callable[[str], dict[str, Any]],
+        *,
+        genesis_hash: str = "0" * 64,
+    ) -> dict[str, Any]:
+        """Append one hash-chained audit row under a single BEGIN IMMEDIATE transaction.
+
+        The caller's ``build_row(prev_hash)`` runs while the write lock is held and
+        must return the fully hashed row. Values are stored verbatim (no redaction
+        or rewriting here) so the persisted hash chain stays verifiable.
+        """
+        if not callable(build_row):
+            raise ValueError("build_row must be callable")
+        with self._connect(immediate=True) as conn:
+            latest = conn.execute(
+                "SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = str(latest["entry_hash"]) if latest is not None else str(genesis_hash)
+            built = build_row(prev_hash)
+            if not isinstance(built, dict):
+                raise ValueError("build_row must return a dict")
+            missing = [
+                key
+                for key in ("id", "ts", "event_type", "prev_hash", "entry_hash")
+                if key not in built or built[key] is None or not str(built[key]).strip()
+            ]
+            if missing:
+                raise ValueError(f"Audit row missing required field(s): {', '.join(missing)}")
+            if str(built["prev_hash"]) != prev_hash:
+                raise ValueError("Audit row prev_hash does not match the latest chain head")
+            raw_actor = built.get("actor")
+            actor = "local" if raw_actor is None or not str(raw_actor).strip() else str(raw_actor)
+            raw_session = built.get("session_id")
+            session_id = "" if raw_session is None else str(raw_session)
+            raw_resource = built.get("resource")
+            resource = "" if raw_resource is None else str(raw_resource)
+            raw_outcome = built.get("outcome")
+            outcome = "ok" if raw_outcome is None or not str(raw_outcome).strip() else str(raw_outcome)
+            raw_detail = built.get("detail_json")
+            if raw_detail is None:
+                detail_json = "{}"
+            elif isinstance(raw_detail, str):
+                detail_json = raw_detail
+            else:
+                detail_json = json.dumps(raw_detail, ensure_ascii=False)
+            cur = conn.execute(
+                """
+                INSERT INTO audit_log (
+                    id, ts, actor, session_id, event_type, resource,
+                    outcome, detail_json, prev_hash, entry_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(built["id"]),
+                    str(built["ts"]),
+                    actor,
+                    session_id,
+                    str(built["event_type"]),
+                    resource,
+                    outcome,
+                    detail_json,
+                    prev_hash,
+                    str(built["entry_hash"]),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM audit_log WHERE seq = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_audit_entry(row)
+
+    @staticmethod
+    def _audit_filter_clause(
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        event_type: str | None = None,
+        session_id: str | None = None,
+        actor: str | None = None,
+        outcome: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None and since != "":
+            clauses.append("ts >= ?")
+            params.append(since)
+        if until is not None and until != "":
+            clauses.append("ts <= ?")
+            params.append(until)
+        for column, value in (
+            ("event_type", event_type),
+            ("session_id", session_id),
+            ("actor", actor),
+            ("outcome", outcome),
+        ):
+            if value is not None and value != "":
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    def list_audit_entries(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        event_type: str | None = None,
+        session_id: str | None = None,
+        actor: str | None = None,
+        outcome: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        ascending: bool = False,
+    ) -> list[dict[str, Any]]:
+        where, params = self._audit_filter_clause(
+            since=since,
+            until=until,
+            event_type=event_type,
+            session_id=session_id,
+            actor=actor,
+            outcome=outcome,
+        )
+        if isinstance(limit, bool) or limit is None:
+            limit_value = 100
+        else:
+            try:
+                limit_value = int(limit)
+            except (TypeError, ValueError):
+                limit_value = 100
+        limit_value = max(1, min(100000, limit_value))
+        if isinstance(offset, bool) or offset is None:
+            offset_value = 0
+        else:
+            try:
+                offset_value = int(offset)
+            except (TypeError, ValueError):
+                offset_value = 0
+        offset_value = max(0, offset_value)
+        order = "ASC" if ascending else "DESC"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM audit_log{where} ORDER BY seq {order} LIMIT ? OFFSET ?",
+                (*params, limit_value, offset_value),
+            ).fetchall()
+        return [self._row_to_audit_entry(r) for r in rows]
+
+    def count_audit_entries(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        event_type: str | None = None,
+        session_id: str | None = None,
+        actor: str | None = None,
+        outcome: str | None = None,
+    ) -> int:
+        where, params = self._audit_filter_clause(
+            since=since,
+            until=until,
+            event_type=event_type,
+            session_id=session_id,
+            actor=actor,
+            outcome=outcome,
+        )
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM audit_log{where}",
+                params,
+            ).fetchone()
+        if row is None or row["cnt"] is None:
+            return 0
+        return int(row["cnt"])
+
+    def get_audit_entry(self, seq: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM audit_log WHERE seq = ?",
+                (seq,),
+            ).fetchone()
+        return self._row_to_audit_entry(row) if row else None
+
+    def get_latest_audit_entry(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM audit_log ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        return self._row_to_audit_entry(row) if row else None
+
+    def sum_usage_cost_since(self, since_iso: str) -> float:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+                FROM usage_ledger
+                WHERE created_at >= ?
+                """,
+                (since_iso,),
+            ).fetchone()
+        if row is None or row["total"] is None:
+            return 0.0
+        return float(row["total"])

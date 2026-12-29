@@ -70,6 +70,22 @@ ApprovalResolver = Callable[[dict[str, Any]], Awaitable[ApprovalResult]]
 _MAX_TRACE_DIFF_CHARS = 32_768
 
 
+def _audit_event(store: Any, **kwargs: Any) -> None:
+    """Best-effort hash-chain audit sink for harness lifecycle events.
+
+    Audit failures (missing table, locked DB, import cycle during early bootstrap) must never
+    change the outcome of a run, so every error is swallowed here.
+    """
+    if store is None:
+        return
+    try:
+        from forge_agent.core.audit import record_audit_event
+
+        record_audit_event(store, **kwargs)
+    except Exception:
+        pass
+
+
 def _is_instruction_file_path(rel_path: str) -> bool:
     cleaned = str(rel_path or "").strip().replace("\\", "/")
     if not cleaned:
@@ -387,6 +403,25 @@ class AgentHarness:
                 "cache_hit_rate": rate(total_cached_tokens, cache_prompt_tokens),
                 "estimated_cost_usd": total_cost_usd,
             })
+            _audit_event(
+                self.store,
+                event_type="run_completed",
+                actor="agent",
+                session_id=session_id,
+                resource=run_id,
+                outcome="ok" if status == "completed" else "error",
+                detail={
+                    "run_id": run_id,
+                    "status": status,
+                    "steps": current_step,
+                    "total_tokens": total_tokens,
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": total_completion_tokens,
+                    "estimated_cost_usd": total_cost_usd,
+                    "acceptance": acceptance,
+                    "revision": revision,
+                },
+            )
             return result
 
         def effective_budget_tokens() -> int:
@@ -1664,6 +1699,21 @@ class AgentHarness:
                             status="denied",
                             metadata={"reason": decision.reason, "arguments": tc.arguments},
                         )
+                        _audit_event(
+                            self.store,
+                            event_type="policy_denied",
+                            actor="agent",
+                            session_id=session_id,
+                            resource=tc.name,
+                            outcome="denied",
+                            detail={
+                                "run_id": run_id,
+                                "step": step,
+                                "tool_name": tc.name,
+                                "reason": decision.reason,
+                                "arguments": tc.arguments,
+                            },
+                        )
                         self.store.append_message(
                             session_id=session_id,
                             role="tool",
@@ -1992,6 +2042,22 @@ class AgentHarness:
                                 diff_preview=safe_diff,
                             )
                             exec_res.metadata["workspace_snapshot_id"] = snap["id"]
+                            _audit_event(
+                                self.store,
+                                event_type="file_mutated",
+                                actor="agent",
+                                session_id=session_id,
+                                resource=f"workspace_snapshot:{snap['id']}",
+                                outcome="ok",
+                                detail={
+                                    "run_id": run_id,
+                                    "step": step,
+                                    "tool_name": tc.name,
+                                    "snapshot_id": snap["id"],
+                                    "tree_sha": pre_shadow_sha,
+                                    "after_tree": post_tree,
+                                },
+                            )
                             await emit(
                                 EventType.CHECKPOINT_CREATED,
                                 step,
@@ -2020,6 +2086,21 @@ class AgentHarness:
                                 diff_text=diff_text_val,
                             )
                             created_cp_ids.append(cp["id"])
+                            _audit_event(
+                                self.store,
+                                event_type="file_mutated",
+                                actor="agent",
+                                session_id=session_id,
+                                resource=rel_p,
+                                outcome="ok",
+                                detail={
+                                    "run_id": run_id,
+                                    "step": step,
+                                    "tool_name": tc.name,
+                                    "checkpoint_id": cp["id"],
+                                    "existed": existed,
+                                },
+                            )
                             await emit(
                                 EventType.CHECKPOINT_CREATED,
                                 step,
@@ -2206,6 +2287,22 @@ class AgentHarness:
                 )
             except BaseException:
                 pass
+            _audit_event(
+                self.store,
+                event_type="run_completed",
+                actor="agent",
+                session_id=session_id,
+                resource=run_id,
+                outcome="error",
+                detail={
+                    "run_id": run_id,
+                    "status": "cancelled",
+                    "steps": current_step,
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": total_cost_usd,
+                    "reason": "cancelled",
+                },
+            )
             if effective_reraise:
                 raise
             return RunResult(
@@ -2225,6 +2322,22 @@ class AgentHarness:
             self.approvals.cancel_for_run(run_id)
             safe_err = redact_text(f"{type(exc).__name__}: {exc}")
             await emit(EventType.RUN_FAILED, current_step, {"error": safe_err})
+            _audit_event(
+                self.store,
+                event_type="run_completed",
+                actor="agent",
+                session_id=session_id,
+                resource=run_id,
+                outcome="error",
+                detail={
+                    "run_id": run_id,
+                    "status": "failed",
+                    "steps": current_step,
+                    "total_tokens": total_tokens,
+                    "estimated_cost_usd": total_cost_usd,
+                    "error": safe_err,
+                },
+            )
             return RunResult(
                 run_id=run_id,
                 session_id=session_id,

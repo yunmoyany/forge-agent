@@ -108,7 +108,7 @@ class ApprovalManager:
         entry = self._pending.get(approval_id)
         if entry is None:
             return False
-        _req, fut = entry
+        req, fut = entry
         if fut.done():
             # Awaiter already gone (e.g. task cancelled): never record an executable approval for it.
             self._pending.pop(approval_id, None)
@@ -156,6 +156,31 @@ class ApprovalManager:
         if fut.done():
             return False
         fut.set_result(ApprovalResult(approved=approved, comment=comment))
+        if self._store is not None:
+            try:
+                from forge_agent.core.audit import record_audit_event
+
+                record_audit_event(
+                    self._store,
+                    event_type="approval_decided",
+                    actor="local",
+                    session_id=req.session_id,
+                    resource=req.tool_name,
+                    outcome="ok" if approved else "denied",
+                    detail={
+                        "approval_id": req.id,
+                        "run_id": req.run_id,
+                        "step": req.step,
+                        "tool_name": req.tool_name,
+                        "approved": bool(approved),
+                        "risk_level": req.risk_level,
+                        "reason": req.reason,
+                        "comment": comment,
+                        "arguments": req.arguments,
+                    },
+                )
+            except Exception:
+                pass
         return True
 
     def list_pending(self, session_id: str | None = None) -> list[dict[str, Any]]:
