@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.58.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.59.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)

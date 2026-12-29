@@ -5227,9 +5227,14 @@
       const pendingHoffs = hoffs.filter(h => h.status === 'pending' || h.status === 'undone');
       const activeCount = activeCps.length + activeSnaps.length + pendingHoffs.length;
       const latestRunId = activeCps.length ? activeCps[0].run_id : null;
-      $('cpCountBadge').innerHTML = activeCps.length > 1 && latestRunId
-        ? `${activeCount} 可回滚 <button type="button" class="fork-mini" style="margin-left:4px;color:var(--rose);" data-action="rollback-run" data-arg="${esc(latestRunId)}">整轮回滚</button>`
-        : `${activeCount} 可处理`;
+      const badgeParts = [`${activeCount} 可处理`];
+      if (pendingHoffs.length >= 2) {
+        badgeParts.push(`<button type="button" class="fork-mini" style="margin-left:4px;color:var(--ok,#10b981);" data-action="batch-adopt-handoffs">批量无冲突采纳 (${pendingHoffs.length})</button>`);
+      }
+      if (activeCps.length > 1 && latestRunId) {
+        badgeParts.push(`<button type="button" class="fork-mini" style="margin-left:4px;color:var(--rose);" data-action="rollback-run" data-arg="${esc(latestRunId)}">整轮回滚</button>`);
+      }
+      $('cpCountBadge').innerHTML = badgeParts.join(' ');
       const hoffStatusLabel = { pending: '待交接', adopted: '已采纳', undone: '已撤销', rejected: '已拒绝' };
       const hoffAccLabel = { verified: '当前工作区已验收', failed: '复验失败', stale: '旧验收已过期', rejected: '已拒绝' };
       const hoffHtml = hoffs.map(h => {
@@ -5449,16 +5454,68 @@
           </div>
           <p style="font-size:13px;line-height:1.5;margin:0 0 12px;">${esc(rev.summary || '')}</p>
           <div style="max-height:52vh;overflow:auto;">${findingsHtml}</div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:14px;flex-wrap:wrap;">
             <small style="color:var(--muted);">Review ID: ${esc(rev.id || '')} · Tokens: ${Number(rev.total_tokens || 0)} · ${Number(rev.latency_ms || 0)}ms</small>
-            <button value="close" style="padding:7px 16px;border-radius:8px;border:1px solid var(--border);background:var(--bg-elev);color:var(--ink);cursor:pointer;">关闭</button>
+            <div style="display:flex;gap:8px;align-items:center;">
+              ${Number(rev.blocking_count || 0) > 0 ? '<button type="submit" value="autofix" style="padding:7px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer;font-weight:600;">按审查意见自动修复</button>' : ''}
+              <button value="close" style="padding:7px 16px;border-radius:8px;border:1px solid var(--border);background:var(--bg-elev);color:var(--ink);cursor:pointer;">关闭</button>
+            </div>
           </div>
         </form>`;
         document.body.appendChild(panel);
         await new Promise(resolve => { panel.addEventListener('close', resolve, { once: true }); panel.showModal(); });
+        const chosenAction = panel.returnValue;
         panel.remove();
+        if (chosenAction === 'autofix') {
+          await runReviewSelfHeal(rev.summary || '');
+        }
       } catch (e) {
         showToast(`AI 审查失败: ${e.message}`, 'err');
+      }
+    };
+
+    window.runReviewSelfHeal = async (instructions = '') => {
+      const sid = state.activeSessionId;
+      if (!sid) return;
+      showToast('正在执行审查-修复自愈闭环…', 'info');
+      try {
+        const res = await api(`/api/sessions/${sid}/review-and-fix`, {
+          method: 'POST',
+          body: JSON.stringify({ instructions: String(instructions || ''), max_fix_rounds: 2 }),
+        });
+        const p = res.pipeline || {};
+        const msg = p.converged
+          ? `自愈闭环已收敛：${p.initial_verdict} → ${p.final_verdict}（${Number(p.round_count || 0)} 轮）`
+          : `自愈结束未完全收敛：${p.final_verdict}（剩余阻塞 ${Number(p.final_blocking_count || 0)}）`;
+        showToast(msg, p.converged ? 'ok' : 'warn');
+        await refreshActiveObservability();
+        await refreshWorkspaceDiff();
+      } catch (e) {
+        showToast(`自动修复失败: ${e.message}`, 'err');
+      }
+    };
+
+    window.batchAdoptPendingHandoffs = async () => {
+      const sid = state.activeSessionId;
+      if (!sid) return;
+      const ids = (state.handoffs || [])
+        .filter(h => h.status === 'pending' || h.status === 'undone')
+        .map(h => h.id);
+      if (ids.length < 2) {
+        showToast('当前待采纳交接不足 2 份', 'warn');
+        return;
+      }
+      showToast(`正在原子批量采纳 ${ids.length} 份无冲突交接…`, 'info');
+      try {
+        const res = await api(`/api/sessions/${sid}/handoffs/batch-adopt`, {
+          method: 'POST',
+          body: JSON.stringify({ handoff_ids: ids, run_verification: true }),
+        });
+        showToast(res.message || `已批量采纳 ${ids.length} 份交接`, 'ok');
+        await refreshActiveObservability();
+        await refreshWorkspaceDiff();
+      } catch (e) {
+        showToast(`批量采纳被拦截: ${e.message}`, 'err');
       }
     };
 
@@ -7457,6 +7514,7 @@
           break;
         case 'reverify': reverify(); break;
         case 'preview-handoff': previewWorkerHandoffDialog(a1); break;
+        case 'batch-adopt-handoffs': batchAdoptPendingHandoffs(); break;
         case 'review-handoff': reviewWorkerHandoffItem(a1); break;
         case 'reject-handoff': rejectWorkerHandoffItem(a1); break;
         case 'undo-handoff': undoWorkerHandoffItem(a1); break;

@@ -60,7 +60,9 @@ from forge_agent.api.schemas import (
     UpdateProviderRequest,
     UpdateSessionRequest,
     WorkerHandoffAdoptRequest,
+    WorkerHandoffBatchAdoptRequest,
     CodeReviewRequest,
+    ReviewSelfHealRequest,
     WorkspaceGitCommitRequest,
     WorkspaceGitDiscardRequest,
 )
@@ -98,6 +100,7 @@ from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.recovery import inspect_session_recovery
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.delivery_pipeline import ReviewSelfHealPipeline
 from forge_agent.core.reviewer import ReviewerSubagent
 from forge_agent.core.rule_provenance import (
     diff_rule_snapshots,
@@ -111,7 +114,9 @@ from forge_agent.core.runtime_config import RuntimeLLMConfig
 from forge_agent.core.shadow_git import apply_restore, preview_restore
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.core.worker_handoff import (
+    BatchHandoffConflictError,
     adopt_worker_handoff,
+    batch_adopt_worker_handoffs,
     enrich_handoff_current_acceptance,
     preview_worker_handoff,
     reject_worker_handoff,
@@ -2918,6 +2923,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/api/sessions/{session_id}/handoffs/batch-adopt")
+    async def batch_adopt_session_handoffs(
+        session_id: str, req: WorkerHandoffBatchAdoptRequest
+    ) -> Any:
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发批量采纳交接。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            if _active_run_for_session(session_id):
+                raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再批量采纳交接")
+            ws = Path(session["workspace"])
+            sandbox = create_sandbox(
+                mode=session["sandbox_mode"],
+                workspace_root=str(ws),
+                docker_image=cfg.forge_docker_image,
+                session_id=session_id,
+                docker_pool=docker_pool,
+            )
+            verifier = PostToolHookRunner(post_hook_store)
+            try:
+                result = await batch_adopt_worker_handoffs(
+                    store=store,
+                    main_workspace=ws,
+                    handoff_ids=req.handoff_ids,
+                    sandbox=sandbox,
+                    verifier=verifier,
+                    run_verification=req.run_verification,
+                    expected_session_id=session_id,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except BatchHandoffConflictError as exc:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": str(exc),
+                        "overlapping_paths": exc.overlapping_paths,
+                    },
+                )
+            except (ValueError, PermissionError, OSError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            enriched = [
+                await enrich_handoff_current_acceptance(ws, h)
+                for h in result["handoffs"]
+            ]
+            result["handoffs"] = enriched
+            return {
+                "status": "adopted",
+                "message": f"已原子批量采纳 {len(result['handoff_ids'])} 份交接（共 {len(result['adopted_paths'])} 个文件），已保存整批撤销快照",
+                **result,
+            }
+
     @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/adopt")
     async def adopt_session_handoff(
         session_id: str, handoff_id: str, req: WorkerHandoffAdoptRequest
@@ -3150,6 +3207,76 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             max_steps=body.max_steps,
             tenant_id=x_tenant_id,
         )
+
+    @app.post("/api/sessions/{session_id}/review-and-fix")
+    async def review_and_fix_session_diff(
+        session_id: str,
+        req: ReviewSelfHealRequest | None = None,
+        x_tenant_id: str = Header(default="default"),
+    ) -> dict[str, Any]:
+        body = req or ReviewSelfHealRequest()
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发执行审查自动修复。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            if _active_run_for_session(session_id):
+                raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再执行审查自动修复")
+            try:
+                heal_llm = llm_config.build_client(
+                    provider=session["provider"],
+                    provider_id=session.get("provider_id") or None,
+                    model=session["model"] or None,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            allowed, retry_after, reason = rate_limiter.check_and_consume_request(
+                tenant_id=x_tenant_id, estimated_tokens=4000
+            )
+            if not allowed:
+                closer = getattr(heal_llm, "aclose", None)
+                if callable(closer):
+                    await closer()
+                raise HTTPException(
+                    status_code=429,
+                    detail=reason or "Rate limit exceeded",
+                    headers={"Retry-After": str(int(retry_after or 1))},
+                )
+            tokens_recorded = False
+            try:
+                ws = Path(session["workspace"])
+                sandbox = create_sandbox(
+                    mode=session["sandbox_mode"],
+                    workspace_root=str(ws),
+                    docker_image=cfg.forge_docker_image,
+                    session_id=session_id,
+                    docker_pool=docker_pool,
+                )
+                pipeline = ReviewSelfHealPipeline(
+                    llm=heal_llm,
+                    sandbox=sandbox,
+                    store=store,
+                    review_max_steps=body.review_max_steps,
+                    worker_max_steps=body.worker_max_steps,
+                )
+                report = await pipeline.run(
+                    workspace_root=ws,
+                    instructions=body.instructions,
+                    focus_paths=body.focus_paths,
+                    max_fix_rounds=body.max_fix_rounds,
+                    verify_cmd=body.verify_cmd,
+                    session_id=session_id,
+                    run_id=f"api_heal_{uuid.uuid4().hex[:8]}",
+                )
+                rate_limiter.record_token_usage(x_tenant_id, report.total_tokens)
+                tokens_recorded = True
+                return {"pipeline": report.to_dict()}
+            finally:
+                if not tokens_recorded:
+                    rate_limiter.record_token_usage(x_tenant_id, 0)
+                closer = getattr(heal_llm, "aclose", None)
+                if callable(closer):
+                    await closer()
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
     async def rollback_session_checkpoint(

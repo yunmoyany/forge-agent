@@ -311,6 +311,11 @@ class WorkerHandoffAdoptRequest(BaseModel):
     run_verification: bool = True
 
 
+class WorkerHandoffBatchAdoptRequest(BaseModel):
+    handoff_ids: list[str] = Field(min_length=1, max_length=20)
+    run_verification: bool = True
+
+
 class UpsertEpisodicMemoryRequest(BaseModel):
     workspace: str = Field(min_length=1, max_length=1000)
     id: str = Field(default="", max_length=64)
@@ -330,3 +335,12 @@ class CodeReviewRequest(BaseModel):
     focus_paths: list[str] = Field(default_factory=list, max_length=64)
     instructions: str = Field(default="", max_length=2000)
     max_steps: int = Field(default=6, ge=2, le=10)
+
+
+class ReviewSelfHealRequest(BaseModel):
+    instructions: str = Field(default="", max_length=2000)
+    focus_paths: list[str] = Field(default_factory=list, max_length=64)
+    max_fix_rounds: int = Field(default=2, ge=0, le=3)
+    verify_cmd: str = Field(default="", max_length=500)
+    review_max_steps: int = Field(default=6, ge=2, le=10)
+    worker_max_steps: int = Field(default=10, ge=2, le=15)

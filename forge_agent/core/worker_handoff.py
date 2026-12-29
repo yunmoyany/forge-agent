@@ -1117,3 +1117,283 @@ async def enrich_handoff_current_acceptance(main_workspace: Path, handoff: dict[
     else:
         out["current_acceptance"] = acc
     return out
+
+
+class BatchHandoffConflictError(ValueError):
+    """Raised when handoffs in a batch touch overlapping paths or conflict with the main workspace."""
+
+    def __init__(self, message: str, *, overlapping_paths: dict[str, list[str]] | None = None) -> None:
+        super().__init__(message)
+        self.overlapping_paths: dict[str, list[str]] = overlapping_paths or {}
+
+
+async def batch_adopt_worker_handoffs(
+    *,
+    store: SessionStore,
+    main_workspace: Path,
+    handoff_ids: list[str],
+    sandbox: SandboxBackend | None = None,
+    verifier: PostToolHookRunner | None = None,
+    run_verification: bool = True,
+    expected_session_id: str | None = None,
+) -> dict[str, Any]:
+    """Atomically adopt multiple non-overlapping Worker handoffs with one snapshot and one Stop re-verify.
+
+    Guarantees:
+    - All handoffs belong to the same session and are in `pending` or `undone` status.
+    - Rejects with `BatchHandoffConflictError` (subclass of `ValueError`, mapped to HTTP 409) before
+      touching disk if ANY two handoffs share a path or ANY file conflicts with the main workspace.
+    - Captures ONE pre-adopt Shadow Git snapshot (`batch_snapshot_id`) before writing; rolls back ALL
+      written paths if any write or DB update fails mid-batch; never touches unselected/untracked files
+      or `.git/index`.
+    - Runs configured Stop verification hooks ONCE after all files land and writes the unified
+      `acceptance_status`, `final_verification`, and `final_revision` onto every adopted handoff.
+    """
+    main_ws = main_workspace.resolve()
+    ordered_ids = list(dict.fromkeys(str(hid).strip() for hid in (handoff_ids or []) if str(hid).strip()))
+    if not ordered_ids:
+        raise ValueError("请至少提供一个待采纳的 Worker 交接 ID。")
+
+    async with _get_handoff_lock(main_ws):
+        handoffs: list[dict[str, Any]] = []
+        session_id = ""
+        for hid in ordered_ids:
+            h = store.get_worker_handoff(hid)
+            if h is None:
+                raise KeyError(f"Worker handoff '{hid}' not found.")
+            if expected_session_id and h["session_id"] != expected_session_id:
+                raise KeyError(f"Worker handoff '{hid}' not found in session '{expected_session_id}'.")
+            if not session_id:
+                session_id = str(h["session_id"])
+            elif h["session_id"] != session_id:
+                raise ValueError("批量采纳的所有 Worker 交接必须属于同一会话。")
+            if h["status"] not in {"pending", "undone"}:
+                raise ValueError(f"交接记录 '{hid}' 状态为 '{h['status']}'，不能重复采纳。")
+            if not h.get("files"):
+                raise ValueError(f"交接记录 '{hid}' 不包含可采纳的文件改动。")
+            handoffs.append(h)
+
+        # 1. Cross-handoff path overlap detection (including rename/delete old_path)
+        path_owners: dict[str, list[str]] = {}
+        for h in handoffs:
+            hid = str(h["id"])
+            touched_in_h: set[str] = set()
+            for entry in h.get("files", []):
+                rel = str(entry.get("path") or "").replace("\\", "/")
+                if rel:
+                    touched_in_h.add(rel)
+                old_p = str(entry.get("old_path") or "").replace("\\", "/")
+                if old_p:
+                    touched_in_h.add(old_p)
+            for p in sorted(touched_in_h):
+                path_owners.setdefault(p, []).append(hid)
+
+        overlapping_paths = {p: owners for p, owners in sorted(path_owners.items()) if len(owners) > 1}
+        if overlapping_paths:
+            summary = "; ".join(f"{p} ({', '.join(owners)})" for p, owners in overlapping_paths.items())
+            raise BatchHandoffConflictError(
+                f"批量采纳检测到跨 Worker 文件路径重叠冲突，已拒绝写入主工作区: {summary}",
+                overlapping_paths=overlapping_paths,
+            )
+
+        # 2. Preview every handoff against live main workspace and plan every write in memory first
+        planned_writes: dict[str, str | None] = {}
+        global_pre_state: dict[str, dict[str, Any]] = {}
+        per_handoff_paths: dict[str, list[str]] = {}
+
+        def _record_pre(rel: str) -> None:
+            if rel in global_pre_state:
+                return
+            raw, exists, block = _safe_read_regular_bytes(main_ws, rel)
+            if block:
+                raise ValueError(f"文件 {rel} 不可安全写入: {block}")
+            text, is_bin = _decode_utf8_if_text(raw)
+            if is_bin:
+                raise ValueError(f"文件 {rel} 为二进制文件，禁止自动写入")
+            global_pre_state[rel] = {
+                "existed": exists,
+                "before_content": text if exists else None,
+                "before_sha256": _sha256_canonical(raw, text, is_bin),
+            }
+
+        for h in handoffs:
+            hid = str(h["id"])
+            preview = await _build_preview_unlocked(main_ws, h)
+            by_path_prev = {f["path"]: f for f in preview["files"]}
+            h_rels: list[str] = []
+            for entry in h.get("files", []):
+                rel = str(entry.get("path") or "").replace("\\", "/")
+                pf = by_path_prev.get(rel)
+                if pf is None:
+                    raise ValueError(f"交接 '{hid}' 中存在未知文件: {rel}")
+                if not pf["can_adopt_file"] or pf["status"] != "clean":
+                    raise BatchHandoffConflictError(
+                        f"交接 '{hid}' 文件 {rel} 状态为 '{pf['status']}'（{pf['reason']}），禁止批量静默覆盖。"
+                    )
+                ctype = entry["change_type"]
+                old_p = (entry.get("old_path") or rel).replace("\\", "/")
+                if ctype == "deleted":
+                    if _is_secret_rel(old_p):
+                        raise ValueError(f"禁止通过 Worker 交接写入敏感凭据路径: {old_p}")
+                    _record_pre(old_p)
+                    planned_writes[old_p] = None
+                    h_rels.append(old_p)
+                elif ctype == "renamed":
+                    for p_chk in (old_p, rel):
+                        if _is_secret_rel(p_chk):
+                            raise ValueError(f"禁止通过 Worker 交接写入敏感凭据路径: {p_chk}")
+                        _record_pre(p_chk)
+                    planned_writes[old_p] = None
+                    planned_writes[rel] = entry["worker_content"]
+                    h_rels.extend([old_p, rel])
+                else:
+                    if _is_secret_rel(rel):
+                        raise ValueError(f"禁止通过 Worker 交接写入敏感凭据路径: {rel}")
+                    _record_pre(rel)
+                    planned_writes[rel] = entry["worker_content"]
+                    h_rels.append(rel)
+            per_handoff_paths[hid] = sorted(dict.fromkeys(h_rels))
+
+        # 3. Capture ONE batch-level pre-adopt Shadow Git snapshot BEFORE touching disk
+        before_tree = await capture_workspace_snapshot(main_ws)
+
+        # 4. Execute all planned disk writes with full batch rollback on any failure
+        written_rels: list[str] = []
+        try:
+            for rel, new_text in planned_writes.items():
+                target = resolve_safe_path(main_ws, rel)
+                _atomic_write_file(target, new_text)
+                written_rels.append(rel)
+        except Exception:
+            for rel in reversed(written_rels):
+                st = global_pre_state[rel]
+                try:
+                    _atomic_write_file(
+                        resolve_safe_path(main_ws, rel),
+                        st["before_content"] if st["existed"] else None,
+                    )
+                except Exception:
+                    pass
+            raise
+
+        # Record post-adopt canonical SHA-256 per written path so undo stays safe against later user edits
+        for rel in written_rels:
+            raw_after, _, _ = _safe_read_regular_bytes(main_ws, rel)
+            txt_after, bin_after = _decode_utf8_if_text(raw_after)
+            global_pre_state[rel]["after_sha256"] = _sha256_canonical(raw_after, txt_after, bin_after)
+
+        after_tree = await capture_workspace_snapshot(main_ws)
+        batch_snapshot_id = ""
+        if before_tree and after_tree:
+            snap = store.record_workspace_snapshot(
+                session_id=session_id,
+                run_id=str(handoffs[0]["run_id"]),
+                step=0,
+                trigger_tool="worker_handoff_batch_adopt",
+                label=f"批量采纳 {len(ordered_ids)} 份 Worker 交接撤销快照",
+                tree_sha=before_tree,
+                after_tree=after_tree,
+            )
+            batch_snapshot_id = snap["id"]
+
+        # 5. Update every handoff atomically (revert all disk writes + prior DB statuses on any error)
+        updated_handoffs: list[dict[str, Any]] = []
+        prior_statuses: list[tuple[str, str]] = []
+        try:
+            for h in handoffs:
+                hid = str(h["id"])
+                h_paths = per_handoff_paths[hid]
+                h_undo_state = {p: dict(global_pre_state[p]) for p in h_paths if p in global_pre_state}
+                prior_statuses.append((hid, str(h["status"])))
+                upd = store.update_worker_handoff(
+                    hid,
+                    expected_statuses=("pending", "undone"),
+                    status="adopted",
+                    adopted_paths=h_paths,
+                    adopted_hunks={},
+                    undo_snapshot_id=batch_snapshot_id,
+                    undo_state=h_undo_state,
+                    worker_verification_stale=True,
+                    acceptance_status="stale",
+                    final_verification=[],
+                    final_revision="",
+                )
+                updated_handoffs.append(upd)
+        except Exception:
+            for rel in reversed(written_rels):
+                st = global_pre_state[rel]
+                try:
+                    _atomic_write_file(
+                        resolve_safe_path(main_ws, rel),
+                        st["before_content"] if st["existed"] else None,
+                    )
+                except Exception:
+                    pass
+            for prev_hid, prev_st in reversed(prior_statuses[:-1]):
+                try:
+                    store.update_worker_handoff(prev_hid, status=prev_st)
+                except Exception:
+                    pass
+            raise
+
+        prog = store.run_progress(session_id)
+        if prog and prog.get("acceptance") == "verified":
+            store.record_progress(
+                session_id,
+                prog["run_id"],
+                prog["phase"],
+                int(prog["step"]),
+                tool=prog.get("tool", ""),
+                acceptance="stale",
+                revision="",
+            )
+
+    # 6. Execute configured Stop verification ONCE across the merged main workspace
+    final_verification: list[dict[str, Any]] = []
+    acceptance_status = "stale"
+    final_revision = ""
+    verification_runs = 0
+    if run_verification and verifier is not None and sandbox is not None:
+        checks = await verifier.run_stop_hooks(workspace_root=main_ws, sandbox=sandbox)
+        if checks:
+            verification_runs = 1
+            final_verification = [c.to_dict() for c in checks]
+            all_passed = all(c.passed for c in checks)
+            acceptance_status = "verified" if all_passed else "failed"
+            final_revision = (checks[0].revision or await workspace_revision(main_ws)) if all_passed else ""
+            store.add_trace(
+                session_id=session_id,
+                run_id=str(handoffs[0]["run_id"]),
+                step=0,
+                kind="hook",
+                name="worker_handoff_batch_reverify",
+                status="ok" if all_passed else "blocked",
+                latency_ms=sum(c.latency_ms for c in checks),
+                metadata={
+                    "handoff_ids": ordered_ids,
+                    "hook_event": "Stop",
+                    "results": final_verification,
+                },
+            )
+            updated_handoffs = [
+                store.update_worker_handoff(
+                    hid,
+                    acceptance_status=acceptance_status,
+                    final_verification=final_verification,
+                    final_revision=final_revision,
+                )
+                for hid in ordered_ids
+            ]
+
+    return {
+        "handoff_ids": ordered_ids,
+        "handoffs": updated_handoffs,
+        "adopted_paths": sorted(written_rels),
+        "batch_snapshot_id": batch_snapshot_id,
+        "overlapping_paths": {},
+        "worker_verification_stale": True,
+        "acceptance_status": acceptance_status,
+        "final_verification": final_verification,
+        "final_revision": final_revision,
+        "verification_runs": verification_runs,
+    }
