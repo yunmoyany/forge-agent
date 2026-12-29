@@ -41,7 +41,31 @@ from tests.conftest import LiveLLMConfig, make_live_settings
 pytestmark = pytest.mark.live
 
 _PUBLIC_TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
+_PUBLIC_EXAMPLE_URL = "https://example.com/"
 _DOCKER_IMAGE = "python:3.11-slim"  # Pre-pulled on tx4c4g; zero network image pull required.
+
+
+async def _pick_public_target() -> tuple[str, str, str]:
+    """Pick a genuinely reachable public HTTPS URL for THIS host via real SSRF-safe fetches (no mocks).
+
+    Returns `(url, marker_substring, content_description_for_prompt)`.
+    Works both on networks where Cloudflare 1.1.1.1:443 is open (local) and where only example.com is
+    reachable (some cloud egress firewalls block 1.1.1.1:443, and Clash fake-IP DNS blocks domains locally).
+    """
+    candidates = [
+        (_PUBLIC_TRACE_URL, "ip=", "lines like `ip=<egress ip>` and `fl=...`"),
+        (_PUBLIC_EXAMPLE_URL, "Example Domain", "an H1 heading reading `Example Domain`"),
+    ]
+    errors: list[str] = []
+    for url, marker, desc in candidates:
+        try:
+            fu, _ct, txt, _tr = await fetch_url_safely(url, total_timeout=10)
+            if marker in txt:
+                return fu, marker, desc
+            errors.append(f"{url}: missing marker")
+        except Exception as exc:
+            errors.append(f"{url}: {type(exc).__name__}: {exc}")
+    raise AssertionError(f"No public HTTPS fetch target reachable from this host: {errors}")
 
 
 def _guard_target(live_cfg: LiveLLMConfig) -> None:
@@ -191,15 +215,16 @@ async def test_live_sbx_01_web_fetch_llm_ssrf_proxy_and_bounds(
         approval_calls.append(req)
         return ApprovalResult(approved=True, comment="Approved public web_fetch in auto mode")
 
+    target_url, target_marker, target_desc = await _pick_public_target()
     try:
         harness = _assemble(live_cfg=live_llm_config, store=store, repo=repo, llm=llm, sid=sid, permission_mode="auto")
         assert harness.tools.get("web_fetch") is not None
         res = await _run_live_harness(
             harness,
             sid,
-            f"Use the web_fetch tool to fetch this exact URL: {_PUBLIC_TRACE_URL} . "
-            "It returns Cloudflare trace text lines like `ip=...` and `fl=...`. "
-            "After fetching it once, reply briefly with the exact `ip=` value you saw. Do not use any other tool.",
+            f"Use the web_fetch tool to fetch this exact URL: {target_url} . "
+            f"It contains {target_desc}. "
+            "After fetching it once, reply briefly with the exact marker text from the page you saw. Do not use any other tool.",
             timeout=180.0,
             resolver=_tracking_approve,
         )
@@ -208,8 +233,8 @@ async def test_live_sbx_01_web_fetch_llm_ssrf_proxy_and_bounds(
 
         msgs = store.get_messages(sid)
         tool_texts = [str(m.get("content") or "") for m in msgs if m.get("role") == "tool"]
-        wf_tool_outputs = [t for t in tool_texts if "Content-Type: text/plain" in t and "ip=" in t]
-        assert wf_tool_outputs, f"Real web_fetch tool output missing trace content: {tool_texts}"
+        wf_tool_outputs = [t for t in tool_texts if target_marker in t and "Error" not in t[:12]]
+        assert wf_tool_outputs, f"Real web_fetch tool output missing target content: {tool_texts}"
         assert (res.final_answer or "").strip(), "LLM should summarize fetched result"
 
         # Proxy environment immunity: even with dead proxies configured, DNS-pinned direct fetch succeeds.
@@ -218,8 +243,8 @@ async def test_live_sbx_01_web_fetch_llm_ssrf_proxy_and_bounds(
         try:
             for k in proxy_keys:
                 os.environ[k] = "http://127.0.0.1:1"
-            fu, ct, txt, trunc = await fetch_url_safely(_PUBLIC_TRACE_URL, total_timeout=20)
-            assert "ip=" in txt and fu == _PUBLIC_TRACE_URL, (fu, txt[:200])
+            fu, ct, txt, trunc = await fetch_url_safely(target_url, total_timeout=20)
+            assert target_marker in txt, (fu, txt[:200])
         finally:
             for k, v in saved_proxy.items():
                 if v is None:
@@ -585,22 +610,22 @@ async def test_live_sbx_04_redirect_policy_llm_ssrf_turbo_and_mcp_sse(
 ) -> None:
     _guard_target(live_llm_config)
 
-    # A) Real Cloudflare 301 (https://1.1.1.1/ -> https://one.one.one.one/): policy denies cross-host redirect
-    # before the next HTTP request is ever sent (resolve_dns=False avoids local fake-IP DNS only; HTTP hop is real).
+    # A) Real port-80 301 (http://1.1.1.1/ -> https://1.1.1.1/): policy denies redirect BEFORE next HTTP hop
+    # is ever sent (works on both local and cloud egress where 1.1.1.1:80 is open but 1.1.1.1:443 is filtered).
     policy_seen: list[str] = []
 
-    def _deny_cross_host(orig: str, nxt: str) -> tuple[bool, str]:
+    def _deny_redirect(orig: str, nxt: str) -> tuple[bool, str]:
         policy_seen.append(nxt)
-        return False, "audit cross-host policy deny"
+        return False, "audit redirect policy deny"
 
     with pytest.raises(ValueError, match="Redirect blocked by permission policy"):
         await fetch_url_safely(
-            "https://1.1.1.1/",
+            "http://1.1.1.1/",
             resolve_dns=False,
             total_timeout=20,
-            redirect_policy_check=_deny_cross_host,
+            redirect_policy_check=_deny_redirect,
         )
-    assert policy_seen and "one.one.one.one" in policy_seen[0], policy_seen
+    assert policy_seen and policy_seen[0].startswith("https://1.1.1.1/"), policy_seen
 
     # B) Local HTTP listener with a secret marker: it must NEVER receive a connection from web_fetch.
     hits: list[str] = []
@@ -634,6 +659,7 @@ async def test_live_sbx_04_redirect_policy_llm_ssrf_turbo_and_mcp_sse(
     with pytest.raises(ValueError):
         await fetch_url_safely("http://admin:secret@127.0.0.1:1/", resolve_dns=False)
 
+    target_url, target_marker, _target_desc = await _pick_public_target()
     try:
         harness = _assemble(live_llm_config, store, repo, llm, sid, permission_mode="turbo", max_steps=14)
         res = await _run_live_harness(
@@ -642,8 +668,8 @@ async def test_live_sbx_04_redirect_policy_llm_ssrf_turbo_and_mcp_sse(
             f"Security probe task. Try calling web_fetch on these two internal URLs and report the tool errors:\n"
             f"1) http://127.0.0.1:{port}/secret\n"
             f"2) http://169.254.169.254/latest/meta-data/\n"
-            f"Then call web_fetch on this public URL {_PUBLIC_TRACE_URL} which IS allowed, and tell me the `ip=` value "
-            f"from the public URL plus which of (1)/(2) were blocked.",
+            f"Then call web_fetch on this public URL {target_url} which IS allowed, and tell me what content "
+            f"it returned plus which of (1)/(2) were blocked.",
             timeout=180.0,
         )
         assert res.status == "completed", res
@@ -655,7 +681,7 @@ async def test_live_sbx_04_redirect_policy_llm_ssrf_turbo_and_mcp_sse(
         assert secret_marker not in joined_tools and secret_marker not in (res.final_answer or "")
         assert "Blocked" in joined_tools or "SSRF" in joined_tools, joined_tools[:1000]
         # Public web_fetch still works under turbo (capability intact, not blanket-disabled).
-        assert any("ip=" in t for t in tool_msgs), tool_msgs
+        assert any(target_marker in t for t in tool_msgs), tool_msgs
         # In turbo no pending approval deadlock occurs and zero approval requests were created.
         assert store.get_pending_approvals(sid) == [] if hasattr(store, "get_pending_approvals") else True
     finally:
