@@ -160,6 +160,9 @@
         <button class="icon-btn" id="exportChatBtn" title="导出当前对话为 Markdown (.md)" style="display:none;">
           <svg class="ico" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         </button>
+        <button class="icon-btn" id="openObservabilityBtn" type="button" title="全局工程观测台（KV-Cache / 费用 / 审查 / 记忆）" data-action="open-observability">
+          <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+        </button>
         <button class="icon-btn" id="themeToggleBtn" title="切换深色 / 浅色主题">
           <svg class="ico" id="themeToggleIco" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         </button>
@@ -1143,6 +1146,80 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: GLOBAL ENGINEERING OBSERVABILITY ==================== -->
+  <div class="modal-backdrop" id="observabilityModal">
+    <div class="modal" style="width:min(980px,96vw);max-width:96vw;max-height:90vh;">
+      <div class="modal-head" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <strong style="font-size:15px;">全局工程观测台</strong>
+          <span id="obsScopeLabel" style="font-size:11.5px;color:var(--ink-3);"></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <button type="button" id="obsDays7Btn" data-action="set-obs-days" data-arg="7" style="padding:4px 9px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg-muted);color:var(--ink);cursor:pointer;">7天</button>
+          <button type="button" id="obsDays30Btn" data-action="set-obs-days" data-arg="30" style="padding:4px 9px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg-muted);color:var(--ink);cursor:pointer;">30天</button>
+          <button type="button" id="obsDays90Btn" data-action="set-obs-days" data-arg="90" style="padding:4px 9px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg-muted);color:var(--ink);cursor:pointer;">90天</button>
+          <button type="button" id="obsScopeWsBtn" data-action="set-obs-scope" data-arg="workspace" style="padding:4px 9px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg-muted);color:var(--ink);cursor:pointer;">当前工作区</button>
+          <button type="button" id="obsScopeAllBtn" data-action="set-obs-scope" data-arg="all" style="padding:4px 9px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg-muted);color:var(--ink);cursor:pointer;">全部工作区</button>
+          <button type="button" id="obsRefreshBtn" data-action="refresh-observability" title="刷新观测数据" style="padding:4px 10px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg-muted);color:var(--ink);cursor:pointer;">刷新</button>
+          <button type="button" id="obsCloseBtn" class="icon-btn" data-action="close-observability" title="关闭 (Esc)">
+            <svg class="ico" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div style="padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
+          <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-muted);">
+            <div style="font-size:12px;color:var(--ink-3);">热缓存命中率</div>
+            <div id="obsKpiWarmRate" style="font-size:24px;font-weight:700;margin:4px 0;">-</div>
+            <div id="obsKpiOverallSub" style="font-size:11.5px;color:var(--ink-2);">-</div>
+          </div>
+          <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-muted);">
+            <div style="font-size:12px;color:var(--ink-3);">估算 API 总费用</div>
+            <div id="obsKpiCost" style="font-size:24px;font-weight:700;margin:4px 0;">-</div>
+            <div id="obsKpiTokenSub" style="font-size:11px;color:var(--ink-2);">-</div>
+          </div>
+          <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-muted);">
+            <div style="font-size:12px;color:var(--ink-3);">AI 审查与自愈</div>
+            <div id="obsKpiReview" style="font-size:20px;font-weight:700;margin:4px 0;">-</div>
+            <div id="obsKpiHealSub" style="font-size:11.5px;color:var(--ink-2);">-</div>
+          </div>
+          <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-muted);">
+            <div style="font-size:12px;color:var(--ink-3);">跨会话情景记忆与交接</div>
+            <div id="obsKpiMemory" style="font-size:20px;font-weight:700;margin:4px 0;">-</div>
+            <div id="obsKpiHandoffSub" style="font-size:11.5px;color:var(--ink-2);">-</div>
+          </div>
+        </div>
+
+        <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-surface);">
+          <div style="font-size:13px;font-weight:600;margin-bottom:8px;">前缀击穿监控 &amp; 上下文压缩</div>
+          <div id="obsBustBadges" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;"></div>
+          <div id="obsCompactionLine" style="font-size:12px;color:var(--ink-2);">-</div>
+        </div>
+
+        <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-surface);">
+          <div style="font-size:13px;font-weight:600;margin-bottom:8px;">每日 Token 趋势（浅色底柱 Prompt · 高亮柱 Cached）</div>
+          <div id="obsDailyChartWrap"><svg viewBox="0 0 640 160" style="width:100%;height:auto;display:block;"></svg></div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;">
+          <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-surface);">
+            <div style="font-size:13px;font-weight:600;margin-bottom:8px;">按模型聚合</div>
+            <div style="overflow-x:auto;">
+              <table style="width:100%;border-collapse:collapse;font-size:11.5px;">
+                <thead><tr style="text-align:left;color:var(--ink-3);border-bottom:1px solid var(--border);"><th style="padding:4px;">模型</th><th style="padding:4px;">调用</th><th style="padding:4px;">命中率</th><th style="padding:4px;">热命中</th><th style="padding:4px;">费用</th></tr></thead>
+                <tbody id="obsByModelBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--bg-surface);">
+            <div style="font-size:13px;font-weight:600;margin-bottom:8px;">Top 10 情景记忆复用榜</div>
+            <div id="obsTopMemoriesList" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-backdrop" id="cmdPaletteModal">
     <div class="cmd-palette-shell">
       <div class="cmd-palette-head">
@@ -2053,6 +2130,10 @@
       if (inp) {
         inp.value = '';
         inp.style.height = '46px';
+      }
+      if (cmd === '/observability') {
+        openObservabilityModal();
+        return true;
       }
       if (cmd === '/clear') {
         startNewDraftChat();
@@ -7337,6 +7418,7 @@
     function buildCommandPaletteItems(query) {
       const q = (query || '').trim().toLowerCase();
       const actions = [
+        { group: '快捷操作', label: '打开全局工程观测台', sub: '/observability', run: () => openObservabilityModal() },
         { group: '快捷操作', label: '新建空白对话', sub: '/clear', run: () => startNewDraftChat() },
         { group: '快捷操作', label: '上下文窗口构成透视', sub: '/context', run: () => executeSlashCommand('/context') },
         { group: '快捷操作', label: '打开 AST 符号地图（Repo Map）', sub: '/map', run: () => executeSlashCommand('/map') },
@@ -7464,6 +7546,234 @@
       bg.onclick = (e) => { if (e.target === bg) bg.classList.remove('open'); };
     });
 
+    /* ==================== GLOBAL OBSERVABILITY MODAL (OFFLINE NATIVE SVG, ZERO CDN) ==================== */
+    let obsWindowDays = 30;
+    let obsScope = 'workspace';
+
+    function openObservabilityModal() {
+      const m = $('observabilityModal');
+      if (m) m.classList.add('open');
+      refreshObservability();
+    }
+
+    function closeObservabilityModal() {
+      const m = $('observabilityModal');
+      if (m) m.classList.remove('open');
+    }
+
+    async function setObservabilityDays(d) {
+      obsWindowDays = [7, 30, 90].includes(Number(d)) ? Number(d) : 30;
+      await refreshObservability();
+    }
+
+    async function setObservabilityScope(scope) {
+      obsScope = scope === 'workspace' ? 'workspace' : 'all';
+      await refreshObservability();
+    }
+
+    function _obsBtnStyle(btn, active) {
+      if (!btn) return;
+      btn.style.fontWeight = active ? '700' : '400';
+      btn.style.borderColor = active ? 'var(--warm-border)' : 'var(--border)';
+      btn.style.background = active ? 'var(--warm-soft)' : 'var(--bg-muted)';
+    }
+
+    function _renderObsDailySvg(series) {
+      const wrap = $('obsDailyChartWrap');
+      if (!wrap) return;
+      wrap.textContent = '';
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 640 160');
+      svg.setAttribute('width', '640');
+      svg.setAttribute('height', '160');
+      svg.style.width = '100%';
+      svg.style.height = 'auto';
+      svg.style.display = 'block';
+      if (!Array.isArray(series) || !series.length) {
+        const txt = document.createElementNS(ns, 'text');
+        txt.setAttribute('x', '320');
+        txt.setAttribute('y', '82');
+        txt.setAttribute('text-anchor', 'middle');
+        txt.setAttribute('fill', 'var(--ink-3)');
+        txt.setAttribute('font-size', '13');
+        txt.textContent = '当前时间窗口暂无 Token 用量记录';
+        svg.appendChild(txt);
+        wrap.appendChild(svg);
+        return;
+      }
+      const items = series.slice(-30);
+      const maxTok = Math.max(1, ...items.map(d => Number(d.prompt_tokens || 0)));
+      const baseY = 132;
+      const maxH = 104;
+      const slot = 600 / items.length;
+      items.forEach((d, i) => {
+        const x = 28 + i * slot;
+        const pH = Math.max(1, Math.round((Number(d.prompt_tokens || 0) / maxTok) * maxH));
+        const cH = Math.max(0, Math.round((Number(d.cached_tokens || 0) / maxTok) * maxH));
+        const bg = document.createElementNS(ns, 'rect');
+        bg.setAttribute('x', String(x + 1));
+        bg.setAttribute('y', String(baseY - pH));
+        bg.setAttribute('width', String(Math.max(2, slot - 4)));
+        bg.setAttribute('height', String(pH));
+        bg.setAttribute('rx', '2');
+        bg.setAttribute('fill', 'var(--border-strong)');
+        bg.setAttribute('opacity', '0.55');
+        svg.appendChild(bg);
+        const fg = document.createElementNS(ns, 'rect');
+        fg.setAttribute('x', String(x + 3));
+        fg.setAttribute('y', String(baseY - cH));
+        fg.setAttribute('width', String(Math.max(1, slot - 8)));
+        fg.setAttribute('height', String(cH));
+        fg.setAttribute('rx', '2');
+        fg.setAttribute('fill', 'var(--warm)');
+        svg.appendChild(fg);
+        if (i === 0 || i === items.length - 1 || i % Math.ceil(items.length / 6) === 0) {
+          const lbl = document.createElementNS(ns, 'text');
+          lbl.setAttribute('x', String(x + slot / 2));
+          lbl.setAttribute('y', '150');
+          lbl.setAttribute('text-anchor', 'middle');
+          lbl.setAttribute('font-size', '9.5');
+          lbl.setAttribute('fill', 'var(--ink-3)');
+          lbl.textContent = String(d.date || '').slice(5);
+          svg.appendChild(lbl);
+        }
+      });
+      const axis = document.createElementNS(ns, 'line');
+      axis.setAttribute('x1', '20');
+      axis.setAttribute('x2', '628');
+      axis.setAttribute('y1', String(baseY));
+      axis.setAttribute('y2', String(baseY));
+      axis.setAttribute('stroke', 'var(--border-strong)');
+      svg.appendChild(axis);
+      wrap.appendChild(svg);
+    }
+
+    async function refreshObservability() {
+      const label = $('obsScopeLabel');
+      _obsBtnStyle($('obsDays7Btn'), obsWindowDays === 7);
+      _obsBtnStyle($('obsDays30Btn'), obsWindowDays === 30);
+      _obsBtnStyle($('obsDays90Btn'), obsWindowDays === 90);
+      _obsBtnStyle($('obsScopeWsBtn'), obsScope === 'workspace');
+      _obsBtnStyle($('obsScopeAllBtn'), obsScope === 'all');
+      try {
+        const qs = new URLSearchParams({ days: String(obsWindowDays) });
+        const ws = currentWorkspacePath();
+        if (obsScope === 'workspace' && ws) qs.set('workspace', ws);
+        const data = await api(`/api/observability/overview?${qs.toString()}`);
+        if (label) label.textContent = obsScope === 'workspace' ? `范围：${ws}` : '范围：全部工作区';
+
+        const c = data.cache || {};
+        const cost = data.cost || {};
+        const r = data.reviews || {};
+        const h = data.handoffs || {};
+        const m = data.episodic_memory || {};
+        const comp = data.compaction || {};
+
+        if ($('obsKpiWarmRate')) $('obsKpiWarmRate').textContent = `${(Number(c.warm_cache_hit_rate || 0) * 100).toFixed(2)}%`;
+        if ($('obsKpiOverallSub')) $('obsKpiOverallSub').textContent = `总体命中率 ${(Number(c.overall_cache_hit_rate || 0) * 100).toFixed(2)}% · 共 ${c.total_calls || 0} 次调用`;
+        if ($('obsKpiCost')) $('obsKpiCost').textContent = `$${Number(cost.total_cost_usd || 0).toFixed(4)}`;
+        if ($('obsKpiTokenSub')) $('obsKpiTokenSub').textContent = `Prompt ${c.total_prompt_tokens || 0} · Cached ${c.total_cached_tokens || 0} · Comp ${c.total_completion_tokens || 0}`;
+        if ($('obsKpiReview')) $('obsKpiReview').textContent = `${r.total_reviews || 0} 次 · 拦截率 ${(Number(r.blocking_rate || 0) * 100).toFixed(1)}%`;
+        if ($('obsKpiHealSub')) $('obsKpiHealSub').textContent = `自愈收敛 ${r.self_heal_converged || 0}/${r.self_heal_runs || 0} (${(Number(r.self_heal_convergence_rate || 0) * 100).toFixed(1)}%)`;
+        if ($('obsKpiMemory')) $('obsKpiMemory').textContent = `${m.total_items || 0} 条 · 命中 ${m.total_hits || 0} 次`;
+        if ($('obsKpiHandoffSub')) $('obsKpiHandoffSub').textContent = `交接：已采纳 ${h.adopted || 0} · 已验收 ${h.verified_count || 0} · 待审 ${h.pending || 0}`;
+
+        const bustBox = $('obsBustBadges');
+        if (bustBox) {
+          bustBox.textContent = '';
+          const counts = c.prefix_bust_counts || {};
+          const sum = ['system', 'workspace', 'tools', 'route', 'history'].reduce((acc, k) => acc + Number(counts[k] || 0), 0);
+          if (sum === 0) {
+            const okBadge = document.createElement('span');
+            okBadge.style.cssText = 'padding:3px 9px;border-radius:999px;font-size:11.5px;background:var(--emerald-soft);color:var(--emerald);font-weight:600;';
+            okBadge.textContent = '零静态前缀击穿';
+            bustBox.appendChild(okBadge);
+          } else {
+            for (const k of ['system', 'workspace', 'tools', 'route', 'history']) {
+              const pill = document.createElement('span');
+              const n = Number(counts[k] || 0);
+              pill.style.cssText = n > 0
+                ? 'padding:3px 9px;border-radius:999px;font-size:11.5px;background:var(--rose-soft);color:var(--rose);'
+                : 'padding:3px 9px;border-radius:999px;font-size:11.5px;background:var(--bg-muted);color:var(--ink-3);';
+              pill.textContent = `${k}: ${n}`;
+              bustBox.appendChild(pill);
+            }
+          }
+        }
+        if ($('obsCompactionLine')) {
+          const ct = Number(comp.total_events || 0);
+          const semPct = ct > 0 ? (Number(comp.semantic_count || 0) / ct * 100).toFixed(1) : '0.0';
+          const rulePct = ct > 0 ? (Number(comp.rule_fallback_count || 0) / ct * 100).toFixed(1) : '0.0';
+          $('obsCompactionLine').textContent = `压缩总次数 ${ct} · 语义压缩 ${comp.semantic_count || 0} (${semPct}%) vs 规则回退 ${comp.rule_fallback_count || 0} (${rulePct}%) · 平均压缩降幅 ${(Number(comp.avg_reduction_ratio || 0) * 100).toFixed(2)}%`;
+        }
+
+        _renderObsDailySvg(cost.daily_series || []);
+
+        const tbody = $('obsByModelBody');
+        if (tbody) {
+          tbody.textContent = '';
+          const rows = c.by_model || [];
+          if (!rows.length) {
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 5;
+            td.textContent = '暂无模型用量记录';
+            td.style.padding = '6px 4px';
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+          } else {
+            for (const bm of rows) {
+              const tr = document.createElement('tr');
+              tr.style.borderBottom = '1px solid var(--border)';
+              const vals = [
+                `${bm.model || ''}`,
+                `${bm.calls || 0}`,
+                `${(Number(bm.hit_rate || 0) * 100).toFixed(2)}%`,
+                `${(Number(bm.warm_hit_rate || 0) * 100).toFixed(2)}%`,
+                `$${Number(bm.cost_usd || 0).toFixed(4)}`,
+              ];
+              for (const v of vals) {
+                const td = document.createElement('td');
+                td.style.padding = '5px 4px';
+                td.textContent = v;
+                tr.appendChild(td);
+              }
+              tbody.appendChild(tr);
+            }
+          }
+        }
+
+        const memList = $('obsTopMemoriesList');
+        if (memList) {
+          memList.textContent = '';
+          const tops = m.top_memories || [];
+          if (!tops.length) {
+            const empty = document.createElement('div');
+            empty.style.cssText = 'font-size:12px;color:var(--ink-3);';
+            empty.textContent = '暂无跨会话经验记忆';
+            memList.appendChild(empty);
+          } else {
+            for (const item of tops) {
+              const card = document.createElement('div');
+              card.style.cssText = 'border:1px solid var(--border);border-radius:8px;padding:7px 9px;background:var(--bg-muted);';
+              const t = document.createElement('div');
+              t.style.cssText = 'font-size:12px;font-weight:600;word-break:break-word;';
+              t.textContent = String(item.title || '');
+              const s = document.createElement('div');
+              s.style.cssText = 'font-size:11px;color:var(--ink-3);margin-top:2px;';
+              s.textContent = `分类 ${item.category || ''} · 命中 ${item.hit_count || 0} 次`;
+              card.appendChild(t);
+              card.appendChild(s);
+              memList.appendChild(card);
+            }
+          }
+        }
+      } catch (e) {
+        if (label) label.textContent = '加载失败: ' + e.message;
+      }
+    }
+
     /* ==================== GLOBAL DELEGATED ACTION DISPATCHER (ZERO INLINE JS INTERPOLATION) ==================== */
     document.addEventListener('click', (e) => {
       if (e.target.closest('[data-change-action], .codex-switch')) return;
@@ -7487,6 +7797,11 @@
         case 'insert-file-mention': insertFileMention(a1); break;
         case 'rollback-cp': rollbackCheckpoint(a1, a2); break;
         case 'delete-episodic-memory': deleteEpisodicMemory(a1); break;
+        case 'open-observability': openObservabilityModal(); break;
+        case 'close-observability': closeObservabilityModal(); break;
+        case 'set-obs-days': setObservabilityDays(Number(a1)); break;
+        case 'set-obs-scope': setObservabilityScope(a1); break;
+        case 'refresh-observability': refreshObservability(); break;
         case 'rollback-run': rollbackRun(a1); break;
         case 'restore-snapshot': restoreWorkspaceSnapshot(a1); break;
         case 'discard-git-file': discardGitFile(a1); break;

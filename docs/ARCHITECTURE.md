@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.59.0`）。
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.60.0`）。
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -140,6 +140,11 @@ flowchart TB
 | **v0.35** | ✅ 已完成 | **全栈安全、推理模型与可靠性深度加固**：修复 Stale Read Guard 跨工具指纹接线；完善 `reasoning_content` 持久化与 DeepSeek/OpenAI 线缆协议隔离（`o1`/`o3`/`o4` 自动省略 `temperature`）；`web_fetch` & `providers` 纵深 SSRF 防护（拦截 CGNAT/云元数据 IPv4/IPv6-mapped/十六进制及跨源跳转泄漏）；`LocalSandbox`/后台进程跨平台进程树强杀与 8 KiB 分块流式读取；SQLite 历史库平滑迁移与原子 `fork_session`；CLI `chat`/`recipe`/`/compact` 全链路修复；Web/Eval/Tauri 健壮性加固 |
 | **v0.36** | ✅ 已完成 | **Agentic 工具人体工学、后端安全中间件、深色主题与生态打磨**：`edit_file` 支持 `replace_all` + 多命中行号 + `difflib` 近似行提示；`grep_search` 支持 `glob`/`case_insensitive`/`fixed_strings`/`context_lines`/`files_only`（`rg` 与 Python 双引擎对齐）；新增 `process_list` 与 `process_output(since_line)` 增量游标、`git_inspect(blame / show --patch)`、`read_file` 超长压缩行截断；MCP 64 字符工具名确定性截断 + 图像块摘要 + 流式有界 SSE 与 `DELETE` 会话释放；`DockerSandbox` 超时孤儿容器强杀；`RepoMap` 查询优先排序与 Java/Rust 符号增强；FastAPI DNS-Rebinding `Host` / Cross-Origin CSRF / 可选 `FORGE_API_TOKEN` 安全中间件 + `POST /api/recipes/run`；Web & Eval Studio 同步深浅色主题与动态 `/api/modes` 选择器；Tauri Windows 进程树清理与非 root 生产 `Dockerfile` |
 | **v0.37** | ✅ 已完成 | **纵深安全封口、零内联 DOM XSS 与高并发可靠性加固**：彻底移除 Web 前端 50+ 处内联事件字符串拼接改用统一 `data-*` 安全事件委托并补齐 `FORGE_API_TOKEN` 鉴权透传（含 `EventSource` 与导出链接）；FastAPI 升级端口感知 Localhost CSRF 守卫、有界 SSE 队列/历史缓冲与停机广播、`_worker`/`compact` 连接清理及 `?light=1` 非阻塞异步化；封堵 `POST /api/recipes/run` 任意路径探测与 `verify_cmd` 审批绕过；阻止恶意仓库 `.forge/modes.json` 覆盖内置只读模式或提权 `turbo`；`rules`/`commands`/`skills` 全面切换 `yaml.safe_dump`、软链隔离与 Skill L3 子目录越权/禁用拦截；`OTelSpanExporter` 10 MB 轮转 + 尾部倒读 + 标准 OTLP 属性格式，`TenantRateLimiter` 原子双检不误扣 RPM + 租户上限淘汰；前端补齐会话切换竞态守卫、智能滚底与 SSE 重连去重 |
+| **v0.52–v0.56** | ✅ 已完成 | **缓存工程、工单评测、Worker 交接保护与多代理并行**：热缓存静态前缀冻结与 Cache Diagnostics 治理、真实历史工单三轮回放评测与动态压缩阈值、Worker 隔离 Worktree 成果预览/按 Hunk 采纳/撤销与 Stale 验收失效、五层规则来源溯源与硬杀恢复；只读 `ReviewerSubagent` 与 DAG 并行 `ParallelWorkerOrchestrator` |
+| **v0.57** | ✅ 已完成 | **跨会话情景记忆与 FTS5 经验自学习**：`episodic_memories` + FTS5 BM25（中文二元分词与负值单调排序、秘钥守卫）、Turn 附件锚定零前缀击穿召回、`memory_recall` 只读工具、`EpisodicMemoryExtractor` 提炼器及 REST/CLI/Web 经验面板 |
+| **v0.58** | ✅ 已完成 | **写盘后增量诊断与调用影响面分析**：`run_fast_file_diagnostics` 接入四个写入工具的零噪声紧凑诊断反馈；`find_callers` / `trace_symbol_impact` 单次内存索引 2 跳调用图与全跳测试文件关联，`code_symbols` 新增 `callers`/`impact` 模式及 REST 影响面端点 |
+| **v0.59** | ✅ 已完成 | **审查自愈闭环与批量无冲突合并**：`ReviewSelfHealPipeline` 审查打回→Worker 定点修复→复审收敛 `approve` 有界闭环；`batch_adopt_worker_handoffs` 跨交接路径重叠预检（冲突零写入）+ 单次原子快照与统一 Stop 复验，并接入 FastAPI 与 Web UI |
+| **v0.60（当前）** | ✅ 已完成 | **全局工程观测台与云端回归对比**：`get_observability_overview` 聚合缓存/击穿/压缩/审查自愈/交接/记忆/费用日序列并暴露 `GET /api/observability/overview`；工作台 `#observabilityModal` 原生离线 SVG 观测弹窗；测试服 `runs_dir` 隔离、`compare_run_records` 逐题对比、`GET /api/test-runs/compare`（先于 `/{run_id}` 注册）与暗色「版本对比」面板；真实云端题库扩至 **102 题** |
 
 ---
 

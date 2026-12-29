@@ -2080,6 +2080,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         return {"workspace": str(ws), **impact}
 
+    @app.get("/api/observability/overview")
+    async def get_observability_overview_api(
+        days: int = 30,
+        workspace: str = "",
+    ) -> dict[str, Any]:
+        safe_days = max(1, min(365, int(days or 30)))
+        ws_value: str | None = None
+        if (workspace or "").strip():
+            try:
+                ws_value = str(_resolve_workspace_dir(workspace.strip()))
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            return await asyncio.to_thread(
+                store.get_observability_overview,
+                days=safe_days,
+                workspace=ws_value,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
     @app.get("/api/recipes")
     async def list_workspace_recipes(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)

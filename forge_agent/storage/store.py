@@ -8,7 +8,7 @@ import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -1439,6 +1439,371 @@ class SessionStore:
         return dict(llm_calls=sum(b["calls"] for b in buckets), **totals,
                     estimated_cost_usd=round(sum(b["cost_usd"] for b in buckets), 6),
                     legacy_subagent_spans=legacy, by_model=buckets)
+
+    def get_observability_overview(
+        self,
+        *,
+        days: int = 30,
+        workspace: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate KV-cache, compaction, review/self-heal, handoff, memory and cost metrics."""
+
+        def _num(val: Any) -> float:
+            try:
+                f = float(val or 0.0)
+                return f if math.isfinite(f) else 0.0
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+
+        def _meta_dict(raw: Any) -> dict[str, Any]:
+            try:
+                data = json.loads(raw or "{}")
+                return data if isinstance(data, dict) else {}
+            except (ValueError, TypeError):
+                return {}
+
+        window_days = max(1, min(365, int(days or 30)))
+        now_dt = datetime.now(timezone.utc)
+        cutoff_iso = (now_dt - timedelta(days=window_days)).isoformat()
+        ws_raw = str(workspace).strip() if workspace is not None else ""
+        ws_key = _episodic_workspace_key(ws_raw) if ws_raw else ""
+
+        def _empty_overview(total_sessions: int, active_sessions: int) -> dict[str, Any]:
+            return {
+                "window_days": window_days,
+                "workspace": ws_raw,
+                "generated_at": now_dt.isoformat(),
+                "sessions": {"total": total_sessions, "active_in_window": active_sessions},
+                "cache": {
+                    "total_calls": 0,
+                    "warm_calls": 0,
+                    "total_prompt_tokens": 0,
+                    "total_cached_tokens": 0,
+                    "total_completion_tokens": 0,
+                    "cache_reported_prompt_tokens": 0,
+                    "warm_prompt_tokens": 0,
+                    "warm_cached_tokens": 0,
+                    "overall_cache_hit_rate": 0.0,
+                    "warm_cache_hit_rate": 0.0,
+                    "prefix_bust_counts": {
+                        "system": 0, "workspace": 0, "tools": 0, "route": 0, "history": 0,
+                    },
+                    "by_model": [],
+                },
+                "compaction": {
+                    "total_events": 0,
+                    "semantic_count": 0,
+                    "rule_fallback_count": 0,
+                    "avg_reduction_ratio": 0.0,
+                },
+                "reviews": {
+                    "total_reviews": 0,
+                    "approve_count": 0,
+                    "request_changes_count": 0,
+                    "comment_count": 0,
+                    "blocking_rate": 0.0,
+                    "self_heal_runs": 0,
+                    "self_heal_converged": 0,
+                    "self_heal_convergence_rate": 0.0,
+                },
+                "handoffs": {
+                    "total": 0,
+                    "pending": 0,
+                    "adopted": 0,
+                    "undone": 0,
+                    "rejected": 0,
+                    "verified_count": 0,
+                },
+                "episodic_memory": {
+                    "total_items": 0,
+                    "total_hits": 0,
+                    "top_memories": [],
+                },
+                "cost": {"total_cost_usd": 0.0, "daily_series": []},
+            }
+
+        with self._connect() as conn:
+            sess_rows = conn.execute(
+                "SELECT id, workspace, created_at, updated_at FROM sessions"
+            ).fetchall()
+            if ws_key:
+                matched_sessions = [
+                    r for r in sess_rows if _episodic_workspace_key(str(r["workspace"])) == ws_key
+                ]
+            else:
+                matched_sessions = list(sess_rows)
+            sess_ids = [str(r["id"]) for r in matched_sessions]
+            active_sessions = sum(
+                1 for r in matched_sessions if str(r["updated_at"] or "") >= cutoff_iso
+            )
+
+            # Episodic memory stock is workspace-scoped (long-lived across windows).
+            if ws_key:
+                agg_row = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(SUM(hit_count), 0) AS h "
+                    "FROM episodic_memories WHERE workspace_key = ?",
+                    (ws_key,),
+                ).fetchone()
+                top_rows = conn.execute(
+                    "SELECT id, title, category, hit_count, last_used_at FROM episodic_memories "
+                    "WHERE workspace_key = ? ORDER BY hit_count DESC, updated_at DESC LIMIT 10",
+                    (ws_key,),
+                ).fetchall()
+            else:
+                agg_row = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(SUM(hit_count), 0) AS h FROM episodic_memories"
+                ).fetchone()
+                top_rows = conn.execute(
+                    "SELECT id, title, category, hit_count, last_used_at FROM episodic_memories "
+                    "ORDER BY hit_count DESC, updated_at DESC LIMIT 10"
+                ).fetchall()
+            mem_total_items = int(agg_row["n"] or 0)
+            mem_total_hits = int(agg_row["h"] or 0)
+            top_memories = [
+                {
+                    "id": str(r["id"]),
+                    "title": str(r["title"] or ""),
+                    "category": str(r["category"] or ""),
+                    "hit_count": int(r["hit_count"] or 0),
+                    "last_used_at": r["last_used_at"],
+                }
+                for r in top_rows
+            ]
+
+            if ws_key and not sess_ids:
+                out = _empty_overview(0, 0)
+                out["episodic_memory"] = {
+                    "total_items": mem_total_items,
+                    "total_hits": mem_total_hits,
+                    "top_memories": top_memories,
+                }
+                return out
+
+            if ws_key:
+                placeholders = ",".join("?" for _ in sess_ids)
+                usage_sql = (
+                    "SELECT u.* FROM usage_ledger u "
+                    "JOIN traces t ON t.id = u.trace_id "
+                    f"WHERE t.session_id IN ({placeholders})"
+                )
+                trace_sql = f"SELECT * FROM traces WHERE session_id IN ({placeholders})"
+                review_sql = f"SELECT * FROM code_reviews WHERE session_id IN ({placeholders})"
+                handoff_sql = f"SELECT * FROM worker_handoffs WHERE session_id IN ({placeholders})"
+                base_params: list[Any] = list(sess_ids)
+            else:
+                usage_sql = "SELECT * FROM usage_ledger WHERE 1=1"
+                trace_sql = "SELECT * FROM traces WHERE 1=1"
+                review_sql = "SELECT * FROM code_reviews WHERE 1=1"
+                handoff_sql = "SELECT * FROM worker_handoffs WHERE 1=1"
+                base_params = []
+
+            usage_rows = conn.execute(usage_sql, base_params).fetchall()
+            trace_rows = conn.execute(trace_sql, base_params).fetchall()
+            review_rows = conn.execute(review_sql, base_params).fetchall()
+            handoff_rows = conn.execute(handoff_sql, base_params).fetchall()
+
+        llm_usage = [
+            r for r in usage_rows
+            if str(r["kind"] or "") != "tool" and str(r["created_at"] or "") >= cutoff_iso
+        ]
+
+        def _sum(rows: list[Any], col: str) -> int:
+            return sum(int(r[col] or 0) for r in rows)
+
+        def _round4(num: float, den: float) -> float:
+            return round(num / den, 4) if den > 0 else 0.0
+
+        rep_rows = [r for r in llm_usage if int(r["cache_reported"] or 0) == 1]
+        warm_rep_rows = [r for r in rep_rows if int(r["cache_warm"] or 0) == 1]
+        warm_rows = [r for r in llm_usage if int(r["cache_warm"] or 0) == 1]
+
+        total_calls = _sum(llm_usage, "calls")
+        total_prompt = _sum(llm_usage, "prompt_tokens")
+        total_cached = _sum(llm_usage, "cached_tokens")
+        total_completion = _sum(llm_usage, "completion_tokens")
+        rep_prompt = _sum(rep_rows, "prompt_tokens")
+        rep_cached = _sum(rep_rows, "cached_tokens")
+        warm_prompt = _sum(warm_rep_rows, "prompt_tokens")
+        warm_cached = _sum(warm_rep_rows, "cached_tokens")
+
+        by_model_acc: dict[str, dict[str, Any]] = {}
+        for r in llm_usage:
+            m_name = str(r["model"] or "unknown")
+            b = by_model_acc.setdefault(m_name, {
+                "model": m_name, "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                "cached_tokens": 0, "_rep_prompt": 0, "_rep_cached": 0,
+                "_warm_prompt": 0, "_warm_cached": 0, "cost_usd": 0.0,
+            })
+            calls_n = int(r["calls"] or 0)
+            p_tok = int(r["prompt_tokens"] or 0)
+            c_tok = int(r["cached_tokens"] or 0)
+            b["calls"] += calls_n
+            b["prompt_tokens"] += p_tok
+            b["completion_tokens"] += int(r["completion_tokens"] or 0)
+            b["cached_tokens"] += c_tok
+            b["cost_usd"] += float(r["cost_usd"] or 0.0)
+            if int(r["cache_reported"] or 0) == 1:
+                b["_rep_prompt"] += p_tok
+                b["_rep_cached"] += c_tok
+                if int(r["cache_warm"] or 0) == 1:
+                    b["_warm_prompt"] += p_tok
+                    b["_warm_cached"] += c_tok
+
+        by_model: list[dict[str, Any]] = []
+        for b in by_model_acc.values():
+            by_model.append({
+                "model": b["model"],
+                "calls": b["calls"],
+                "prompt_tokens": b["prompt_tokens"],
+                "completion_tokens": b["completion_tokens"],
+                "cached_tokens": b["cached_tokens"],
+                "hit_rate": _round4(b["_rep_cached"], b["_rep_prompt"]),
+                "warm_hit_rate": _round4(b["_warm_cached"], b["_warm_prompt"]),
+                "cost_usd": round(b["cost_usd"], 6),
+            })
+        by_model.sort(key=lambda x: (-x["prompt_tokens"], x["model"]))
+
+        bust_keys = ("system", "workspace", "tools", "route", "history")
+        prefix_bust = {k: 0 for k in bust_keys}
+        comp_total = comp_semantic = comp_rule = 0
+        reduction_sum = 0.0
+        reduction_n = 0
+        self_heal_runs = self_heal_converged = 0
+
+        for tr in trace_rows:
+            if str(tr["created_at"] or "") < cutoff_iso:
+                continue
+            kind = str(tr["kind"] or "")
+            meta = _meta_dict(tr["metadata_json"])
+            if kind == "llm":
+                reason = str(meta.get("cache_reason") or "")
+                if reason in prefix_bust:
+                    prefix_bust[reason] += 1
+            elif kind == "compaction":
+                comp_total += 1
+                mode = str(meta.get("compaction_mode") or "").lower()
+                if "llm" in mode or "semantic" in mode:
+                    comp_semantic += 1
+                else:
+                    comp_rule += 1
+                before = _num(meta.get("before_tokens"))
+                after = _num(meta.get("after_tokens"))
+                if before > 0:
+                    reduction_sum += max(0.0, (before - after) / before)
+                    reduction_n += 1
+            elif kind == "pipeline" and str(tr["name"] or "") == "review_self_heal":
+                self_heal_runs += 1
+                if meta.get("converged") is True:
+                    self_heal_converged += 1
+
+        daily_map: dict[str, dict[str, Any]] = {}
+        total_cost = 0.0
+        for r in llm_usage:
+            day = str(r["created_at"] or "")[:10]
+            if not day:
+                continue
+            entry = daily_map.setdefault(day, {
+                "date": day, "calls": 0, "prompt_tokens": 0, "cached_tokens": 0,
+                "completion_tokens": 0, "cost_usd": 0.0, "_rep_prompt": 0, "_rep_cached": 0,
+            })
+            p_tok = int(r["prompt_tokens"] or 0)
+            c_tok = int(r["cached_tokens"] or 0)
+            cost_v = float(r["cost_usd"] or 0.0)
+            entry["calls"] += int(r["calls"] or 0)
+            entry["prompt_tokens"] += p_tok
+            entry["cached_tokens"] += c_tok
+            entry["completion_tokens"] += int(r["completion_tokens"] or 0)
+            entry["cost_usd"] += cost_v
+            total_cost += cost_v
+            if int(r["cache_reported"] or 0) == 1:
+                entry["_rep_prompt"] += p_tok
+                entry["_rep_cached"] += c_tok
+
+        daily_series: list[dict[str, Any]] = []
+        for day in sorted(daily_map.keys())[-30:]:
+            e = daily_map[day]
+            daily_series.append({
+                "date": e["date"],
+                "calls": e["calls"],
+                "prompt_tokens": e["prompt_tokens"],
+                "cached_tokens": e["cached_tokens"],
+                "completion_tokens": e["completion_tokens"],
+                "hit_rate": _round4(e["_rep_cached"], e["_rep_prompt"]),
+                "cost_usd": round(e["cost_usd"], 6),
+            })
+
+        rev_window = [r for r in review_rows if str(r["created_at"] or "") >= cutoff_iso]
+        approve_count = sum(1 for r in rev_window if str(r["verdict"]) == "approve")
+        req_changes_count = sum(1 for r in rev_window if str(r["verdict"]) == "request_changes")
+        comment_count = sum(1 for r in rev_window if str(r["verdict"]) == "comment")
+        rev_total = len(rev_window)
+
+        hand_window = [r for r in handoff_rows if str(r["created_at"] or "") >= cutoff_iso]
+        status_counts = {"pending": 0, "adopted": 0, "undone": 0, "rejected": 0}
+        verified_count = 0
+        for h in hand_window:
+            st = str(h["status"] or "")
+            if st in status_counts:
+                status_counts[st] += 1
+            if str(h["acceptance_status"] or "") == "verified":
+                verified_count += 1
+
+        return {
+            "window_days": window_days,
+            "workspace": ws_raw,
+            "generated_at": now_dt.isoformat(),
+            "sessions": {
+                "total": len(sess_ids) if ws_key else len(matched_sessions),
+                "active_in_window": active_sessions,
+            },
+            "cache": {
+                "total_calls": total_calls,
+                "warm_calls": _sum(warm_rows, "calls"),
+                "total_prompt_tokens": total_prompt,
+                "total_cached_tokens": total_cached,
+                "total_completion_tokens": total_completion,
+                "cache_reported_prompt_tokens": rep_prompt,
+                "warm_prompt_tokens": warm_prompt,
+                "warm_cached_tokens": warm_cached,
+                "overall_cache_hit_rate": _round4(rep_cached, rep_prompt),
+                "warm_cache_hit_rate": _round4(warm_cached, warm_prompt),
+                "prefix_bust_counts": prefix_bust,
+                "by_model": by_model,
+            },
+            "compaction": {
+                "total_events": comp_total,
+                "semantic_count": comp_semantic,
+                "rule_fallback_count": comp_rule,
+                "avg_reduction_ratio": round(reduction_sum / reduction_n, 4) if reduction_n else 0.0,
+            },
+            "reviews": {
+                "total_reviews": rev_total,
+                "approve_count": approve_count,
+                "request_changes_count": req_changes_count,
+                "comment_count": comment_count,
+                "blocking_rate": _round4(float(req_changes_count), float(rev_total)),
+                "self_heal_runs": self_heal_runs,
+                "self_heal_converged": self_heal_converged,
+                "self_heal_convergence_rate": _round4(float(self_heal_converged), float(self_heal_runs)),
+            },
+            "handoffs": {
+                "total": len(hand_window),
+                "pending": status_counts["pending"],
+                "adopted": status_counts["adopted"],
+                "undone": status_counts["undone"],
+                "rejected": status_counts["rejected"],
+                "verified_count": verified_count,
+            },
+            "episodic_memory": {
+                "total_items": mem_total_items,
+                "total_hits": mem_total_hits,
+                "top_memories": top_memories,
+            },
+            "cost": {
+                "total_cost_usd": round(total_cost, 6),
+                "daily_series": daily_series,
+            },
+        }
 
     def clear_usage(self) -> int:
         """Forget cumulative billing rows without deleting any messages."""

@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52–v0.59 全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、[v0.58.0 · 037f35e](https://github.com/yunmoyany/forge-agent/commit/037f35e)、Harbor/TB30 修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890)、`v0.59.0`）。下一阶段 `v0.60.0–v1.0.0` 跨模型可执行级详细规格书见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（前序规划 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)）。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
+**状态：v0.52–v0.60 工程主线全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、[v0.58.0 · 037f35e](https://github.com/yunmoyany/forge-agent/commit/037f35e)、Harbor/TB30 修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890)、`v0.59.0`、`v0.60.0`）。下一阶段 `v0.61.0–v1.0.0` 跨模型可执行级详细规格书见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（前序规划 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)）。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
 
 > **验收口径（2026-12-29 起严格执行）**：后续里程碑**只走真实云端 API（`@pytest.mark.live`）与第三方外部权威基准检验**，不运行离线回归、不引用离线通过率；每次版本更新对应的外部真题选型与 4C4G 执行规范详见 [EXTERNAL_BENCHMARK_PLAYBOOK.md](EXTERNAL_BENCHMARK_PLAYBOOK.md)。早期误建的离线测试 `test_v57_episodic_memory.py` 已删除，相关摘要中的离线计数表述已清理。
 
@@ -18,7 +18,7 @@
 | v0.57 | P1（已完成） | 新会话如何自动复用过往排错经验且零击穿 KV-Cache？ | SQLite FTS5 跨会话情景记忆（[episodic_memory.py](../forge_agent/core/episodic_memory.py)）、`memory_recall` 工具、`EpisodicMemoryExtractor` 与 4 题真 API 实测（[test_live_api_v57_episodic_memory.py](../tests/test_live_api_v57_episodic_memory.py)） |
 | v0.58 | P1（已完成） | 如何写盘当下发现低级错误并提前看清跨文件调用影响面？ | 增量诊断引擎（[diagnostics.py](../forge_agent/core/diagnostics.py)）、调用影响面图谱（[symbols.py](../forge_agent/core/symbols.py)）与 4 题真 API 实测（[test_live_api_v58_diagnostics_and_impact.py](../tests/test_live_api_v58_diagnostics_and_impact.py)） |
 | v0.59 | P1（已完成） | 审查打回如何自动修到绿，多 Worker 如何一键无冲突合并？ | 审查-修复自愈闭环（[delivery_pipeline.py](../forge_agent/core/delivery_pipeline.py)）、原子批量采纳（[worker_handoff.py](../forge_agent/core/worker_handoff.py)）与 4 题真 API 实测（[test_live_api_v59_review_self_heal_and_batch_merge.py](../tests/test_live_api_v59_review_self_heal_and_batch_merge.py)） |
-| v0.60 | P1（已规划） | 如何可视化全部缓存/费用/审查指标并完成干净基准与全量云端终验？ | 全局观测台、云端回归对比接口、干净 TB30 报告与 102 题全量真 API 实测（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#1-v0600--全局工程观测台云端回归对比与干净基准收口)） |
+| v0.60 | P1（观测台与回归对比已完成；全量 102 题云端同跑待 TB30 结束后执行） | 如何可视化全部缓存/费用/审查指标并完成跨版本回归对比？ | 全局观测聚合与原生 SVG 观测弹窗、`GET /api/test-runs/compare` 逐题回归对比与暗色对比面板、102 题真 API 题库与 4 题云端验收（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#1-v0600--全局工程观测台云端回归对比与干净基准收口)） |
 | v0.61 | P1（已规划） | 如何量化证明 Harness 增益并减少长程任务反复试错？ | `Failure Reflexion` 结构化反思、按角色多模型路由与 Harbor 消融对照（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#2-v0610--harness-消融实证与长程自主容错增强terminal-bench-实战驱动)） |
 | v0.62 | P2（已规划） | 如何无缝嵌入 GitHub Actions CI 门禁并加固 MCP 容错？ | `forge ci review/autofix` 无头命令、PR 审查模板与 MCP 熔断治理（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#3-v0620--无头-ci--github-pr-自动化机器人与-mcp-插件治理)） |
 | v1.0.0 | P0（已规划） | 如何完成 1.0 正式版发布、双端打包与完整基准白皮书？ | 110+ 题全量云端大通关、Win/Linux 双端终验与 Release 正式发布（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#4-v100--正式版发布双端打包终验与公开基准白皮书)） |
@@ -97,14 +97,23 @@
 
 **验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 真实 API **4/4 PASSED**（`v59_01`～`v59_03` 首跑全绿，`v59_04` 31.79s 全绿）；腾讯云 `tx4c4g` 以 `suite="live"` 实测记录 `tr_20261229_054123_a01517` **4/4 PASSED（98.58s，commit `54338ec`）**；真实云端 `@pytest.mark.live` 题库由 **94 题**（含 Harbor/TB30 专项修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890) 4 题）扩充至 **98 题**。
 
-## 下一阶段规划（v0.60.0 → v1.0.0）
+## v0.60 · 全局工程观测台与云端测试服回归对比（102 题真 API 题库）
+
+- [x] **S1　观测聚合层与 FastAPI 接口。** `SessionStore.get_observability_overview(days=30, workspace=None)` 按时间窗口与工作区聚合会话活跃数、总体/热缓存命中率与 `cache_reported`/`cache_warm` 口径、五类静态前缀击穿计数、语义压缩 vs 规则回退与平均压缩降幅、AI 审查结论分布与 `review_self_heal` 收敛率、Worker 交接状态与验收数、跨会话经验 Top 10 以及按日 Token/费用序列（最多 30 天，空库零除零异常）；新增 `GET /api/observability/overview`（`asyncio.to_thread` 非阻塞执行，非法路径/权限异常映射 400/403）。
+- [x] **S2　工作台原生离线观测弹窗。** `index.html` 顶栏新增 `#openObservabilityBtn` 与 `#observabilityModal`，支持 7/30/90 天窗口、当前/全部工作区切换、4 张 KPI 卡片、前缀击穿徽章与压缩统计、纯原生 `<svg viewBox="0 0 640 160">` 每日 Prompt/Cached 柱状趋势图、按模型聚合表与 Top 10 经验复用榜；接入 `/observability` 斜杠命令与 `Ctrl+K` 命令面板；新增区块零内联 `onclick`/`onchange`、零外部 CDN、动态内容全走 `textContent`。
+- [x] **S3　测试服逐题对比引擎与暗色对比面板。** `scripts/test_runner_server.py` 的 `create_runner_app(..., runs_dir=None)` 支持完全隔离元数据/日志目录；新增 `_parse_pytest_case_outcomes`（参数化用例名、反斜杠路径归一、`PASSED/FAILED/ERROR/SKIPPED` 末次状态优先、忽略 XFAIL/XPASS）与 `compare_run_records`；`GET /api/test-runs/compare` 紧挨 `/api/test-runs/latest` 之后、`/api/test-runs/{run_id}` 之前注册，支持 Token 鉴权与 401/400/404 错误语义；暗色 Dashboard 新增 `#cmpBaseSelect`/`#cmpHeadSelect`/`#cmpRunBtn`/`#cmpResultBox` 对比条，移除面板内联 `onclick` 并改用 `addEventListener` + `textContent`。
+- [x] **S4　阿里云真 API 端到端验收（总题库 98 → 102 题）。** 新增 [test_live_api_v60_observability_and_compare.py](../tests/test_live_api_v60_observability_and_compare.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 用例（两轮记忆命中缓存 + 真实只读审查驱动全局/工作区观测聚合、自愈收敛 `approve` + 双并行 Worktree 批量采纳指标、隔离 `runs_dir` 对比接口鉴权/路由优先级/精确差值 + 真实云端调用、恶意 `<script>` 标题记忆召回与双页面 XSS/零 CDN 安全），全部 `harness.run` 均带 `inline_approval_resolver` 与 180s `asyncio.wait_for` 保护；统一升版至 `0.60.0`。
+
+**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（60.34s）**，`pytest --collect-only -q -m live` 实测收集 **102 题**。腾讯云 `tx4c4g` 同步后仅以 `suite="live"`、`target="tests/test_live_api_v60_observability_and_compare.py"` 单独拉起本版本 4 题（遵守 `forge_tb30_clean_v2` 运行期间的 4C4G 内存保护红线，未在远端拉起全量 102 题）；远端运行编号与结果见补充记录。
+
+## 下一阶段规划（v0.61.0 → v1.0.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（含全局工程铁律、SQLite 聚合查询、REST 契约、原生 SVG 观测台、Harbor 消融对照、无头 CI/PR 机器人、1.0 准出标准与可直接复制给其他 AI 模型执行的启动提示词）。
 
 - [x] **v0.57.0　跨会话情景记忆与 FTS5 经验自学习（Episodic Memory）**（82 → 86 题真 API）
 - [x] **v0.58.0　编辑后毫秒级增量诊断闭环与跨文件影响面分析**（86 → 90 题真 API）
 - [x] **v0.59.0　审查-修复全自动自愈闭环与多 Worker 批量无冲突合并**（94 → 98 题真 API）
-- [ ] **v0.60.0　全局观测台、云端回归对比与干净基准收口**（98 → 102 题真 API，WorkBuddy 执行规格书见 [SPEC_V60_FOR_WORKBUDDY.md](SPEC_V60_FOR_WORKBUDDY.md)）
+- [x] **v0.60.0　全局观测台与云端回归对比**（98 → 102 题真 API 扩容与 4/4 云端验收完成；全量 102 题同跑受 TB30 4C4G 内存红线约束留待 TB30 结束后执行）
 - [ ] **v0.61.0　Harness 消融实证、结构化失败反思与按角色多模型路由**（102 → 106 题真 API）
 - [ ] **v0.62.0　无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理**（106 → 110 题真 API）
 - [ ] **v1.0.0　1.0 正式版发布、双端打包终验与公开基准白皮书**（110+ 题单次连续大通关）

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.59.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.60.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,15 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.60.0 全局工程观测台与云端测试服回归对比
+
+补齐工程级观测聚合与多版本回归对比能力（`forge_agent/storage/store.py`、`forge_agent/api/server.py`、`scripts/test_runner_server.py`、`forge_agent/web/index.html`），真实云端 `@pytest.mark.live` 题库由 **98 → 102 题**：
+
+- **全局观测聚合与接口**：`SessionStore.get_observability_overview(days=30, workspace=...)` 汇总时间窗口内 KV-Cache 命中率（总体 / 热缓存口径）、`system`/`workspace`/`tools`/`route`/`history` 静态前缀击穿次数、语义压缩 vs 规则回退占比与平均压缩降幅、AI 审查结论与自愈收敛率、Worker 交接状态与验收数、情景记忆复用 Top 10，以及按日 Token/费用序列；提供非阻塞只读接口 `GET /api/observability/overview`，支持全库与按工作区过滤、空库零除零安全。
+- **工作台全局观测台弹窗**：顶栏新增「全局工程观测台」入口（`#openObservabilityBtn`）与快捷命令 `/observability`、命令面板入口；`#observabilityModal` 支持 7/30/90 天时间窗口与当前/全部工作区切换，含 4 张 KPI 卡片、前缀击穿监控与压缩统计、纯原生离线 SVG 每日 Prompt/Cached Token 对比柱状图、按模型聚合表与 Top 10 记忆复用榜——零外部 CDN、零内联 `onclick`、全部 `textContent` 安全渲染。
+- **测试服版本回归对比**：`scripts/test_runner_server.py` 支持 `create_runner_app(..., runs_dir=...)` 完全隔离运行目录；新增逐题日志解析 `_parse_pytest_case_outcomes`（参数化用例、Windows/POSIX 路径归一、末次状态优先）、`compare_run_records`（`newly_failed` / `newly_fixed` / `still_failed` / `added_cases` / `removed_cases` 与通过率、耗时差）及 `GET /api/test-runs/compare`（注册于 `/{run_id}` 之前，继承 Token 鉴权并映射 401/400/404）；暗色 Dashboard 新增「版本对比」条（全 `addEventListener` + `textContent` 渲染）。
+- **v0.56–v0.60 能力总览**：v0.56 交付只读 Reviewer 与 DAG 并行 Worker；v0.57 交付 FTS5 跨会话情景记忆与零击穿召回；v0.58 交付写盘后增量诊断与调用影响面图谱；v0.59 交付审查-修复自愈闭环与多 Worker 原子批量合并；v0.60 收口全局观测台与测试服回归对比。阿里云 `deepseek-v4.1-flash-1214` 本地真 API 验收 **4/4 PASSED（60.34s）**。
 
 ## v0.58.0 编辑后毫秒级增量诊断闭环与跨文件影响面分析
 

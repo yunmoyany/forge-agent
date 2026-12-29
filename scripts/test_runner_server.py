@@ -110,29 +110,35 @@ def _parse_pytest_counts(text: str) -> tuple[str, dict[str, int]]:
     return summary_line, counts
 
 
-def _meta_path(run_id: str) -> Path:
+def _runs_base(runs_dir: Path | None) -> Path:
+    return Path(runs_dir) if runs_dir is not None else RUNS_DIR
+
+
+def _meta_path(run_id: str, runs_dir: Path | None = None) -> Path:
     if not _SAFE_RUN_ID_RE.fullmatch(run_id):
         raise ValueError("Invalid run_id")
-    return RUNS_DIR / f"{run_id}.meta.json"
+    return _runs_base(runs_dir) / f"{run_id}.meta.json"
 
 
-def _log_path(run_id: str) -> Path:
+def _log_path(run_id: str, runs_dir: Path | None = None) -> Path:
     if not _SAFE_RUN_ID_RE.fullmatch(run_id):
         raise ValueError("Invalid run_id")
-    return RUNS_DIR / f"{run_id}.log"
+    return _runs_base(runs_dir) / f"{run_id}.log"
 
 
-def _save_meta(meta: dict[str, Any]) -> None:
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    p = _meta_path(meta["run_id"])
+def _save_meta(meta: dict[str, Any], runs_dir: Path | None = None) -> None:
+    base = _runs_base(runs_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    p = _meta_path(meta["run_id"], base)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(p)
 
 
-def _load_meta(run_id: str) -> dict[str, Any] | None:
+def _load_meta(run_id: str, runs_dir: Path | None = None) -> dict[str, Any] | None:
+    base = _runs_base(runs_dir)
     try:
-        p = _meta_path(run_id)
+        p = _meta_path(run_id, base)
     except ValueError:
         return None
     if not p.is_file():
@@ -141,18 +147,19 @@ def _load_meta(run_id: str) -> dict[str, Any] | None:
         meta = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    lp = _log_path(run_id)
+    lp = _log_path(run_id, base)
     meta["log_bytes"] = lp.stat().st_size if lp.is_file() else 0
     return meta
 
 
 def list_run_records(
-    *, limit: int = 30, suite: str = "", status: str = ""
+    *, limit: int = 30, suite: str = "", status: str = "", runs_dir: Path | None = None
 ) -> list[dict[str, Any]]:
-    if not RUNS_DIR.is_dir():
+    base = _runs_base(runs_dir)
+    if not base.is_dir():
         return []
     records: list[dict[str, Any]] = []
-    for p in RUNS_DIR.glob("*.meta.json"):
+    for p in base.glob("*.meta.json"):
         try:
             meta = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -161,11 +168,136 @@ def list_run_records(
             continue
         if status and meta.get("status") != status:
             continue
-        lp = RUNS_DIR / f"{meta.get('run_id', '')}.log"
+        lp = base / f"{meta.get('run_id', '')}.log"
         meta["log_bytes"] = lp.stat().st_size if lp.is_file() else 0
         records.append(meta)
     records.sort(key=lambda r: str(r.get("started_at") or ""), reverse=True)
     return records[: max(1, min(200, limit))]
+
+
+_PYTEST_CASE_LINE_RES = (
+    re.compile(
+        r"^(?P<node>\S+::\S+)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<node>\S+::\S+)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _parse_pytest_case_outcomes(log_text: str) -> dict[str, str]:
+    """Extract per-test outcomes from `pytest -v` logs (last status wins, POSIX paths)."""
+    outcomes: dict[str, str] = {}
+    status_map = {
+        "passed": "passed",
+        "failed": "failed",
+        "error": "error",
+        "skipped": "skipped",
+    }
+    for raw_line in (log_text or "").splitlines():
+        line = raw_line.strip()
+        if "::" not in line:
+            continue
+        for pattern in _PYTEST_CASE_LINE_RES:
+            m = pattern.match(line)
+            if not m:
+                continue
+            raw_status = m.group("status").upper()
+            mapped = status_map.get(raw_status.lower())
+            if not mapped:
+                break  # Ignore XFAIL / XPASS from pass/fail comparison sets.
+            node = m.group("node").strip().replace("\\", "/")
+            while node.startswith("./"):
+                node = node[2:]
+            if "::" in node and node.split("::", 1)[0]:
+                outcomes[node] = mapped
+            break
+    return outcomes
+
+
+def _rate_and_rate_tuple(cases: dict[str, str]) -> tuple[int, int, float]:
+    passed = sum(1 for v in cases.values() if v == "passed")
+    failed_or_err = sum(1 for v in cases.values() if v in {"failed", "error"})
+    denom = passed + failed_or_err
+    rate = (passed / denom) if denom > 0 else 0.0
+    return passed, failed_or_err, rate
+
+
+def _run_summary_dict(meta: dict[str, Any], cases: dict[str, str]) -> dict[str, Any]:
+    _, _, rate = _rate_and_rate_tuple(cases)
+    counts = meta.get("counts")
+    if not isinstance(counts, dict):
+        counts = {}
+    return {
+        "run_id": str(meta.get("run_id") or ""),
+        "status": meta.get("status"),
+        "git_commit": meta.get("git_commit") or "",
+        "model": meta.get("model") or "",
+        "duration_s": meta.get("duration_s"),
+        "summary": meta.get("summary") or "",
+        "counts": counts,
+        "pass_rate": rate,
+    }
+
+
+def compare_run_records(
+    base_id: str,
+    head_id: str,
+    *,
+    runs_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compare two recorded pytest runs per test case and return regression deltas."""
+    base_dir = _runs_base(runs_dir)
+    metas: dict[str, dict[str, Any]] = {}
+    cases_map: dict[str, dict[str, str]] = {}
+    for key, rid in (("base", str(base_id or "")), ("head", str(head_id or ""))):
+        if not _SAFE_RUN_ID_RE.fullmatch(rid):
+            raise KeyError(f"Invalid run_id '{rid}'.")
+        mp = base_dir / f"{rid}.meta.json"
+        if not mp.is_file():
+            raise KeyError(f"Test run '{rid}' not found.")
+        try:
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Corrupted run metadata for '{rid}'.") from exc
+        if not isinstance(meta, dict):
+            raise ValueError(f"Corrupted run metadata for '{rid}'.")
+        lp = base_dir / f"{rid}.log"
+        log_text = lp.read_text(encoding="utf-8", errors="replace") if lp.is_file() else ""
+        metas[key] = meta
+        cases_map[key] = _parse_pytest_case_outcomes(log_text)
+
+    base_cases = cases_map["base"]
+    head_cases = cases_map["head"]
+    base_passed = {k for k, v in base_cases.items() if v == "passed"}
+    base_failed = {k for k, v in base_cases.items() if v in {"failed", "error"}}
+    head_passed = {k for k, v in head_cases.items() if v == "passed"}
+    head_failed = {k for k, v in head_cases.items() if v in {"failed", "error"}}
+    base_all = set(base_cases.keys())
+    head_all = set(head_cases.keys())
+
+    _, _, base_rate = _rate_and_rate_tuple(base_cases)
+    _, _, head_rate = _rate_and_rate_tuple(head_cases)
+    base_dur = metas["base"].get("duration_s")
+    head_dur = metas["head"].get("duration_s")
+    duration_delta: float | None = None
+    if base_dur is not None and head_dur is not None:
+        duration_delta = round(float(head_dur) - float(base_dur), 2)
+
+    return {
+        "base_run": _run_summary_dict(metas["base"], base_cases),
+        "head_run": _run_summary_dict(metas["head"], head_cases),
+        "newly_failed": sorted(head_failed & base_passed),
+        "newly_fixed": sorted(head_passed & base_failed),
+        "still_failed": sorted(head_failed & base_failed),
+        "still_passed_count": len(head_passed & base_passed),
+        "added_cases": sorted(head_all - base_all),
+        "removed_cases": sorted(base_all - head_all),
+        "duration_delta_s": duration_delta,
+        "pass_rate_delta": round(head_rate - base_rate, 4),
+    }
 
 
 def _build_pytest_cmd(suite: str, target: str = "", k: str = "") -> list[str]:
@@ -196,7 +328,8 @@ def _build_pytest_cmd(suite: str, target: str = "", k: str = "") -> list[str]:
 class RunManager:
     """Manages async execution of one test run at a time with live redacted log persistence."""
 
-    def __init__(self) -> None:
+    def __init__(self, runs_dir: Path | None = None) -> None:
+        self.runs_dir = Path(runs_dir) if runs_dir is not None else RUNS_DIR
         self._lock = asyncio.Lock()
         self._active_run_id: str | None = None
         self._active_proc: asyncio.subprocess.Process | None = None
@@ -224,8 +357,8 @@ class RunManager:
             run_id = f"tr_{stamp}_{uuid.uuid4().hex[:6]}"
             commit, branch = _git_info()
             model, gw_host = _active_model_info()
-            RUNS_DIR.mkdir(parents=True, exist_ok=True)
-            lp = _log_path(run_id)
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            lp = _log_path(run_id, self.runs_dir)
             lp.write_text("", encoding="utf-8")
             meta: dict[str, Any] = {
                 "run_id": run_id,
@@ -248,7 +381,7 @@ class RunManager:
                 "counts": {"passed": 0, "failed": 0, "skipped": 0, "deselected": 0, "errors": 0},
                 "log_bytes": 0,
             }
-            _save_meta(meta)
+            _save_meta(meta, self.runs_dir)
             self._active_run_id = run_id
             self._active_task = asyncio.create_task(
                 self._execute(run_id, cmd, meta, git_pull=git_pull, timeout_s=timeout_s)
@@ -265,7 +398,7 @@ class RunManager:
         timeout_s: int = 2400,
     ) -> None:
         t0 = time.monotonic()
-        lp = _log_path(run_id)
+        lp = _log_path(run_id, self.runs_dir)
         cancelled = False
         timed_out = False
         rc = -1
@@ -294,7 +427,7 @@ class RunManager:
                     commit, branch = _git_info()
                     meta["git_commit"] = commit
                     meta["git_branch"] = branch
-                    _save_meta(meta)
+                    _save_meta(meta, self.runs_dir)
 
                 log_fh.write(f">>> {meta['command']}\n\n")
                 log_fh.flush()
@@ -360,7 +493,7 @@ class RunManager:
                 meta["status"] = "cancelled"
             else:
                 meta["status"] = "passed" if rc == 0 else "failed"
-            _save_meta(meta)
+            _save_meta(meta, self.runs_dir)
             self._active_proc = None
             if self._active_run_id == run_id:
                 self._active_run_id = None
@@ -414,6 +547,13 @@ _DASHBOARD_HTML = """<!doctype html>
   .toolbar { padding:10px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; background:var(--card); gap:10px; flex-wrap:wrap; }
   button { background:#21262d; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:5px 10px; cursor:pointer; font-size:12px; }
   button:hover { border-color:var(--accent); }
+  select { background:#0d1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 6px; font-size:12px; max-width:260px; }
+  .cmp-bar { padding:8px 16px; border-bottom:1px solid var(--border); background:#10151c; display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; }
+  .cmp-box { display:none; padding:10px 16px; border-bottom:1px solid var(--border); background:#0f141b; max-height:32vh; overflow:auto; font-size:12px; }
+  .cmp-pill { display:inline-block; padding:1px 6px; border-radius:4px; margin:2px 4px 2px 0; font-size:11px; }
+  .cmp-pill.err { background:#490202; color:var(--err); }
+  .cmp-pill.ok { background:#1b4721; color:var(--ok); }
+  .cmp-pill.mut { background:#21262d; color:var(--muted); }
   pre { margin:0; padding:16px; overflow:auto; flex:1; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12.5px; line-height:1.5; white-space:pre-wrap; word-break:break-word; }
   @media (max-width: 820px) { .layout { grid-template-columns:1fr; height:auto; } .sidebar { max-height:40vh; border-right:0; border-bottom:1px solid var(--border); } pre { min-height:55vh; } }
 </style>
@@ -424,16 +564,25 @@ _DASHBOARD_HTML = """<!doctype html>
     <h1>ForgeAgent 云端测试运行记录</h1>
     <div class="meta" id="hostMeta">加载中…</div>
   </div>
-  <div><button onclick="loadRuns()">刷新列表</button></div>
+  <div><button id="reloadRunsBtn" type="button">刷新列表</button></div>
 </header>
 <div class="layout">
   <div class="sidebar" id="runList"></div>
   <div class="main">
+    <div class="cmp-bar" id="cmpCompareBar">
+      <span class="meta">版本对比</span>
+      <select id="cmpBaseSelect" title="基准运行 (base)"></select>
+      <span class="meta">→</span>
+      <select id="cmpHeadSelect" title="目标运行 (head)"></select>
+      <button id="cmpRunBtn" type="button">对比两版</button>
+      <span id="cmpSummaryLine" class="meta"></span>
+    </div>
+    <div id="cmpResultBox" class="cmp-box"></div>
     <div class="toolbar">
       <div id="selectedMeta" class="meta">选择左侧任意一次运行查看完整日志</div>
       <div>
-        <button onclick="refreshLog()">刷新日志</button>
-        <button onclick="openRawLog()">打开纯文本日志</button>
+        <button id="refreshLogBtn" type="button">刷新日志</button>
+        <button id="openRawLogBtn" type="button">打开纯文本日志</button>
       </div>
     </div>
     <pre id="logView">等待选择运行记录…</pre>
@@ -446,6 +595,10 @@ const authHeaders = token ? { 'Authorization': 'Bearer ' + token } : {};
 const withToken = (url) => token ? (url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token)) : url;
 let selectedId = null;
 let es = null;
+
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 
 async function api(url) {
   const r = await fetch(withToken(url), { headers: authHeaders });
@@ -463,33 +616,120 @@ async function loadHealth() {
   }
 }
 
+function fillCompareSelects(runs) {
+  const baseSel = document.getElementById('cmpBaseSelect');
+  const headSel = document.getElementById('cmpHeadSelect');
+  const prevBase = baseSel.value;
+  const prevHead = headSel.value;
+  baseSel.textContent = '';
+  headSel.textContent = '';
+  for (const r of runs) {
+    const label = `${r.run_id} (${r.status}${r.git_commit ? ' ' + String(r.git_commit).slice(0, 8) : ''})`;
+    const o1 = document.createElement('option');
+    o1.value = r.run_id;
+    o1.textContent = label;
+    baseSel.appendChild(o1);
+    const o2 = document.createElement('option');
+    o2.value = r.run_id;
+    o2.textContent = label;
+    headSel.appendChild(o2);
+  }
+  if (prevBase && runs.some(r => r.run_id === prevBase)) baseSel.value = prevBase;
+  else if (runs.length > 1) baseSel.value = runs[1].run_id;
+  if (prevHead && runs.some(r => r.run_id === prevHead)) headSel.value = prevHead;
+  else if (runs.length) headSel.value = runs[0].run_id;
+}
+
 async function loadRuns() {
   await loadHealth();
   const data = await api('/api/test-runs?limit=50');
+  const runs = data.runs || [];
+  fillCompareSelects(runs);
   const box = document.getElementById('runList');
-  box.innerHTML = '';
-  for (const r of data.runs || []) {
+  box.textContent = '';
+  for (const r of runs) {
     const div = document.createElement('div');
     div.className = 'run-card' + (r.run_id === selectedId ? ' active' : '');
     const c = r.counts || {};
-    div.innerHTML = `
-      <div class="row">
-        <strong style="font-size:12.5px;">${r.run_id}</strong>
-        <span class="badge ${r.status}">${r.status}</span>
-      </div>
-      <div class="meta" style="margin-top:6px;">
-        suite=${r.suite} · commit=${r.git_commit || '-'} · ${r.duration_s != null ? r.duration_s + 's' : '运行中…'}
-      </div>
-      <div class="meta" style="margin-top:3px;">
-        ✓ ${c.passed || 0} passed · ✕ ${c.failed || 0} failed · ↷ ${c.skipped || 0} skipped
-      </div>
-      <div class="meta" style="margin-top:3px;">${(r.started_at || '').replace('T', ' ').slice(0, 19)} UTC</div>
-    `;
-    div.onclick = () => selectRun(r);
+    const row1 = document.createElement('div');
+    row1.className = 'row';
+    const strong = document.createElement('strong');
+    strong.style.fontSize = '12.5px';
+    strong.textContent = r.run_id;
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + String(r.status || '');
+    badge.textContent = r.status || '';
+    row1.appendChild(strong);
+    row1.appendChild(badge);
+    div.appendChild(row1);
+    const m1 = document.createElement('div');
+    m1.className = 'meta';
+    m1.style.marginTop = '6px';
+    m1.textContent = `suite=${r.suite} · commit=${r.git_commit || '-'} · ${r.duration_s != null ? r.duration_s + 's' : '运行中…'}`;
+    div.appendChild(m1);
+    const m2 = document.createElement('div');
+    m2.className = 'meta';
+    m2.style.marginTop = '3px';
+    m2.textContent = `✓ ${c.passed || 0} passed · ✕ ${c.failed || 0} failed · ↷ ${c.skipped || 0} skipped`;
+    div.appendChild(m2);
+    const m3 = document.createElement('div');
+    m3.className = 'meta';
+    m3.style.marginTop = '3px';
+    m3.textContent = `${(r.started_at || '').replace('T', ' ').slice(0, 19)} UTC`;
+    div.appendChild(m3);
+    div.addEventListener('click', () => selectRun(r));
     box.appendChild(div);
   }
-  if (!selectedId && (data.runs || []).length) {
-    selectRun(data.runs[0]);
+  if (!selectedId && runs.length) {
+    selectRun(runs[0]);
+  }
+}
+
+function appendCmpGroup(titleText, items, cls) {
+  const box = document.getElementById('cmpResultBox');
+  const wrap = document.createElement('div');
+  wrap.style.marginTop = '6px';
+  const label = document.createElement('strong');
+  label.textContent = `${titleText} (${items.length})：`;
+  wrap.appendChild(label);
+  if (!items.length) {
+    const none = document.createElement('span');
+    none.className = 'meta';
+    none.textContent = ' 无';
+    wrap.appendChild(none);
+  } else {
+    for (const it of items) {
+      const pill = document.createElement('span');
+      pill.className = 'cmp-pill ' + cls;
+      pill.textContent = it;
+      wrap.appendChild(pill);
+    }
+  }
+  box.appendChild(wrap);
+}
+
+async function runCompare() {
+  const baseId = document.getElementById('cmpBaseSelect').value;
+  const headId = document.getElementById('cmpHeadSelect').value;
+  const summaryEl = document.getElementById('cmpSummaryLine');
+  const box = document.getElementById('cmpResultBox');
+  box.textContent = '';
+  if (!baseId || !headId) {
+    summaryEl.textContent = '请先选择基准与目标运行记录';
+    return;
+  }
+  summaryEl.textContent = '对比中…';
+  try {
+    const d = await api(`/api/test-runs/compare?base=${encodeURIComponent(baseId)}&head=${encodeURIComponent(headId)}`);
+    const rateDelta = ((d.pass_rate_delta || 0) * 100).toFixed(2);
+    const durDelta = d.duration_delta_s != null ? (d.duration_delta_s > 0 ? '+' : '') + d.duration_delta_s + 's' : '-';
+    summaryEl.textContent = `通过率变化 ${d.pass_rate_delta >= 0 ? '+' : ''}${rateDelta}% · 耗时变化 ${durDelta} · 共同通过 ${d.still_passed_count}`;
+    appendCmpGroup('新增失败 (newly_failed)', d.newly_failed || [], 'err');
+    appendCmpGroup('修复回归 (newly_fixed)', d.newly_fixed || [], 'ok');
+    appendCmpGroup('持续失败 (still_failed)', d.still_failed || [], 'mut');
+    box.style.display = 'block';
+  } catch (e) {
+    summaryEl.textContent = '对比失败: ' + e.message;
   }
 }
 
@@ -527,6 +767,10 @@ function openRawLog() {
   window.open(withToken(`/api/test-runs/${encodeURIComponent(selectedId)}/log`), '_blank');
 }
 
+document.getElementById('reloadRunsBtn').addEventListener('click', () => loadRuns());
+document.getElementById('refreshLogBtn').addEventListener('click', () => refreshLog());
+document.getElementById('openRawLogBtn').addEventListener('click', () => openRawLog());
+document.getElementById('cmpRunBtn').addEventListener('click', () => runCompare());
 loadRuns();
 setInterval(loadHealth, 10000);
 </script>
@@ -535,9 +779,15 @@ setInterval(loadHealth, 10000);
 """
 
 
-def create_runner_app(*, require_write_token: str = "", require_read_token: bool = False) -> FastAPI:
+def create_runner_app(
+    *,
+    require_write_token: str = "",
+    require_read_token: bool = False,
+    runs_dir: Path | None = None,
+) -> FastAPI:
+    active_runs_dir = Path(runs_dir) if runs_dir is not None else RUNS_DIR
     app = FastAPI(title="ForgeAgent Test Runner & Log API")
-    mgr = RunManager()
+    mgr = RunManager(runs_dir=active_runs_dir)
 
     def _check_auth(request: Request, authorization: str | None, x_forge_token: str | None, *, is_write: bool) -> None:
         if not require_write_token:
@@ -575,7 +825,7 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
             "model": model,
             "gateway_host": gw_host,
             "active_run_id": mgr.active_run_id,
-            "runs_dir": str(RUNS_DIR),
+            "runs_dir": str(active_runs_dir),
         }
 
     @app.get("/api/test-runs")
@@ -588,7 +838,7 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
         x_forge_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(request, authorization, x_forge_token, is_write=False)
-        runs = list_run_records(limit=limit, suite=suite.strip(), status=status.strip())
+        runs = list_run_records(limit=limit, suite=suite.strip(), status=status.strip(), runs_dir=active_runs_dir)
         return {
             "host": socket.gethostname(),
             "active_run_id": mgr.active_run_id,
@@ -605,16 +855,32 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
         x_forge_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(request, authorization, x_forge_token, is_write=False)
-        runs = list_run_records(limit=1, suite=suite.strip())
+        runs = list_run_records(limit=1, suite=suite.strip(), runs_dir=active_runs_dir)
         if not runs:
             raise HTTPException(status_code=404, detail="No test runs recorded yet.")
         latest = runs[0]
-        lp = _log_path(latest["run_id"])
+        lp = _log_path(latest["run_id"], active_runs_dir)
         tail_text = ""
         if lp.is_file():
             lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
             tail_text = "\n".join(lines[-tail:])
         return {"run": latest, "log_tail": tail_text}
+
+    @app.get("/api/test-runs/compare")
+    async def api_compare_runs(
+        request: Request,
+        base: str = Query(..., min_length=4, max_length=64),
+        head: str = Query(..., min_length=4, max_length=64),
+        authorization: str | None = Header(default=None),
+        x_forge_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(request, authorization, x_forge_token, is_write=False)
+        try:
+            return compare_run_records(base, head, runs_dir=active_runs_dir)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/test-runs/{run_id}")
     async def api_get_run(
@@ -624,7 +890,7 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
         x_forge_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(request, authorization, x_forge_token, is_write=False)
-        meta = _load_meta(run_id)
+        meta = _load_meta(run_id, active_runs_dir)
         if meta is None:
             raise HTTPException(status_code=404, detail=f"Test run '{run_id}' not found.")
         return {"run": meta}
@@ -641,10 +907,10 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
         x_forge_token: str | None = Header(default=None),
     ) -> Any:
         _check_auth(request, authorization, x_forge_token, is_write=False)
-        meta = _load_meta(run_id)
+        meta = _load_meta(run_id, active_runs_dir)
         if meta is None:
             raise HTTPException(status_code=404, detail=f"Test run '{run_id}' not found.")
-        lp = _log_path(run_id)
+        lp = _log_path(run_id, active_runs_dir)
         if not lp.is_file():
             content = ""
             total_bytes = 0
@@ -681,13 +947,13 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
         x_forge_token: str | None = Header(default=None),
     ) -> StreamingResponse:
         _check_auth(request, authorization, x_forge_token, is_write=False)
-        meta = _load_meta(run_id)
+        meta = _load_meta(run_id, active_runs_dir)
         if meta is None:
             raise HTTPException(status_code=404, detail=f"Test run '{run_id}' not found.")
 
         async def _gen():
             pos = 0
-            lp = _log_path(run_id)
+            lp = _log_path(run_id, active_runs_dir)
             while True:
                 if await request.is_disconnected():
                     break
@@ -704,7 +970,7 @@ def create_runner_app(*, require_write_token: str = "", require_read_token: bool
                         )
                         yield f"event: log\ndata: {payload}\n\n"
                         continue
-                cur = _load_meta(run_id)
+                cur = _load_meta(run_id, active_runs_dir)
                 if cur and cur.get("status") != "running":
                     yield f"event: done\ndata: {json.dumps(cur, ensure_ascii=False)}\n\n"
                     break
