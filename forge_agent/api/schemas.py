@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from forge_agent.core.providers import DEFAULT_COMPLETIONS_PATH
+
+_MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 class CreateSessionRequest(BaseModel):
@@ -164,10 +167,22 @@ class ConnectMCPServerRequest(BaseModel):
     cwd: str | None = None
     url: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
-    timeout: float = 30.0
+    timeout: float = Field(default=30.0, ge=0.5, le=300.0, allow_inf_nan=False)
     policy: Literal["default", "read_only", "require_approval", "deny"] = "default"
     circuit_breaker_threshold: int = Field(default=3, ge=1, le=20)
-    circuit_breaker_cooldown_s: float = Field(default=60.0, ge=1.0, le=3600.0)
+    circuit_breaker_cooldown_s: float = Field(default=60.0, ge=1.0, le=3600.0, allow_inf_nan=False)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):
+            raise ValueError("MCP server name must not contain control characters.")
+        cleaned = v.strip()
+        if not cleaned or ".." in cleaned or not _MCP_SERVER_NAME_RE.fullmatch(cleaned):
+            raise ValueError(
+                "MCP server name must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ and must not contain '..'."
+            )
+        return cleaned
 
 
 class UpdateMCPServerPolicyRequest(BaseModel):

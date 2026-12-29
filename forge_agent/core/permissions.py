@@ -60,15 +60,20 @@ def _normalize_rel_path(raw: str) -> str:
 def _extract_patch_paths(patch_text: str) -> list[str]:
     paths: list[str] = []
     for line in str(patch_text or "").splitlines():
+        cand = ""
         if line.startswith(("--- ", "+++ ")):
             cand = line[4:].strip().split("\t", 1)[0].strip()
-            if not cand or cand in {"/dev/null", "dev/null"}:
-                continue
-            if cand.startswith(("a/", "b/")):
-                cand = cand[2:]
-            norm = _normalize_rel_path(cand)
-            if norm and norm not in paths:
-                paths.append(norm)
+        elif line.startswith(
+            ("*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:")
+        ):
+            cand = line.split(":", 1)[1].strip()
+        if not cand or cand in {"/dev/null", "dev/null"}:
+            continue
+        if cand.startswith(("a/", "b/")):
+            cand = cand[2:]
+        norm = _normalize_rel_path(cand)
+        if norm and norm not in paths:
+            paths.append(norm)
     return paths
 
 

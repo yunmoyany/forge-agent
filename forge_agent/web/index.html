@@ -1070,8 +1070,8 @@
         <div class="row" style="justify-content:space-between;align-items:center;">
           <span style="font-size:12px;color:var(--ink-3);">接入方式</span>
           <div class="pill-switch">
-            <button type="button" class="active" id="mcpModeFormBtn" onclick="setMcpSheetTab('add')">表单配置</button>
-            <button type="button" id="mcpModeJsonBtn" onclick="setMcpSheetTab('import')">JSON 导入</button>
+            <button type="button" class="active" id="mcpModeFormBtn" data-action="set-mcp-tab" data-arg="add">表单配置</button>
+            <button type="button" id="mcpModeJsonBtn" data-action="set-mcp-tab" data-arg="import">JSON 导入</button>
           </div>
         </div>
 
@@ -1613,7 +1613,24 @@
       }
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || res.statusText);
+        let msg = res.statusText;
+        if (Array.isArray(err.detail)) {
+          msg = err.detail.map(item => {
+            if (item && typeof item === 'object') {
+              const rawLoc = Array.isArray(item.loc) ? item.loc : [];
+              const locParts = rawLoc.filter(p => p !== 'body');
+              const loc = (locParts.length ? locParts : rawLoc).join('.');
+              const text = item.msg || item.message || JSON.stringify(item);
+              return loc ? `${loc}: ${text}` : text;
+            }
+            return String(item);
+          }).join('; ') || res.statusText;
+        } else if (typeof err.detail === 'string' && err.detail.trim()) {
+          msg = err.detail;
+        } else if (err.detail && typeof err.detail === 'object') {
+          msg = err.detail.msg || err.detail.message || JSON.stringify(err.detail);
+        }
+        throw new Error(msg);
       }
       return res.json();
     }
@@ -3696,7 +3713,7 @@
       $('sbSkillsCount').textContent = String(enabledCount);
       $('sbMcpCount').textContent = String(mcpTools.length);
 
-      const hasDemo = mcpServers.some(s => s.name === 'demo-inspector' && s.status === 'connected');
+      const hasDemo = mcpServers.some(s => s.name === 'demo-inspector' && (s.status === 'connected' || s.status === 'degraded'));
       const demoBtn = $('modalDemoMcpBtn');
       if (demoBtn) {
         demoBtn.textContent = hasDemo ? '断开示例 MCP' : '+ 一键挂载';
@@ -3704,6 +3721,14 @@
       }
 
       renderMcpServersModalList(mcpServers);
+      if (selectedMcpServer && $('mcpSheetBackdrop')?.classList.contains('open')) {
+        const synced = mcpServers.find(s => s.name === selectedMcpServer.name);
+        if (synced) {
+          openMcpDetailSheet(synced.name);
+        } else {
+          closeMcpSheet();
+        }
+      }
     }
 
     /* ==================== IN-PLACE WORKSPACE VIEW ROUTER ==================== */
@@ -4095,6 +4120,7 @@
     };
 
     window.closeMcpSheet = () => {
+      selectedMcpServer = null;
       $('mcpSheetBackdrop')?.classList.remove('open');
     };
 
@@ -4160,12 +4186,19 @@
       const errBox = $('mcpDetailError');
       const h = s.health || {};
       const errMsg = s.error || h.last_error || '';
+      const isError = s.status === 'error';
+      const curPol = s.policy || 'default';
       if (errMsg) {
         errBox.className = 'test-box show err';
         errBox.textContent = errMsg;
       } else {
         errBox.className = 'test-box';
         errBox.textContent = '';
+      }
+      const useBtn = $('mcpDetailUseBtn');
+      if (useBtn) {
+        useBtn.disabled = isError;
+        useBtn.style.display = isError ? 'none' : '';
       }
       const healthBar = $('mcpDetailHealthBar');
       if (healthBar) {
@@ -4177,18 +4210,15 @@
         const totalCalls = Number(h.total_calls || 0);
         const failPct = (Number(h.failure_rate || 0) * 100).toFixed(1);
         const avgMs = Number(h.avg_latency_ms || 0).toFixed(0);
-        const curPol = s.policy || 'default';
-        const resetBtn = (cState === 'open' || cState === 'half_open' || Number(h.consecutive_failures || 0) > 0)
+        const resetBtn = (!isError && (cState === 'open' || cState === 'half_open' || Number(h.consecutive_failures || 0) > 0))
           ? `<button type="button" class="skill-install-btn" data-action="reset-mcp-circuit" data-arg="${esc(s.name)}">重置熔断</button>`
           : '';
-        healthBar.innerHTML = `
-          <div class="skill-md-card" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
-            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
-              <span class="pill ${cCls}" style="font-size:11px;">${esc(cLabel)}</span>
-              <span style="font-size:11.5px;color:var(--ink-2);font-family:var(--mono);">调用 ${totalCalls} · 失败率 ${failPct}% · 均耗时 ${avgMs}ms</span>
-              ${resetBtn}
-            </div>
-            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
+        const policyRow = isError
+          ? `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
+              <span style="font-size:12px;color:var(--ink-3);">服务端权限策略</span>
+              <span style="font-size:11.5px;color:var(--ink-3);">服务未连接，请重新配置后调整策略</span>
+            </div>`
+          : `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
               <span style="font-size:12px;color:var(--ink-2);">服务端权限策略</span>
               <select data-change-action="update-mcp-policy" data-arg="${esc(s.name)}" style="max-width:240px;font-size:12px;">
                 <option value="default" ${curPol === 'default' ? 'selected' : ''}>default（按 readOnlyHint）</option>
@@ -4196,7 +4226,15 @@
                 <option value="require_approval" ${curPol === 'require_approval' ? 'selected' : ''}>require_approval（全部需审批）</option>
                 <option value="deny" ${curPol === 'deny' ? 'selected' : ''}>deny（全部拒绝）</option>
               </select>
+            </div>`;
+        healthBar.innerHTML = `
+          <div class="skill-md-card" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
+            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
+              <span class="pill ${cCls}" style="font-size:11px;">${esc(cLabel)}</span>
+              <span style="font-size:11.5px;color:var(--ink-2);font-family:var(--mono);">调用 ${totalCalls} · 失败率 ${failPct}% · 均耗时 ${avgMs}ms</span>
+              ${resetBtn}
             </div>
+            ${policyRow}
           </div>
         `;
       }
@@ -4211,11 +4249,21 @@
             const metricLine = tCalls > 0
               ? `<div style="margin-top:5px;font-size:11px;color:var(--ink-3);font-family:var(--mono);">调用 ${tCalls} 次 · 均耗时 ${tAvgMs}ms · 失败率 ${tFailPct}%${tm.short_circuited ? ` · 熔断拦截 ${tm.short_circuited}` : ''}</div>`
               : `<div style="margin-top:5px;font-size:11px;color:var(--ink-3);font-family:var(--mono);">暂无调用记录 · 延迟 0ms · 失败率 0.0%</div>`;
+            let permPillHtml;
+            if (curPol === 'deny') {
+              permPillHtml = '<span class="pill err" style="font-size:10px;">策略禁用</span>';
+            } else if (curPol === 'read_only' && !t.read_only) {
+              permPillHtml = '<span class="pill err" style="font-size:10px;">只读策略禁止</span>';
+            } else if (curPol === 'require_approval') {
+              permPillHtml = '<span class="pill warn" style="font-size:10px;">策略强制审批</span>';
+            } else {
+              permPillHtml = `<span class="pill ${t.read_only ? 'ok' : 'warn'}" style="font-size:10px;">${t.read_only ? '只读自动放行' : '需审批'}</span>`;
+            }
             return `
             <div class="skill-md-card" style="padding:11px 13px;">
               <div class="row" style="justify-content:space-between;margin-bottom:4px;">
                 <span style="font-family:var(--mono);font-size:12.5px;font-weight:600;color:var(--ink);">${esc(t.qualified_name || ('mcp__' + s.name + '__' + t.name))}</span>
-                <span class="pill ${t.read_only ? 'ok' : 'warn'}" style="font-size:10px;">${t.read_only ? '只读自动放行' : '需审批'}</span>
+                ${permPillHtml}
               </div>
               <div style="font-size:12px;color:var(--ink-2);line-height:1.5;">${esc(t.description || '无描述')}</div>
               ${metricLine}
@@ -4293,7 +4341,7 @@
       }
 
       if (recBox) {
-        const hasDemo = allServers.some(s => s.name === 'demo-inspector' && s.status === 'connected');
+        const hasDemo = allServers.some(s => s.name === 'demo-inspector' && (s.status === 'connected' || s.status === 'degraded'));
         const filteredTpl = MCP_TEMPLATES.filter(t => !q || (t.title + ' ' + t.desc + ' ' + t.tags.join(' ')).toLowerCase().includes(q));
         recBox.innerHTML = filteredTpl.map(tpl => {
           const tagsHtml = tpl.tags.map(t => `<span>${esc(t)}</span>`).join('');
@@ -4335,6 +4383,7 @@
     window.disconnectMcp = async (name) => {
       try {
         await api(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        selectedMcpServer = null;
         closeMcpSheet();
         await refreshCapabilities();
         showToast(`已断开 MCP 服务 "${name}"`, 'ok');
@@ -4345,7 +4394,7 @@
 
     window.toggleDemoMcp = async (wantConnect = null) => {
       const servers = (state.capabilities && state.capabilities.mcp_servers) || [];
-      const isConnected = servers.some(s => s.name === 'demo-inspector' && s.status === 'connected');
+      const isConnected = servers.some(s => s.name === 'demo-inspector' && (s.status === 'connected' || s.status === 'degraded'));
       const connect = wantConnect === null ? !isConnected : Boolean(wantConnect);
       try {
         if (!connect) {
@@ -4375,6 +4424,13 @@
         showToast(`已更新 MCP "${name}" 策略为 ${policy}`, 'ok');
       } catch (e) {
         showToast('更新 MCP 策略失败: ' + e.message, 'err');
+        try {
+          await refreshCapabilities();
+        } catch (_) {
+          if (selectedMcpServer && selectedMcpServer.name === name) {
+            openMcpDetailSheet(name);
+          }
+        }
       }
     };
 
@@ -4388,6 +4444,9 @@
         showToast(`已重置 MCP "${name}" 熔断器`, 'ok');
       } catch (e) {
         showToast('重置熔断器失败: ' + e.message, 'err');
+        try {
+          await refreshCapabilities();
+        } catch (_) {}
       }
     };
 
@@ -7726,28 +7785,32 @@
         wrap.appendChild(svg);
         return;
       }
-      const items = series.slice(-30);
+      const items = series;
       const maxTok = Math.max(1, ...items.map(d => Number(d.prompt_tokens || 0)));
       const baseY = 132;
       const maxH = 104;
       const slot = 600 / items.length;
+      const bgW = Math.max(2, slot - 4);
+      const fgW = Math.max(1, bgW - 2);
       items.forEach((d, i) => {
         const x = 28 + i * slot;
+        const bgX = x + Math.max(0.5, (slot - bgW) / 2);
+        const fgX = bgX + (bgW - fgW) / 2;
         const pH = Math.max(1, Math.round((Number(d.prompt_tokens || 0) / maxTok) * maxH));
         const cH = Math.max(0, Math.round((Number(d.cached_tokens || 0) / maxTok) * maxH));
         const bg = document.createElementNS(ns, 'rect');
-        bg.setAttribute('x', String(x + 1));
+        bg.setAttribute('x', String(bgX));
         bg.setAttribute('y', String(baseY - pH));
-        bg.setAttribute('width', String(Math.max(2, slot - 4)));
+        bg.setAttribute('width', String(bgW));
         bg.setAttribute('height', String(pH));
         bg.setAttribute('rx', '2');
         bg.setAttribute('fill', 'var(--border-strong)');
         bg.setAttribute('opacity', '0.55');
         svg.appendChild(bg);
         const fg = document.createElementNS(ns, 'rect');
-        fg.setAttribute('x', String(x + 3));
+        fg.setAttribute('x', String(fgX));
         fg.setAttribute('y', String(baseY - cH));
-        fg.setAttribute('width', String(Math.max(1, slot - 8)));
+        fg.setAttribute('width', String(fgW));
         fg.setAttribute('height', String(cH));
         fg.setAttribute('rx', '2');
         fg.setAttribute('fill', 'var(--warm)');
@@ -7982,6 +8045,7 @@
         case 'preview-rec-skill': previewRecommendedSkill(a1); break;
         case 'install-rec-skill': installRecommendedSkill(a1); break;
         case 'open-mcp-detail': openMcpDetailSheet(a1); break;
+        case 'set-mcp-tab': setMcpSheetTab(a1); break;
         case 'disconnect-mcp': disconnectMcp(a1); break;
         case 'reset-mcp-circuit': resetMcpCircuit(a1); break;
         case 'open-mcp-template': openMcpTemplate(a1); break;

@@ -53,6 +53,9 @@ ROLE_MODEL_SETTINGS_MAP: dict[str, str] = {
 }
 
 
+_PENDING_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
+
+
 async def close_llm_clients(clients: Iterable[Any]) -> None:
     """Idempotently close a collection of LLM clients without leaking HTTP pools."""
     seen: set[int] = set()
@@ -69,6 +72,44 @@ async def close_llm_clients(clients: Iterable[Any]) -> None:
                 await asyncio.wait_for(closer(), timeout=5.0)
             except BaseException:
                 pass
+
+
+def _schedule_or_close_llm_clients(clients: list[Any]) -> None:
+    """Close already-created async LLM clients from a synchronous cleanup path."""
+    if not clients:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            asyncio.run(close_llm_clients(list(clients)))
+        except BaseException:
+            pass
+        return
+    task = loop.create_task(close_llm_clients(list(clients)))
+    _PENDING_CLOSE_TASKS.add(task)
+    task.add_done_callback(_PENDING_CLOSE_TASKS.discard)
+
+
+def _validate_resolved_credentials(creds: dict[str, str], *, role: str) -> None:
+    """Ensure resolved credentials for `role` contain non-empty api_key, base_url, and model."""
+    clean_url = str(creds.get("base_url") or "").strip()
+    clean_model = str(creds.get("model") or "").strip()
+    clean_key = str(creds.get("api_key") or "").strip()
+    if not clean_key and is_local_base_url(clean_url, str(creds.get("provider_type") or "")):
+        clean_key = "ollama-local"
+    if not clean_key:
+        raise ValueError(
+            f"Role '{role}' is missing an API key. Configure a provider or OPENAI_API_KEY."
+        )
+    if not clean_url:
+        raise ValueError(
+            f"Role '{role}' is missing an API base URL. Configure a provider gateway URL."
+        )
+    if not clean_model:
+        raise ValueError(
+            f"Role '{role}' is missing a model name. Configure a default or role model."
+        )
 
 
 class RuntimeLLMConfig:
@@ -725,6 +766,10 @@ class RuntimeLLMConfig:
         created: list[LLMClient] = []
         # Pre-resolve and validate credentials for every role BEFORE instantiating any client pool,
         # so credential resolution errors never leave partially created unreturned clients.
+        main_creds = self.resolve_credentials(provider_id=provider_id, model=fallback_model)
+        if main_llm is None:
+            _validate_resolved_credentials(main_creds, role="main")
+
         role_plans: dict[str, tuple[tuple[str, str, str, str], str, str | None] | None] = {}
         for role in ("explorer", "reviewer", "worker", "compactor"):
             override = self.role_model_override(role)
@@ -733,6 +778,7 @@ class RuntimeLLMConfig:
                 continue
             eff_pid = self._resolve_role_provider_id(override, provider_id)
             rc = self.resolve_credentials(provider_id=eff_pid, model=override)
+            _validate_resolved_credentials(rc, role=role)
             rkey = (
                 str(rc.get("base_url") or "").strip().rstrip("/"),
                 str(rc.get("completions_path") or "").strip(),
@@ -741,47 +787,50 @@ class RuntimeLLMConfig:
             )
             role_plans[role] = (rkey, override, eff_pid)
 
-        primary = main_llm
-        if primary is None:
-            primary = self.build_client(
-                provider=provider,
-                model=fallback_model,
-                provider_id=provider_id,
-            )
-            created.append(primary)
-
-        main_creds = self.resolve_credentials(provider_id=provider_id, model=fallback_model)
-        main_url = (
-            getattr(primary, "raw_base_url", "")
-            or getattr(primary, "base_url", "")
-            or main_creds["base_url"]
-        )
-        main_key = (
-            str(main_url).strip().rstrip("/"),
-            str(main_creds.get("completions_path") or "").strip(),
-            str(main_creds.get("api_key") or ""),
-            (getattr(primary, "model", "") or main_creds["model"]).strip(),
-        )
-        pool: dict[tuple[str, str, str, str], LLMClient] = {main_key: primary}
-        by_role: dict[str, LLMClient] = {"main": primary}
-
-        for role in ("explorer", "reviewer", "worker", "compactor"):
-            plan = role_plans[role]
-            if plan is None:
-                by_role[role] = primary
-                continue
-            role_key, override, eff_pid = plan
-            if role_key in pool:
-                by_role[role] = pool[role_key]
-            else:
-                client = self.build_client(
+        try:
+            primary = main_llm
+            if primary is None:
+                primary = self.build_client(
                     provider=provider,
-                    model=override,
-                    provider_id=eff_pid,
+                    model=fallback_model,
+                    provider_id=provider_id,
                 )
-                pool[role_key] = client
-                created.append(client)
-                by_role[role] = client
+                created.append(primary)
+
+            main_url = (
+                getattr(primary, "raw_base_url", "")
+                or getattr(primary, "base_url", "")
+                or main_creds["base_url"]
+            )
+            main_key = (
+                str(main_url).strip().rstrip("/"),
+                str(main_creds.get("completions_path") or "").strip(),
+                str(main_creds.get("api_key") or ""),
+                (getattr(primary, "model", "") or main_creds["model"]).strip(),
+            )
+            pool: dict[tuple[str, str, str, str], LLMClient] = {main_key: primary}
+            by_role: dict[str, LLMClient] = {"main": primary}
+
+            for role in ("explorer", "reviewer", "worker", "compactor"):
+                plan = role_plans[role]
+                if plan is None:
+                    by_role[role] = primary
+                    continue
+                role_key, override, eff_pid = plan
+                if role_key in pool:
+                    by_role[role] = pool[role_key]
+                else:
+                    client = self.build_client(
+                        provider=provider,
+                        model=override,
+                        provider_id=eff_pid,
+                    )
+                    pool[role_key] = client
+                    created.append(client)
+                    by_role[role] = client
+        except BaseException:
+            _schedule_or_close_llm_clients(created)
+            raise
 
         return by_role, created
 

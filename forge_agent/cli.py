@@ -32,6 +32,7 @@ from forge_agent.core.model_limits import ensure_model_limits, resolve_model_lim
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
+from forge_agent.core.redaction import redact_text
 from forge_agent.paths import get_default_workspace
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.repomap import build_repo_map
@@ -71,6 +72,16 @@ def _configure_windows_console() -> None:
 
 _configure_windows_console()
 console = Console()
+
+
+def _validate_sandbox_option(sandbox: str | None) -> str | None:
+    if sandbox is None:
+        return None
+    clean = sandbox.strip().lower()
+    if clean not in {"local", "docker"}:
+        console.print(f"[red]Unsupported --sandbox '{sandbox}'. Use local or docker.[/red]")
+        raise typer.Exit(code=1)
+    return clean
 
 
 @app.callback()
@@ -169,6 +180,7 @@ def run(
     if fmt not in {"text", "json", "stream-json"}:
         console.print(f"[red]Unsupported --output-format '{output_format}'. Use text, json, or stream-json.[/red]")
         raise typer.Exit(code=1)
+    clean_sandbox = _validate_sandbox_option(sandbox)
 
     try:
         exit_code = asyncio.run(
@@ -177,7 +189,7 @@ def run(
                 workspace,
                 provider,
                 model,
-                sandbox,
+                clean_sandbox,
                 None if bare else mcp_config,
                 False if bare else (not no_explorer),
                 plan,
@@ -190,6 +202,7 @@ def run(
                 provider_id,
                 require_verification,
                 require_task,
+                bare,
             )
         )
     except KeyboardInterrupt:
@@ -217,6 +230,7 @@ async def _run_async(
     provider_id: str | None = None,
     require_verification: bool = False,
     required_task_ids: list[str] | None = None,
+    bare: bool = False,
 ) -> int:
     cfg = get_settings()
     llm_cfg = RuntimeLLMConfig(cfg)
@@ -276,7 +290,7 @@ async def _run_async(
     )
     try:
         llm = role_clients["main"]
-        mcp_path_str = mcp_config or ("" if quiet_chrome and mcp_config is None else cfg.forge_mcp_config.strip())
+        mcp_path_str = "" if bare else (mcp_config or ("" if quiet_chrome and mcp_config is None else cfg.forge_mcp_config.strip()))
         if mcp_path_str:
             mcp_path = Path(mcp_path_str).resolve()
             if mcp_path.exists():
@@ -298,6 +312,7 @@ async def _run_async(
             store=store,
             approvals=ApprovalManager(store=store),
             require_approval_for_edits=not auto_approve,
+            permission_mode="turbo" if auto_approve else cfg.forge_permission_mode,
             plan_only=plan_only,
             agent_mode=agent_mode,
             mcp_manager=mcp_manager,
@@ -824,11 +839,18 @@ async def handle_repl_command(
         return False, res.text or "(No source symbols discovered.)"
 
     if cmd == "/diff":
-        import subprocess
-
         try:
+            base_git = [
+                "git",
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotepath=false",
+            ]
             p = subprocess.run(
-                ["git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "diff", "--stat", "--no-ext-diff", "--no-textconv"],
+                [*base_git, "diff", "--stat", "--no-ext-diff", "--no-textconv", "HEAD"],
                 cwd=str(state.workspace),
                 capture_output=True,
                 text=True,
@@ -836,9 +858,30 @@ async def handle_repl_command(
                 errors="replace",
                 timeout=5,
             )
-            out = (p.stdout or "").strip()
-            return False, out or "(No uncommitted git diff.)"
-        except OSError as exc:
+            if p.returncode == 0:
+                out = (p.stdout or "").strip()
+                return False, out or "(No uncommitted git diff.)"
+            # Fallback on unborn HEAD: combine staged and unstaged stats
+            diff_parts: list[str] = []
+            for extra in (["--cached"], []):
+                p2 = subprocess.run(
+                    [*base_git, "diff", "--stat", "--no-ext-diff", "--no-textconv", *extra],
+                    cwd=str(state.workspace),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                )
+                if p2.returncode == 0 and (p2.stdout or "").strip():
+                    diff_parts.append(p2.stdout.strip())
+            if diff_parts:
+                return False, "\n".join(diff_parts)
+            err_msg = (p.stderr or "").strip()
+            if err_msg and "not a git repository" in err_msg.lower():
+                return False, f"git diff unavailable: {err_msg}"
+            return False, "(No uncommitted git diff.)"
+        except (OSError, subprocess.SubprocessError) as exc:
             return False, f"git diff unavailable: {exc}"
 
     if cmd == "/review":
@@ -999,8 +1042,9 @@ def chat(
     auto_approve: bool = typer.Option(False, "--auto-approve", "-y", help="Auto-approve HITL prompts"),
 ) -> None:
     """Start an interactive multi-turn terminal REPL session (`forge chat`)."""
+    clean_sandbox = _validate_sandbox_option(sandbox)
     try:
-        asyncio.run(_chat_repl_async(workspace, provider, model, sandbox, mode, resume, auto_approve, provider_id))
+        asyncio.run(_chat_repl_async(workspace, provider, model, clean_sandbox, mode, resume, auto_approve, provider_id))
     except KeyboardInterrupt:
         console.print("\n[dim]Bye.[/dim]")
         raise typer.Exit(code=130)
@@ -1088,24 +1132,28 @@ async def _chat_repl_async(
                         )
                     except Exception:
                         pass
-                should_exit, msg = await handle_repl_command(
-                    line,
-                    state=repl_state,
-                    store=store,
-                    provider=chosen_provider,
-                    model=chosen_model,
-                    sandbox_mode=chosen_sandbox,
-                    compact_threshold=resolve_session_compact_threshold(
-                        cfg, chosen_model, base_url=llm_base_url
-                    ),
-                    provider_id=chosen_provider_id,
-                    llm=llm,
-                    reviewer_llm=role_clients.get("reviewer"),
-                    compactor_llm=role_clients.get("compactor"),
-                    base_url=llm_base_url,
-                    api_key=llm_api_key,
-                    permission_store=perm_store,
-                )
+                try:
+                    should_exit, msg = await handle_repl_command(
+                        line,
+                        state=repl_state,
+                        store=store,
+                        provider=chosen_provider,
+                        model=chosen_model,
+                        sandbox_mode=chosen_sandbox,
+                        compact_threshold=resolve_session_compact_threshold(
+                            cfg, chosen_model, base_url=llm_base_url
+                        ),
+                        provider_id=chosen_provider_id,
+                        llm=llm,
+                        reviewer_llm=role_clients.get("reviewer"),
+                        compactor_llm=role_clients.get("compactor"),
+                        base_url=llm_base_url,
+                        api_key=llm_api_key,
+                        permission_store=perm_store,
+                    )
+                except Exception as exc:
+                    console.print(f"[red]Command error:[/red] {redact_text(str(exc))}")
+                    continue
                 if msg:
                     console.print(msg)
                 if should_exit:
@@ -1118,56 +1166,62 @@ async def _chat_repl_async(
                 if cmd_obj is not None:
                     line = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
 
-            harness, _ = assemble_harness(
-                cfg=cfg,
-                llm=llm,
-                explorer_llm=role_clients.get("explorer"),
-                reviewer_llm=role_clients.get("reviewer"),
-                worker_llm=role_clients.get("worker"),
-                compactor_llm=role_clients.get("compactor"),
-                sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
-                store=store,
-                approvals=ApprovalManager(store=store),
-                require_approval_for_edits=not auto_approve,
-                agent_mode=repl_state.mode,
-                permission_store=perm_store,
-                session_id=repl_state.session_id,
-            )
+            try:
+                harness, _ = assemble_harness(
+                    cfg=cfg,
+                    llm=llm,
+                    explorer_llm=role_clients.get("explorer"),
+                    reviewer_llm=role_clients.get("reviewer"),
+                    worker_llm=role_clients.get("worker"),
+                    compactor_llm=role_clients.get("compactor"),
+                    sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
+                    store=store,
+                    approvals=ApprovalManager(store=store),
+                    require_approval_for_edits=not auto_approve,
+                    permission_mode="turbo" if auto_approve else cfg.forge_permission_mode,
+                    agent_mode=repl_state.mode,
+                    permission_store=perm_store,
+                    session_id=repl_state.session_id,
+                )
 
-            async def _on_event(ev: AgentEvent) -> None:
-                if ev.type == EventType.LLM_STREAM_RESET:
-                    console.print("\n[yellow]Stream interrupted. Discard the previous draft.[/yellow]")
-                elif ev.type == EventType.LLM_DELTA:
-                    console.print(ev.payload.get("delta", ""), end="")
-                elif ev.type == EventType.LLM_COMPLETED:
-                    console.print()
-                elif ev.type == EventType.TOOL_CALL_REQUESTED:
-                    console.print(f"[dim]  -> {ev.payload.get('name')}({json.dumps(ev.payload.get('arguments', {}), ensure_ascii=False)[:100]})[/dim]")
+                async def _on_event(ev: AgentEvent) -> None:
+                    if ev.type == EventType.LLM_STREAM_RESET:
+                        console.print("\n[yellow]Stream interrupted. Discard the previous draft.[/yellow]")
+                    elif ev.type == EventType.LLM_DELTA:
+                        console.print(ev.payload.get("delta", ""), end="")
+                    elif ev.type == EventType.LLM_COMPLETED:
+                        console.print()
+                    elif ev.type == EventType.TOOL_CALL_REQUESTED:
+                        console.print(f"[dim]  -> {ev.payload.get('name')}({json.dumps(ev.payload.get('arguments', {}), ensure_ascii=False)[:100]})[/dim]")
 
-            async def _resolver(req: dict[str, Any]) -> ApprovalResult:
-                if auto_approve:
-                    return ApprovalResult(approved=True)
-                console.print(f"[yellow]Approval required:[/yellow] {req['tool_name']} — {req['reason']}")
-                try:
-                    ans = console.input("[bold yellow]Approve? [y/N/a(always)]: [/bold yellow]").strip().lower()
-                except (KeyboardInterrupt, EOFError, click.Abort):
-                    console.print("\n[yellow]Approval cancelled by user.[/yellow]")
-                    raise asyncio.CancelledError("Approval cancelled by user")
-                if ans in {"a", "always"}:
-                    rule = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
-                    perm_store.add_rule("allow", rule)
-                    return ApprovalResult(approved=True, comment=f"Always allowed ({rule})")
-                return ApprovalResult(approved=ans in {"y", "yes"})
+                async def _resolver(req: dict[str, Any]) -> ApprovalResult:
+                    if auto_approve:
+                        return ApprovalResult(approved=True)
+                    console.print(f"[yellow]Approval required:[/yellow] {req['tool_name']} — {req['reason']}")
+                    try:
+                        ans = console.input("[bold yellow]Approve? [y/N/a(always)]: [/bold yellow]").strip().lower()
+                    except (KeyboardInterrupt, EOFError, click.Abort):
+                        console.print("\n[yellow]Approval cancelled by user.[/yellow]")
+                        raise asyncio.CancelledError("Approval cancelled by user")
+                    if ans in {"a", "always"}:
+                        rule = derive_permission_rule(req["tool_name"], req.get("arguments") or {})
+                        perm_store.add_rule("allow", rule)
+                        return ApprovalResult(approved=True, comment=f"Always allowed ({rule})")
+                    return ApprovalResult(approved=ans in {"y", "yes"})
 
-            res = await harness.run(
-                session_id=repl_state.session_id,
-                user_input=line,
-                on_event=_on_event,
-                inline_approval_resolver=_resolver,
-            )
-            console.print(
-                f"[dim][{res.status} | {res.acceptance} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
-            )
+                res = await harness.run(
+                    session_id=repl_state.session_id,
+                    user_input=line,
+                    on_event=_on_event,
+                    inline_approval_resolver=_resolver,
+                )
+                console.print(
+                    f"[dim][{res.status} | {res.acceptance} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
+                )
+            except asyncio.CancelledError:
+                console.print("[yellow]Turn cancelled.[/yellow]")
+            except Exception as exc:
+                console.print(f"[red]Error:[/red] {redact_text(str(exc))}")
     finally:
         await close_llm_clients(owned_llm_clients)
 
@@ -1200,6 +1254,7 @@ def recipe_run(
     auto_approve: bool = typer.Option(True, "--auto-approve/--no-auto-approve"),
 ) -> None:
     """Execute a parameterized multi-stage YAML recipe workflow."""
+    clean_sandbox = _validate_sandbox_option(sandbox)
     ws = Path(workspace or get_default_workspace()).resolve()
     spec = RecipeRegistry(ws).get(recipe, allow_arbitrary_path=True)
     if spec is None:
@@ -1218,7 +1273,7 @@ def recipe_run(
         chosen_provider = "openai"
         chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
         chosen_model = model or llm_cfg.effective_default_model()
-        chosen_sandbox = sandbox or cfg.forge_sandbox_mode
+        chosen_sandbox = clean_sandbox or cfg.forge_sandbox_mode
         recipe_role_clients, owned_recipe_clients = llm_cfg.build_role_clients(
             provider=chosen_provider,
             fallback_model=chosen_model,
@@ -1305,14 +1360,24 @@ def ci_review(
         perm_store = PermissionRuleStore(data_dir / "permissions.json")
         chosen_provider = "openai"
         chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
-        chosen_model = model or llm_cfg.effective_default_model()
-        role_clients, owned_clients = llm_cfg.build_role_clients(
-            provider=chosen_provider,
-            fallback_model=chosen_model,
-            provider_id=chosen_provider_id,
-        )
+        explicit_model = (model or "").strip()
+        owned_clients: list[LLMClient] = []
+        if explicit_model:
+            review_llm = llm_cfg.build_client(
+                provider=chosen_provider,
+                model=explicit_model,
+                provider_id=chosen_provider_id,
+            )
+            owned_clients.append(review_llm)
+        else:
+            review_llm = llm_cfg.build_role_client(
+                "reviewer",
+                provider=chosen_provider,
+                provider_id=chosen_provider_id,
+                fallback_model=llm_cfg.effective_default_model(),
+            )
+            owned_clients.append(review_llm)
         try:
-            review_llm = role_clients.get("reviewer") or role_clients["main"]
             outcome = await run_ci_review(
                 workspace_root=ws,
                 llm=review_llm,
@@ -1338,7 +1403,7 @@ def ci_review(
     try:
         code = asyncio.run(_exec())
     except Exception as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=CI_EXIT_ERROR) from exc
     if code != 0:
         raise typer.Exit(code=code)
@@ -1347,6 +1412,7 @@ def ci_review(
 @ci_app.command("autofix")
 def ci_autofix(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Git repository workspace path"),
+    base: str = typer.Option("", "--base", help="Git base ref to diff against (e.g. origin/main or HEAD~1)"),
     verify_cmd: str = typer.Option("", "--verify-cmd", help="Deterministic verification command (e.g. 'pytest -q')"),
     max_fix_rounds: int = typer.Option(2, "--max-fix-rounds", help="Maximum review-fix self-heal rounds (1..3)"),
     review_max_steps: int = typer.Option(6, "--review-max-steps", help="Maximum steps per review round (2..12)"),
@@ -1361,7 +1427,18 @@ def ci_autofix(
     model: str | None = typer.Option(None, "--model", "-m", help="Override model name"),
 ) -> None:
     """Headless CI review-and-autofix self-healing gate (exits 0 when converged, 2 when blocked, 1 on error)."""
-    from forge_agent.core.ci_gate import CI_EXIT_ERROR, VALID_OUTPUT_FORMATS, run_ci_autofix
+    from forge_agent.core.ci_gate import (
+        CI_EXIT_ERROR,
+        VALID_OUTPUT_FORMATS,
+        run_ci_autofix,
+        validate_git_ref,
+    )
+
+    try:
+        validate_git_ref(base)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=CI_EXIT_ERROR) from exc
 
     ws = Path(workspace or get_default_workspace()).resolve()
     eff_perm_mode = permission_mode.strip().lower()
@@ -1384,15 +1461,43 @@ def ci_autofix(
         perm_store = PermissionRuleStore(data_dir / "permissions.json")
         chosen_provider = "openai"
         chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
-        chosen_model = model or llm_cfg.effective_default_model()
-        role_clients, owned_clients = llm_cfg.build_role_clients(
-            provider=chosen_provider,
-            fallback_model=chosen_model,
-            provider_id=chosen_provider_id,
-        )
+        explicit_model = (model or "").strip()
+        owned_clients: list[LLMClient] = []
+        if explicit_model:
+            shared_llm = llm_cfg.build_client(
+                provider=chosen_provider,
+                model=explicit_model,
+                provider_id=chosen_provider_id,
+            )
+            owned_clients.append(shared_llm)
+            review_llm = shared_llm
+            worker_llm = shared_llm
+        else:
+            fallback_m = llm_cfg.effective_default_model()
+            review_override = llm_cfg.role_model_override("reviewer")
+            worker_override = llm_cfg.role_model_override("worker")
+            review_llm = llm_cfg.build_role_client(
+                "reviewer",
+                provider=chosen_provider,
+                provider_id=chosen_provider_id,
+                fallback_model=fallback_m,
+            )
+            owned_clients.append(review_llm)
+            if worker_override == review_override:
+                worker_llm = review_llm
+            else:
+                try:
+                    worker_llm = llm_cfg.build_role_client(
+                        "worker",
+                        provider=chosen_provider,
+                        provider_id=chosen_provider_id,
+                        fallback_model=fallback_m,
+                    )
+                    owned_clients.append(worker_llm)
+                except BaseException:
+                    await close_llm_clients(owned_clients)
+                    raise
         try:
-            review_llm = role_clients.get("reviewer") or role_clients["main"]
-            worker_llm = role_clients.get("worker") or role_clients["main"]
             outcome = await run_ci_autofix(
                 workspace_root=ws,
                 reviewer_llm=review_llm,
@@ -1400,6 +1505,7 @@ def ci_autofix(
                 store=store,
                 permission_store=perm_store,
                 deny_data_dirs=(data_dir,),
+                base=base,
                 verify_cmd=verify_cmd,
                 max_fix_rounds=max_fix_rounds,
                 review_max_steps=review_max_steps,
@@ -1421,7 +1527,7 @@ def ci_autofix(
     try:
         code = asyncio.run(_exec())
     except Exception as exc:
-        typer.echo(f"Error: {exc}", err=True)
+        typer.echo(f"Error: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=CI_EXIT_ERROR) from exc
     if code != 0:
         raise typer.Exit(code=code)

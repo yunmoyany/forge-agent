@@ -272,6 +272,8 @@ def assemble_harness(
         deny_data_dirs=(data_dir,),
         allow_container_secrets=allow_container_secrets,
         mcp_server_policies=mcp_policies,
+        mcp_policy_resolver=mcp_manager.resolve_policy_for_tool if mcp_manager is not None else None,
+        workspace_root=workspace_root,
     )
 
     def _check_web_fetch_redirect(original_url: str, next_url: str) -> tuple[bool, str]:

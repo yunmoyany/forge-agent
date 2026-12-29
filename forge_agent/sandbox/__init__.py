@@ -22,7 +22,8 @@ def create_sandbox(
     docker_pool: DockerSandboxPool | None = None,
     persistent_docker: bool = False,
 ) -> SandboxBackend:
-    if mode == "docker":
+    norm_mode = (mode or "local").strip().lower()
+    if norm_mode == "docker":
         if docker_pool is not None and session_id:
             return docker_pool.get_or_create(
                 session_id=session_id,
@@ -35,4 +36,8 @@ def create_sandbox(
             persistent=persistent_docker,
             session_id=session_id,
         )
-    return LocalSandbox(workspace_root=workspace_root)
+    if norm_mode == "local":
+        return LocalSandbox(workspace_root=workspace_root)
+    raise ValueError(
+        f"Unsupported sandbox mode {mode!r}. Expected 'local' or 'docker'."
+    )

@@ -4,6 +4,10 @@
 #   - FORGE_API_KEY:  OpenAI-compatible LLM API key (never hardcode secrets in workflow files)
 #   - FORGE_BASE_URL: OpenAI-compatible API endpoint (e.g. https://api.openai.com/v1 or your gateway)
 #   - FORGE_MODEL:    Target review model name (optional; defaults to configured gateway model)
+#
+# Note on fork pull requests: GitHub Actions does not expose repository secrets or write tokens
+# to `pull_request` workflows triggered from forks. This job guards against fork PRs so it does
+# not fail due to missing secrets or untrusted PR code.
 
 name: ForgeAgent PR Code Review
 
@@ -22,6 +26,7 @@ concurrency:
 jobs:
   code-review:
     name: AI Diff Review Gate
+    if: github.event.pull_request.head.repo.fork == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -38,7 +43,9 @@ jobs:
       - name: Install ForgeAgent
         run: |
           python -m pip install --upgrade pip
-          pip install .
+          # Pin to a released version or pre-built internal wheel (e.g. `pip install "forge-agent==0.62.0"`
+          # or `pip install /path/to/forge_agent.whl`) rather than executing untrusted PR code via `pip install .`.
+          pip install forge-agent
 
       - name: Run headless ForgeAgent CI Review
         id: forge_review
@@ -48,32 +55,47 @@ jobs:
           OPENAI_BASE_URL: ${{ secrets.FORGE_BASE_URL }}
           FORGE_MODEL: ${{ secrets.FORGE_MODEL }}
           FORGE_PROVIDER: openai
+          BASE_REF: ${{ github.base_ref }}
+          REPORT_PATH: ${{ runner.temp }}/forge-review.md
         run: |
           set +e
           forge ci review \
-            --base "origin/${{ github.base_ref }}" \
+            --base "origin/${BASE_REF}" \
             --format markdown \
             --fail-on high \
-            --output forge-review.md
+            --output "${REPORT_PATH}"
           rc=$?
           echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
           exit 0
 
       - name: Post or update PR Review comment
-        if: always() && hashFiles('forge-review.md') != ''
+        if: always()
         uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ runner.temp }}/forge-review.md
         with:
           script: |
             const fs = require('fs');
+            const reportPath = process.env.REPORT_PATH;
+            if (!reportPath || !fs.existsSync(reportPath)) {
+              core.info('No ForgeAgent review report file found; skipping PR comment.');
+              return;
+            }
             const marker = '<!-- forge-agent-ci-review -->';
-            const body = marker + '\n' + fs.readFileSync('forge-review.md', 'utf8');
+            const raw = fs.readFileSync(reportPath, 'utf8');
+            const maxChars = 65000;
+            const suffix = '\n\n_(Report truncated to fit GitHub comment size limit.)_';
+            let body = marker + '\n' + raw;
+            if (body.length > maxChars) {
+              body = body.slice(0, maxChars - suffix.length) + suffix;
+            }
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
-            const { data: comments } = await github.rest.issues.listComments({
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number,
-              per_page: 50,
+              per_page: 100,
             });
             const existing = comments.find((c) => c.body && c.body.includes(marker));
             if (existing) {
@@ -93,8 +115,11 @@ jobs:
             }
 
       - name: Enforce CI review exit code
+        if: always()
+        env:
+          REVIEW_EXIT_CODE: ${{ steps.forge_review.outputs.exit_code }}
         run: |
-          rc="${{ steps.forge_review.outputs.exit_code }}"
+          rc="${REVIEW_EXIT_CODE:-1}"
           echo "ForgeAgent CI review exited with code $rc"
           if [ "$rc" != "0" ]; then
             exit "$rc"

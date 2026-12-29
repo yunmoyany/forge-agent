@@ -17,7 +17,7 @@ from forge_agent.core.checkpoints import capture_pre_edit_snapshot, file_version
 from forge_agent.core.context import ContextManager
 from forge_agent.core.episodic_memory import recall_relevant_memories
 from forge_agent.core.events import AgentEvent, EventType
-from forge_agent.core.hooks import HookAction, HookEngine
+from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import (
     LLMClient,
     estimate_llm_cost_usd,
@@ -347,6 +347,14 @@ class AgentHarness:
                 ],
             },
         )
+
+        ctx_deny_data_dirs: tuple[Path, ...] = ()
+        ctx_allow_container_secrets = False
+        for hook in getattr(self.hooks, "_hooks", ()):
+            if isinstance(hook, SecurityPolicyHook):
+                ctx_deny_data_dirs = tuple(getattr(hook, "deny_data_dirs", ()) or ())
+                ctx_allow_container_secrets = bool(getattr(hook, "allow_container_secrets", False))
+                break
 
         total_tokens = 0
         total_prompt_tokens = 0
@@ -1208,9 +1216,72 @@ class AgentHarness:
                     budget_exhausted=budget_exhausted,
                     file_fingerprints=run_file_fingerprints,
                     post_edit_diagnostics=self.post_edit_diagnostics,
+                    deny_data_dirs=ctx_deny_data_dirs,
+                    allow_container_secrets=ctx_allow_container_secrets,
                 )
                 read_only_set = self.tools.read_only_names()
                 pending_reflexion_reason = ""
+
+                async def _handle_stuck_signal(err_sig: Any) -> None:
+                    self._record_trace(
+                        session_id=session_id,
+                        run_id=run_id,
+                        step=step,
+                        kind="guard",
+                        name=err_sig.pattern,
+                        status=err_sig.recovery_stage,
+                        metadata={"tool": err_sig.tool_name, "nudge_count": err_sig.nudge_count},
+                    )
+                    await emit(
+                        EventType.DOOM_LOOP_WARNING,
+                        step,
+                        {
+                            "message": err_sig.message,
+                            "tool": err_sig.tool_name,
+                            "pattern": err_sig.pattern,
+                            "recovery_stage": err_sig.recovery_stage,
+                            "nudge_count": err_sig.nudge_count,
+                        },
+                    )
+                    if err_sig.recovery_stage == "halt":
+                        stuck_halt_reason["message"] = err_sig.message
+                    else:
+                        # K4: Queue nudge until the entire tool batch finishes so sibling tool_call_ids
+                        # are never orphaned by a mid-batch non-tool message, and never emit mid-chat system role.
+                        pending_stuck_nudges.append(f"[Stuck Guard] {err_sig.message}")
+
+                def _record_failure_for_reflexion(
+                    tool_name: str,
+                    args: dict[str, Any],
+                    output: str,
+                    metadata: dict[str, Any] | None = None,
+                ) -> None:
+                    nonlocal consecutive_failures, pending_reflexion_reason
+                    sig, fail_rec = extract_failure_signature(
+                        tool_name,
+                        args,
+                        output,
+                        metadata=metadata,
+                    )
+                    fail_rec["step"] = step
+                    failure_history.append(fail_rec)
+                    consecutive_failures += 1
+                    if self.enable_failure_reflexion and (
+                        len(failure_history) - last_reflexion_idx >= self.reflexion_threshold
+                    ):
+                        recent_window = failure_history[-(self.reflexion_threshold * 4) :]
+                        same_sig_hits = sum(
+                            1 for item in recent_window if item.get("signature") == sig
+                        )
+                        if same_sig_hits >= self.reflexion_threshold:
+                            pending_reflexion_reason = (
+                                f"same failure repeated {same_sig_hits} times "
+                                f"(tool={tool_name})"
+                            )
+                        elif consecutive_failures >= self.reflexion_threshold:
+                            pending_reflexion_reason = (
+                                f"{consecutive_failures} consecutive tool failures"
+                            )
 
                 async def _record_tool_execution(
                     tc_item: Any,
@@ -1219,7 +1290,13 @@ class AgentHarness:
                     parallel_batch_size: int = 1,
                 ) -> None:
                     nonlocal discovered_subdir_files, consecutive_failures, pending_reflexion_reason
+                    raw_meta = dict(exec_res.metadata) if isinstance(exec_res.metadata, dict) else {}
                     safe_output, redaction_count = redact_secrets(exec_res.output)
+                    try:
+                        pre_redacted = max(0, int(raw_meta.get("secrets_redacted") or 0))
+                    except (TypeError, ValueError):
+                        pre_redacted = 0
+                    total_redactions = redaction_count + pre_redacted
                     if is_remote_fs and len(safe_output) > self.context.tool_output_max_chars:
                         orig_len = len(safe_output)
                         max_c = max(0, int(self.context.tool_output_max_chars))
@@ -1238,8 +1315,8 @@ class AgentHarness:
                         clipped_output, spill_meta = self.context.truncate_or_spill(
                             safe_output, workspace_root=workspace_root, tool_call_id=tc_item.id
                         )
-                    if redaction_count > 0:
-                        clipped_output = clipped_output + format_redaction_notice(redaction_count)
+                    if total_redactions > 0 and "[Security Redaction Notice:" not in clipped_output:
+                        clipped_output = clipped_output + format_redaction_notice(total_redactions)
                     if tc_item.name in {"read_file", "write_file", "edit_file", "multi_edit", "lsp_diagnostics"}:
                         rel_p = str(tc_item.arguments.get("path") or "").strip()
                         if rel_p and rel_p != ".":
@@ -1261,7 +1338,6 @@ class AgentHarness:
                         cmd_str = str(tc_item.arguments.get("command") or "")
                         if "FORGE.md" in cmd_str or "AGENTS.md" in cmd_str:
                             discovered_subdir_files = None
-                    raw_meta = dict(exec_res.metadata) if isinstance(exec_res.metadata, dict) else {}
                     raw_diff = raw_meta.get("diff")
                     if isinstance(raw_diff, str) and len(raw_diff) > _MAX_TRACE_DIFF_CHARS:
                         redacted_head = redact_text(raw_diff[: _MAX_TRACE_DIFF_CHARS + 256])
@@ -1276,8 +1352,8 @@ class AgentHarness:
                         "tool_call_id": tc_item.id,
                         "arguments": redact_value(tc_item.arguments),
                     }
-                    if redaction_count > 0:
-                        trace_meta["secrets_redacted"] = redaction_count
+                    if total_redactions > 0:
+                        trace_meta["secrets_redacted"] = total_redactions
                     if parallel_batch_size > 1:
                         trace_meta["parallel_batch"] = parallel_batch_size
 
@@ -1335,59 +1411,15 @@ class AgentHarness:
                         output=clipped_output,
                     )
                     if err_sig is not None:
-                        self._record_trace(
-                            session_id=session_id,
-                            run_id=run_id,
-                            step=step,
-                            kind="guard",
-                            name=err_sig.pattern,
-                            status=err_sig.recovery_stage,
-                            metadata={"tool": err_sig.tool_name, "nudge_count": err_sig.nudge_count},
-                        )
-                        await emit(
-                            EventType.DOOM_LOOP_WARNING,
-                            step,
-                            {
-                                "message": err_sig.message,
-                                "tool": err_sig.tool_name,
-                                "pattern": err_sig.pattern,
-                                "recovery_stage": err_sig.recovery_stage,
-                                "nudge_count": err_sig.nudge_count,
-                            },
-                        )
-                        if err_sig.recovery_stage == "halt":
-                            stuck_halt_reason["message"] = err_sig.message
-                        else:
-                            # K4: Queue nudge until the entire tool batch finishes so sibling tool_call_ids
-                            # are never orphaned by a mid-batch non-tool message, and never emit mid-chat system role.
-                            pending_stuck_nudges.append(f"[Stuck Guard] {err_sig.message}")
+                        await _handle_stuck_signal(err_sig)
 
                     if exec_res.is_error:
-                        sig, fail_rec = extract_failure_signature(
+                        _record_failure_for_reflexion(
                             tc_item.name,
                             tc_item.arguments,
                             clipped_output,
                             metadata=exec_res.metadata if isinstance(exec_res.metadata, dict) else None,
                         )
-                        fail_rec["step"] = step
-                        failure_history.append(fail_rec)
-                        consecutive_failures += 1
-                        if self.enable_failure_reflexion and (
-                            len(failure_history) - last_reflexion_idx >= self.reflexion_threshold
-                        ):
-                            recent_window = failure_history[-(self.reflexion_threshold * 4) :]
-                            same_sig_hits = sum(
-                                1 for item in recent_window if item.get("signature") == sig
-                            )
-                            if same_sig_hits >= self.reflexion_threshold:
-                                pending_reflexion_reason = (
-                                    f"same failure repeated {same_sig_hits} times "
-                                    f"(tool={tc_item.name})"
-                                )
-                            elif consecutive_failures >= self.reflexion_threshold:
-                                pending_reflexion_reason = (
-                                    f"{consecutive_failures} consecutive tool failures"
-                                )
                     else:
                         consecutive_failures = 0
 
@@ -1417,6 +1449,8 @@ class AgentHarness:
                             budget_exhausted=budget_exhausted,
                             file_fingerprints=run_file_fingerprints,
                             post_edit_diagnostics=self.post_edit_diagnostics,
+                            deny_data_dirs=ctx_deny_data_dirs,
+                            allow_container_secrets=ctx_allow_container_secrets,
                         )
                         res_item = await self.tools.execute(tc_item.name, tc_item.arguments, per_call_ctx)
                         return tc_item, res_item, int((time.perf_counter() - t0) * 1000)
@@ -1452,6 +1486,15 @@ class AgentHarness:
                         )
                         if validation_error:
                             parse_msg = f"Invalid arguments for {tc.name}: {validation_error}. Correct the call and retry."
+                        raw_args: dict[str, Any] = (
+                            {"_parse_error": raw_snippet}
+                            if malformed
+                            else (
+                                tc.arguments
+                                if isinstance(tc.arguments, dict)
+                                else {"_raw": redact_text(str(tc.arguments))[:300]}
+                            )
+                        )
                         await emit(
                             EventType.TOOL_CALL_REQUESTED,
                             step,
@@ -1484,6 +1527,31 @@ class AgentHarness:
                                 "status": error_status,
                             },
                         )
+                        pre_sig = stuck_detector.check_pre_call(tc.name, raw_args)
+                        obs_sig = (
+                            pre_sig
+                            if pre_sig is not None
+                            else stuck_detector.record_observation(
+                                tc.name,
+                                raw_args,
+                                is_error=True,
+                                output=parse_msg,
+                            )
+                        )
+                        if obs_sig is not None:
+                            await _handle_stuck_signal(obs_sig)
+                        _record_failure_for_reflexion(
+                            tc.name,
+                            raw_args,
+                            parse_msg,
+                            metadata=(
+                                {"error_type": error_status, "detail": validation_error}
+                                if validation_error
+                                else {"error_type": error_status}
+                            ),
+                        )
+                        if stuck_halt_reason.get("message"):
+                            break
                         continue
 
                     # Multi-pattern Stuck / Doom-Loop pre-call detection (repeat_action & ping_pong)
@@ -1897,6 +1965,8 @@ class AgentHarness:
                         budget_exhausted=budget_exhausted,
                         file_fingerprints=run_file_fingerprints,
                         post_edit_diagnostics=self.post_edit_diagnostics,
+                        deny_data_dirs=ctx_deny_data_dirs,
+                        allow_container_secrets=ctx_allow_container_secrets,
                     )
                     t_start = time.perf_counter()
                     exec_res = await self.tools.execute(tc.name, tc.arguments, seq_ctx)

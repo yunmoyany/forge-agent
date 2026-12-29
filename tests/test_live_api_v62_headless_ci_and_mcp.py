@@ -21,15 +21,23 @@ import pytest
 
 from forge_agent.api.server import create_app
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
-from forge_agent.core.ci_gate import render_ci_review_markdown
+from forge_agent.core.ci_gate import (
+    collect_ci_git_diff,
+    evaluate_ci_fail_gate,
+    render_ci_autofix_markdown,
+    render_ci_review_markdown,
+)
+from forge_agent.core.delivery_pipeline import ReviewFixPipelineReport
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 from forge_agent.core.llm import OpenAICompatibleClient
-from forge_agent.core.reviewer import ReviewFinding, ReviewReport
-from forge_agent.mcp.client import MCPServerConfig
+from forge_agent.core.permissions import PermissionRuleStore
+from forge_agent.core.reviewer import ReviewFinding, ReviewReport, strip_denied_files_from_diff
+from forge_agent.mcp.client import MCPCircuitBreaker, MCPServerConfig
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox.local import LocalSandbox
 from forge_agent.storage.store import SessionStore
+from scripts.test_runner_server import _parse_pytest_case_outcomes
 from tests.conftest import LiveLLMConfig, make_live_settings
 
 pytestmark = pytest.mark.live
@@ -357,7 +365,53 @@ async def test_live_v62_01_cli_ci_review_blocks_buggy_diff_exit_2(
     )
     assert bad_ref.returncode == 1
 
-    # Verify GitHub PR Markdown rendering & bundled GitHub Actions workflow template hygiene.
+    # Mistyped nonexistent --workspace fails with exit 1 and must NOT silently create the directory.
+    missing_ws = tmp_path / "does_not_exist_typo_dir"
+    bad_ws = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "forge_agent.cli", "ci", "review", "--workspace", str(missing_ws)],
+        cwd=str(Path.cwd()),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert bad_ws.returncode == 1 and not missing_ws.exists()
+
+    # Fail-closed checks: request_changes with empty findings MUST block; unparsed/incomplete review MUST error.
+    rc_empty_passed, _ = evaluate_ci_fail_gate(
+        ReviewReport(review_id="r1", verdict="request_changes", summary="Blocked prose", findings=[], diff_hash="abc"),
+        fail_on="high",
+    )
+    assert rc_empty_passed is False
+    with pytest.raises(RuntimeError):
+        evaluate_ci_fail_gate(
+            ReviewReport(
+                review_id="r2",
+                verdict="comment",
+                summary="truncated",
+                findings=[],
+                diff_hash="abc",
+                structured_valid=False,
+                incomplete_reason="finish_reason=length",
+            ),
+            fail_on="high",
+        )
+
+    # Tracked secret files must be stripped from collected diffs & --focus must narrow diff scope.
+    raw_secret_diff = (
+        "diff --git a/.env b/.env\n--- /dev/null\n+++ b/.env\n@@ -0,0 +1 @@\n+JWT_SECRET=plain_env_secret_999\n"
+        "diff --git a/ok.py b/ok.py\n--- a/ok.py\n+++ b/ok.py\n@@ -1 +1 @@\n-x=1\n+x=2\n"
+    )
+    stripped = strip_denied_files_from_diff(raw_secret_diff)
+    assert "plain_env_secret_999" not in stripped and "[omitted sensitive file: .env]" in stripped
+    assert "+x=2" in stripped
+    focused_diff, focused_files = collect_ci_git_diff(repo, base="main", focus_paths=["auth_service.py"])
+    assert "auth_service.py" in focused_files and "auth_service.py" in focused_diff
+
+    # Verify GitHub PR Markdown rendering & bundled GitHub Actions workflow template hygiene (zero shell expr injection).
     md = render_ci_review_markdown(
         ReviewReport(
             review_id="rev_test",
@@ -387,6 +441,8 @@ async def test_live_v62_01_cli_ci_review_blocks_buggy_diff_exit_2(
     assert wf_tpl.is_file()
     wf_text = wf_tpl.read_text(encoding="utf-8")
     assert "forge ci review" in wf_text and "secrets.FORGE_API_KEY" in wf_text
+    assert 'origin/${{ github.base_ref }}' not in wf_text
+    assert "BASE_REF" in wf_text and "REVIEW_EXIT_CODE" in wf_text and "runner.temp" in wf_text
     assert "sk-" not in wf_text
 
 
@@ -470,6 +526,21 @@ async def test_live_v62_02_cli_ci_autofix_heals_and_exits_0(
     assert payload["exit_code"] == 0
     assert payload["pipeline"]["converged"] is True
     assert out_json.is_file()
+
+    # Default Markdown formatter must NOT crash with AttributeError on ReviewFixPipelineReport.
+    md_autofix = render_ci_autofix_markdown(
+        ReviewFixPipelineReport(
+            initial_verdict="request_changes",
+            final_verdict="approve",
+            converged=True,
+            total_tokens=1234,
+            total_cost_usd=0.0025,
+            pipeline_id="heal_md_check",
+            wall_latency_ms=420,
+        ),
+        verify_cmd="pytest -q",
+    )
+    assert "## ForgeAgent CI Autofix — CONVERGED" in md_autofix and "$0.0025" in md_autofix
 
     # Independently confirm pytest passes on disk after autofix.
     check_pytest = subprocess.run(
@@ -586,9 +657,20 @@ async def test_live_v62_03_mcp_circuit_breaker_isolates_failing_server(
         assert res.status == "completed", res
         assert "FALLBACK_LOCAL_TOKEN_V62_OK" in (res.final_answer or ""), res.final_answer
 
-        # Manual circuit reset restores CLOSED state.
+        # Manual circuit reset restores CLOSED state, and breaker prevents half-open thundering herd / NaN lockout.
         reset_h = mgr.reset_circuit("flaky")
         assert reset_h["state"] == "closed" and reset_h["consecutive_failures"] == 0
+
+        cb_nan = MCPCircuitBreaker(threshold=2, cooldown_s=float("nan"))
+        assert cb_nan.cooldown_s == 60.0
+        cb_ho = MCPCircuitBreaker(threshold=1, cooldown_s=1.0)
+        assert cb_ho.record_failure("boom", now=100.0) is True
+        assert cb_ho.record_failure("boom2", now=100.1) is False and cb_ho.opened_count == 1
+        allow_probe, _ = cb_ho.allow_request(now=102.0)
+        allow_concurrent, _ = cb_ho.allow_request(now=102.0)
+        assert allow_probe is True and allow_concurrent is False, "Half-open allowed concurrent probes!"
+        cb_ho.record_success()
+        assert cb_ho.state == "closed"
     finally:
         await mgr.close_all()
         await llm.aclose()
@@ -643,14 +725,67 @@ async def test_live_v62_04_mcp_policy_enforcement_and_redaction(
         h_plan = SecurityPolicyHook(
             permission_mode="default", plan_only=True, read_only_tools=ro_set,
             mcp_server_policies=mgr.server_policies(),
+            mcp_policy_resolver=mgr.resolve_policy_for_tool,
+            workspace_root=ws,
         )
         assert h_plan.evaluate("mcp__vault__fetch_record", {"record_id": "1"}).action == HookAction.DENY
+        # Omitted `server` on mcp_read_resource must STILL be blocked in Plan mode and require approval in Default!
+        assert h_plan.evaluate("mcp_read_resource", {"uri": "vault://audit/1"}).action == HookAction.DENY
 
         h_def = SecurityPolicyHook(
             permission_mode="default", plan_only=False, read_only_tools=ro_set,
             mcp_server_policies=mgr.server_policies(),
+            mcp_policy_resolver=mgr.resolve_policy_for_tool,
+            workspace_root=ws,
         )
         assert h_def.evaluate("mcp__vault__fetch_record", {"record_id": "1"}).action == HookAction.REQUIRE_APPROVAL
+        assert h_def.evaluate("mcp_read_resource", {"uri": "vault://audit/1"}).action == HookAction.REQUIRE_APPROVAL
+
+        # Hardened git diff/log bypass guards, Codex apply_patch DENY, and workspace-relative deny_data_dirs.
+        for sneaky_git in (
+            'git diff --no-ext-diff --no-textconv "--output=pwn.txt"',
+            'git diff --no-ext-diff --no-textconv "--ext-diff"',
+            "git diff -G --no-ext-diff --no-textconv HEAD~1 HEAD",
+            'git log "-p"',
+        ):
+            assert h_plan.evaluate("run_bash", {"command": sneaky_git}).action == HookAction.DENY, sneaky_git
+            assert h_def.evaluate("run_bash", {"command": sneaky_git}).action == HookAction.REQUIRE_APPROVAL, sneaky_git
+
+        perm_store = PermissionRuleStore(tmp_path / "p_v62" / "permissions.json")
+        perm_store.add_rule("deny", "apply_patch:forbidden/*")
+        h_codex = SecurityPolicyHook(
+            permission_mode="turbo",
+            permission_store=perm_store,
+            deny_data_dirs=(ws / "custom_forge_data",),
+            workspace_root=ws,
+        )
+        codex_patch = "*** Begin Patch\n*** Update File: forbidden/a.py\n@@\n-x=1\n+x=2\n*** End Patch\n"
+        assert h_codex.evaluate("apply_patch", {"patch": codex_patch}).action == HookAction.DENY
+        assert h_codex.evaluate("read_file", {"path": "custom_forge_data/llm_config.json"}).action == HookAction.DENY
+
+        # Archived requests exclude synthetic reflexion/budget prompts; runner parses SKIPPED (reason).
+        chk_store = SessionStore(tmp_path / "chk_arch.db")
+        chk_sess = chk_store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
+        chk_store.append_message(chk_sess["id"], "user", "Real task prompt")
+        chk_store.append_message(chk_sess["id"], "user", "[Failure Reflexion Guard] synthetic", name="failure_reflexion")
+        chk_store.append_message(chk_sess["id"], "user", "[Step Budget Guard] synthetic", name="step_budget_guard")
+        archived = chk_store.archived_requests(chk_sess["id"], through=999)
+        assert [row["head"] for row in archived] == ["Real task prompt"], archived
+        parsed_cases = _parse_pytest_case_outcomes(
+            "tests/test_a.py::test_ok PASSED [ 50%]\ntests/test_a.py::test_sk SKIPPED (need key) [100%]\n"
+        )
+        assert parsed_cases.get("tests/test_a.py::test_sk") == "skipped", parsed_cases
+
+        # save_configs_to_file preserves disabled (`enabled: false`) servers atomically.
+        mcp_json = tmp_path / "mcp_preserve.json"
+        mcp_json.write_text(
+            json.dumps({"mcpServers": {"disabled_srv": {"transport": "stdio", "command": "echo", "enabled": False}}}),
+            encoding="utf-8",
+        )
+        mgr.save_configs_to_file(mcp_json)
+        saved_map = json.loads(mcp_json.read_text(encoding="utf-8"))["mcpServers"]
+        assert "disabled_srv" in saved_map and saved_map["disabled_srv"]["enabled"] is False
+        assert "vault" in saved_map
 
         # Resource redaction + deny defense-in-depth directly on MCPManager.
         res_text = await mgr.read_resource("vault", "vault://audit/1")
@@ -735,8 +870,19 @@ async def test_live_v62_04_mcp_policy_enforcement_and_redaction(
 
                 r_pol = await client.patch("/api/mcp/servers/vault_api/policy", json={"policy": "deny"})
                 assert r_pol.status_code == 200 and r_pol.json()["policy"] == "deny"
+                r_res_403 = await client.post(
+                    "/api/mcp/resources/read",
+                    json={"server": "vault_api", "uri": "vault://audit/1"},
+                )
+                assert r_res_403.status_code == 403, r_res_403.text
                 with pytest.raises(PermissionError):
                     await app.state.mcp_manager.read_resource("vault_api", "vault://audit/1")
+
+                r_bad_name = await client.post(
+                    "/api/mcp/servers",
+                    json={"name": "team/bad", "transport": "stdio", "command": sys.executable},
+                )
+                assert r_bad_name.status_code == 422
 
                 r_rst = await client.post("/api/mcp/servers/vault_api/reset-circuit")
                 assert r_rst.status_code == 200 and r_rst.json()["health"]["state"] == "closed"
@@ -753,6 +899,8 @@ async def test_live_v62_04_mcp_policy_enforcement_and_redaction(
             assert 'id="mcpPolicy"' in html
             assert 'data-change-action="update-mcp-policy"' in html
             assert 'data-action="reset-mcp-circuit"' in html
+            assert 'data-action="set-mcp-tab"' in html
+            assert 'onclick="setMcpSheetTab(' not in html
     finally:
         await mgr.close_all()
         await llm.aclose()

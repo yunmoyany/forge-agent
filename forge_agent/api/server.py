@@ -965,7 +965,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "sessions_count": len(store.list_sessions(include_archived=True)),
             "skills": {"enabled": len(enabled_skills), "total": len(all_skills)},
             "mcp": {
-                "connected_servers": sum(1 for s in mcp_servers if s.get("status") == "connected"),
+                "connected_servers": sum(
+                    1 for s in mcp_servers if s.get("status") in {"connected", "degraded"}
+                ),
+                "degraded_servers": sum(1 for s in mcp_servers if s.get("status") == "degraded"),
+                "error_servers": sum(1 for s in mcp_servers if s.get("status") == "error"),
                 "tools": len(mcp_manager.list_tools()),
             },
             "permissions": {"allow": len(perms.allow), "deny": len(perms.deny)},
@@ -1350,6 +1354,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def capabilities(workspace: str | None = None) -> dict[str, Any]:
         skills = _build_skill_registry(workspace)
         all_skills = skills.list_skills(include_disabled=True)
+        resolved_tools_fn = getattr(mcp_manager, "resolved_tools", None)
+        mcp_tools_payload = (
+            resolved_tools_fn()
+            if callable(resolved_tools_fn)
+            else [
+                {
+                    "server": t.server_name,
+                    "name": t.name,
+                    "qualified_name": t.qualified_name,
+                    "description": t.description,
+                    "read_only": t.read_only,
+                }
+                for t in mcp_manager.list_tools()
+            ]
+        )
         return {
             "skills": [
                 {
@@ -1360,16 +1379,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for s in all_skills
             ],
             "mcp_servers": mcp_manager.status_summary(),
-            "mcp_tools": [
-                {
-                    "server": t.server_name,
-                    "name": t.name,
-                    "qualified_name": t.qualified_name,
-                    "description": t.description,
-                    "read_only": t.read_only,
-                }
-                for t in mcp_manager.list_tools()
-            ],
+            "mcp_tools": mcp_tools_payload,
             "explorer_subagent_enabled": cfg.forge_enable_explorer_subagent,
         }
 
@@ -1504,7 +1514,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tools = await mcp_manager.connect_server(server_cfg)
             mcp_manager.save_configs_to_file(user_mcp_path)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"MCP connect failed: {exc}") from exc
+            raise HTTPException(status_code=400, detail=redact_text(f"MCP connect failed: {exc}")) from exc
         return {
             "server": server_cfg.name,
             "policy": server_cfg.policy,
@@ -1526,7 +1536,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result = await mcp_manager.connect_from_dict(parsed)
             mcp_manager.save_configs_to_file(user_mcp_path)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"MCP JSON import failed: {exc}") from exc
+            raise HTTPException(status_code=400, detail=redact_text(f"MCP JSON import failed: {exc}")) from exc
         return {**result, "servers": mcp_manager.status_summary()}
 
     @app.post("/api/mcp/connect-demo")
@@ -1547,7 +1557,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tools = await mcp_manager.connect_server(server_cfg)
             mcp_manager.save_configs_to_file(user_mcp_path)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Failed to start demo MCP server: {exc}") from exc
+            raise HTTPException(status_code=400, detail=redact_text(f"Failed to start demo MCP server: {exc}")) from exc
         return {
             "server": "demo-inspector",
             "tools": [
@@ -1565,27 +1575,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def disconnect_mcp_server(name: str) -> dict[str, Any]:
         ok = await mcp_manager.disconnect_server(name)
         if not ok:
-            raise HTTPException(status_code=404, detail=f"MCP server '{name}' not connected")
+            raise HTTPException(status_code=404, detail=redact_text(f"MCP server '{name}' not connected"))
         mcp_manager.save_configs_to_file(user_mcp_path)
         return {"server": name, "status": "disconnected"}
 
     @app.patch("/api/mcp/servers/{name}/policy")
     async def update_mcp_server_policy(name: str, req: UpdateMCPServerPolicyRequest) -> dict[str, Any]:
+        prev_policy = mcp_manager.server_policies().get(name)
         try:
             pol = mcp_manager.set_server_policy(name, req.policy)
-            mcp_manager.save_configs_to_file(user_mcp_path)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        try:
+            mcp_manager.save_configs_to_file(user_mcp_path)
+        except OSError as exc:
+            if prev_policy is not None:
+                try:
+                    mcp_manager.set_server_policy(name, prev_policy)
+                except (KeyError, ValueError):
+                    pass
+            raise HTTPException(status_code=500, detail="Failed to persist MCP policy.") from exc
         return {"server": name, "policy": pol, "servers": mcp_manager.status_summary()}
 
     @app.post("/api/mcp/servers/{name}/reset-circuit")
     async def reset_mcp_server_circuit(name: str) -> dict[str, Any]:
         try:
-            health = mcp_manager.reset_circuit(name)
+            reset_fn = getattr(mcp_manager, "reset_and_reconnect", None)
+            if callable(reset_fn):
+                health = await reset_fn(name)
+            else:
+                health = mcp_manager.reset_circuit(name)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=redact_text(f"MCP reset/reconnect failed: {exc}")) from exc
         return {"server": name, "health": health, "servers": mcp_manager.status_summary()}
 
     @app.get("/api/mcp/resources")
@@ -1597,9 +1622,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             content = await mcp_manager.read_resource(req.server, req.uri)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
         return {"server": req.server, "uri": req.uri, "content": content}
 
     @app.get("/api/mcp/prompts")
@@ -1611,9 +1638,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             text = await mcp_manager.get_prompt(req.server, req.name, req.arguments or None)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
         return {"server": req.server, "name": req.name, "prompt": _bound_mcp_prompt(text)}
 
     @app.get("/api/sessions")
@@ -2148,7 +2177,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws = _resolve_workspace_dir(req.workspace)
         try:
             spec = RecipeRegistry(ws).get(req.recipe, allow_arbitrary_path=False)
-        except (OSError, PermissionError, ValueError, TypeError, yaml.YAMLError) as exc:
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid recipe: {exc}") from exc
         if spec is None:
             raise HTTPException(status_code=404, detail=f"Recipe '{req.recipe}' not found.")
@@ -2207,6 +2238,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             raise
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
@@ -2579,7 +2612,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             target = resolve_safe_path(ws, req.path)
         except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         if _is_secret_path(req.path, target):
             raise HTTPException(status_code=403, detail="Access to sensitive secret file is blocked.")
         if not target.is_file():
@@ -2587,14 +2620,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         hunks = parse_diff_hunks(req.diff)
         if req.hunk_index < 0 or req.hunk_index >= len(hunks):
             raise HTTPException(status_code=400, detail=f"Invalid hunk_index {req.hunk_index} (found {len(hunks)} hunks).")
-        with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-            current = fh.read()
+        try:
+            with target.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                current = fh.read()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to read file: {exc}") from exc
         try:
             reverted = revert_single_hunk(current, hunks[req.hunk_index])
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        with target.open("w", encoding="utf-8", newline="") as fh:
-            fh.write(reverted)
+        try:
+            with target.open("w", encoding="utf-8", newline="") as fh:
+                fh.write(reverted)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to write file: {exc}") from exc
         return {"path": req.path, "hunk_index": req.hunk_index, "status": "reverted"}
 
     @app.post("/api/workspace/git/commit")

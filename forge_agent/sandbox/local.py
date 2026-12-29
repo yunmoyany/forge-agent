@@ -64,22 +64,70 @@ def _is_secret_env_key(key: str) -> bool:
 
 def build_scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Return host environment with all secret-like variables removed (plus optional explicit overrides)."""
+    is_win = sys.platform == "win32"
     env = {k: v for k, v in os.environ.items() if not _is_secret_env_key(k)}
     if extra:
-        env.update({str(k): str(v) for k, v in extra.items()})
-    # Disable repo-configured core.fsmonitor hook execution and external pagers for any `git`
-    # subprocess launched from this environment (appended via GIT_CONFIG_COUNT so user entries survive).
-    try:
-        count = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
-        if count < 0:
-            count = 0
-    except ValueError:
-        count = 0
-    for key, val in (("core.fsmonitor", "false"), ("core.pager", "cat")):
-        env[f"GIT_CONFIG_KEY_{count}"] = key
-        env[f"GIT_CONFIG_VALUE_{count}"] = val
-        count += 1
-    env["GIT_CONFIG_COUNT"] = str(count)
+        if is_win:
+            existing_ci = {k.upper(): k for k in env}
+            for k, v in extra.items():
+                ks, vs = str(k), str(v)
+                old_k = existing_ci.get(ks.upper())
+                if old_k is not None and old_k != ks:
+                    env.pop(old_k, None)
+                env[ks] = vs
+                existing_ci[ks.upper()] = ks
+        else:
+            env.update({str(k): str(v) for k, v in extra.items()})
+
+    # Normalize GIT_CONFIG_* and GIT_PAGER keys case-insensitively on Windows, compact only valid
+    # contiguous existing GIT_CONFIG_KEY_i/VALUE_i pairs (stripping existing core.fsmonitor/core.pager),
+    # fall back to 0 on invalid/gapped counts, then append core.fsmonitor=false & core.pager=cat.
+    git_cfg_entries: dict[str, str] = {}
+    for k in list(env.keys()):
+        ku = k.upper() if is_win else k
+        if (
+            ku == "GIT_CONFIG_COUNT"
+            or ku == "GIT_PAGER"
+            or ku.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+        ):
+            git_cfg_entries[ku] = env.pop(k)
+
+    preserved_pairs: list[tuple[str, str]] = []
+    raw_count = git_cfg_entries.get("GIT_CONFIG_COUNT", "")
+    parsed_count = 0
+    if raw_count:
+        try:
+            c_val = int(raw_count)
+            if 0 < c_val <= 1024:
+                parsed_count = c_val
+        except ValueError:
+            parsed_count = 0
+
+    if parsed_count > 0:
+        valid_pairs: list[tuple[str, str]] = []
+        contiguous_ok = True
+        for idx in range(parsed_count):
+            k_name = f"GIT_CONFIG_KEY_{idx}"
+            v_name = f"GIT_CONFIG_VALUE_{idx}"
+            if k_name not in git_cfg_entries or v_name not in git_cfg_entries:
+                contiguous_ok = False
+                break
+            cfg_key = git_cfg_entries[k_name].strip()
+            if not cfg_key:
+                contiguous_ok = False
+                break
+            valid_pairs.append((cfg_key, git_cfg_entries[v_name]))
+        if contiguous_ok:
+            for cfg_key, cfg_val in valid_pairs:
+                if cfg_key.lower() in {"core.fsmonitor", "core.pager"}:
+                    continue
+                preserved_pairs.append((cfg_key, cfg_val))
+
+    final_pairs = preserved_pairs + [("core.fsmonitor", "false"), ("core.pager", "cat")]
+    for idx, (cfg_key, cfg_val) in enumerate(final_pairs):
+        env[f"GIT_CONFIG_KEY_{idx}"] = cfg_key
+        env[f"GIT_CONFIG_VALUE_{idx}"] = cfg_val
+    env["GIT_CONFIG_COUNT"] = str(len(final_pairs))
     env["GIT_PAGER"] = "cat"
     return env
 

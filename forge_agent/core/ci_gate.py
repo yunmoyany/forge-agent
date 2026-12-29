@@ -19,22 +19,23 @@ from pathlib import Path
 from typing import Any
 
 from forge_agent.core.delivery_pipeline import ReviewFixPipelineReport, ReviewSelfHealPipeline
-from forge_agent.core.hooks import matches_denied_secret_path
 from forge_agent.core.permissions import PermissionRuleStore
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import redact_text, redact_value
 from forge_agent.core.reviewer import (
     ReviewFinding,
     ReviewReport,
     ReviewerSubagent,
+    _collect_safe_untracked_diffs,
     _extract_changed_files_from_diff,
+    _normalize_focus_paths,
     collect_workspace_git_diff,
     compute_diff_hash,
+    strip_denied_files_from_diff,
 )
 from forge_agent.sandbox.base import (
     SAFE_GIT_DIFF_FLAGS,
     SAFE_GIT_GLOBAL_FLAGS,
     SandboxBackend,
-    resolve_safe_path,
 )
 from forge_agent.sandbox.local import LocalSandbox
 from forge_agent.storage.store import SessionStore
@@ -51,7 +52,7 @@ _SEVERITY_RANK: dict[str, int] = {
 }
 VALID_FAIL_ON_LEVELS: tuple[str, ...] = ("critical", "high", "medium", "low", "none")
 VALID_OUTPUT_FORMATS: tuple[str, ...] = ("markdown", "json")
-_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~:-]{1,200}$")
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~-]{1,200}$")
 
 
 def validate_git_ref(ref: str) -> str:
@@ -69,7 +70,7 @@ def validate_git_ref(ref: str) -> str:
 def _run_safe_git(ws: Path, args: list[str], *, timeout: float = 15.0) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
-            ["git", *SAFE_GIT_GLOBAL_FLAGS, *args],
+            ["git", *SAFE_GIT_GLOBAL_FLAGS, "-c", "core.quotepath=false", *args],
             cwd=str(ws),
             capture_output=True,
             text=True,
@@ -78,6 +79,8 @@ def _run_safe_git(ws: Path, args: list[str], *, timeout: float = 15.0) -> tuple[
             timeout=timeout,
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", f"git timed out after {timeout}s: {exc}"
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, "", str(exc)
 
@@ -87,6 +90,7 @@ def collect_ci_git_diff(
     *,
     base: str = "",
     max_chars: int = 80_000,
+    focus_paths: list[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Collect redacted unified diff against `base` ref (branch/PR) or uncommitted workspace diff.
 
@@ -95,63 +99,86 @@ def collect_ci_git_diff(
     commits on the base branch.
     """
     ws = Path(workspace_root).resolve()
-    clean_base = validate_git_ref(base)
-    if not clean_base:
-        raw_diff, files = collect_workspace_git_diff(ws, max_chars=max_chars)
-        return redact_text(raw_diff), files
-
-    rc_check, _, err_check = _run_safe_git(ws, ["rev-parse", "--verify", f"{clean_base}^{{commit}}"])
-    if rc_check != 0:
+    if not ws.is_dir():
+        raise ValueError(f"Workspace directory does not exist: '{ws}'")
+    rc_wt, wt_out, wt_err = _run_safe_git(ws, ["rev-parse", "--is-inside-work-tree"])
+    if rc_wt != 0 or wt_out.strip().lower() != "true":
         raise ValueError(
-            f"Git base ref '{clean_base}' could not be resolved in '{ws}': {err_check.strip() or 'unknown ref'}"
+            f"Workspace '{ws}' is not a valid Git work tree: {wt_err.strip() or 'not a git repository'}"
         )
+
+    clean_base = validate_git_ref(base)
+    norm_focus = _normalize_focus_paths(ws, focus_paths)
+    pathspec = ["--", *norm_focus] if norm_focus else ["--"]
 
     chunks: list[str] = []
     changed_files: list[str] = []
 
-    # Use merge-base against HEAD when available (matches GitHub PR `base...HEAD` plus local edits).
-    rc_mb, mb_out, _ = _run_safe_git(ws, ["merge-base", clean_base, "HEAD"])
-    compare_ref = mb_out.strip() if (rc_mb == 0 and mb_out.strip()) else clean_base
-
-    rc_diff, diff_out, _ = _run_safe_git(
-        ws, ["diff", *SAFE_GIT_DIFF_FLAGS, "--no-color", compare_ref]
-    )
-    if rc_diff == 0 and diff_out.strip():
-        chunks.append(diff_out)
-    else:
-        rc_d2, diff_head, _ = _run_safe_git(
-            ws, ["diff", *SAFE_GIT_DIFF_FLAGS, "--no-color", f"{clean_base}...HEAD"]
-        )
-        if rc_d2 == 0 and diff_head.strip():
-            chunks.append(diff_head)
-
-    # Also include safe, small untracked text files if present.
-    rc_u, untracked_raw, _ = _run_safe_git(ws, ["ls-files", "--others", "--exclude-standard"])
-    if rc_u == 0 and untracked_raw.strip():
-        for rel in [ln.strip() for ln in untracked_raw.splitlines() if ln.strip()][:12]:
-            if rel.startswith(".forge/") or rel.endswith(
-                (".db", ".sqlite", ".pyc", ".png", ".jpg", ".zip")
-            ):
-                continue
-            try:
-                fp = resolve_safe_path(ws, rel)
-            except (PermissionError, OSError):
-                continue
-            if fp.is_symlink() or matches_denied_secret_path(rel, resolved_path=fp):
-                continue
-            try:
-                if not fp.is_file() or fp.stat().st_size > 32_000:
-                    continue
-                body = fp.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            added_lines = "\n".join(f"+{ln}" for ln in body.splitlines())
-            chunks.append(
-                f"diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n"
-                f"@@ -0,0 +1,{len(body.splitlines())} @@\n{added_lines}\n"
+    if clean_base:
+        rc_check, _, err_check = _run_safe_git(ws, ["rev-parse", "--verify", f"{clean_base}^{{commit}}"])
+        if rc_check != 0:
+            raise ValueError(
+                f"Git base ref '{clean_base}' could not be resolved in '{ws}': {err_check.strip() or 'unknown ref'}"
             )
-            if rel not in changed_files:
-                changed_files.append(rel)
+        # Use merge-base against HEAD when available (matches GitHub PR `base...HEAD` plus local edits).
+        rc_mb, mb_out, _ = _run_safe_git(ws, ["merge-base", clean_base, "HEAD"])
+        compare_ref = mb_out.strip() if (rc_mb == 0 and mb_out.strip()) else clean_base
+
+        rc_diff, diff_out, err_diff = _run_safe_git(
+            ws, ["diff", *SAFE_GIT_DIFF_FLAGS, "--no-color", compare_ref, *pathspec]
+        )
+        if rc_diff != 0:
+            raise RuntimeError(
+                f"git diff against '{compare_ref}' failed (exit {rc_diff}): {err_diff.strip() or 'unknown error'}"
+            )
+        if diff_out.strip():
+            chunks.append(strip_denied_files_from_diff(diff_out, workspace_root=ws))
+    else:
+        rc_head, _, _ = _run_safe_git(ws, ["rev-parse", "--verify", "HEAD"])
+        if rc_head == 0:
+            rc_diff, diff_out, err_diff = _run_safe_git(
+                ws, ["diff", *SAFE_GIT_DIFF_FLAGS, "--no-color", "HEAD", *pathspec]
+            )
+            if rc_diff != 0:
+                raise RuntimeError(
+                    f"git diff HEAD failed (exit {rc_diff}): {err_diff.strip() or 'unknown error'}"
+                )
+            if diff_out.strip():
+                chunks.append(strip_denied_files_from_diff(diff_out, workspace_root=ws))
+        else:
+            rc_c, cached, err_c = _run_safe_git(
+                ws, ["diff", *SAFE_GIT_DIFF_FLAGS, "--no-color", "--cached", *pathspec]
+            )
+            if rc_c != 0:
+                raise RuntimeError(
+                    f"git diff --cached failed (exit {rc_c}): {err_c.strip() or 'unknown error'}"
+                )
+            if cached.strip():
+                chunks.append(strip_denied_files_from_diff(cached, workspace_root=ws))
+            rc_u0, unstaged, err_u0 = _run_safe_git(
+                ws, ["diff", *SAFE_GIT_DIFF_FLAGS, "--no-color", *pathspec]
+            )
+            if rc_u0 != 0:
+                raise RuntimeError(
+                    f"git diff failed (exit {rc_u0}): {err_u0.strip() or 'unknown error'}"
+                )
+            if unstaged.strip():
+                chunks.append(strip_denied_files_from_diff(unstaged, workspace_root=ws))
+
+    # Also include safe, small untracked text files if present (NUL-delimited for non-ASCII safety).
+    rc_u, untracked_raw, err_u = _run_safe_git(ws, ["ls-files", "--others", "--exclude-standard", "-z"])
+    if rc_u != 0:
+        raise RuntimeError(
+            f"git ls-files failed (exit {rc_u}): {err_u.strip() or 'unknown error'}"
+        )
+    if untracked_raw:
+        u_chunks, u_files = _collect_safe_untracked_diffs(
+            ws, untracked_raw, norm_focus=norm_focus, max_files=12
+        )
+        chunks.extend(u_chunks)
+        for p in u_files:
+            if p not in changed_files:
+                changed_files.append(p)
 
     full_diff = redact_text("\n".join(chunks).strip())
     for p in _extract_changed_files_from_diff(full_diff):
@@ -176,8 +203,18 @@ def evaluate_ci_fail_gate(
         )
     if lvl == "none":
         return True, []
+    if report.diff_hash and (
+        not getattr(report, "structured_valid", True)
+        or bool(getattr(report, "incomplete_reason", ""))
+    ):
+        reason = getattr(report, "incomplete_reason", "") or "unstructured"
+        raise RuntimeError(
+            f"Incomplete or unparseable AI review output ({reason}): {redact_text(report.summary or '')[:200]}"
+        )
     min_rank = _SEVERITY_RANK[lvl]
     matched = [f for f in report.findings if _SEVERITY_RANK.get(f.severity, 0) >= min_rank]
+    if report.verdict == "request_changes":
+        return False, matched
     return len(matched) == 0, matched
 
 
@@ -268,21 +305,24 @@ def build_ci_autofix_payload(
     *,
     verify_cmd: str = "",
     max_fix_rounds: int = 2,
+    base: str = "",
 ) -> dict[str, Any]:
     """Build redacted, machine-readable JSON payload for `forge ci autofix`."""
-    passed = bool(report.converged)
-    exit_code = CI_EXIT_PASS if passed else CI_EXIT_BLOCKED
-    pipe_dict = report.to_dict()
-    for r in pipe_dict.get("rounds") or []:
-        if isinstance(r, dict):
-            r["summary"] = redact_text(str(r.get("summary") or ""))
-            r["verify_output"] = redact_text(str(r.get("verify_output") or ""))
+    fatal_error = redact_text(str(getattr(report, "fatal_error", "") or ""))
+    passed = bool(report.converged) and not fatal_error
+    if fatal_error:
+        exit_code = CI_EXIT_ERROR
+    else:
+        exit_code = CI_EXIT_PASS if passed else CI_EXIT_BLOCKED
+    pipe_dict = redact_value(report.to_dict())
     return {
         "command": "ci autofix",
         "passed": passed,
         "exit_code": exit_code,
-        "verify_cmd": verify_cmd,
+        "base": base,
+        "verify_cmd": redact_text(verify_cmd),
         "max_fix_rounds": max_fix_rounds,
+        "fatal_error": fatal_error,
         "pipeline": pipe_dict,
     }
 
@@ -293,7 +333,8 @@ def render_ci_autofix_markdown(
     verify_cmd: str = "",
 ) -> str:
     """Render GitHub Actions / PR friendly Markdown for `forge ci autofix`."""
-    status_label = "CONVERGED" if report.converged else "BLOCKED"
+    fatal_error = redact_text(str(getattr(report, "fatal_error", "") or ""))
+    status_label = "ERROR" if fatal_error else ("CONVERGED" if report.converged else "BLOCKED")
     lines = [
         f"## ForgeAgent CI Autofix — {status_label}",
         "",
@@ -303,12 +344,18 @@ def render_ci_autofix_markdown(
         f"| Rounds | {len(report.rounds)} |",
         f"| Final Blocking | {report.final_blocking_count} |",
         f"| Verify Command | `{_md_cell(verify_cmd) or 'none'}` |",
-        f"| Usage | tokens={report.total_tokens} · est=${report.estimated_cost_usd:.4f} · {report.wall_latency_ms}ms |",
-        "",
-        "### Round History",
-        "| Round | Verdict | Blocking | Fix Status | Verify | Files Modified |",
-        "| --- | --- | --- | --- | --- | --- |",
+        f"| Usage | tokens={report.total_tokens} · est=${report.total_cost_usd:.4f} · {report.wall_latency_ms}ms |",
     ]
+    if fatal_error:
+        lines.extend(["", f"**Error:** {fatal_error[:400]}"])
+    lines.extend(
+        [
+            "",
+            "### Round History",
+            "| Round | Verdict | Blocking | Fix Status | Verify | Files Modified |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     for r in report.rounds:
         ver_str = "PASS" if r.verify_passed is True else ("FAIL" if r.verify_passed is False else "n/a")
         files_str = ", ".join(f"`{p}`" for p in r.files_modified[:6]) or "-"
@@ -354,8 +401,13 @@ async def run_ci_review(
         )
 
     ws = Path(workspace_root).resolve()
-    diff_text, changed_files = await asyncio.to_thread(collect_ci_git_diff, ws, base=base)
-    eff_focus = list(focus_paths or changed_files)
+    if not ws.is_dir():
+        raise ValueError(f"Workspace directory does not exist: '{ws}'")
+    diff_text, changed_files = await asyncio.to_thread(
+        collect_ci_git_diff, ws, base=base, focus_paths=focus_paths
+    )
+    norm_focus = _normalize_focus_paths(ws, focus_paths)
+    eff_focus = list(dict.fromkeys(norm_focus + changed_files)) if norm_focus else list(changed_files)
     active_sandbox = sandbox or LocalSandbox(ws)
 
     if not diff_text.strip():
@@ -407,6 +459,7 @@ async def run_ci_autofix(
     store: SessionStore | None = None,
     permission_store: PermissionRuleStore | None = None,
     deny_data_dirs: tuple[Path, ...] | None = None,
+    base: str = "",
     verify_cmd: str = "",
     max_fix_rounds: int = 2,
     review_max_steps: int = 6,
@@ -422,8 +475,19 @@ async def run_ci_autofix(
         raise ValueError(
             f"Invalid --format '{output_format}'. Expected one of: {', '.join(VALID_OUTPUT_FORMATS)}"
         )
+    clean_base = validate_git_ref(base)
 
     ws = Path(workspace_root).resolve()
+    if not ws.is_dir():
+        raise ValueError(f"Workspace directory does not exist: '{ws}'")
+    rc_wt, wt_out, wt_err = await asyncio.to_thread(
+        _run_safe_git, ws, ["rev-parse", "--is-inside-work-tree"]
+    )
+    if rc_wt != 0 or wt_out.strip().lower() != "true":
+        raise ValueError(
+            f"Workspace '{ws}' is not a valid Git work tree: {wt_err.strip() or 'not a git repository'}"
+        )
+
     active_sandbox = sandbox or LocalSandbox(ws)
     eff_worker_llm = worker_llm or reviewer_llm
     pipeline = ReviewSelfHealPipeline(
@@ -443,11 +507,15 @@ async def run_ci_autofix(
         focus_paths=focus_paths,
         instructions=instructions,
         verify_cmd=verify_cmd,
+        base=clean_base,
         max_fix_rounds=max_fix_rounds,
         run_id=f"ci_fix_{uuid.uuid4().hex[:8]}",
     )
     payload = build_ci_autofix_payload(
-        pipe_report, verify_cmd=verify_cmd, max_fix_rounds=max_fix_rounds
+        pipe_report,
+        verify_cmd=verify_cmd,
+        max_fix_rounds=max_fix_rounds,
+        base=clean_base,
     )
     rendered = (
         json.dumps(payload, ensure_ascii=False, indent=2)

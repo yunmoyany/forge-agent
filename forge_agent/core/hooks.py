@@ -3,17 +3,63 @@
 from __future__ import annotations
 
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.tools.web_fetch import validate_public_url
 
-_WIN_ENV_VAR_RE = re.compile(r"%[^%\s]+%|![^!\s]+!")
+_WIN_ENV_VAR_RE = re.compile(r"%[^%\r\n]+%|![^!\r\n]+!")
 _SHELL_GLOB_RE = re.compile(r"[*?\[\]{}]")
+
+_MCP_POLICY_RANK: dict[str, int] = {
+    "default": 1,
+    "read_only": 2,
+    "require_approval": 3,
+    "deny": 4,
+}
+
+_GIT_SHORT_VALUE_FLAGS = frozenset({"-G", "-S", "-L", "-n", "-C", "-O", "-X"})
+_GIT_LONG_VALUE_FLAGS = frozenset(
+    {
+        "--max-count",
+        "--skip",
+        "--grep",
+        "--author",
+        "--committer",
+        "--since",
+        "--until",
+        "--after",
+        "--before",
+        "--format",
+        "--pretty",
+        "--word-diff-regex",
+        "--output",
+        "--exec",
+        "--diff-filter",
+        "--color",
+        "--abbrev",
+        "--unified",
+        "--inter-hunk-context",
+        "--find-renames",
+        "--find-copies",
+    }
+)
+
+
+def _strictest_mcp_policy(a: str, b: str) -> str:
+    return a if _MCP_POLICY_RANK.get(a, 1) >= _MCP_POLICY_RANK.get(b, 1) else b
+
+
+def _resolve_candidate_path(cand: str, workspace_root: Path | None = None) -> Path:
+    p = Path(cand).expanduser()
+    if not p.is_absolute() and workspace_root is not None:
+        p = workspace_root / p
+    return p.resolve()
 
 
 def normalize_secret_check_path(raw: str) -> str:
@@ -54,7 +100,12 @@ _DATA_DIR_SENSITIVE_FILENAMES = frozenset(
 )
 
 
-def _path_resolves_in_dirs(raw_path: str, deny_dirs: tuple[Path, ...]) -> bool:
+def _path_resolves_in_dirs(
+    raw_path: str,
+    deny_dirs: tuple[Path, ...],
+    *,
+    workspace_root: Path | None = None,
+) -> bool:
     """Return True if `raw_path` (raw or normalized) resolves inside any directory in `deny_dirs`."""
     if not raw_path or not deny_dirs:
         return False
@@ -75,7 +126,7 @@ def _path_resolves_in_dirs(raw_path: str, deny_dirs: tuple[Path, ...]) -> bool:
         return False
     for cand in cands:
         try:
-            r_obj = Path(cand).expanduser().resolve()
+            r_obj = _resolve_candidate_path(cand, workspace_root)
         except (OSError, ValueError, RuntimeError):
             continue
         for d_res in resolved_dirs:
@@ -92,6 +143,7 @@ def matches_denied_secret_path(
     *,
     resolved_path: Path | None = None,
     extra_deny_dirs: tuple[Path, ...] = (),
+    workspace_root: Path | None = None,
 ) -> bool:
     """Canonical defense-in-depth check against `DENY_PATH_PATTERNS` and Desktop `data_dir` control files."""
     cands: list[str] = []
@@ -134,7 +186,7 @@ def matches_denied_secret_path(
         if resolved_dirs:
             for cand in cands:
                 try:
-                    r_obj = Path(cand).expanduser().resolve()
+                    r_obj = _resolve_candidate_path(cand, workspace_root)
                 except (OSError, ValueError, RuntimeError):
                     continue
                 fname = normalize_secret_check_path(r_obj.name).lower()
@@ -405,6 +457,9 @@ class SecurityPolicyHook:
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
         allow_container_secrets: bool = False,
         mcp_server_policies: dict[str, str] | None = None,
+        mcp_tool_policies: dict[str, str] | None = None,
+        mcp_policy_resolver: Callable[[str, dict[str, Any]], str] | None = None,
+        workspace_root: Path | None = None,
     ) -> None:
         self.require_approval_for_edits = require_approval_for_edits
         self.read_only_tools: set[str] = set(read_only_tools or set())
@@ -415,17 +470,50 @@ class SecurityPolicyHook:
         self.is_windows: bool | None = is_windows
         self.deny_data_dirs: tuple[Path, ...] = tuple(Path(p) for p in (deny_data_dirs or ()))
         self.allow_container_secrets: bool = bool(allow_container_secrets)
+        self.workspace_root: Path | None = Path(workspace_root) if workspace_root is not None else None
+        self.mcp_policy_resolver = mcp_policy_resolver
         self.mcp_server_policies: dict[str, str] = {}
+        self._mcp_norm_server_policies: dict[str, str] = {}
+        self.mcp_tool_policies: dict[str, str] = {}
+
+        def _clean_pol(val: Any) -> str:
+            clean_v = str(val or "default").strip().lower()
+            return clean_v if clean_v in _MCP_POLICY_RANK else "default"
+
         for k, v in (mcp_server_policies or {}).items():
-            clean_v = str(v or "default").strip().lower()
-            if clean_v not in {"default", "read_only", "require_approval", "deny"}:
-                clean_v = "default"
             raw_k = str(k or "").strip()
-            if raw_k:
-                self.mcp_server_policies[raw_k] = clean_v
-                safe_k = "".join(c if c.isalnum() or c == "_" else "_" for c in raw_k).lower()
-                if safe_k:
-                    self.mcp_server_policies.setdefault(safe_k, clean_v)
+            if not raw_k:
+                continue
+            clean_v = _clean_pol(v)
+            # Keep `mcp_server_policies` strictly for server names; isolate any qualified
+            # `mcp__<srv>__<tool>` keys (e.g. from `MCPManager.server_policies()`) into `mcp_tool_policies`.
+            if raw_k.startswith("mcp__") and "__" in raw_k[5:]:
+                prev_t = self.mcp_tool_policies.get(raw_k)
+                self.mcp_tool_policies[raw_k] = (
+                    _strictest_mcp_policy(prev_t, clean_v) if prev_t is not None else clean_v
+                )
+                continue
+            prev_raw = self.mcp_server_policies.get(raw_k)
+            self.mcp_server_policies[raw_k] = (
+                _strictest_mcp_policy(prev_raw, clean_v) if prev_raw is not None else clean_v
+            )
+            safe_k = "".join(c if c.isalnum() or c == "_" else "_" for c in raw_k).lower()
+            if safe_k:
+                prev_norm = self._mcp_norm_server_policies.get(safe_k)
+                self._mcp_norm_server_policies[safe_k] = (
+                    _strictest_mcp_policy(prev_norm, clean_v) if prev_norm is not None else clean_v
+                )
+
+        for k, v in (mcp_tool_policies or {}).items():
+            raw_k = str(k or "").strip()
+            if not raw_k:
+                continue
+            clean_v = _clean_pol(v)
+            prev_t = self.mcp_tool_policies.get(raw_k)
+            self.mcp_tool_policies[raw_k] = (
+                _strictest_mcp_policy(prev_t, clean_v) if prev_t is not None else clean_v
+            )
+
         if permission_mode in {"strict", "default", "auto", "turbo"}:
             self.permission_mode = permission_mode
         else:
@@ -433,34 +521,60 @@ class SecurityPolicyHook:
 
     def _resolve_mcp_policy(self, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
         """Resolve per-server MCP policy (`default | read_only | require_approval | deny`)."""
-        if not self.mcp_server_policies:
-            return "default"
-        if tool_name in self.mcp_server_policies:
-            return self.mcp_server_policies[tool_name]
+        args = arguments if isinstance(arguments, dict) else {}
+        # 1. Live resolver (e.g. MCPManager.resolve_policy_for_tool) handles mid-run PATCH /policy
+        #    updates and omitted-server URI resolution for `mcp_read_resource`.
+        if self.mcp_policy_resolver is not None:
+            resolved = str(self.mcp_policy_resolver(tool_name, args) or "default").strip().lower()
+            return resolved if resolved in _MCP_POLICY_RANK else "require_approval"
+
+        # 2. Qualified `mcp__*` tool: check exact `mcp_tool_policies`, then longest prefix
+        #    `mcp__{safe_srv}__` against normalized server policies (handles `__` in server names).
         if tool_name.startswith("mcp__"):
-            rest = tool_name[5:]
-            server_part = rest.split("__", 1)[0]
-            safe_srv = "".join(c if c.isalnum() or c == "_" else "_" for c in server_part).lower()
-            if server_part in self.mcp_server_policies:
-                return self.mcp_server_policies[server_part]
-            if safe_srv in self.mcp_server_policies:
-                return self.mcp_server_policies[safe_srv]
-        if tool_name == "mcp_read_resource" and isinstance(arguments, dict):
-            srv = str(arguments.get("server") or "").strip()
+            if tool_name in self.mcp_tool_policies:
+                return self.mcp_tool_policies[tool_name]
+            low_tool = tool_name.lower()
+            best_len = -1
+            best_pol: str | None = None
+            for safe_srv, pol in self._mcp_norm_server_policies.items():
+                prefix = f"mcp__{safe_srv}__"
+                if low_tool.startswith(prefix):
+                    if len(prefix) > best_len:
+                        best_len = len(prefix)
+                        best_pol = pol
+                    elif len(prefix) == best_len and best_pol is not None:
+                        best_pol = _strictest_mcp_policy(best_pol, pol)
+            return best_pol if best_pol is not None else "default"
+
+        # 3. `mcp_read_resource`: check `arguments["server"]` strictly against server policies;
+        #    if omitted while any server has `deny` or `require_approval`, fail closed.
+        if tool_name == "mcp_read_resource":
+            srv = str(args.get("server") or "").strip()
             if srv:
                 if srv in self.mcp_server_policies:
                     return self.mcp_server_policies[srv]
                 safe_srv = "".join(c if c.isalnum() or c == "_" else "_" for c in srv).lower()
-                if safe_srv in self.mcp_server_policies:
-                    return self.mcp_server_policies[safe_srv]
+                if safe_srv in self._mcp_norm_server_policies:
+                    return self._mcp_norm_server_policies[safe_srv]
+                return "default"
+            if any(p in {"deny", "require_approval"} for p in self.mcp_server_policies.values()):
+                return "require_approval"
+            return "default"
+
         return "default"
 
     def _is_denied_secret_path(self, raw_path: str) -> bool:
         if not raw_path:
             return False
         if self.allow_container_secrets:
-            return _path_resolves_in_dirs(raw_path, self.deny_data_dirs)
-        return matches_denied_secret_path(raw_path, extra_deny_dirs=self.deny_data_dirs)
+            return _path_resolves_in_dirs(
+                raw_path, self.deny_data_dirs, workspace_root=self.workspace_root
+            )
+        return matches_denied_secret_path(
+            raw_path,
+            extra_deny_dirs=self.deny_data_dirs,
+            workspace_root=self.workspace_root,
+        )
 
     def _check_user_permission_rules(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision | None:
         if self.permission_store is None:
@@ -750,31 +864,91 @@ class SecurityPolicyHook:
                         return True
                 return False
 
+            win_mode = (sys.platform == "win32") if self.is_windows is None else bool(self.is_windows)
+
+            def _parse_safe_git_tokens(c: str) -> list[str] | None:
+                """Safely de-quote a `git ` clause; return None (fail closed) on malformed quotes,
+                flag obfuscation (`'`, `"`, `\\`, `^`), or unsafe write/exec flags anywhere in the clause."""
+                stripped = c.strip()
+                if self._UNSAFE_GIT_READONLY_RE.search(stripped):
+                    return None
+                try:
+                    raw_toks = shlex.split(stripped, posix=False)
+                    shlex_toks = shlex.split(stripped, posix=not win_mode)
+                except ValueError:
+                    return None
+                if len(raw_toks) < 2 or len(raw_toks) != len(shlex_toks):
+                    return None
+
+                dequoted: list[str] = []
+                for idx, (raw_tok, sh_tok) in enumerate(zip(raw_toks, shlex_toks)):
+                    dq = (
+                        sh_tok.replace('"', "").replace("'", "").replace("^", "")
+                        if win_mode
+                        else sh_tok.replace("^", "")
+                    )
+                    # Reject quote / backslash / caret obfuscation on `git`, subcommand, or any flag
+                    if idx < 2 and any(ch in raw_tok for ch in "'\"\\^"):
+                        return None
+                    if dq.startswith("-") or raw_tok.lstrip("'\"\\^").startswith("-"):
+                        flag_part = raw_tok.split("=", 1)[0]
+                        if any(ch in flag_part for ch in "'\"\\^"):
+                            return None
+                    low_dq = dq.lower()
+                    if (
+                        low_dq in {"--output", "--ext-diff", "--textconv", "--exec"}
+                        or low_dq.startswith(("--output=", "--exec="))
+                    ):
+                        return None
+                    dequoted.append(dq)
+                return dequoted
+
             def _git_clause_lacks_safe_diff_flags(c: str) -> bool:
                 """Repo `.git/config` / `.gitattributes` diff.external and textconv execute by default on
-                patch-emitting porcelain; require explicit --no-ext-diff --no-textconv before `--`."""
-                raw_toks = c.strip().split()
-                if len(raw_toks) < 2 or raw_toks[0].lower() != "git":
+                patch-emitting porcelain; require explicit --no-ext-diff --no-textconv as real flags
+                before `--` (never consumed as the value of a value-taking flag like `-G`)."""
+                if not c.strip().lower().startswith("git "):
                     return False
-                subcmd = raw_toks[1].lower()
-                # Only tokens before `--` (pathspec delimiter) are parsed as options by git.
-                arg_toks = raw_toks[2:]
-                if "--" in arg_toks:
-                    arg_toks = arg_toks[: arg_toks.index("--")]
-                low_flags = {t.lower() for t in arg_toks}
-                has_safe = "--no-ext-diff" in low_flags and "--no-textconv" in low_flags
+                arg_all = _parse_safe_git_tokens(c)
+                if arg_all is None:
+                    return True
+                if len(arg_all) < 2 or arg_all[0].lower() not in {"git", "git.exe"}:
+                    return False
+                subcmd = arg_all[1].lower()
+                if subcmd not in {"diff", "show", "log"}:
+                    return False
+
+                has_no_ext_diff = False
+                has_no_textconv = False
+                wants_patch = False
+                expect_value = False
+                for tok in arg_all[2:]:
+                    if tok == "--":
+                        break
+                    if expect_value:
+                        expect_value = False
+                        continue
+                    low_t = tok.lower()
+                    if low_t == "--no-ext-diff":
+                        has_no_ext_diff = True
+                    elif low_t == "--no-textconv":
+                        has_no_textconv = True
+                    if subcmd == "log":
+                        if (
+                            low_t in {"--patch", "--patch-with-raw", "--patch-with-stat", "--cc"}
+                            or low_t.startswith(("--patch=", "--unified="))
+                            or tok in {"-p", "-u", "-U", "-L", "-c"}
+                            or tok.startswith(("-p", "-u", "-U", "-L"))
+                        ):
+                            wants_patch = True
+                    if tok in _GIT_SHORT_VALUE_FLAGS or low_t in _GIT_LONG_VALUE_FLAGS:
+                        expect_value = True
+
+                has_safe = has_no_ext_diff and has_no_textconv
                 if subcmd in {"diff", "show"}:
                     return not has_safe
-                if subcmd == "log":
-                    wants_patch = any(
-                        t.lower() in {"--patch", "--patch-with-raw", "--patch-with-stat", "--cc"}
-                        or t.lower().startswith(("--patch=", "--unified="))
-                        or t in {"-p", "-u", "-U", "-L", "-c"}
-                        or t.startswith(("-p", "-u", "-U", "-L"))
-                        for t in arg_toks
-                    )
-                    if wants_patch:
-                        return not has_safe
+                if subcmd == "log" and wants_patch:
+                    return not has_safe
                 return False
 
             def _is_safe_clause(c: str) -> bool:
@@ -787,8 +961,8 @@ class SecurityPolicyHook:
                 # Never auto-allow shell file-readers with wildcard globs, brace expansions, or `.forge` targets
                 if _has_unsafe_reader_target(c):
                     return False
-                # Never auto-allow git inspection flags that write files or invoke external commands
-                if c.lower().startswith("git ") and self._UNSAFE_GIT_READONLY_RE.search(c):
+                # Never auto-allow git inspection flags that write files, invoke external commands, or obfuscate flags
+                if c.lower().startswith("git ") and _parse_safe_git_tokens(c) is None:
                     return False
                 if _git_clause_lacks_safe_diff_flags(c):
                     return False
@@ -847,7 +1021,7 @@ class SecurityPolicyHook:
                     )
                     if not matched or _has_unsafe_reader_target(c):
                         return False
-                    if c.lower().startswith("git ") and self._UNSAFE_GIT_READONLY_RE.search(c):
+                    if c.lower().startswith("git ") and _parse_safe_git_tokens(c) is None:
                         return False
                     if _git_clause_lacks_safe_diff_flags(c):
                         return False

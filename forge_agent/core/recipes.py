@@ -22,6 +22,7 @@ from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient
+from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.verification import workspace_revision
@@ -465,24 +466,35 @@ async def run_recipe(
             vcmd = render_recipe_template(step_spec.verify_cmd, resolved_params)
             data_dir = cfg.resolved_db_path().parent
             perm_store = PermissionRuleStore(data_dir / "permissions.json")
+            active_mode = ModeRegistry(sandbox.workspace_root).get(step_mode)
             verify_policy = SecurityPolicyHook(
                 require_approval_for_edits=not auto_approve,
-                permission_mode="turbo" if auto_approve else "default",
+                plan_only=active_mode.read_only,
+                permission_mode="turbo" if auto_approve else cfg.forge_permission_mode,
                 permission_store=perm_store,
                 deny_data_dirs=(data_dir,),
                 is_windows=bool(sandbox.mode == "local" and sys.platform == "win32"),
+                workspace_root=Path(sandbox.workspace_root).resolve(),
             )
             vdecision = verify_policy.evaluate("run_bash", {"command": vcmd})
             if vdecision.action == HookAction.DENY or (
                 vdecision.action == HookAction.REQUIRE_APPROVAL and not auto_approve
             ):
                 verify_exit = -1
-                verify_out = f"Verification command blocked by security policy ({vdecision.action.value}): {vdecision.reason}"
+                verify_out = redact_text(
+                    f"Verification command blocked by security policy ({vdecision.action.value}): {vdecision.reason}"
+                )
                 st_status = "verify_failed"
                 break
             before = await workspace_revision(sandbox.workspace_root)
             verify_timeout = max(5, min(600, int(step_spec.verify_timeout or 90)))
-            vres = await sandbox.run_command(vcmd, timeout=verify_timeout)
+            try:
+                vres = await sandbox.run_command(vcmd, timeout=verify_timeout)
+            except Exception as exc:
+                verify_exit = -1
+                verify_out = redact_text(f"Verification command failed to execute: {exc}")[:4000]
+                st_status = "verify_failed"
+                break
             verify_exit = vres.exit_code
             raw_verify_out = redact_text(
                 ((vres.stdout or "") + ("\n" + vres.stderr if vres.stderr else "")).strip()

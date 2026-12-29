@@ -26,6 +26,7 @@ from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.rules import match_posix_glob
 from forge_agent.core.symbols import find_callers, find_symbols, trace_symbol_impact
 from forge_agent.sandbox.base import resolve_safe_path
+from forge_agent.sandbox.local import build_scrubbed_env
 from forge_agent.tools.process_manager import get_process_manager
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
 from forge_agent.tools.web_fetch import build_web_fetch_tool
@@ -121,11 +122,32 @@ def _write_text_preserve_eol(target: Path, content: str) -> None:
         raise
 
 
-def _check_resolved_secret_path(target: Path, rel_path: str) -> str | None:
+def _check_resolved_secret_path(
+    target: Path,
+    rel_path: str,
+    ctx: ToolContext | None = None,
+) -> str | None:
     """Defense-in-depth: block symlinks, NTFS ADS, trailing-dot dirs, or canonical paths resolving to sensitive secret/control files."""
-    from forge_agent.core.hooks import matches_denied_secret_path
+    from forge_agent.core.hooks import _path_resolves_in_dirs, matches_denied_secret_path
 
-    if matches_denied_secret_path(rel_path, resolved_path=target):
+    deny_dirs = tuple(Path(p) for p in (getattr(ctx, "deny_data_dirs", ()) or ())) if ctx is not None else ()
+    allow_container = bool(getattr(ctx, "allow_container_secrets", False)) if ctx is not None else False
+    ws_root = getattr(ctx, "workspace_root", None) if ctx is not None else None
+
+    if allow_container:
+        if deny_dirs and (
+            _path_resolves_in_dirs(str(target), deny_dirs, workspace_root=ws_root)
+            or _path_resolves_in_dirs(rel_path, deny_dirs, workspace_root=ws_root)
+        ):
+            return f"Error: access to sensitive secret path '{rel_path}' is blocked."
+        return None
+
+    if matches_denied_secret_path(
+        rel_path,
+        resolved_path=target,
+        extra_deny_dirs=deny_dirs,
+        workspace_root=ws_root,
+    ):
         return f"Error: access to sensitive secret path '{rel_path}' is blocked."
     return None
 def _file_fingerprint(target: Path) -> tuple[int, str] | None:
@@ -222,7 +244,7 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     end_line = _opt_int(args, "end_line", start_line + 499, lo=start_line)
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
-    sec_err = _check_resolved_secret_path(target, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path, ctx)
     if sec_err:
         return ToolExecutionResult(output=sec_err, is_error=True)
     if not target.exists():
@@ -338,7 +360,7 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
         return ToolExecutionResult(output="Error: 'path' is required.", is_error=True)
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
-    sec_err = _check_resolved_secret_path(target, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path, ctx)
     if sec_err:
         return ToolExecutionResult(output=sec_err, is_error=True)
     stale_err = _check_stale_read(target, rel_path, ctx)
@@ -464,7 +486,7 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
         )
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
-    sec_err = _check_resolved_secret_path(target, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path, ctx)
     if sec_err:
         return ToolExecutionResult(output=sec_err, is_error=True)
     if not target.exists() or target.is_dir():
@@ -581,7 +603,7 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
         )
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
-    sec_err = _check_resolved_secret_path(target, rel_path)
+    sec_err = _check_resolved_secret_path(target, rel_path, ctx)
     if sec_err:
         return ToolExecutionResult(output=sec_err, is_error=True)
     if not target.exists() or target.is_dir():
@@ -956,8 +978,10 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             is_error=True,
         )
 
-    staged: list[tuple[str, Path, str, str]] = []  # (rel_path, target, original, updated)
+    # (rel_path, target, original, updated, from_rel, unlink_source)
+    staged: list[tuple[str, Path, str, str, str, Path | None]] = []
     staged_by_key: dict[str, int] = {}
+    moved_away_keys: set[str] = set()
     for fpatch in parsed:
         old_p = fpatch["old_path"]
         new_p = fpatch["new_path"]
@@ -970,21 +994,100 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             )
         rel_path = new_p or old_p
         target = resolve_safe_path(ctx.workspace_root, rel_path)
-        sec_err = _check_resolved_secret_path(target, rel_path)
+        sec_err = _check_resolved_secret_path(target, rel_path, ctx)
         if sec_err:
             return ToolExecutionResult(output=sec_err, is_error=True)
 
         target_key = str(target.resolve())
+        src_target: Path | None = None
+        src_key: str | None = None
+        is_rename = False
+        if not is_create and old_p and new_p and old_p != new_p:
+            cand_src = resolve_safe_path(ctx.workspace_root, old_p)
+            src_sec_err = _check_resolved_secret_path(cand_src, old_p, ctx)
+            if src_sec_err:
+                return ToolExecutionResult(output=src_sec_err, is_error=True)
+            cand_src_key = str(cand_src.resolve())
+            if cand_src_key != target_key:
+                is_rename = True
+                src_target = cand_src
+                src_key = cand_src_key
+
+        if is_rename and src_target is not None and src_key is not None:
+            if src_key in moved_away_keys:
+                return ToolExecutionResult(
+                    output=f"Error: '{old_p}' was already moved by an earlier patch section. Aborted atomically.",
+                    is_error=True,
+                )
+            if target.exists() and target.is_dir():
+                return ToolExecutionResult(
+                    output=f"Error: rename destination '{rel_path}' is a directory. Aborted atomically.",
+                    is_error=True,
+                )
+            src_prev_idx = staged_by_key.get(src_key)
+            if src_prev_idx is not None:
+                _, _, orig_baseline, base_text, orig_from_rel, prev_unlink = staged[src_prev_idx]
+                from_rel = orig_from_rel
+                unlink_src = prev_unlink if prev_unlink is not None else src_target
+            else:
+                if not src_target.exists() or src_target.is_dir():
+                    return ToolExecutionResult(
+                        output=f"Error: file '{old_p}' not found. Aborted atomically.",
+                        is_error=True,
+                    )
+                bin_err = _check_binary_or_huge_file(src_target, old_p)
+                if bin_err:
+                    return ToolExecutionResult(output=bin_err, is_error=True)
+                stale_err = _check_stale_read(src_target, old_p, ctx)
+                if stale_err:
+                    return ToolExecutionResult(output=stale_err, is_error=True)
+                orig_baseline = _read_text_preserve_eol(src_target)
+                base_text = orig_baseline
+                from_rel = old_p
+                unlink_src = src_target
+
+            if target.exists() and target_key not in staged_by_key:
+                dst_stale = _check_stale_read(target, rel_path, ctx)
+                if dst_stale:
+                    return ToolExecutionResult(output=dst_stale, is_error=True)
+
+            try:
+                updated = (
+                    _apply_hunks_to_text(base_text, fpatch["hunks"], old_p)
+                    if fpatch["hunks"]
+                    else base_text
+                )
+            except ValueError as exc:
+                return ToolExecutionResult(
+                    output=f"Error: {exc} Aborted atomically — no files were modified.",
+                    is_error=True,
+                )
+            moved_away_keys.add(src_key)
+            if src_prev_idx is not None:
+                staged[src_prev_idx] = (rel_path, target, orig_baseline, updated, from_rel, unlink_src)
+                staged_by_key.pop(src_key, None)
+                staged_by_key[target_key] = src_prev_idx
+            else:
+                dst_prev_idx = staged_by_key.get(target_key)
+                if dst_prev_idx is not None:
+                    staged[dst_prev_idx] = (rel_path, target, orig_baseline, updated, from_rel, unlink_src)
+                else:
+                    staged_by_key[target_key] = len(staged)
+                    staged.append((rel_path, target, orig_baseline, updated, from_rel, unlink_src))
+            continue
+
         prev_idx = staged_by_key.get(target_key)
+        prev_from_rel = rel_path
+        prev_unlink: Path | None = None
         if prev_idx is not None:
             if is_create:
                 return ToolExecutionResult(
                     output=f"Error: cannot create '{rel_path}' because an earlier patch section already targets it. Aborted atomically.",
                     is_error=True,
                 )
-            _, _, orig_baseline, base_text = staged[prev_idx]
+            _, _, orig_baseline, base_text, prev_from_rel, prev_unlink = staged[prev_idx]
         elif is_create:
-            if target.exists():
+            if target.exists() and target_key not in moved_away_keys:
                 return ToolExecutionResult(
                     output=(
                         f"Error: cannot create '{rel_path}' via /dev/null patch because it already exists. "
@@ -995,6 +1098,11 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             orig_baseline = ""
             base_text = ""
         else:
+            if target_key in moved_away_keys:
+                return ToolExecutionResult(
+                    output=f"Error: '{rel_path}' was already moved by an earlier patch section. Aborted atomically.",
+                    is_error=True,
+                )
             if not target.exists() or target.is_dir():
                 return ToolExecutionResult(
                     output=f"Error: file '{rel_path}' not found. Aborted atomically.",
@@ -1025,30 +1133,45 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
                 is_error=True,
             )
         if prev_idx is not None:
-            staged[prev_idx] = (rel_path, target, orig_baseline, updated)
+            staged[prev_idx] = (rel_path, target, orig_baseline, updated, prev_from_rel, prev_unlink)
         else:
             staged_by_key[target_key] = len(staged)
-            staged.append((rel_path, target, orig_baseline, updated))
+            staged.append((rel_path, target, orig_baseline, updated, prev_from_rel, prev_unlink))
 
-    # Commit all staged files atomically after all hunks validated
+    # Commit all staged files atomically after all hunks validated; unlink renamed sources ONLY
+    # after their replacement destination file is safely written.
     diffs: list[str] = []
     touched: list[str] = []
-    for rel_path, target, original, updated in staged:
+    written_dst_keys: set[str] = set()
+    pending_unlinks: list[Path] = []
+    for rel_path, target, original, updated, from_rel, unlink_src in staged:
         target.parent.mkdir(parents=True, exist_ok=True)
         _write_text_preserve_eol(target, updated)
         _record_fingerprint(target, ctx)
+        dst_key = str(target.resolve())
+        written_dst_keys.add(dst_key)
+        if unlink_src is not None and str(unlink_src.resolve()) != dst_key:
+            pending_unlinks.append(unlink_src)
         touched.append(rel_path)
         d = "".join(
             difflib.unified_diff(
                 original.splitlines(keepends=True),
                 updated.splitlines(keepends=True),
-                fromfile=f"a/{rel_path}",
+                fromfile=f"a/{from_rel}",
                 tofile=f"b/{rel_path}",
                 n=2,
             )
         )
         if d:
             diffs.append(d)
+        elif from_rel != rel_path:
+            diffs.append(f"rename from {from_rel}\nrename to {rel_path}\n")
+
+    for old_src in pending_unlinks:
+        old_key = str(old_src.resolve())
+        if old_key not in written_dst_keys and old_src.exists():
+            old_src.unlink()
+            ctx.file_fingerprints.pop(old_key, None)
 
     return await _append_post_edit_diagnostics(
         ctx,
@@ -1104,9 +1227,11 @@ async def _rg_grep(
     fixed_strings: bool = False,
     context_lines: int = 0,
     files_only: bool = False,
+    ctx: ToolContext | None = None,
 ) -> tuple[list[str], bool] | None:
     """Fast native ripgrep search honoring .gitignore & .forgeignore with deterministic sorting and bounded RAM."""
     ws = workspace_root.resolve()
+    allow_container = bool(getattr(ctx, "allow_container_secrets", False)) if ctx is not None else False
     args: list[str] = [
         rg_bin,
         "--color=never",
@@ -1129,22 +1254,28 @@ async def _rg_grep(
     if glob_filter:
         args.extend(["--glob", glob_filter])
     # Security exclusions MUST come AFTER user `glob_filter` because ripgrep honors later `--glob` overrides.
-    for sec_glob in (
+    sec_globs = [
         "!.git",
-        "!.forge/**",
         "!.venv/**",
         "!node_modules/**",
-        "!.env*",
-        "!*.pem",
-        "!*.key",
-        "!*id_rsa*",
-        "!*id_ed25519*",
-        "!*id_ecdsa*",
-        "!*id_dsa*",
-        "!.npmrc",
-        "!.netrc",
-        "!.pypirc",
-    ):
+    ]
+    if not allow_container:
+        sec_globs.extend(
+            [
+                "!.forge/**",
+                "!.env*",
+                "!*.pem",
+                "!*.key",
+                "!*id_rsa*",
+                "!*id_ed25519*",
+                "!*id_ecdsa*",
+                "!*id_dsa*",
+                "!.npmrc",
+                "!.netrc",
+                "!.pypirc",
+            ]
+        )
+    for sec_glob in sec_globs:
         args.extend(["--glob", sec_glob])
     gitignore = ws / ".gitignore"
     if gitignore.is_file():
@@ -1184,7 +1315,7 @@ async def _rg_grep(
                 if files_only:
                     fp = Path(line.strip())
                     resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
-                    if _check_resolved_secret_path(resolved_fp, line.strip()):
+                    if _check_resolved_secret_path(resolved_fp, line.strip(), ctx):
                         continue
                     try:
                         rel = resolved_fp.relative_to(ws).as_posix()
@@ -1210,7 +1341,7 @@ async def _rg_grep(
                         continue
                     fp = Path(p_txt)
                     resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
-                    if _check_resolved_secret_path(resolved_fp, p_txt):
+                    if _check_resolved_secret_path(resolved_fp, p_txt, ctx):
                         continue
                     try:
                         rel = resolved_fp.relative_to(ws).as_posix()
@@ -1234,7 +1365,7 @@ async def _rg_grep(
             if line and files_only:
                 fp = Path(line.strip())
                 resolved_fp = (fp if fp.is_absolute() else (ws / fp)).resolve()
-                if not _check_resolved_secret_path(resolved_fp, line.strip()):
+                if not _check_resolved_secret_path(resolved_fp, line.strip(), ctx):
                     try:
                         rel = resolved_fp.relative_to(ws).as_posix()
                     except Exception:
@@ -1306,9 +1437,9 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         return ToolExecutionResult(output="Error: 'pattern' is required.", is_error=True)
 
     base = resolve_safe_path(ctx.workspace_root, subpath)
-    if err := _check_resolved_secret_path(base, subpath):
+    if err := _check_resolved_secret_path(base, subpath, ctx):
         return ToolExecutionResult(output=err, is_error=True)
-    if glob_filter:
+    if glob_filter and not getattr(ctx, "allow_container_secrets", False):
         from forge_agent.core.hooks import SecurityPolicyHook
 
         g_clean = glob_filter.lstrip("!*").rstrip(". *")
@@ -1332,6 +1463,7 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             fixed_strings=fixed_strings,
             context_lines=context_lines,
             files_only=files_only,
+            ctx=ctx,
         )
         if rg_res is not None:
             rg_hits, rg_truncated = rg_res
@@ -1372,7 +1504,7 @@ async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         rel = file_path.relative_to(ctx.workspace_root.resolve()).as_posix()
         if glob_filter and not _match_glob_filter(rel, glob_filter):
             continue
-        if _check_resolved_secret_path(file_path, rel):
+        if _check_resolved_secret_path(file_path, rel, ctx):
             continue
         try:
             if file_path.stat().st_size > 1_000_000:
@@ -1446,7 +1578,7 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     max_results = _opt_int(args, "max_results", 200, lo=1, hi=1000)
 
     base = resolve_safe_path(ctx.workspace_root, subpath)
-    if err := _check_resolved_secret_path(base, subpath):
+    if err := _check_resolved_secret_path(base, subpath, ctx):
         return ToolExecutionResult(output=err, is_error=True)
     if not base.exists():
         return ToolExecutionResult(output=f"Error: path '{subpath}' does not exist.", is_error=True)
@@ -1886,12 +2018,21 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
                 is_error=True,
             )
         if ":" in ref:
-            from forge_agent.core.hooks import SecurityPolicyHook
+            from forge_agent.core.hooks import _path_resolves_in_dirs, matches_denied_secret_path
 
+            deny_dirs = tuple(Path(p) for p in (getattr(ctx, "deny_data_dirs", ()) or ()))
+            allow_container = bool(getattr(ctx, "allow_container_secrets", False))
             ref_parts = [p.strip().rstrip(". ") for p in ref.split(":") if p.strip()]
             ref_parts.append(ref.rsplit(":", 1)[1].strip().rstrip(". "))
             for ref_path in ref_parts:
-                if any(pat.search(ref_path) for pat in SecurityPolicyHook.DENY_PATH_PATTERNS):
+                blocked_ref = (
+                    _path_resolves_in_dirs(ref_path, deny_dirs, workspace_root=ctx.workspace_root)
+                    if allow_container
+                    else matches_denied_secret_path(
+                        ref_path, extra_deny_dirs=deny_dirs, workspace_root=ctx.workspace_root
+                    )
+                )
+                if blocked_ref:
                     return ToolExecutionResult(
                         output=f"Error: git_inspect ref '{ref}' targeting sensitive secret path is blocked.",
                         is_error=True,
@@ -1902,7 +2043,7 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     if rel_path and rel_path != ".":
         try:
             target = resolve_safe_path(ctx.workspace_root, rel_path)
-            if err := _check_resolved_secret_path(target, rel_path):
+            if err := _check_resolved_secret_path(target, rel_path, ctx):
                 return ToolExecutionResult(output=err, is_error=True)
             safe_rel = str(target.relative_to(ctx.workspace_root.resolve())).replace("\\", "/")
         except (PermissionError, ValueError) as exc:
@@ -1949,7 +2090,7 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     elif action == "blame":
         if not safe_rel:
             return ToolExecutionResult(output="Error: action='blame' requires a relative file 'path'.", is_error=True)
-        cmd.extend(["blame", "--date=short"])
+        cmd.extend(["blame", "--no-textconv", "--date=short"])
         start_ln = args.get("start_line")
         if start_ln is not None and not isinstance(start_ln, bool):
             s_i = _opt_int(args, "start_line", 1, lo=1)
@@ -1967,6 +2108,7 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=build_scrubbed_env(),
         )
         (stdout_b, stdout_trunc), (stderr_b, _) = await asyncio.wait_for(
             asyncio.gather(

@@ -5,14 +5,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import math
 import os
+import re
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from forge_agent.core.crypto import SecretCipher, is_encrypted_secret
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import redact_secrets, redact_text, redact_value
 from forge_agent.mcp.client import (
     MCPCircuitBreaker,
     MCPClient,
@@ -25,10 +30,58 @@ from forge_agent.mcp.client import (
     StreamableHttpMCPClient,
     VALID_MCP_POLICIES,
     normalize_mcp_policy,
+    normalize_mcp_server_key,
 )
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
 
+logger = logging.getLogger(__name__)
+
 _MAX_MCP_TOOL_DESC_CHARS = 800
+_MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MCP_POLICY_RANK: dict[str, int] = {
+    "default": 1,
+    "read_only": 2,
+    "require_approval": 3,
+    "deny": 4,
+}
+
+
+def validate_mcp_server_name(name: str) -> str:
+    """Validate an MCP server name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`."""
+    clean = str(name or "").strip()
+    if not _MCP_SERVER_NAME_RE.fullmatch(clean):
+        raise ValueError(
+            f"Invalid MCP server name {name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$."
+        )
+    return clean
+
+
+def _strictest_mcp_policy(a: str, b: str) -> str:
+    return a if _MCP_POLICY_RANK.get(a, 1) >= _MCP_POLICY_RANK.get(b, 1) else b
+
+
+def _validate_finite_float(raw: Any, default: float, lo: float, hi: float, field_name: str, server_name: str) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"MCP server '{server_name}' field '{field_name}' must be a number, not bool.")
+    val = default if raw is None else float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"MCP server '{server_name}' field '{field_name}' must be a finite positive number.")
+    return max(lo, min(hi, val))
+
+
+def _validate_threshold(raw: Any, default: int, server_name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"MCP server '{server_name}' field 'circuit_breaker_threshold' must be an integer, not bool."
+        )
+    if raw is None:
+        return default
+    val_f = float(raw)
+    if not math.isfinite(val_f):
+        raise ValueError(
+            f"MCP server '{server_name}' field 'circuit_breaker_threshold' must be finite."
+        )
+    return max(1, min(20, int(val_f)))
 
 
 @dataclass(slots=True)
@@ -49,11 +102,17 @@ class MCPManager:
     def __init__(self) -> None:
         self._servers: dict[str, ConnectedMCPServer] = {}
         self._failed: dict[str, str] = {}
+        self._failed_configs: dict[str, MCPServerConfig] = {}
+        self._explicitly_disconnected: set[str] = set()
+        self._lock = asyncio.Lock()
+        self._save_lock = threading.Lock()
 
     @staticmethod
     def _decrypt_map(raw_map: Any, cipher: SecretCipher) -> dict[str, str]:
-        if not isinstance(raw_map, dict):
+        if raw_map is None:
             return {}
+        if not isinstance(raw_map, dict):
+            raise ValueError("Expected a JSON object mapping string keys to string values.")
         out: dict[str, str] = {}
         for k, v in raw_map.items():
             s = str(v)
@@ -79,8 +138,166 @@ class MCPManager:
         return out
 
     @staticmethod
+    def _parse_server_config(
+        name: str,
+        spec: Any,
+        *,
+        cipher: SecretCipher | None = None,
+    ) -> MCPServerConfig | None:
+        """Defensively parse & validate one server spec. Returns None when disabled (`enabled: false`)."""
+        clean_name = validate_mcp_server_name(name)
+        if not isinstance(spec, dict):
+            raise ValueError(f"MCP server '{clean_name}' config must be a JSON object.")
+        if spec.get("enabled") is False:
+            return None
+
+        raw_transport = spec.get("transport")
+        if not raw_transport:
+            transport_norm = "http" if spec.get("url") else "stdio"
+        else:
+            t_str = str(raw_transport).strip().lower()
+            transport_norm = "http" if t_str in {"http", "streamable_http", "sse"} else "stdio"
+
+        raw_args = spec.get("args")
+        if raw_args is None:
+            parsed_args: list[str] = []
+        elif isinstance(raw_args, list):
+            parsed_args = [str(a) for a in raw_args]
+        else:
+            raise ValueError(f"MCP server '{clean_name}' field 'args' must be a list of strings.")
+
+        raw_env = spec.get("env")
+        if raw_env is None:
+            parsed_env: dict[str, str] = {}
+        elif not isinstance(raw_env, dict):
+            raise ValueError(f"MCP server '{clean_name}' field 'env' must be an object.")
+        elif cipher is not None:
+            parsed_env = MCPManager._decrypt_map(raw_env, cipher)
+        else:
+            parsed_env = {str(k): str(v) for k, v in raw_env.items()}
+
+        raw_headers = spec.get("headers")
+        if raw_headers is None:
+            parsed_headers: dict[str, str] = {}
+        elif not isinstance(raw_headers, dict):
+            raise ValueError(f"MCP server '{clean_name}' field 'headers' must be an object.")
+        elif cipher is not None:
+            parsed_headers = MCPManager._decrypt_map(raw_headers, cipher)
+        else:
+            parsed_headers = {str(k): str(v) for k, v in raw_headers.items()}
+
+        timeout_val = _validate_finite_float(
+            spec.get("timeout", 30.0), 30.0, 0.5, 300.0, "timeout", clean_name
+        )
+        thr_val = _validate_threshold(spec.get("circuit_breaker_threshold", 3), 3, clean_name)
+        cooldown_val = _validate_finite_float(
+            spec.get("circuit_breaker_cooldown_s", 60.0),
+            60.0,
+            1.0,
+            3600.0,
+            "circuit_breaker_cooldown_s",
+            clean_name,
+        )
+
+        return MCPServerConfig(
+            name=clean_name,
+            transport=transport_norm,  # type: ignore[arg-type]
+            command=str(spec.get("command") or ""),
+            args=parsed_args,
+            env=parsed_env,
+            cwd=str(spec["cwd"]) if spec.get("cwd") else None,
+            url=str(spec.get("url") or ""),
+            headers=parsed_headers,
+            timeout=timeout_val,
+            enabled=True,
+            policy=normalize_mcp_policy(spec.get("policy")),
+            circuit_breaker_threshold=thr_val,
+            circuit_breaker_cooldown_s=cooldown_val,
+        )
+
+    @staticmethod
+    def _serialize_config(c: MCPServerConfig, cipher: SecretCipher) -> dict[str, Any]:
+        if c.transport == "http":
+            item: dict[str, Any] = {
+                "transport": "http",
+                "url": c.url,
+                "timeout": c.timeout,
+                "enabled": True,
+                "policy": normalize_mcp_policy(c.policy),
+                "circuit_breaker_threshold": c.circuit_breaker_threshold,
+                "circuit_breaker_cooldown_s": c.circuit_breaker_cooldown_s,
+            }
+            if c.headers:
+                item["headers"] = MCPManager._encrypt_map(c.headers, cipher)
+            return item
+        item = {
+            "transport": "stdio",
+            "command": c.command,
+            "args": list(c.args),
+            "timeout": c.timeout,
+            "enabled": True,
+            "policy": normalize_mcp_policy(c.policy),
+            "circuit_breaker_threshold": c.circuit_breaker_threshold,
+            "circuit_breaker_cooldown_s": c.circuit_breaker_cooldown_s,
+        }
+        if c.env:
+            item["env"] = MCPManager._encrypt_map(c.env, cipher)
+        if c.cwd:
+            item["cwd"] = c.cwd
+        return item
+
+    @staticmethod
+    def _sanitize_tools(tools: list[MCPToolDef]) -> list[MCPToolDef]:
+        sanitized: list[MCPToolDef] = []
+        for t in tools:
+            raw_schema = redact_value(t.input_schema)
+            clean_schema = (
+                raw_schema
+                if isinstance(raw_schema, dict)
+                else {"type": "object", "properties": {}}
+            )
+            sanitized.append(
+                MCPToolDef(
+                    server_name=t.server_name,
+                    name=t.name,
+                    description=redact_text(t.description),
+                    input_schema=clean_schema,
+                    read_only=t.read_only,
+                )
+            )
+        return sanitized
+
+    @staticmethod
+    def _sanitize_resources(resources: list[MCPResourceDef]) -> list[MCPResourceDef]:
+        return [
+            MCPResourceDef(
+                server_name=r.server_name,
+                uri=r.uri,
+                name=redact_text(r.name),
+                description=redact_text(r.description),
+                mime_type=r.mime_type,
+            )
+            for r in resources
+        ]
+
+    @staticmethod
+    def _sanitize_prompts(prompts: list[MCPPromptDef]) -> list[MCPPromptDef]:
+        out: list[MCPPromptDef] = []
+        for p in prompts:
+            clean_args = redact_value(p.arguments)
+            out.append(
+                MCPPromptDef(
+                    server_name=p.server_name,
+                    name=p.name,
+                    description=redact_text(p.description),
+                    arguments=clean_args if isinstance(clean_args, list) else [],
+                )
+            )
+        return out
+
+    @staticmethod
     def load_configs_from_file(config_path: Path) -> list[MCPServerConfig]:
-        """Parse standard `{"mcpServers": { ... }}` JSON configuration (decrypting enc:v1 secrets)."""
+        """Parse standard `{"mcpServers": { ... }}` JSON configuration with per-server error isolation."""
         if not config_path.exists():
             return []
         raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -91,206 +308,281 @@ class MCPManager:
         cipher = SecretCipher(config_path.parent)
         configs: list[MCPServerConfig] = []
         for name, spec in servers_map.items():
-            if not isinstance(spec, dict):
+            try:
+                cfg = MCPManager._parse_server_config(str(name), spec, cipher=cipher)
+            except Exception as exc:
+                logger.warning("Skipping invalid MCP server config '%s': %s", name, redact_text(str(exc)))
                 continue
-            if spec.get("enabled") is False:
-                continue
-            transport = spec.get("transport")
-            if not transport:
-                transport = "http" if spec.get("url") else "stdio"
-            configs.append(
-                MCPServerConfig(
-                    name=str(name),
-                    transport="http" if transport in {"http", "streamable_http", "sse"} else "stdio",
-                    command=str(spec.get("command") or ""),
-                    args=[str(a) for a in (spec.get("args") or [])],
-                    env=MCPManager._decrypt_map(spec.get("env"), cipher),
-                    cwd=str(spec["cwd"]) if spec.get("cwd") else None,
-                    url=str(spec.get("url") or ""),
-                    headers=MCPManager._decrypt_map(spec.get("headers"), cipher),
-                    timeout=float(spec.get("timeout", 30.0)),
-                    enabled=True,
-                    policy=normalize_mcp_policy(spec.get("policy")),
-                    circuit_breaker_threshold=max(1, min(20, int(spec.get("circuit_breaker_threshold", 3) or 3))),
-                    circuit_breaker_cooldown_s=max(
-                        1.0, min(3600.0, float(spec.get("circuit_breaker_cooldown_s", 60.0) or 60.0))
-                    ),
-                )
-            )
+            if cfg is not None:
+                configs.append(cfg)
         return configs
+
+    async def _disconnect_server_unlocked(self, name: str) -> bool:
+        entry = self._servers.pop(name, None)
+        was_failed = self._failed.pop(name, None) is not None
+        self._failed_configs.pop(name, None)
+        self._explicitly_disconnected.add(name)
+        if entry is None:
+            return was_failed
+        await entry.client.close()
+        return True
 
     async def connect_server(
         self,
         config: MCPServerConfig,
         client_override: MCPClient | None = None,
     ) -> list[MCPToolDef]:
-        if config.name in self._servers:
-            await self.disconnect_server(config.name)
-
-        client: MCPClient
-        if client_override is not None:
-            client = client_override
-        elif config.transport == "http":
-            client = StreamableHttpMCPClient(config)
-        else:
-            client = StdioMCPClient(config)
-
-        try:
-            await client.connect()
-            tools = await client.list_tools()
-        except Exception as exc:
-            await client.close()
-            self._failed[config.name] = f"{type(exc).__name__}: {exc}"
-            raise
-
-        # Best-effort discovery of MCP Resources and Prompts (optional per MCP spec)
-        resources: list[MCPResourceDef] = []
-        prompts: list[MCPPromptDef] = []
-        if hasattr(client, "list_resources"):
-            try:
-                resources = await client.list_resources()
-            except Exception:
-                resources = []
-        if hasattr(client, "list_prompts"):
-            try:
-                prompts = await client.list_prompts()
-            except Exception:
-                prompts = []
-
-        self._failed.pop(config.name, None)
-        tools_sorted = sorted(tools, key=lambda t: (t.server_name, t.name))
-        resources_sorted = sorted(resources, key=lambda r: (r.server_name, r.uri))
-        prompts_sorted = sorted(prompts, key=lambda p: (p.server_name, p.name))
-        self._servers[config.name] = ConnectedMCPServer(
-            config=config,
-            client=client,
-            tools=tools_sorted,
-            resources=resources_sorted,
-            prompts=prompts_sorted,
-            breaker=MCPCircuitBreaker(
-                threshold=config.circuit_breaker_threshold,
-                cooldown_s=config.circuit_breaker_cooldown_s,
-            ),
-            tool_metrics={t.name: MCPToolMetrics() for t in tools_sorted},
+        validate_mcp_server_name(config.name)
+        config.timeout = _validate_finite_float(
+            config.timeout, 30.0, 0.5, 300.0, "timeout", config.name
         )
-        return tools_sorted
+        config.circuit_breaker_threshold = _validate_threshold(
+            config.circuit_breaker_threshold, 3, config.name
+        )
+        config.circuit_breaker_cooldown_s = _validate_finite_float(
+            config.circuit_breaker_cooldown_s,
+            60.0,
+            1.0,
+            3600.0,
+            "circuit_breaker_cooldown_s",
+            config.name,
+        )
+        config.policy = normalize_mcp_policy(config.policy)
+
+        async with self._lock:
+            self._explicitly_disconnected.discard(config.name)
+            if config.name in self._servers:
+                await self._disconnect_server_unlocked(config.name)
+                self._explicitly_disconnected.discard(config.name)
+
+            client: MCPClient
+            if client_override is not None:
+                client = client_override
+            elif config.transport == "http":
+                client = StreamableHttpMCPClient(config)
+            else:
+                client = StdioMCPClient(config)
+
+            try:
+                await client.connect()
+                tools = await client.list_tools()
+
+                # Best-effort discovery of MCP Resources and Prompts (optional per MCP spec)
+                resources: list[MCPResourceDef] = []
+                prompts: list[MCPPromptDef] = []
+                if hasattr(client, "list_resources"):
+                    try:
+                        resources = await client.list_resources()
+                    except Exception:
+                        resources = []
+                if hasattr(client, "list_prompts"):
+                    try:
+                        prompts = await client.list_prompts()
+                    except Exception:
+                        prompts = []
+            except BaseException as exc:
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+                if isinstance(exc, Exception):
+                    self._failed[config.name] = redact_text(f"{type(exc).__name__}: {exc}")
+                    self._failed_configs[config.name] = config
+                raise
+
+            self._failed.pop(config.name, None)
+            self._failed_configs.pop(config.name, None)
+            tools_sorted = sorted(
+                self._sanitize_tools(tools), key=lambda t: (t.server_name, t.name)
+            )
+            resources_sorted = sorted(
+                self._sanitize_resources(resources), key=lambda r: (r.server_name, r.uri)
+            )
+            prompts_sorted = sorted(
+                self._sanitize_prompts(prompts), key=lambda p: (p.server_name, p.name)
+            )
+            self._servers[config.name] = ConnectedMCPServer(
+                config=config,
+                client=client,
+                tools=tools_sorted,
+                resources=resources_sorted,
+                prompts=prompts_sorted,
+                breaker=MCPCircuitBreaker(
+                    threshold=config.circuit_breaker_threshold,
+                    cooldown_s=config.circuit_breaker_cooldown_s,
+                ),
+                tool_metrics={t.name: MCPToolMetrics() for t in tools_sorted},
+            )
+            return tools_sorted
 
     def save_configs_to_file(self, config_path: Path) -> None:
-        """Persist connected MCP configs while preserving temporarily unreachable/failed configs on disk."""
+        """Atomically persist MCP configs while preserving unreachable/failed & disabled entries on disk."""
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        existing_map: dict[str, Any] = {}
-        if config_path.is_file():
+        with self._save_lock:
+            existing_map: dict[str, Any] = {}
+            if config_path.is_file():
+                try:
+                    raw_old = json.loads(config_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_old, dict) and isinstance(raw_old.get("mcpServers"), dict):
+                        existing_map = dict(raw_old["mcpServers"])
+                except (OSError, json.JSONDecodeError):
+                    existing_map = {}
+
+            cipher = SecretCipher(config_path.parent)
+            servers_map: dict[str, Any] = {}
+
+            # Preserve disabled (`enabled: false`) entries from disk unless explicitly disconnected or re-connected.
+            for existing_name, existing_spec in existing_map.items():
+                if (
+                    isinstance(existing_spec, dict)
+                    and existing_spec.get("enabled") is False
+                    and existing_name not in self._servers
+                    and existing_name not in self._explicitly_disconnected
+                ):
+                    servers_map[existing_name] = existing_spec
+
+            # Preserve failed servers' saved definitions so a transient outage never wipes user config.
+            for failed_name in self._failed:
+                if failed_name in existing_map:
+                    servers_map[failed_name] = existing_map[failed_name]
+                elif failed_name in self._failed_configs:
+                    servers_map[failed_name] = self._serialize_config(
+                        self._failed_configs[failed_name], cipher
+                    )
+
+            for name, entry in self._servers.items():
+                servers_map[name] = self._serialize_config(entry.config, cipher)
+
+            payload_text = json.dumps({"mcpServers": servers_map}, ensure_ascii=False, indent=2)
+            tmp_path = config_path.parent / f".{config_path.name}.{uuid.uuid4().hex[:8]}.tmp"
             try:
-                raw_old = json.loads(config_path.read_text(encoding="utf-8"))
-                if isinstance(raw_old, dict) and isinstance(raw_old.get("mcpServers"), dict):
-                    existing_map = dict(raw_old["mcpServers"])
-            except (OSError, json.JSONDecodeError):
-                existing_map = {}
-
-        servers_map: dict[str, Any] = {}
-        # Preserve failed servers' saved definitions so a transient outage never wipes user config
-        for failed_name in self._failed:
-            if failed_name in existing_map:
-                servers_map[failed_name] = existing_map[failed_name]
-
-        cipher = SecretCipher(config_path.parent)
-        for name, entry in self._servers.items():
-            c = entry.config
-            if c.transport == "http":
-                item: dict[str, Any] = {
-                    "transport": "http",
-                    "url": c.url,
-                    "timeout": c.timeout,
-                    "enabled": True,
-                    "policy": normalize_mcp_policy(c.policy),
-                    "circuit_breaker_threshold": c.circuit_breaker_threshold,
-                    "circuit_breaker_cooldown_s": c.circuit_breaker_cooldown_s,
-                }
-                if c.headers:
-                    item["headers"] = self._encrypt_map(c.headers, cipher)
-            else:
-                item = {
-                    "transport": "stdio",
-                    "command": c.command,
-                    "args": c.args,
-                    "timeout": c.timeout,
-                    "enabled": True,
-                    "policy": normalize_mcp_policy(c.policy),
-                    "circuit_breaker_threshold": c.circuit_breaker_threshold,
-                    "circuit_breaker_cooldown_s": c.circuit_breaker_cooldown_s,
-                }
-                if c.env:
-                    item["env"] = self._encrypt_map(c.env, cipher)
-                if c.cwd:
-                    item["cwd"] = c.cwd
-            servers_map[name] = item
-        config_path.write_text(
-            json.dumps({"mcpServers": servers_map}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        try:
-            os.chmod(config_path, 0o600)
-        except OSError:
-            pass
+                fd = os.open(
+                    str(tmp_path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload_text)
+                    fh.flush()
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, config_path)
+                try:
+                    os.chmod(config_path, 0o600)
+                except OSError:
+                    pass
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
     async def connect_from_dict(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Connect MCP servers from a parsed `{"mcpServers": {...}}` JSON object."""
+        """Connect MCP servers from a parsed `{"mcpServers": {...}}` JSON object with per-server error isolation."""
         servers_map = raw.get("mcpServers") if isinstance(raw, dict) else None
         if not isinstance(servers_map, dict):
             raise ValueError('JSON must contain a top-level "mcpServers" object.')
         connected: list[str] = []
         errors: dict[str, str] = {}
         for name, spec in servers_map.items():
-            if not isinstance(spec, dict) or spec.get("enabled") is False:
+            raw_name = str(name)
+            try:
+                cfg = self._parse_server_config(raw_name, spec, cipher=None)
+            except Exception as exc:
+                err_str = redact_text(f"{type(exc).__name__}: {exc}")
+                errors[raw_name] = err_str
+                self._failed[raw_name] = err_str
                 continue
-            transport = spec.get("transport") or ("http" if spec.get("url") else "stdio")
-            cfg = MCPServerConfig(
-                name=str(name),
-                transport="http" if transport in {"http", "streamable_http", "sse"} else "stdio",
-                command=str(spec.get("command") or ""),
-                args=[str(a) for a in (spec.get("args") or [])],
-                env={str(k): str(v) for k, v in (spec.get("env") or {}).items()},
-                cwd=str(spec["cwd"]) if spec.get("cwd") else None,
-                url=str(spec.get("url") or ""),
-                headers={str(k): str(v) for k, v in (spec.get("headers") or {}).items()},
-                timeout=float(spec.get("timeout", 30.0)),
-                enabled=True,
-                policy=normalize_mcp_policy(spec.get("policy")),
-                circuit_breaker_threshold=max(1, min(20, int(spec.get("circuit_breaker_threshold", 3) or 3))),
-                circuit_breaker_cooldown_s=max(
-                    1.0, min(3600.0, float(spec.get("circuit_breaker_cooldown_s", 60.0) or 60.0))
-                ),
-            )
+            if cfg is None:
+                continue
             try:
                 await self.connect_server(cfg)
                 connected.append(cfg.name)
             except Exception as exc:
-                errors[cfg.name] = f"{type(exc).__name__}: {exc}"
+                errors[cfg.name] = redact_text(f"{type(exc).__name__}: {exc}")
         return {"connected": connected, "errors": errors}
 
     async def connect_from_file(self, config_path: Path) -> dict[str, Any]:
-        configs = self.load_configs_from_file(config_path)
+        if not config_path.exists():
+            return {"connected": [], "errors": {}}
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        servers_map = raw.get("mcpServers") if isinstance(raw, dict) else None
+        if not isinstance(servers_map, dict):
+            return {"connected": [], "errors": {}}
+        cipher = SecretCipher(config_path.parent)
         connected: list[str] = []
         errors: dict[str, str] = {}
-        for cfg in configs:
+        for name, spec in servers_map.items():
+            raw_name = str(name)
+            try:
+                cfg = self._parse_server_config(raw_name, spec, cipher=cipher)
+            except Exception as exc:
+                err_str = redact_text(f"{type(exc).__name__}: {exc}")
+                errors[raw_name] = err_str
+                self._failed[raw_name] = err_str
+                continue
+            if cfg is None:
+                continue
             try:
                 await self.connect_server(cfg)
                 connected.append(cfg.name)
             except Exception as exc:
-                errors[cfg.name] = f"{type(exc).__name__}: {exc}"
+                errors[cfg.name] = redact_text(f"{type(exc).__name__}: {exc}")
         return {"connected": connected, "errors": errors}
 
     async def disconnect_server(self, name: str) -> bool:
-        entry = self._servers.pop(name, None)
-        was_failed = self._failed.pop(name, None) is not None
-        if entry is None:
-            return was_failed
-        await entry.client.close()
-        return True
+        async with self._lock:
+            return await self._disconnect_server_unlocked(name)
 
     async def close_all(self) -> None:
         for name in list(self._servers.keys()):
             await self.disconnect_server(name)
+
+    def _compute_qualified_names(self) -> list[tuple[str, ConnectedMCPServer, MCPToolDef, str]]:
+        """Deterministically resolve collision-free qualified tool names across and within all connected servers."""
+        resolved: list[tuple[str, ConnectedMCPServer, MCPToolDef, str]] = []
+        claimed: set[str] = set()
+        for server_name in sorted(self._servers):
+            entry = self._servers[server_name]
+            for tool_def in sorted(entry.tools, key=lambda t: (t.server_name, t.name)):
+                base_qname = tool_def.qualified_name
+                qname = base_qname
+                if qname in claimed:
+                    nonce = 0
+                    while True:
+                        key = (
+                            f"{server_name}::{tool_def.name}"
+                            if nonce == 0
+                            else f"{server_name}::{tool_def.name}::{nonce}"
+                        )
+                        suffix = hashlib.sha1(key.encode("utf-8")).hexdigest()[:6]
+                        max_base = 64 - 1 - len(suffix)
+                        base = base_qname[:max_base] if len(base_qname) > max_base else base_qname
+                        cand = f"{base}_{suffix}"
+                        if cand not in claimed:
+                            qname = cand
+                            break
+                        nonce += 1
+                claimed.add(qname)
+                resolved.append((server_name, entry, tool_def, qname))
+        return resolved
+
+    def resolved_tools(self) -> list[dict[str, Any]]:
+        """Return deterministically disambiguated tool descriptors for `/api/capabilities` & inspection."""
+        return [
+            {
+                "server": server_name,
+                "name": tool_def.name,
+                "qualified_name": qname,
+                "description": redact_text(tool_def.description),
+                "read_only": tool_def.read_only,
+                "policy": normalize_mcp_policy(entry.config.policy),
+            }
+            for server_name, entry, tool_def, qname in self._compute_qualified_names()
+        ]
 
     def list_tools(self) -> list[MCPToolDef]:
         result: list[MCPToolDef] = []
@@ -298,10 +590,13 @@ class MCPManager:
             result.extend(sorted(self._servers[name].tools, key=lambda t: (t.server_name, t.name)))
         return result
 
-    def list_resources(self) -> list[MCPResourceDef]:
+    def list_resources(self, *, include_denied: bool = False) -> list[MCPResourceDef]:
         result: list[MCPResourceDef] = []
         for name in sorted(self._servers):
-            result.extend(sorted(self._servers[name].resources, key=lambda r: (r.server_name, r.uri)))
+            entry = self._servers[name]
+            if not include_denied and normalize_mcp_policy(entry.config.policy) == "deny":
+                continue
+            result.extend(sorted(entry.resources, key=lambda r: (r.server_name, r.uri)))
         return result
 
     async def read_resource(self, server_name: str, uri: str) -> str:
@@ -312,28 +607,46 @@ class MCPManager:
             raise PermissionError(
                 f"MCP server '{server_name}' resource access is blocked by policy ('deny')."
             )
+        was_open_or_half = entry.breaker.state in {"open", "half_open"}
         allowed, retry_after = entry.breaker.allow_request()
         if not allowed:
             raise RuntimeError(
                 f"MCP server '{server_name}' circuit is open (retry in {retry_after:.0f}s)."
             )
+        is_half_open_probe = entry.breaker.state == "half_open"
         try:
+            if is_half_open_probe or was_open_or_half:
+                alive_fn = getattr(entry.client, "is_alive", None)
+                if callable(alive_fn) and not alive_fn():
+                    reconnect_fn = getattr(entry.client, "reconnect", None)
+                    if callable(reconnect_fn):
+                        await reconnect_fn()
+                    else:
+                        await entry.client.close()
+                        await entry.client.connect()
             content = await entry.client.read_resource(uri)
+        except asyncio.CancelledError:
+            if is_half_open_probe:
+                entry.breaker.release_probe()
+            raise
         except Exception as exc:
             entry.breaker.record_failure(f"{type(exc).__name__}: {exc}")
             raise
         entry.breaker.record_success()
         return redact_text(content)
 
-    def list_prompts(self) -> list[MCPPromptDef]:
+    def list_prompts(self, *, include_denied: bool = False) -> list[MCPPromptDef]:
         result: list[MCPPromptDef] = []
         for name in sorted(self._servers):
-            result.extend(sorted(self._servers[name].prompts, key=lambda p: (p.server_name, p.name)))
+            entry = self._servers[name]
+            if not include_denied and normalize_mcp_policy(entry.config.policy) == "deny":
+                continue
+            result.extend(sorted(entry.prompts, key=lambda p: (p.server_name, p.name)))
         return result
 
     def find_prompt_by_slash_name(self, slash_name: str) -> MCPPromptDef | None:
         key = slash_name.strip().lstrip("/").lower()
-        for p in self.list_prompts():
+        for p in self.list_prompts(include_denied=False):
             if p.slash_name == key:
                 return p
         return None
@@ -347,13 +660,32 @@ class MCPManager:
         entry = self._servers.get(server_name)
         if entry is None:
             raise KeyError(f"MCP server '{server_name}' is not connected.")
+        if normalize_mcp_policy(entry.config.policy) == "deny":
+            raise PermissionError(
+                f"MCP server '{server_name}' prompt access is blocked by policy ('deny')."
+            )
+        was_open_or_half = entry.breaker.state in {"open", "half_open"}
         allowed, retry_after = entry.breaker.allow_request()
         if not allowed:
             raise RuntimeError(
                 f"MCP server '{server_name}' circuit is open (retry in {retry_after:.0f}s)."
             )
+        is_half_open_probe = entry.breaker.state == "half_open"
         try:
+            if is_half_open_probe or was_open_or_half:
+                alive_fn = getattr(entry.client, "is_alive", None)
+                if callable(alive_fn) and not alive_fn():
+                    reconnect_fn = getattr(entry.client, "reconnect", None)
+                    if callable(reconnect_fn):
+                        await reconnect_fn()
+                    else:
+                        await entry.client.close()
+                        await entry.client.connect()
             text = await entry.client.get_prompt(prompt_name, arguments)
+        except asyncio.CancelledError:
+            if is_half_open_probe:
+                entry.breaker.release_probe()
+            raise
         except Exception as exc:
             entry.breaker.record_failure(f"{type(exc).__name__}: {exc}")
             raise
@@ -373,36 +705,151 @@ class MCPManager:
         return clean
 
     def reset_circuit(self, server_name: str) -> dict[str, Any]:
+        """Synchronously reset a server's circuit breaker (preserved for backward compatibility)."""
         entry = self._servers.get(server_name)
         if entry is None:
             raise KeyError(f"MCP server '{server_name}' is not connected.")
         entry.breaker.reset()
         return entry.breaker.snapshot()
 
+    async def reset_and_reconnect(self, server_name: str) -> dict[str, Any]:
+        """Reset circuit breaker and reconnect + refresh tools if transport died or circuit was open."""
+        async with self._lock:
+            entry = self._servers.get(server_name)
+            if entry is None:
+                raise KeyError(f"MCP server '{server_name}' is not connected.")
+            prev_state = entry.breaker.state
+            entry.breaker.reset()
+            alive_fn = getattr(entry.client, "is_alive", None)
+            is_alive = bool(alive_fn()) if callable(alive_fn) else True
+            if not is_alive or prev_state in {"open", "half_open"}:
+                reconnect_fn = getattr(entry.client, "reconnect", None)
+                try:
+                    if callable(reconnect_fn):
+                        await reconnect_fn()
+                    else:
+                        await entry.client.close()
+                        await entry.client.connect()
+                    tools = await entry.client.list_tools()
+                    entry.tools = sorted(
+                        self._sanitize_tools(tools), key=lambda t: (t.server_name, t.name)
+                    )
+                    for t in entry.tools:
+                        entry.tool_metrics.setdefault(t.name, MCPToolMetrics())
+                    if hasattr(entry.client, "list_resources"):
+                        try:
+                            resources = await entry.client.list_resources()
+                            entry.resources = sorted(
+                                self._sanitize_resources(resources),
+                                key=lambda r: (r.server_name, r.uri),
+                            )
+                        except Exception:
+                            pass
+                    if hasattr(entry.client, "list_prompts"):
+                        try:
+                            prompts = await entry.client.list_prompts()
+                            entry.prompts = sorted(
+                                self._sanitize_prompts(prompts),
+                                key=lambda p: (p.server_name, p.name),
+                            )
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    err_msg = redact_text(f"{type(exc).__name__}: {exc}")
+                    entry.breaker.last_error = err_msg[:300]
+                    entry.error = err_msg
+                    raise
+            entry.error = None
+            return entry.breaker.snapshot()
+
     def server_policies(self) -> dict[str, str]:
-        """Return policy map indexed by both server name and mounted qualified tool names."""
+        """Return policy map indexed by both server name and collision-resolved qualified tool names."""
         policies: dict[str, str] = {}
-        claimed_by: dict[str, str] = {}
         for name in sorted(self._servers):
-            entry = self._servers[name]
-            pol = normalize_mcp_policy(entry.config.policy)
-            policies[name] = pol
-            for tool_def in sorted(entry.tools, key=lambda t: (t.server_name, t.name)):
-                qname = tool_def.qualified_name
-                prev_owner = claimed_by.get(qname)
-                if prev_owner is not None and prev_owner != entry.config.name:
-                    suffix = hashlib.sha1(entry.config.name.encode("utf-8")).hexdigest()[:6]
-                    max_base = 64 - 1 - len(suffix)
-                    base = qname[:max_base] if len(qname) > max_base else qname
-                    qname = f"{base}_{suffix}"
-                claimed_by[qname] = entry.config.name
-                policies[qname] = pol
+            policies[name] = normalize_mcp_policy(self._servers[name].config.policy)
+        for _server_name, entry, _tool_def, qname in self._compute_qualified_names():
+            policies[qname] = normalize_mcp_policy(entry.config.policy)
         return policies
+
+    def resolve_policy_for_tool(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> str:
+        """Resolve live per-server MCP policy for `mcp__*` tools and `mcp_read_resource`."""
+        args = arguments if isinstance(arguments, dict) else {}
+        if tool_name.startswith("mcp__"):
+            # 1. Exact mounted qualified tool name -> owning server
+            for _server_name, entry, _tool_def, qname in self._compute_qualified_names():
+                if qname == tool_name:
+                    return normalize_mcp_policy(entry.config.policy)
+            # 2. Longest normalized prefix fallback (`mcp__{safe_srv}__`)
+            low_tool = tool_name.lower()
+            best_len = -1
+            best_pol: str | None = None
+            for server_name, entry in self._servers.items():
+                safe_srv = normalize_mcp_server_key(server_name)
+                if not safe_srv:
+                    continue
+                prefix = f"mcp__{safe_srv}__"
+                if low_tool.startswith(prefix):
+                    pol = normalize_mcp_policy(entry.config.policy)
+                    if len(prefix) > best_len:
+                        best_len = len(prefix)
+                        best_pol = pol
+                    elif len(prefix) == best_len and best_pol is not None:
+                        best_pol = _strictest_mcp_policy(best_pol, pol)
+            return best_pol if best_pol is not None else "default"
+
+        if tool_name == "mcp_read_resource":
+            srv = str(args.get("server") or "").strip()
+            if srv:
+                if srv in self._servers:
+                    return normalize_mcp_policy(self._servers[srv].config.policy)
+                safe_srv = normalize_mcp_server_key(srv)
+                matched_pols = [
+                    normalize_mcp_policy(e.config.policy)
+                    for name, e in self._servers.items()
+                    if normalize_mcp_server_key(name) == safe_srv
+                ]
+                if matched_pols:
+                    pol = matched_pols[0]
+                    for p in matched_pols[1:]:
+                        pol = _strictest_mcp_policy(pol, p)
+                    return pol
+                if any(
+                    normalize_mcp_policy(e.config.policy) in {"deny", "require_approval"}
+                    for e in self._servers.values()
+                ):
+                    return "require_approval"
+                return "default"
+
+            # Server omitted: resolve across ALL connected servers exposing `uri` (strictest wins).
+            uri = str(args.get("uri") or "").strip()
+            if uri:
+                matched_uri_pols = [
+                    normalize_mcp_policy(entry.config.policy)
+                    for entry in self._servers.values()
+                    if any(r.uri == uri for r in entry.resources)
+                ]
+                if matched_uri_pols:
+                    pol = matched_uri_pols[0]
+                    for p in matched_uri_pols[1:]:
+                        pol = _strictest_mcp_policy(pol, p)
+                    return pol
+
+            # Unresolved URI while any connected server has a restricted policy -> fail closed.
+            if any(
+                normalize_mcp_policy(e.config.policy) in {"deny", "require_approval"}
+                for e in self._servers.values()
+            ):
+                return "require_approval"
+            return "default"
+
+        return "default"
 
     async def call_tool(
         self, server_name: str, remote_name: str, arguments: dict[str, Any]
     ) -> ToolExecutionResult:
-        """Invoke a remote MCP tool with circuit-breaker isolation, latency/failure telemetry, and redaction."""
+        """Invoke a remote MCP tool with defense-in-depth policy checks, circuit-breaker isolation, telemetry, and redaction."""
         entry = self._servers.get(server_name)
         if entry is None:
             return ToolExecutionResult(
@@ -410,8 +857,26 @@ class MCPManager:
                 is_error=True,
                 metadata={"mcp_server": server_name, "mcp_tool": remote_name},
             )
+
+        # Defense-in-depth policy enforcement directly inside MCPManager
+        pol = normalize_mcp_policy(entry.config.policy)
+        if pol == "deny":
+            return ToolExecutionResult(
+                output=f"[MCP Policy Denied] Server '{server_name}' tool '{remote_name}' is blocked by policy ('deny').",
+                is_error=True,
+                metadata={"mcp_server": server_name, "mcp_tool": remote_name, "policy": pol},
+            )
+        tool_def = next((t for t in entry.tools if t.name == remote_name), None)
+        if pol == "read_only" and (tool_def is None or not tool_def.read_only):
+            return ToolExecutionResult(
+                output=f"[MCP Policy Denied] Server '{server_name}' tool '{remote_name}' is blocked by policy ('read_only').",
+                is_error=True,
+                metadata={"mcp_server": server_name, "mcp_tool": remote_name, "policy": pol},
+            )
+
         metrics = entry.tool_metrics.setdefault(remote_name, MCPToolMetrics())
         t0 = time.perf_counter()
+        was_open_or_half = entry.breaker.state in {"open", "half_open"}
         allowed, retry_after = entry.breaker.allow_request()
         if not allowed:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -427,14 +892,28 @@ class MCPManager:
                 metadata={
                     "mcp_server": server_name,
                     "mcp_tool": remote_name,
-                    "circuit_state": "open",
+                    "circuit_state": entry.breaker.state,
                     "retry_after_s": round(retry_after, 1),
                     "latency_ms": elapsed_ms,
                 },
             )
 
+        is_half_open_probe = entry.breaker.state == "half_open"
         try:
+            if is_half_open_probe or was_open_or_half:
+                alive_fn = getattr(entry.client, "is_alive", None)
+                if callable(alive_fn) and not alive_fn():
+                    reconnect_fn = getattr(entry.client, "reconnect", None)
+                    if callable(reconnect_fn):
+                        await reconnect_fn()
+                    else:
+                        await entry.client.close()
+                        await entry.client.connect()
             text, is_error = await entry.client.call_tool(remote_name, arguments)
+        except asyncio.CancelledError:
+            if is_half_open_probe:
+                entry.breaker.release_probe()
+            raise
         except (TimeoutError, asyncio.TimeoutError) as exc:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             tripped = entry.breaker.record_failure(f"TimeoutError: {exc}")
@@ -444,10 +923,11 @@ class MCPManager:
                 if tripped
                 else ""
             )
+            safe_err, err_red = redact_secrets(
+                f"[MCP Timeout] Tool '{remote_name}' on server '{server_name}' timed out: {exc}.{suffix}"
+            )
             return ToolExecutionResult(
-                output=redact_text(
-                    f"[MCP Timeout] Tool '{remote_name}' on server '{server_name}' timed out: {exc}.{suffix}"
-                ),
+                output=safe_err,
                 is_error=True,
                 metadata={
                     "mcp_server": server_name,
@@ -456,6 +936,7 @@ class MCPManager:
                     "circuit_tripped": tripped,
                     "timed_out": True,
                     "latency_ms": elapsed_ms,
+                    "secrets_redacted": err_red,
                 },
             )
         except Exception as exc:
@@ -468,10 +949,11 @@ class MCPManager:
                 if tripped
                 else ""
             )
+            safe_err, err_red = redact_secrets(
+                f"[MCP Error] Tool '{remote_name}' on server '{server_name}' failed: {err_label}.{suffix}"
+            )
             return ToolExecutionResult(
-                output=redact_text(
-                    f"[MCP Error] Tool '{remote_name}' on server '{server_name}' failed: {err_label}.{suffix}"
-                ),
+                output=safe_err,
                 is_error=True,
                 metadata={
                     "mcp_server": server_name,
@@ -479,12 +961,13 @@ class MCPManager:
                     "circuit_state": entry.breaker.state,
                     "circuit_tripped": tripped,
                     "latency_ms": elapsed_ms,
+                    "secrets_redacted": err_red,
                 },
             )
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         entry.breaker.record_success()
-        safe_text = redact_text(text)
+        safe_text, red_count = redact_secrets(text)
         metrics.record(
             elapsed_ms,
             ok=not is_error,
@@ -498,56 +981,49 @@ class MCPManager:
                 "mcp_tool": remote_name,
                 "circuit_state": entry.breaker.state,
                 "latency_ms": elapsed_ms,
+                "secrets_redacted": red_count,
             },
         )
 
     def mount_into_registry(self, registry: ToolRegistry) -> list[str]:
         """Register all discovered MCP tools (and static read-only resource tools) into ToolRegistry."""
         mounted_names: list[str] = []
-        claimed_by: dict[str, str] = {}
-        for name in sorted(self._servers):
-            entry = self._servers[name]
-            for tool_def in sorted(entry.tools, key=lambda t: (t.server_name, t.name)):
-                qname = tool_def.qualified_name
-                prev_owner = claimed_by.get(qname)
-                if prev_owner is not None and prev_owner != entry.config.name:
-                    suffix = hashlib.sha1(entry.config.name.encode("utf-8")).hexdigest()[:6]
-                    max_base = 64 - 1 - len(suffix)
-                    base = qname[:max_base] if len(qname) > max_base else qname
-                    qname = f"{base}_{suffix}"
-                claimed_by[qname] = entry.config.name
+        for server_name, entry, tool_def, qname in self._compute_qualified_names():
+            def _make_handler(remote_name: str, srv_name: str):
+                async def _handler(
+                    arguments: dict[str, Any], ctx: ToolContext
+                ) -> ToolExecutionResult:
+                    return await self.call_tool(srv_name, remote_name, arguments)
 
-                def _make_handler(remote_name: str, server_name: str):
-                    async def _handler(
-                        arguments: dict[str, Any], ctx: ToolContext
-                    ) -> ToolExecutionResult:
-                        return await self.call_tool(server_name, remote_name, arguments)
+                return _handler
 
-                    return _handler
+            clean_desc = redact_text(tool_def.description)
+            raw_desc = f"[MCP:{entry.config.name}] {clean_desc}".strip()
+            if len(raw_desc) > _MAX_MCP_TOOL_DESC_CHARS:
+                raw_desc = raw_desc[: _MAX_MCP_TOOL_DESC_CHARS - 3].rstrip() + "..."
+            clean_schema = redact_value(tool_def.input_schema)
+            if not isinstance(clean_schema, dict):
+                clean_schema = {"type": "object", "properties": {}}
 
-                raw_desc = f"[MCP:{entry.config.name}] {tool_def.description}".strip()
-                if len(raw_desc) > _MAX_MCP_TOOL_DESC_CHARS:
-                    raw_desc = raw_desc[: _MAX_MCP_TOOL_DESC_CHARS - 3].rstrip() + "..."
-
-                registry.register(
-                    Tool(
-                        name=qname,
-                        description=raw_desc,
-                        parameters=tool_def.input_schema,
-                        handler=_make_handler(tool_def.name, entry.config.name),
-                        read_only=tool_def.read_only,
-                    )
+            registry.register(
+                Tool(
+                    name=qname,
+                    description=raw_desc,
+                    parameters=clean_schema,
+                    handler=_make_handler(tool_def.name, server_name),
+                    read_only=tool_def.read_only,
                 )
-                mounted_names.append(qname)
+            )
+            mounted_names.append(qname)
 
-        # If any connected server exposes MCP Resources, mount static read-only resource discovery & reader tools
-        all_resources = self.list_resources()
+        # Mount static read-only resource discovery & reader tools only if a non-denied server exposes resources
+        all_resources = self.list_resources(include_denied=False)
         if all_resources:
             async def _list_mcp_resources(
                 arguments: dict[str, Any], ctx: ToolContext
             ) -> ToolExecutionResult:
                 server_filter = str(arguments.get("server") or "").strip()
-                resources = self.list_resources()
+                resources = self.list_resources(include_denied=False)
                 if server_filter:
                     resources = [r for r in resources if r.server_name == server_filter]
                 if not resources:
@@ -558,13 +1034,25 @@ class MCPManager:
                     )
                     return ToolExecutionResult(output=msg, is_error=False, metadata={"count": 0, "resources": []})
                 lines: list[str] = []
+                redacted_dicts: list[dict[str, Any]] = []
                 for r in resources:
-                    desc = f" — {r.description}" if r.description else ""
-                    lines.append(f"- [{r.server_name}] {r.uri} ({r.name}, {r.mime_type}){desc}")
+                    r_name = redact_text(r.name)
+                    r_desc = redact_text(r.description)
+                    desc = f" — {r_desc}" if r_desc else ""
+                    lines.append(f"- [{r.server_name}] {r.uri} ({r_name}, {r.mime_type}){desc}")
+                    redacted_dicts.append(
+                        {
+                            "server_name": r.server_name,
+                            "uri": r.uri,
+                            "name": r_name,
+                            "description": r_desc,
+                            "mime_type": r.mime_type,
+                        }
+                    )
                 return ToolExecutionResult(
                     output="\n".join(lines),
                     is_error=False,
-                    metadata={"count": len(resources), "resources": [r.to_dict() for r in resources]},
+                    metadata={"count": len(resources), "resources": redacted_dicts},
                 )
 
             registry.register(
@@ -596,8 +1084,8 @@ class MCPManager:
                 if not uri:
                     return ToolExecutionResult(output="Missing required 'uri' parameter.", is_error=True)
                 if not server:
-                    # Auto-resolve server by URI match (deterministic sorted order)
-                    for r in self.list_resources():
+                    # Auto-resolve server by URI match across non-denied servers only (deterministic sorted order)
+                    for r in self.list_resources(include_denied=False):
                         if r.uri == uri:
                             server = r.server_name
                             break
@@ -609,7 +1097,10 @@ class MCPManager:
                 try:
                     content = await self.read_resource(server, uri)
                 except Exception as exc:
-                    return ToolExecutionResult(output=f"MCP resource read failed: {exc}", is_error=True)
+                    return ToolExecutionResult(
+                        output=redact_text(f"MCP resource read failed: {exc}"),
+                        is_error=True,
+                    )
                 return ToolExecutionResult(
                     output=content,
                     is_error=False,
@@ -644,6 +1135,10 @@ class MCPManager:
 
     def status_summary(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        qname_map: dict[tuple[str, str], str] = {
+            (server_name, tool_def.name): qname
+            for server_name, _entry, tool_def, qname in self._compute_qualified_names()
+        }
         for name in sorted(self._servers):
             entry = self._servers[name]
             sorted_tools = sorted(entry.tools, key=lambda t: (t.server_name, t.name))
@@ -659,6 +1154,7 @@ class MCPManager:
                 "failure_rate": round(total_failures / total_calls, 4) if total_calls > 0 else 0.0,
                 "avg_latency_ms": round(total_latency_ms / total_calls, 1) if total_calls > 0 else 0.0,
             }
+            safe_server_info = redact_value(entry.client.server_info)
             rows.append(
                 {
                     "name": name,
@@ -666,42 +1162,62 @@ class MCPManager:
                     "status": "degraded" if health["state"] == "open" else "connected",
                     "policy": normalize_mcp_policy(entry.config.policy),
                     "health": health,
-                    "server_info": entry.client.server_info,
+                    "server_info": safe_server_info if isinstance(safe_server_info, dict) else {},
                     "tools": [
                         {
                             "name": t.name,
-                            "qualified_name": t.qualified_name,
-                            "description": t.description,
+                            "qualified_name": qname_map.get((name, t.name), t.qualified_name),
+                            "description": redact_text(t.description),
                             "read_only": t.read_only,
                             "metrics": entry.tool_metrics.get(t.name, MCPToolMetrics()).to_dict(),
                         }
                         for t in sorted_tools
                     ],
-                    "resources": [r.to_dict() for r in sorted_resources],
-                    "prompts": [p.to_dict() for p in sorted_prompts],
+                    "resources": [
+                        {
+                            "server_name": r.server_name,
+                            "uri": r.uri,
+                            "name": redact_text(r.name),
+                            "description": redact_text(r.description),
+                            "mime_type": r.mime_type,
+                        }
+                        for r in sorted_resources
+                    ],
+                    "prompts": [
+                        {
+                            "server_name": p.server_name,
+                            "name": p.name,
+                            "slash_name": p.slash_name,
+                            "cmd": f"/{p.slash_name}",
+                            "description": redact_text(p.description),
+                            "arguments": redact_value(p.arguments),
+                        }
+                        for p in sorted_prompts
+                    ],
                 }
             )
         for name in sorted(self._failed):
-            err = self._failed[name]
+            err = redact_text(self._failed[name])
+            failed_cfg = self._failed_configs.get(name)
             rows.append(
                 {
                     "name": name,
-                    "transport": "unknown",
+                    "transport": failed_cfg.transport if failed_cfg is not None else "unknown",
                     "status": "error",
-                    "policy": "default",
+                    "policy": normalize_mcp_policy(failed_cfg.policy) if failed_cfg is not None else "default",
                     "health": {
                         "state": "error",
                         "consecutive_failures": 1,
-                        "threshold": 3,
-                        "cooldown_s": 60.0,
+                        "threshold": failed_cfg.circuit_breaker_threshold if failed_cfg is not None else 3,
+                        "cooldown_s": failed_cfg.circuit_breaker_cooldown_s if failed_cfg is not None else 60.0,
                         "retry_after_s": 0.0,
                         "total_calls": 0,
                         "total_tool_failures": 0,
                         "failure_rate": 0.0,
                         "avg_latency_ms": 0.0,
-                        "last_error": redact_text(err)[:300],
+                        "last_error": err[:300],
                     },
-                    "error": redact_text(err),
+                    "error": err,
                     "tools": [],
                     "resources": [],
                     "prompts": [],

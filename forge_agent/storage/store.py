@@ -961,7 +961,10 @@ class SessionStore:
                 SELECT seq, substr(content, 1, CASE WHEN length(content) > 1400 THEN 1000 ELSE 1400 END) AS head,
                        CASE WHEN length(content) > 1400 THEN substr(content, -400) ELSE '' END AS tail
                 FROM messages WHERE session_id = ? AND seq <= ? AND role = 'user'
-                AND COALESCE(name, '') NOT IN ('scoped_rules', 'stuck_guard', 'continuation')
+                AND COALESCE(name, '') NOT IN (
+                    'scoped_rules', 'stuck_guard', 'step_budget_guard',
+                    'failure_reflexion', 'continuation', 'stop_gate', 'mode_switch'
+                )
                 AND content NOT LIKE '[Stop Completion Gate Blocked%'
                 AND content NOT LIKE 'Output limit reached. Continue exactly%'
             """
@@ -1772,7 +1775,7 @@ class SessionStore:
                 entry["_rep_cached"] += c_tok
 
         daily_series: list[dict[str, Any]] = []
-        for day in sorted(daily_map.keys())[-30:]:
+        for day in sorted(daily_map.keys())[-window_days:]:
             e = daily_map[day]
             daily_series.append({
                 "date": e["date"],

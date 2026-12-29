@@ -9,6 +9,10 @@ automated code review gates across every produced handoff.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import posixpath
+import re
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -17,11 +21,35 @@ from typing import Any
 
 from forge_agent.core.llm import LLMClient
 from forge_agent.core.post_hooks import PostToolHookRunner
+from forge_agent.core.redaction import redact_text
 from forge_agent.core.reviewer import ReviewReport, ReviewerSubagent
 from forge_agent.core.subagent import WorkerSubagent
 from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.sandbox.local import LocalSandbox
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult
+
+_WORKTREE_REL_PREFIX_RE = re.compile(
+    r"^(?:\./)*\.forge/worktrees/[^/]+/(.+)$",
+    re.IGNORECASE if sys.platform == "win32" else 0,
+)
+
+
+def _normalize_worktree_slug(raw: str, *, max_len: int = 49) -> str:
+    """Normalize and deterministically bound a worktree branch/dir slug to <= 49 chars."""
+    src = (raw or "").strip()
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", src.lower()).strip("-_")
+    if not cleaned or not cleaned[0].isalnum():
+        digest = hashlib.sha1((src or "worker").encode("utf-8", errors="replace")).hexdigest()[:8]
+        cleaned = f"w-{digest}" if not cleaned else f"w-{cleaned}"
+    if len(cleaned) <= max_len:
+        return cleaned
+    digest = hashlib.sha1(src.encode("utf-8", errors="replace")).hexdigest()[:8]
+    prefix_len = max(1, max_len - 1 - len(digest))
+    prefix = cleaned[:prefix_len].rstrip("-_")
+    if not prefix or not prefix[0].isalnum():
+        prefix = "w"
+    return f"{prefix}-{digest}"
 
 
 @dataclass(slots=True)
@@ -50,6 +78,7 @@ class ParallelWorkerOutcome:
     estimated_cost_usd: float = 0.0
     latency_ms: int = 0
     review: dict[str, Any] | None = None
+    handoff: dict[str, Any] | None = None
     error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -91,10 +120,18 @@ class ParallelOrchestrationReport:
 
     @property
     def has_blocking_reviews(self) -> bool:
-        return any(
-            isinstance(o.review, dict) and int(o.review.get("blocking_count") or 0) > 0
-            for o in self.outcomes
-        )
+        for o in self.outcomes:
+            if not isinstance(o.review, dict):
+                continue
+            if (
+                "error" in o.review
+                or int(o.review.get("blocking_count") or 0) > 0
+                or str(o.review.get("verdict") or "").strip().lower() == "request_changes"
+                or not o.review.get("structured_valid", True)
+                or bool(o.review.get("incomplete_reason"))
+            ):
+                return True
+        return False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,7 +161,10 @@ class ParallelOrchestrationReport:
             hoff = f" handoff={o.handoff_id}" if o.handoff_id else ""
             rev_str = ""
             if isinstance(o.review, dict):
-                rev_str = f" review={o.review.get('verdict')} (blocking={o.review.get('blocking_count', 0)})"
+                if o.review.get("error"):
+                    rev_str = " review=ERROR"
+                else:
+                    rev_str = f" review={o.review.get('verdict')} (blocking={o.review.get('blocking_count', 0)})"
             files = ", ".join(o.files_modified) if o.files_modified else "none"
             lines.append(f"- [{o.task_id}] status={o.status} files=[{files}]{hoff}{rev_str}")
             if o.error:
@@ -132,8 +172,11 @@ class ParallelOrchestrationReport:
             elif o.report:
                 snippet = " ".join(o.report.split())[:240]
                 lines.append(f"    summary: {snippet}")
-            if isinstance(o.review, dict) and o.review.get("summary"):
-                lines.append(f"    review_summary: {str(o.review['summary'])[:240]}")
+            if isinstance(o.review, dict):
+                if o.review.get("error"):
+                    lines.append(f"    review_error: {str(o.review['error'])[:240]}")
+                elif o.review.get("summary"):
+                    lines.append(f"    review_summary: {str(o.review['summary'])[:240]}")
         return "\n".join(lines)
 
 
@@ -145,6 +188,8 @@ def validate_worker_dag(tasks: list[ParallelWorkerTask]) -> list[list[ParallelWo
         raise ValueError("At most 6 parallel worker tasks are allowed per batch.")
 
     by_id: dict[str, ParallelWorkerTask] = {}
+    seen_id_slugs: dict[str, str] = {}
+    seen_branch_slugs: dict[str, str] = {}
     for t in tasks:
         tid = (t.id or "").strip()
         if not tid:
@@ -153,6 +198,20 @@ def validate_worker_dag(tasks: list[ParallelWorkerTask]) -> list[list[ParallelWo
             raise ValueError(f"Duplicate parallel worker task id '{tid}'.")
         if not (t.task or "").strip():
             raise ValueError(f"Parallel worker task '{tid}' has an empty 'task' description.")
+        id_slug = _normalize_worktree_slug(tid, max_len=32)
+        if id_slug in seen_id_slugs:
+            raise ValueError(
+                f"Duplicate normalized task slug '{id_slug}' for tasks '{seen_id_slugs[id_slug]}' and '{tid}'."
+            )
+        seen_id_slugs[id_slug] = tid
+        clean_branch = (t.branch_name or "").strip()
+        if clean_branch:
+            b_slug = _normalize_worktree_slug(clean_branch, max_len=49)
+            if b_slug in seen_branch_slugs:
+                raise ValueError(
+                    f"Duplicate normalized worktree branch slug '{b_slug}' for tasks '{seen_branch_slugs[b_slug]}' and '{tid}'."
+                )
+            seen_branch_slugs[b_slug] = tid
         t.id = tid
         t.depends_on = list(dict.fromkeys(str(d).strip() for d in (t.depends_on or []) if str(d or "").strip()))
         by_id[tid] = t
@@ -188,18 +247,67 @@ def validate_worker_dag(tasks: list[ParallelWorkerTask]) -> list[list[ParallelWo
     return waves
 
 
+def _canonicalize_worker_path(raw_path: str, *, worktree_path: str = "") -> str:
+    norm = str(raw_path or "").strip().replace("\\", "/")
+    if not norm:
+        return ""
+    is_win = sys.platform == "win32"
+    if worktree_path:
+        wt_candidates: list[str] = [str(worktree_path).strip().replace("\\", "/").rstrip("/")]
+        try:
+            wt_res = Path(worktree_path).resolve().as_posix().rstrip("/")
+            if wt_res and wt_res not in wt_candidates:
+                wt_candidates.append(wt_res)
+        except OSError:
+            pass
+        for wt_pref in wt_candidates:
+            if not wt_pref:
+                continue
+            head = wt_pref + "/"
+            if is_win:
+                if norm.lower().startswith(head.lower()):
+                    norm = norm[len(head) :]
+                    break
+            else:
+                if norm.startswith(head):
+                    norm = norm[len(head) :]
+                    break
+    m = _WORKTREE_REL_PREFIX_RE.match(norm)
+    if m:
+        norm = m.group(1)
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = re.sub(r"/+", "/", norm)
+    if not norm or norm == ".":
+        return ""
+    norm = posixpath.normpath(norm)
+    if norm in {"", "."}:
+        return ""
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
 def detect_overlapping_paths(outcomes: list[ParallelWorkerOutcome]) -> dict[str, list[str]]:
     """Identify any workspace-relative file paths modified by 2 or more parallel workers."""
     touch_map: dict[str, list[str]] = {}
+    display_by_key: dict[str, str] = {}
+    is_win = sys.platform == "win32"
     for o in outcomes:
-        for rel in o.files_modified:
-            norm = rel.replace("\\", "/").strip()
+        raw_paths: list[str] = list(o.files_modified or [])
+        hoff = getattr(o, "handoff", None)
+        if isinstance(hoff, dict):
+            raw_paths.extend(str(p) for p in (hoff.get("changed_paths") or []) if p)
+        for rel in raw_paths:
+            norm = _canonicalize_worker_path(rel, worktree_path=o.worktree_path)
             if not norm:
                 continue
-            lst = touch_map.setdefault(norm, [])
+            cmp_key = norm.lower() if is_win else norm
+            display_by_key.setdefault(cmp_key, norm)
+            lst = touch_map.setdefault(cmp_key, [])
             if o.task_id not in lst:
                 lst.append(o.task_id)
-    return {p: tids for p, tids in touch_map.items() if len(tids) >= 2}
+    return {display_by_key[k]: tids for k, tids in touch_map.items() if len(tids) >= 2}
 
 
 class ParallelWorkerOrchestrator:
@@ -336,7 +444,8 @@ class ParallelWorkerOrchestrator:
                     deny_data_dirs=self.deny_data_dirs,
                     allow_container_secrets=self.allow_container_secrets,
                 )
-                branch = item.branch_name.strip() or f"{batch_id}-{item.id}"
+                raw_branch = item.branch_name.strip() or f"{batch_id}-{item.id}"
+                branch = _normalize_worktree_slug(raw_branch, max_len=49)
                 try:
                     res = await worker.execute_task(
                         task=prompt,
@@ -365,7 +474,7 @@ class ParallelWorkerOrchestrator:
                     return ParallelWorkerOutcome(
                         task_id=item.id,
                         status="error",
-                        error=f"{type(exc).__name__}: {exc}",
+                        error=redact_text(f"{type(exc).__name__}: {exc}"),
                     )
 
         for wave in waves:
@@ -374,6 +483,21 @@ class ParallelWorkerOrchestrator:
                 outcomes_by_id[out.task_id] = out
 
         ordered = [outcomes_by_id[t.id] for t in tasks]
+        handoffs_by_id: dict[str, dict[str, Any]] = {}
+        if self.store is not None:
+            for o in ordered:
+                if o.handoff_id:
+                    try:
+                        hoff = self.store.get_worker_handoff(o.handoff_id)
+                        if isinstance(hoff, dict):
+                            handoffs_by_id[o.handoff_id] = hoff
+                            o.handoff = {
+                                "id": hoff.get("id", o.handoff_id),
+                                "changed_paths": list(hoff.get("changed_paths") or []),
+                            }
+                    except Exception:
+                        pass
+
         overlaps = detect_overlapping_paths(ordered)
 
         total_tokens = sum(o.total_tokens for o in ordered)
@@ -381,24 +505,31 @@ class ParallelWorkerOrchestrator:
 
         # Optional automated ReviewerSubagent audit across all produced handoffs (runs in parallel!)
         if auto_review and self.store is not None:
-            reviewer = ReviewerSubagent(
-                llm=self.reviewer_llm,
-                sandbox=self.sandbox,
-                max_steps=5,
-                tool_output_max_chars=min(24_000, self.tool_output_max_chars),
-                store=self.store,
-                permission_store=self.permission_store,
-                deny_data_dirs=self.deny_data_dirs,
-                allow_container_secrets=self.allow_container_secrets,
-            )
-
             async def _review_outcome(o: ParallelWorkerOutcome) -> tuple[ParallelWorkerOutcome, ReviewReport | None]:
                 try:
                     if not o.handoff_id:
                         return o, None
-                    hoff = self.store.get_worker_handoff(o.handoff_id) if self.store else None
+                    hoff = handoffs_by_id.get(o.handoff_id) or (
+                        self.store.get_worker_handoff(o.handoff_id) if self.store else None
+                    )
                     if hoff is None or not str(hoff.get("patch_text") or "").strip():
                         return o, None
+                    wt_dir = Path(o.worktree_path) if o.worktree_path else None
+                    rev_sandbox: SandboxBackend = (
+                        LocalSandbox(wt_dir)
+                        if (wt_dir is not None and wt_dir.is_dir())
+                        else self.sandbox
+                    )
+                    reviewer = ReviewerSubagent(
+                        llm=self.reviewer_llm,
+                        sandbox=rev_sandbox,
+                        max_steps=5,
+                        tool_output_max_chars=min(24_000, self.tool_output_max_chars),
+                        store=self.store,
+                        permission_store=self.permission_store,
+                        deny_data_dirs=self.deny_data_dirs,
+                        allow_container_secrets=self.allow_container_secrets,
+                    )
                     async with sem:
                         rep = await reviewer.review(
                             diff_text=str(hoff.get("patch_text") or ""),
@@ -411,7 +542,7 @@ class ParallelWorkerOrchestrator:
                         )
                         return o, rep
                 except Exception as exc:
-                    o.review = {"error": f"{type(exc).__name__}: {exc}"}
+                    o.review = {"error": redact_text(f"{type(exc).__name__}: {exc}")}
                     return o, None
 
             reviewed_pairs = await asyncio.gather(*(_review_outcome(o) for o in ordered))

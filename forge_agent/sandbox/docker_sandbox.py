@@ -316,14 +316,15 @@ class DockerSandbox:
         return True
 
     async def close(self) -> None:
-        """Stop and remove the warm session container only when owned by this instance."""
-        if not self._started:
-            return
-        owned = self._owns_container
-        self._started = False
-        self._owns_container = False
-        if owned:
-            await self._force_rm_container(self.container_name)
+        """Stop and remove the warm session container whenever owned by this instance."""
+        async with self._start_lock:
+            if not self._started and not self._owns_container:
+                return
+            owned = self._owns_container
+            self._started = False
+            self._owns_container = False
+            if owned:
+                await self._force_rm_container(self.container_name)
 
     async def run_command(
         self,
@@ -463,11 +464,15 @@ class DockerSandbox:
             duration_ms = int(elapsed_sec * 1000)
             rc = proc.returncode if proc.returncode is not None else -1
 
-            # Auto-recover when a warm persistent container died (e.g. OOM-killed or stopped externally)
-            if self.persistent and rc != 0 and not stdout_str:
+            # Auto-recover ONLY on Docker daemon errors (rc in 125/126/127 with daemon/container error),
+            # and clean up any stopped verified Forge container before restarting.
+            if self.persistent and rc in (125, 126, 127) and not stdout_str:
                 err_low = stderr_str.lower()
-                if "no such container" in err_low or "is not running" in err_low or "not running" in err_low:
-                    self._started = False
+                if "error response from daemon:" in err_low or "no such container" in err_low:
+                    async with self._start_lock:
+                        self._started = False
+                        await self._rm_verified_forge_container(self.container_name)
+                        self._owns_container = False
                     if _retry_dead_container:
                         return await self.run_command(
                             command,
@@ -476,9 +481,12 @@ class DockerSandbox:
                             _retry_dead_container=False,
                         )
 
-            # In-container POSIX `timeout -k 5` exits with 124 (or 137 after grace kill) when timed out
+            # In-container POSIX `timeout -k 5` exits with 124 (SIGTERM), 137 (SIGKILL after grace),
+            # or 143 (busybox/shell SIGTERM) when timed out.
             in_container_timed_out = bool(
-                self.persistent and rc == 124 and elapsed_sec >= max(0.0, float(timeout) - 1.5)
+                self.persistent
+                and rc in (124, 137, 143)
+                and elapsed_sec >= max(0.0, float(timeout) - 1.5)
             )
             if in_container_timed_out:
                 timeout_msg = f"Docker command timed out after {timeout}s."

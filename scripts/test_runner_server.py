@@ -178,7 +178,7 @@ def list_run_records(
 
 _PYTEST_CASE_LINE_RES = (
     re.compile(
-        r"^(?P<node>\S+\.py::.+?)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=\s+\[|\s*$)"
+        r"^(?P<node>\S+\.py::.+?)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s+\([^)]*\))?(?=\s+\[|\s*$)"
     ),
     re.compile(
         r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<node>\S+\.py::.+?)(?:\s+-\s+.*|\s*$)"
@@ -340,6 +340,7 @@ class RunManager:
         self._active_run_id: str | None = None
         self._active_proc: asyncio.subprocess.Process | None = None
         self._active_task: asyncio.Task[None] | None = None
+        self._cancel_requested_run_id: str | None = None
 
     @property
     def active_run_id(self) -> str | None:
@@ -428,6 +429,9 @@ class RunManager:
                 log_fh.flush()
 
                 if git_pull:
+                    if self._cancel_requested_run_id == run_id:
+                        cancelled = True
+                        return
                     log_fh.write(">>> git pull --ff-only origin main\n")
                     log_fh.flush()
                     pull_proc = await asyncio.create_subprocess_exec(
@@ -454,12 +458,19 @@ class RunManager:
                             active_proc = None
                     log_fh.write(redact_text(out_p.decode("utf-8", errors="replace")))
                     log_fh.flush()
+                    if self._cancel_requested_run_id == run_id:
+                        cancelled = True
+                        return
                     if pull_proc.returncode != 0:
                         raise RuntimeError(f"git pull --ff-only failed with exit code {pull_proc.returncode}")
                     commit, branch = _git_info()
                     meta["git_commit"] = commit
                     meta["git_branch"] = branch
                     _save_meta(meta, self.runs_dir)
+
+                if self._cancel_requested_run_id == run_id:
+                    cancelled = True
+                    return
 
                 log_fh.write(f">>> {meta['command']}\n\n")
                 log_fh.flush()
@@ -538,28 +549,36 @@ class RunManager:
             meta["summary"] = (f"TIMED OUT after {timeout_s}s; " + summary).strip("; ") if timed_out else summary
             meta["counts"] = counts
             meta["log_bytes"] = lp.stat().st_size if lp.is_file() else 0
-            if timed_out:
+            if cancelled or self._cancel_requested_run_id == run_id:
+                meta["status"] = "cancelled"
+            elif timed_out:
                 meta["status"] = "failed"
-            elif cancelled or rc in (-15, -9, 130, 143):
+            elif rc in (-15, -9, 130, 143):
                 meta["status"] = "cancelled"
             else:
                 meta["status"] = "passed" if rc == 0 else "failed"
             _save_meta(meta, self.runs_dir)
             self._active_proc = None
+            if self._cancel_requested_run_id == run_id:
+                self._cancel_requested_run_id = None
             if self._active_run_id == run_id:
                 self._active_run_id = None
 
     async def cancel(self, run_id: str) -> dict[str, Any]:
-        if self._active_run_id != run_id or self._active_proc is None:
+        if self._active_run_id != run_id:
             raise KeyError(f"Run '{run_id}' is not currently running.")
+        self._cancel_requested_run_id = run_id
         proc = self._active_proc
-        try:
-            if os.name != "nt":
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            else:
-                proc.terminate()
-        except ProcessLookupError:
-            pass
+        if proc is not None and proc.returncode is None:
+            try:
+                if os.name != "nt":
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except (ProcessLookupError, OSError):
+                pass
+        elif self._active_task is not None and not self._active_task.done():
+            self._active_task.cancel()
         return {"run_id": run_id, "status": "cancelling"}
 
 
@@ -1012,6 +1031,7 @@ def create_runner_app(
         async def _gen():
             pos = 0
             lp = _log_path(run_id, active_runs_dir)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while True:
                 if await request.is_disconnected():
                     break
@@ -1022,15 +1042,33 @@ def create_runner_app(
                             fh.seek(pos)
                             chunk = fh.read(min(65536, size - pos))
                         pos += len(chunk)
-                        payload = json.dumps(
-                            {"offset": pos, "chunk": chunk.decode("utf-8", errors="replace")},
-                            ensure_ascii=False,
-                        )
-                        yield f"event: log\ndata: {payload}\n\n"
+                        text = decoder.decode(chunk, final=False)
+                        if text:
+                            payload = json.dumps({"offset": pos, "chunk": text}, ensure_ascii=False)
+                            yield f"event: log\ndata: {payload}\n\n"
                         continue
                 cur = _load_meta(run_id, active_runs_dir)
-                if cur and cur.get("status") != "running":
-                    yield f"event: done\ndata: {json.dumps(cur, ensure_ascii=False)}\n\n"
+                if cur is None or cur.get("status") != "running" or mgr.active_run_id != run_id:
+                    while lp.is_file():
+                        size = lp.stat().st_size
+                        if size <= pos:
+                            break
+                        with lp.open("rb") as fh:
+                            fh.seek(pos)
+                            chunk = fh.read(min(65536, size - pos))
+                        if not chunk:
+                            break
+                        pos += len(chunk)
+                        text = decoder.decode(chunk, final=False)
+                        if text:
+                            payload = json.dumps({"offset": pos, "chunk": text}, ensure_ascii=False)
+                            yield f"event: log\ndata: {payload}\n\n"
+                    tail = decoder.decode(b"", final=True)
+                    if tail:
+                        payload = json.dumps({"offset": pos, "chunk": tail}, ensure_ascii=False)
+                        yield f"event: log\ndata: {payload}\n\n"
+                    done_meta = _load_meta(run_id, active_runs_dir) or cur or meta
+                    yield f"event: done\ndata: {json.dumps(done_meta, ensure_ascii=False)}\n\n"
                     break
                 yield ": keepalive\n\n"
                 await asyncio.sleep(0.6)
