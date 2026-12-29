@@ -436,6 +436,26 @@
         </div>
       </details>
 
+      <details id="episodicMemoryDetails" style="border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--bg-muted);">
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);display:flex;align-items:center;justify-content:space-between;list-style:none;">
+          <span>跨会话项目经验</span>
+          <span class="pill" id="episodicMemoryBadge" style="font-size:10px;font-family:var(--mono);">0</span>
+        </summary>
+        <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+          <div class="row" style="gap:6px;">
+            <input class="sb-search-input" id="episodicMemorySearchInput" placeholder="搜索排错经验、测试命令…" />
+            <button type="button" class="fork-mini" id="episodicMemoryRefreshBtn" style="flex-shrink:0;">刷新</button>
+          </div>
+          <input class="sb-search-input" id="episodicMemoryTitleInput" placeholder="经验标题（如 pytest 特殊启动参数）" maxlength="120" />
+          <textarea id="episodicMemorySolutionInput" style="min-height:52px;font-size:11px;" maxlength="800" placeholder="具体症状与解决办法…"></textarea>
+          <div class="row" style="justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="fork-mini" id="episodicMemoryExtractBtn">从本会话提炼经验</button>
+            <button type="button" class="primary" id="episodicMemoryAddBtn" style="padding:4px 10px;font-size:11.5px;">新增经验</button>
+          </div>
+          <div id="episodicMemoryList" style="display:flex;flex-direction:column;gap:6px;max-height:280px;overflow-y:auto;"></div>
+        </div>
+      </details>
+
       <details id="repoMapDetails" style="border:1px solid var(--border);border-radius:10px;padding:8px 10px;background:var(--bg-muted);">
         <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);display:flex;align-items:center;justify-content:space-between;list-style:none;">
           <span>AST 符号地图（Repo Map）</span>
@@ -1605,6 +1625,7 @@
         }
         if ($('forgeMemoryInput')) $('forgeMemoryInput').value = memRes.content || '';
         await refreshRuleProvenance(ws);
+        await refreshEpisodicMemories(ws);
       } catch (_e) {
         state.workspaceFiles = [];
       }
@@ -1668,6 +1689,50 @@
         `).join('');
       } catch (_e) {
         if (badge) badge.textContent = '读取失败';
+      }
+    }
+
+    async function refreshEpisodicMemories(wsOverride = null) {
+      const ws = wsOverride || currentWorkspacePath();
+      const list = $('episodicMemoryList');
+      const badge = $('episodicMemoryBadge');
+      const extractBtn = $('episodicMemoryExtractBtn');
+      if (!list) return;
+      if (extractBtn) extractBtn.disabled = !state.activeSessionId;
+      try {
+        const q = ($('episodicMemorySearchInput')?.value || '').trim();
+        const params = new URLSearchParams({ workspace: ws, limit: '30' });
+        if (q) params.set('q', q);
+        const data = await api(`/api/workspace/memories?${params.toString()}`);
+        const items = data.memories || [];
+        if (badge) badge.textContent = `${Number(data.count ?? items.length)} 条`;
+        if (!items.length) {
+          list.innerHTML = '<div class="empty-subtle" style="padding:8px;">暂无跨会话经验；可在解决问题后点击「从本会话提炼经验」。</div>';
+          return;
+        }
+        list.innerHTML = items.map(item => `
+          <div style="border:1px solid var(--border);border-radius:8px;padding:6px 8px;background:var(--bg);font-size:11px;display:flex;flex-direction:column;gap:3px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <span style="font-weight:600;color:var(--ink);">${esc(item.title)}</span>
+              <button type="button" class="fork-mini" style="color:var(--err);flex-shrink:0;" data-action="delete-episodic-memory" data-arg="${esc(item.id)}" data-stop="1">删除</button>
+            </div>
+            <div style="color:var(--ink-3);font-size:10.5px;">${esc(item.category)} · 命中 ${Number(item.hit_count || 0)} 次</div>
+            <div style="color:var(--ink-2);line-height:1.45;">${esc(item.solution)}</div>
+          </div>
+        `).join('');
+      } catch (e) {
+        if (badge) badge.textContent = '读取失败';
+        list.innerHTML = `<div class="empty-subtle" style="padding:8px;">加载失败：${esc(e.message || e)}</div>`;
+      }
+    }
+
+    async function deleteEpisodicMemory(memoryId) {
+      try {
+        await api(`/api/workspace/memories/${encodeURIComponent(memoryId)}`, { method: 'DELETE' });
+        showToast('已删除该条项目经验', 'ok');
+        await refreshEpisodicMemories();
+      } catch (e) {
+        showToast('删除经验失败: ' + e.message, 'err');
       }
     }
 
@@ -7077,6 +7142,49 @@
     $('sessionsList').addEventListener('scroll', () => closeSessionContextMenu());
 
     $('ruleProvenanceRefreshBtn')?.addEventListener('click', () => refreshRuleProvenance());
+    $('episodicMemoryRefreshBtn')?.addEventListener('click', () => refreshEpisodicMemories());
+    $('episodicMemoryDetails')?.addEventListener('toggle', (e) => {
+      if (e.target.open) refreshEpisodicMemories();
+    });
+    $('episodicMemorySearchInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); refreshEpisodicMemories(); }
+    });
+    $('episodicMemoryAddBtn')?.addEventListener('click', async () => {
+      const title = ($('episodicMemoryTitleInput')?.value || '').trim();
+      const solution = ($('episodicMemorySolutionInput')?.value || '').trim();
+      if (!title || !solution) { showToast('请填写经验标题和解决办法', 'err'); return; }
+      try {
+        await api('/api/workspace/memories', {
+          method: 'POST',
+          body: JSON.stringify({ workspace: currentWorkspacePath(), title, solution, problem_pattern: title }),
+        });
+        $('episodicMemoryTitleInput').value = '';
+        $('episodicMemorySolutionInput').value = '';
+        showToast('已保存项目经验', 'ok');
+        await refreshEpisodicMemories();
+      } catch (e) {
+        showToast('保存经验失败: ' + e.message, 'err');
+      }
+    });
+    $('episodicMemoryExtractBtn')?.addEventListener('click', async () => {
+      if (!state.activeSessionId) { showToast('请先选择已有会话再提炼经验', 'warn'); return; }
+      const btn = $('episodicMemoryExtractBtn');
+      btn.disabled = true;
+      const prevText = btn.textContent;
+      btn.textContent = '提炼中…';
+      try {
+        const res = await api(`/api/sessions/${state.activeSessionId}/extract-memories`, {
+          method: 'POST', body: JSON.stringify({}),
+        });
+        showToast(`提炼完成：新增/更新 ${Number(res.extracted || 0)} 条经验`, 'ok');
+        await refreshEpisodicMemories();
+      } catch (e) {
+        showToast('提炼经验失败: ' + e.message, 'err');
+      } finally {
+        btn.disabled = !state.activeSessionId;
+        btn.textContent = prevText;
+      }
+    });
     $('ruleProvenanceFilesInput')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); refreshRuleProvenance(); }
     });
@@ -7321,6 +7429,7 @@
           break;
         case 'insert-file-mention': insertFileMention(a1); break;
         case 'rollback-cp': rollbackCheckpoint(a1, a2); break;
+        case 'delete-episodic-memory': deleteEpisodicMemory(a1); break;
         case 'rollback-run': rollbackRun(a1); break;
         case 'restore-snapshot': restoreWorkspaceSnapshot(a1); break;
         case 'discard-git-file': discardGitFile(a1); break;

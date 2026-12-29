@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.55.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.57.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,14 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.57.0 跨会话情景记忆与 FTS5 经验自学习
+
+补齐跨会话经验沉淀与零缓存击穿自动复用闭环（`forge_agent/core/episodic_memory.py`、`forge_agent/storage/store.py`、`tests/test_live_api_v57_episodic_memory.py`）：
+
+- **FTS5 经验库与秘钥守卫**：新增 `episodic_memories` 表与 SQLite FTS5 BM25 索引（不可用时自动降级 `LIKE` 检索），按工作区隔离存储 `problem_pattern → root_cause → solution`、置信度与命中次数；同名经验合并去重，写入前强制秘钥正则拒绝与 `redact_text` 脱敏，限制标题 120 / 方案 800 字符。
+- **Turn 锚定自动召回与只读工具**：用户输入长度 ≥ 8 时自动检索未注入过的相关经验，仅通过 `anchor_turn_attachment` 挂到当前用户消息尾部（`messages[0]`、`messages[1]` 与工具 Schema 保持逐字节不变，后续 LLM Step 实测 `cache_reason="stable"`）；内置只读工具 `memory_recall`（Plan 模式放行），并按会话保留工具 Schema 锁定；`use_personal_context=False` 评测隔离模式自动关闭。
+- **LLM 经验提炼与全端接入**：`EpisodicMemoryExtractor` 单次无工具 LLM 调用从压缩摘要、最近消息与验证 Trace 提炼 0～3 条可复用项目经验；提供 `/api/workspace/memories` CRUD、`POST /api/sessions/{id}/extract-memories`、CLI `/memories` `/learn` 与工作台「跨会话项目经验」面板。阿里云 `deepseek-v4.1-flash-1214` 真机实测 **4/4 PASSED**，真实云端题库扩至 **86 题**。
 
 ## v0.55.0 规则透明、故障恢复与桌面端验收
 

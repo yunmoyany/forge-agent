@@ -15,6 +15,7 @@ from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.cache_metrics import diagnose, rate
 from forge_agent.core.checkpoints import capture_pre_edit_snapshot, file_version
 from forge_agent.core.context import ContextManager
+from forge_agent.core.episodic_memory import recall_relevant_memories
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.hooks import HookAction, HookEngine
 from forge_agent.core.llm import (
@@ -157,6 +158,7 @@ class AgentHarness:
         max_token_budget: int = 5_000_000,
         max_cost_usd: float = 0.0,
         doom_loop_threshold: int = 3,
+        enable_episodic_memory: bool = True,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -171,6 +173,7 @@ class AgentHarness:
         self.max_token_budget = max_token_budget
         self.max_cost_usd = max(0.0, float(max_cost_usd))
         self.doom_loop_threshold = doom_loop_threshold
+        self.enable_episodic_memory = bool(enable_episodic_memory)
 
     def _record_trace(
         self,
@@ -296,6 +299,10 @@ class AgentHarness:
                             answered_ids.add(tc_id)
                     break
         # Persist user message
+        has_prior_user_turn = any(
+            m.get("role") == "user"
+            for m in self.store.get_messages(session_id, include_compacted=False)
+        )
         saved_user_msg = self.store.append_message(session_id=session_id, role="user", content=user_input)
         user_msg_seq = int(saved_user_msg["seq"])
         await emit(
@@ -444,6 +451,46 @@ class AgentHarness:
             }
             if initial_tail_rules.tail_rules_block:
                 self.context.anchor_turn_attachment(user_msg_seq, initial_tail_rules.tail_rules_block)
+            # Episodic cross-session experience recall: injected strictly onto the current user turn
+            # attachment so `messages[0]` / `messages[1]` and tool schemas remain byte-identical.
+            if (
+                self.enable_episodic_memory
+                and self.context.use_personal_context
+                and len(user_input.strip()) >= 8
+            ):
+                try:
+                    injected_ids = {
+                        str(mid)
+                        for tr in self.store.get_traces(session_id)
+                        if tr.get("kind") == "memory" and tr.get("name") == "episodic_recall"
+                        for mid in (tr.get("metadata", {}).get("matched_ids") or [])
+                    }
+                    recall_block, recall_ids = recall_relevant_memories(
+                        self.store,
+                        workspace_root,
+                        user_input,
+                        limit=3,
+                        exclude_ids=injected_ids,
+                    )
+                    if recall_block and recall_ids:
+                        self.context.anchor_turn_attachment(user_msg_seq, recall_block)
+                        self.store.touch_episodic_memories(recall_ids)
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=0,
+                            kind="memory",
+                            name="episodic_recall",
+                            status="ok",
+                            metadata={
+                                "matched_ids": recall_ids,
+                                "chars": len(recall_block),
+                                "first_turn": not has_prior_user_turn,
+                            },
+                        )
+                except Exception:
+                    # Auxiliary memory retrieval must never block or fail the primary coding task.
+                    pass
             # K2: Snapshot initial external/post-compaction checklist once per run so Step 1..N keep
             # `U_current` byte-identical even if `todo_write` runs on Step 1.
             run_initial_checklist_text: str | None = None

@@ -767,6 +767,8 @@ async def handle_repl_command(
             "  /compact [focus]             Compact older conversation turns\n"
             "  /clear                       Start a fresh session in this workspace\n"
             "  /export [file.html]          Export self-contained HTML trajectory replay\n"
+            "  /memories [keyword]          List or search cross-session workspace experience\n"
+            "  /learn                       Distill reusable project lessons from this session\n"
             "  /exit                        Exit interactive REPL"
         )
 
@@ -846,6 +848,42 @@ async def handle_repl_command(
             run_id=f"cli_rev_{uuid.uuid4().hex[:8]}",
         )
         return False, rep.render_markdown()
+
+    if cmd == "/memories":
+        if arg:
+            items = store.search_episodic_memories(state.workspace, arg, limit=20)
+        else:
+            items = store.list_episodic_memories(state.workspace, limit=30)
+        if not items:
+            return False, "No cross-session workspace experience recorded yet. Use /learn after solving a task."
+        lines = [f"Workspace Experiences ({len(items)}) for {state.workspace}:"]
+        for item in items:
+            lines.append(
+                f"- [{item['id']}] {item['title']} ({item['category']}, hits={item['hit_count']})"
+            )
+            if item.get("problem_pattern"):
+                lines.append(f"  symptom: {item['problem_pattern']}")
+            lines.append(f"  solution: {item['solution']}")
+        return False, "\n".join(lines)
+
+    if cmd == "/learn":
+        if llm is None:
+            return False, "Experience learning (/learn) requires an active LLM client."
+        if not store.get_session(state.session_id):
+            return False, "Active session not found in store."
+        from forge_agent.core.episodic_memory import EpisodicMemoryExtractor
+
+        extractor = EpisodicMemoryExtractor(llm)
+        extracted = await extractor.extract_from_session(
+            store, state.session_id, state.workspace
+        )
+        if not extracted:
+            return False, "No reusable project experience extracted from this session."
+        lines = [f"Learned {len(extracted)} workspace experience item(s):"]
+        for item in extracted:
+            lines.append(f"- [{item['id']}] {item['title']} ({item['category']})")
+            lines.append(f"  {item['solution']}")
+        return False, "\n".join(lines)
 
     if cmd == "/compact":
         ctx_mgr = ContextManager(compact_threshold_tokens=effective_compact_threshold)

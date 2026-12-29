@@ -46,6 +46,7 @@ from forge_agent.api.schemas import (
     SaveSkillRequest,
     SaveSlashCommandRequest,
     SaveWorkspaceMemoryRequest,
+    UpsertEpisodicMemoryRequest,
     StartEvalRequest,
     QueuedPrompt,
     StartRunRequest,
@@ -2258,6 +2259,107 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "exists": True,
             "chars": len(req.content),
         }
+
+    @app.get("/api/workspace/memories")
+    async def list_episodic_memories_api(
+        workspace: str = "",
+        q: str = "",
+        category: str = "",
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        safe_limit = max(1, min(200, int(limit or 30)))
+        if q.strip():
+            items = await asyncio.to_thread(
+                store.search_episodic_memories,
+                ws,
+                q.strip(),
+                limit=safe_limit,
+                category=category,
+            )
+        else:
+            fetch_limit = min(500, safe_limit * 5) if category.strip() else safe_limit
+            items = await asyncio.to_thread(store.list_episodic_memories, ws, limit=fetch_limit)
+            if category.strip():
+                items = [m for m in items if m.get("category") == category.strip().lower()][:safe_limit]
+        return {"workspace": str(ws), "memories": items, "count": len(items)}
+
+    @app.post("/api/workspace/memories")
+    async def save_episodic_memory_api(req: UpsertEpisodicMemoryRequest) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(req.workspace)
+        if req.id.strip() and store.get_episodic_memory(req.id.strip()) is None:
+            raise HTTPException(status_code=404, detail="Episodic memory not found")
+        try:
+            saved = await asyncio.to_thread(
+                store.upsert_episodic_memory,
+                workspace=ws,
+                memory_id=req.id.strip() or None,
+                source_session_id=req.source_session_id.strip(),
+                title=req.title,
+                category=req.category,
+                problem_pattern=req.problem_pattern,
+                root_cause=req.root_cause,
+                solution=req.solution,
+                related_paths=req.related_paths,
+                tags=req.tags,
+                confidence=req.confidence,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"memory": saved}
+
+    @app.delete("/api/workspace/memories/{memory_id}")
+    async def delete_episodic_memory_api(memory_id: str) -> dict[str, Any]:
+        ok = await asyncio.to_thread(store.delete_episodic_memory, memory_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Episodic memory not found")
+        return {"id": memory_id, "status": "deleted"}
+
+    @app.post("/api/sessions/{session_id}/extract-memories")
+    async def extract_session_episodic_memories(
+        session_id: str,
+        x_tenant_id: str = Header(default="default"),
+    ) -> dict[str, Any]:
+        from forge_agent.core.episodic_memory import EpisodicMemoryExtractor
+
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，请等待完成后再提炼经验。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            try:
+                extract_llm = llm_config.build_client(
+                    provider=session["provider"],
+                    provider_id=session.get("provider_id") or None,
+                    model=session["model"] or None,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            allowed, retry_after, reason = rate_limiter.check_and_consume_request(
+                tenant_id=x_tenant_id, estimated_tokens=4000
+            )
+            if not allowed:
+                closer = getattr(extract_llm, "aclose", None)
+                if callable(closer):
+                    await closer()
+                raise HTTPException(
+                    status_code=429,
+                    detail=reason or "Rate limit exceeded",
+                    headers={"Retry-After": str(int(retry_after or 1))},
+                )
+            try:
+                extractor = EpisodicMemoryExtractor(extract_llm)
+                saved = await extractor.extract_from_session(
+                    store,
+                    session_id,
+                    Path(session["workspace"]),
+                )
+                rate_limiter.record_token_usage(x_tenant_id, 0)
+                return {"memories": saved, "extracted": len(saved)}
+            finally:
+                closer = getattr(extract_llm, "aclose", None)
+                if callable(closer):
+                    await closer()
 
     @app.get("/api/workspace/search")
     async def search_workspace_code(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -22,12 +23,36 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_EPISODIC_CATEGORIES = frozenset({"bugfix", "build_cmd", "architecture", "pitfall", "convention"})
+
+
+def _episodic_workspace_key(workspace: str | Path) -> str:
+    return Path(workspace).resolve().as_posix().lower()
+
+
+def _episodic_query_tokens(query: str) -> list[str]:
+    tokens = re.findall(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", query.lower())
+    tokens.extend(re.findall(r"[\u4e00-\u9fff]{2,}", query))
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in tokens:
+        tok = tok.strip()
+        if len(tok) < 2 or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+        if len(out) >= 16:
+            break
+    return out
+
+
 class SessionStore:
     """Lightweight SQLite store supporting session branching and full trace observability."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fts5_available = False
         self._init_db()
 
     @contextmanager
@@ -266,8 +291,42 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_code_reviews_session
                     ON code_reviews(session_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS episodic_memories (
+                    id TEXT PRIMARY KEY,
+                    workspace_key TEXT NOT NULL,
+                    source_session_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'bugfix',
+                    problem_pattern TEXT NOT NULL,
+                    root_cause TEXT NOT NULL DEFAULT '',
+                    solution TEXT NOT NULL,
+                    related_paths_json TEXT NOT NULL DEFAULT '[]',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    confidence REAL NOT NULL DEFAULT 0.8,
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    last_used_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_episodic_workspace
+                    ON episodic_memories(workspace_key, updated_at DESC);
                 """
             )
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS episodic_memories_fts USING fts5(
+                        memory_id UNINDEXED, workspace_key UNINDEXED,
+                        title, problem_pattern, root_cause, solution, tags
+                    )
+                    """
+                )
+                self._fts5_available = True
+            except sqlite3.OperationalError:
+                self._fts5_available = False
         # Run schema column migrations atomically under BEGIN IMMEDIATE so concurrent startups never race on ALTER TABLE
         with self._connect(immediate=True) as conn:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
@@ -1825,3 +1884,313 @@ class SessionStore:
                     (session_id, max(1, min(100, limit))),
                 ).fetchall()
         return [self._decode_review_row(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Episodic cross-session workspace memory (SQLite FTS5 + LIKE fallback)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _decode_episodic_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        for col, key in (("related_paths_json", "related_paths"), ("tags_json", "tags")):
+            raw = item.pop(col, "[]") or "[]"
+            try:
+                parsed = json.loads(raw)
+                item[key] = parsed if isinstance(parsed, list) else []
+            except (TypeError, json.JSONDecodeError):
+                item[key] = []
+        return item
+
+    def upsert_episodic_memory(
+        self,
+        *,
+        workspace: str | Path | None = None,
+        workspace_key: str = "",
+        memory_id: str | None = None,
+        source_session_id: str = "",
+        title: str,
+        category: str = "bugfix",
+        problem_pattern: str = "",
+        root_cause: str = "",
+        solution: str,
+        related_paths: list[str] | None = None,
+        tags: list[str] | None = None,
+        confidence: float = 0.8,
+    ) -> dict[str, Any]:
+        from forge_agent.core.memory import _SECRET_LIKE_RE
+        from forge_agent.core.redaction import redact_text
+
+        ws_key = (workspace_key or "").strip() or (
+            _episodic_workspace_key(workspace) if workspace is not None else ""
+        )
+        if not ws_key:
+            raise ValueError("workspace is required for episodic memory.")
+
+        raw_title = (title or "").strip()
+        raw_solution = (solution or "").strip()
+        if not raw_title or not raw_solution:
+            raise ValueError("Memory title and solution must be non-empty.")
+        if len(raw_title) > 120:
+            raise ValueError("Memory title is too long (max 120 chars).")
+        if len(raw_solution) > 800:
+            raise ValueError("Memory solution is too long (max 800 chars).")
+
+        cat = (category or "bugfix").strip().lower()
+        if cat not in _EPISODIC_CATEGORIES:
+            raise ValueError(f"Unsupported memory category '{category}'.")
+
+        raw_paths = [str(p).strip() for p in (related_paths or []) if str(p).strip()][:30]
+        raw_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:20]
+        combined_raw = "\n".join(
+            [raw_title, problem_pattern or "", root_cause or "", raw_solution, *raw_paths, *raw_tags]
+        )
+        if _SECRET_LIKE_RE.search(combined_raw):
+            raise ValueError("Blocked: refusing to persist API keys or private key material into memory.")
+
+        clean_title = redact_text(" ".join(raw_title.splitlines()).strip())
+        clean_solution = redact_text(raw_solution)[:800]
+        clean_pattern = redact_text((problem_pattern or "").strip())[:1000]
+        clean_cause = redact_text((root_cause or "").strip())[:800]
+        clean_paths = [redact_text(p)[:240] for p in raw_paths]
+        clean_tags = [redact_text(t)[:40] for t in raw_tags]
+        if _SECRET_LIKE_RE.search(f"{clean_title}\n{clean_solution}\n{clean_pattern}"):
+            raise ValueError("Blocked: memory still contains secret-like content after redaction.")
+        try:
+            conf = max(0.0, min(1.0, float(confidence)))
+        except (TypeError, ValueError):
+            conf = 0.8
+
+        now = _utc_now()
+        with self._connect(immediate=True) as conn:
+            existing: sqlite3.Row | None = None
+            if memory_id:
+                cand = conn.execute(
+                    "SELECT * FROM episodic_memories WHERE id = ?", (memory_id,)
+                ).fetchone()
+                if cand is not None:
+                    if cand["workspace_key"] != ws_key:
+                        raise ValueError("Memory ID belongs to a different workspace.")
+                    existing = cand
+            if existing is None:
+                rows = conn.execute(
+                    "SELECT * FROM episodic_memories WHERE workspace_key = ? ORDER BY updated_at DESC",
+                    (ws_key,),
+                ).fetchall()
+                norm_title = clean_title.strip().lower()
+                existing = next(
+                    (r for r in rows if str(r["title"]).strip().lower() == norm_title),
+                    None,
+                )
+
+            entry_id = str(existing["id"]) if existing is not None else (memory_id or uuid.uuid4().hex[:12])
+            if existing is not None and related_paths is None:
+                clean_paths = json.loads(existing["related_paths_json"] or "[]")
+            if existing is not None and tags is None:
+                clean_tags = json.loads(existing["tags_json"] or "[]")
+            src_sid = (source_session_id or "").strip() or (
+                str(existing["source_session_id"] or "") if existing is not None else ""
+            )
+            created_at = str(existing["created_at"]) if existing is not None else now
+
+            conn.execute(
+                """
+                INSERT INTO episodic_memories (
+                    id, workspace_key, source_session_id, title, category,
+                    problem_pattern, root_cause, solution, related_paths_json,
+                    tags_json, confidence, hit_count, last_used_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    workspace_key=excluded.workspace_key,
+                    source_session_id=excluded.source_session_id,
+                    title=excluded.title,
+                    category=excluded.category,
+                    problem_pattern=excluded.problem_pattern,
+                    root_cause=excluded.root_cause,
+                    solution=excluded.solution,
+                    related_paths_json=excluded.related_paths_json,
+                    tags_json=excluded.tags_json,
+                    confidence=excluded.confidence,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    entry_id,
+                    ws_key,
+                    src_sid,
+                    clean_title,
+                    cat,
+                    clean_pattern,
+                    clean_cause,
+                    clean_solution,
+                    json.dumps(clean_paths, ensure_ascii=False),
+                    json.dumps(clean_tags, ensure_ascii=False),
+                    conf,
+                    int(existing["hit_count"]) if existing is not None else 0,
+                    str(existing["last_used_at"] or "") if existing is not None and existing["last_used_at"] else None,
+                    created_at,
+                    now,
+                ),
+            )
+            if self._fts5_available:
+                try:
+                    conn.execute("DELETE FROM episodic_memories_fts WHERE memory_id = ?", (entry_id,))
+                    conn.execute(
+                        """
+                        INSERT INTO episodic_memories_fts (
+                            memory_id, workspace_key, title, problem_pattern, root_cause, solution, tags
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            entry_id,
+                            ws_key,
+                            clean_title,
+                            clean_pattern,
+                            clean_cause,
+                            clean_solution,
+                            " ".join(clean_tags),
+                        ),
+                    )
+                except sqlite3.OperationalError:
+                    self._fts5_available = False
+            row = conn.execute("SELECT * FROM episodic_memories WHERE id = ?", (entry_id,)).fetchone()
+        return self._decode_episodic_row(row)
+
+    def get_episodic_memory(self, memory_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM episodic_memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+        return self._decode_episodic_row(row) if row else None
+
+    def search_episodic_memories(
+        self,
+        workspace: str | Path,
+        query: str,
+        *,
+        limit: int = 5,
+        category: str = "",
+    ) -> list[dict[str, Any]]:
+        ws_key = _episodic_workspace_key(workspace)
+        cat = (category or "").strip().lower()
+        safe_limit = max(1, min(50, int(limit or 5)))
+        q_clean = (query or "").strip()
+        if not q_clean:
+            return []
+        tokens = _episodic_query_tokens(q_clean)
+
+        fts_rank: dict[str, float] = {}
+        if self._fts5_available and tokens:
+            match_expr = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in tokens[:12])
+            try:
+                with self._connect() as conn:
+                    params: list[Any] = [match_expr, ws_key]
+                    cat_sql = ""
+                    if cat:
+                        cat_sql = " AND m.category = ?"
+                        params.append(cat)
+                    frows = conn.execute(
+                        f"""
+                        SELECT m.id AS id, bm25(episodic_memories_fts) AS rank
+                        FROM episodic_memories_fts
+                        JOIN episodic_memories m ON m.id = episodic_memories_fts.memory_id
+                        WHERE episodic_memories_fts MATCH ? AND m.workspace_key = ?{cat_sql}
+                        ORDER BY rank LIMIT 200
+                        """,
+                        tuple(params),
+                    ).fetchall()
+                for pos, fr in enumerate(frows):
+                    fts_rank[str(fr["id"])] = float(fr["rank"] or 0.0) - pos * 0.001
+            except sqlite3.OperationalError:
+                self._fts5_available = False
+                fts_rank = {}
+
+        with self._connect() as conn:
+            if cat:
+                rows = conn.execute(
+                    "SELECT * FROM episodic_memories WHERE workspace_key = ? AND category = ? ORDER BY updated_at DESC LIMIT 1000",
+                    (ws_key, cat),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM episodic_memories WHERE workspace_key = ? ORDER BY updated_at DESC LIMIT 1000",
+                    (ws_key,),
+                ).fetchall()
+
+        q_lower = q_clean.lower()
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for row in rows:
+            item = self._decode_episodic_row(row)
+            title_l = str(item["title"]).lower()
+            pat_l = str(item["problem_pattern"]).lower()
+            cause_l = str(item["root_cause"]).lower()
+            sol_l = str(item["solution"]).lower()
+            tags_l = " ".join(str(t) for t in item["tags"]).lower()
+            paths_l = " ".join(str(p) for p in item["related_paths"]).lower()
+            lex = 0.0
+            for tok in tokens:
+                if tok in title_l:
+                    lex += 4.0
+                if tok in pat_l:
+                    lex += 3.0
+                if tok in tags_l:
+                    lex += 3.0
+                if tok in cause_l:
+                    lex += 2.0
+                if tok in sol_l:
+                    lex += 1.0
+                if tok in paths_l:
+                    lex += 1.5
+            full_hit = len(q_lower) >= 2 and (
+                q_lower in title_l
+                or q_lower in pat_l
+                or q_lower in sol_l
+                or q_lower in cause_l
+                or q_lower in tags_l
+            )
+            if full_hit:
+                lex += 5.0
+            item_id = str(item["id"])
+            if lex <= 0 and item_id not in fts_rank:
+                continue
+            rank_bonus = min(3.0, 1.0 / (1.0 + abs(fts_rank[item_id])) * 3.0) if item_id in fts_rank else 0.0
+            quality = float(item["confidence"]) * 0.5 + min(3.0, math.log1p(int(item["hit_count"])) * 0.3)
+            score = lex + rank_bonus + quality
+            item["score"] = round(score, 4)
+            scored.append((score, item))
+
+        scored.sort(key=lambda pair: (pair[0], pair[1]["updated_at"]), reverse=True)
+        return [item for _, item in scored[:safe_limit]]
+
+    def touch_episodic_memories(self, memory_ids: list[str]) -> None:
+        clean_ids = list(dict.fromkeys(str(mid) for mid in (memory_ids or []) if str(mid).strip()))
+        if not clean_ids:
+            return
+        now = _utc_now()
+        with self._connect(immediate=True) as conn:
+            for start in range(0, len(clean_ids), 400):
+                batch = clean_ids[start:start + 400]
+                marks = ",".join("?" for _ in batch)
+                conn.execute(
+                    f"UPDATE episodic_memories SET hit_count = hit_count + 1, last_used_at = ? WHERE id IN ({marks})",
+                    (now, *batch),
+                )
+
+    def list_episodic_memories(
+        self, workspace: str | Path, *, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        ws_key = _episodic_workspace_key(workspace)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM episodic_memories WHERE workspace_key = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (ws_key, max(1, min(500, int(limit or 50)))),
+            ).fetchall()
+        return [self._decode_episodic_row(r) for r in rows]
+
+    def delete_episodic_memory(self, memory_id: str) -> bool:
+        with self._connect(immediate=True) as conn:
+            cur = conn.execute("DELETE FROM episodic_memories WHERE id = ?", (memory_id,))
+            if self._fts5_available:
+                try:
+                    conn.execute("DELETE FROM episodic_memories_fts WHERE memory_id = ?", (memory_id,))
+                except sqlite3.OperationalError:
+                    self._fts5_available = False
+            return cur.rowcount > 0

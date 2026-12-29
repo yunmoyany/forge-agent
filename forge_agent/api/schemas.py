@@ -311,6 +311,20 @@ class WorkerHandoffAdoptRequest(BaseModel):
     run_verification: bool = True
 
 
+class UpsertEpisodicMemoryRequest(BaseModel):
+    workspace: str = Field(min_length=1, max_length=1000)
+    id: str = Field(default="", max_length=64)
+    title: str = Field(min_length=1, max_length=120)
+    category: str = Field(default="bugfix", max_length=40)
+    problem_pattern: str = Field(default="", max_length=1000)
+    root_cause: str = Field(default="", max_length=800)
+    solution: str = Field(min_length=1, max_length=800)
+    related_paths: list[str] = Field(default_factory=list, max_length=30)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    source_session_id: str = Field(default="", max_length=64)
+
+
 class CodeReviewRequest(BaseModel):
     handoff_id: str = Field(default="", max_length=64)
     focus_paths: list[str] = Field(default_factory=list, max_length=64)

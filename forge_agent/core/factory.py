@@ -10,6 +10,7 @@ import httpx
 from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager
 from forge_agent.core.context import ContextManager, count_workspace_files
+from forge_agent.core.episodic_memory import build_memory_recall_tool
 from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient, resolve_session_compact_threshold
 from forge_agent.core.loop import AgentHarness
@@ -49,6 +50,7 @@ def assemble_harness(
     enable_explorer: bool | None = None,
     enable_worker_subagent: bool = True,
     include_todo_tool: bool = True,
+    enable_episodic_memory: bool = True,
     adaptive_file_threshold: int | None = None,
     compact_threshold_tokens: int | None = None,
     doom_loop_threshold: int | None = None,
@@ -69,6 +71,12 @@ def assemble_harness(
     registry = build_default_registry()
     if include_todo_tool:
         registry.register(build_todo_write_tool(store))
+
+    # Cross-session episodic memory stays pinned in the session tool schema; toggling it off
+    # mid-session gates via hooks (`effective_denied_tools`) rather than mutating tool schemas.
+    register_episodic_tool = store is not None and use_personal_context
+    if register_episodic_tool:
+        registry.register(build_memory_recall_tool(store))
 
     threshold = (
         cfg.forge_adaptive_gating_threshold
@@ -215,6 +223,8 @@ def assemble_harness(
         else None
     )
     effective_denied_tools = list(active_mode.denied_tools)
+    if register_episodic_tool and not enable_episodic_memory and "memory_recall" not in effective_denied_tools:
+        effective_denied_tools.append("memory_recall")
     if use_explorer and not want_explorer:
         for sub_t in ("delegate_explore", "delegate_task", "delegate_workers_parallel", "review_diff"):
             if sub_t not in effective_denied_tools:
@@ -280,5 +290,6 @@ def assemble_harness(
         max_token_budget=cfg.forge_max_token_budget,
         max_cost_usd=cfg.forge_max_cost_usd,
         doom_loop_threshold=effective_doom_threshold,
+        enable_episodic_memory=enable_episodic_memory,
     )
     return harness, skill_registry

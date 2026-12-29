@@ -721,10 +721,12 @@ def is_context_overflow_error(exc: BaseException) -> bool:
                 codes.append(str(val).lower())
 
         body = getattr(item, "body", None)
+        err: dict[str, Any] | None = None
         if isinstance(body, str) and body:
             texts.append(body.lower())
         elif isinstance(body, dict):
-            err = body.get("error") if isinstance(body.get("error"), dict) else body
+            err_obj = body.get("error")
+            err = err_obj if isinstance(err_obj, dict) else body
             for k in ("code", "type"):
                 v = err.get(k)
                 if v is not None and v != "":
@@ -745,12 +747,19 @@ def is_context_overflow_error(exc: BaseException) -> bool:
             rtxt = getattr(resp, "text", None)
             if isinstance(rtxt, str) and rtxt:
                 texts.append(rtxt[:2000].lower())
-                raw_err = raw.get("error") if isinstance(raw.get("error"), dict) else raw
-                for k in ("code", "type"):
-                    v = raw_err.get(k)
-                    if v is not None and v != "":
-                        codes.append(str(v).lower())
-        if err is not body:
+            raw_body = getattr(resp, "json", None)
+            if callable(raw_body):
+                try:
+                    payload = raw_body()
+                except Exception:
+                    payload = None
+                if isinstance(payload, dict):
+                    raw_err = payload.get("error") if isinstance(payload.get("error"), dict) else payload
+                    for k in ("code", "type"):
+                        v = raw_err.get(k)
+                        if v is not None and v != "":
+                            codes.append(str(v).lower())
+        if isinstance(body, dict) and err is not body:
             if body.get("code") is not None and body.get("code") != "":
                 codes.append(str(body.get("code")).lower())
             if body.get("message"):

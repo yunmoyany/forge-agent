@@ -459,7 +459,7 @@ class SecurityPolicyHook:
                 "read_file", "grep_search", "glob_files", "repo_map",
                 "lsp_diagnostics", "code_symbols", "git_inspect", "mcp_read_resource",
                 "todo_write", "load_skill", "delegate_explore", "review_diff",
-                "process_output", "process_list",
+                "process_output", "process_list", "memory_recall",
             }
             or (
                 tool_name != "web_fetch"

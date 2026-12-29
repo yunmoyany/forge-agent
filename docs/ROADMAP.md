@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52–v0.56 全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)）。下一阶段 `v0.57.0–v0.60.0` 跨模型可执行级详细规格书见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
+**状态：v0.52–v0.57 全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、`v0.57.0`）。下一阶段 `v0.58.0–v0.60.0` 跨模型可执行级详细规格书见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
 
 下一阶段先回答一个问题：在真实仓库里连续读文件、改代码、跑测试时，ForgeAgent 能否维持 **95% 的热缓存命中率**，同时减少完成一个任务所需的费用？
 
@@ -13,7 +13,7 @@
 | v0.54 | P1（已完成） | Worker 的成果接回主工作区时，如何保护用户已有改动？ | 可预览、可选择、可撤销的交接流程（[worker_handoff.py](../forge_agent/core/worker_handoff.py)、[test_v54_worker_handoff.py](../tests/test_v54_worker_handoff.py)） |
 | v0.55 | P1（已完成） | 项目规则是否生效，意外中断后能否安全恢复？ | 规则来源视图（[rule_provenance.py](../forge_agent/core/rule_provenance.py)）、恢复检查（[recovery.py](../forge_agent/core/recovery.py)）与[桌面端验收记录](DESKTOP_ACCEPTANCE_V55.md) |
 | v0.56 | P1（已完成） | 如何并行调度多 Worktree Worker 并在采纳前自动代码审查？ | 只读审查代理（[reviewer.py](../forge_agent/core/reviewer.py)）、并行多 Worker DAG 编排器（[orchestrator.py](../forge_agent/core/orchestrator.py)）与 82 题全量真实云端 API 实测（[test_live_api_v56_multi_agent_review.py](../tests/test_live_api_v56_multi_agent_review.py)） |
-| v0.57 | P1（已规划） | 新会话如何自动复用过往排错经验且零击穿 KV-Cache？ | SQLite FTS5 跨会话情景记忆、`memory_recall` 工具与会话提炼器（详见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md#1-v0570--跨会话情景记忆与-fts5-经验自学习episodic-memory)） |
+| v0.57 | P1（已完成） | 新会话如何自动复用过往排错经验且零击穿 KV-Cache？ | SQLite FTS5 跨会话情景记忆（[episodic_memory.py](../forge_agent/core/episodic_memory.py)）、`memory_recall` 工具、`EpisodicMemoryExtractor` 与 4 题真 API 实测（[test_live_api_v57_episodic_memory.py](../tests/test_live_api_v57_episodic_memory.py)） |
 | v0.58 | P1（已规划） | 如何写盘当下发现低级错误并提前看清跨文件调用影响面？ | 毫秒级编辑后增量诊断闭环与 `code_symbols` `callers`/`impact` 调用图（详见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md#2-v0580--编辑后毫秒级增量诊断闭环与跨文件影响面分析)） |
 | v0.59 | P1（已规划） | 审查打回如何自动修到绿，多 Worker 如何一键无冲突合并？ | `ReviewSelfHealPipeline` 自愈闭环与 `batch_adopt_worker_handoffs` 原子批量采纳（详见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md#3-v0590--审查-修复全自动自愈闭环与多-worker-批量无冲突合并)） |
 | v0.60 | P1（已规划） | 如何可视化全部缓存/费用/审查指标并完成 94+ 题云端终验？ | 全局观测台、云端回归对比接口、94+ 题全量真 API 验收报告（详见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md#4-v0600--观测与评测控制台云端回归对比与-10-准正式收口)） |
@@ -65,11 +65,20 @@
 
 **验收结果**　阿里云千问 `deepseek-v4.1-flash-1214` 真实 API 本地实测 **4/4 PASSED**，腾讯云 4C4G5M 远程测试服（`tx4c4g`）实测记录 `tr_20261229_014339_ff0358` **4/4 PASSED（77.40s）**；无离线 Mock 替代，只读审查代理零写盘越权，多 Worktree 并行调度与冲突矩阵实测通过。
 
-## 下一阶段规划（v0.57.0 → v0.60.0）
+## v0.57 · 跨会话情景记忆与 FTS5 经验自学习（Episodic Memory）
+
+- [x] **E1　FTS5 经验存储与检索守卫。** 在 [store.py](../forge_agent/storage/store.py) 新增 `episodic_memories` 表、FTS5 虚拟表与 `idx_episodic_workspace` 索引，实现 `upsert_episodic_memory`（同工作区同名合并）、`search_episodic_memories`（FTS5 BM25 + 置信度/命中加权，FTS5 不可用或查询异常时自动回退 `LIKE` 加权检索）、`touch_episodic_memories`、`list_episodic_memories` 与 `delete_episodic_memory`；写入前执行秘钥正则拦截、`redact_text` 脱敏与长度上限校验。
+- [x] **E2　零击穿召回与 `memory_recall` 工具。** 新增 [episodic_memory.py](../forge_agent/core/episodic_memory.py)（`recall_relevant_memories` 严格受 `max_chars=2400` 约束）；在 [loop.py](../forge_agent/core/loop.py) 按会话已注入 ID 去重后经 `anchor_turn_attachment` 挂到当前用户轮次并落 `kind="memory", name="episodic_recall"` Trace；在 [hooks.py](../forge_agent/core/hooks.py) 与 [factory.py](../forge_agent/core/factory.py) 完成只读分类、工具注册与工具 Schema 锁定（`enable_episodic_memory=False` 仅经 Hook 拒绝），评测隔离模式（`use_personal_context=False`）自动关闭工具与自动注入。
+- [x] **E3　会话提炼器与全端接入。** `EpisodicMemoryExtractor` 单次 `tools=[]` LLM 调用提炼 0～3 条可复用经验并记录用量 Trace；提供 `GET/POST /api/workspace/memories`、`DELETE /api/workspace/memories/{id}`、`POST /api/sessions/{id}/extract-memories`（受 `_session_exclusive` 保护且 `finally` 关闭客户端），CLI `/memories`、`/learn` 与 Web「跨会话项目经验」面板（全 `esc` 转义、`data-action` 委托）。
+- [x] **E4　真机验收与存量错误解析修复。** 新增 [test_live_api_v57_episodic_memory.py](../tests/test_live_api_v57_episodic_memory.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 用例；顺带修复 [llm.py](../forge_agent/core/llm.py) `is_context_overflow_error` 中存量缩进错误导致的 `raw`/`err` 未绑定异常（恢复 19 项离线回归）。同步将 Python 与桌面端各清单版本统一升至 `0.57.0`。
+
+**验收结果**　本地阿里云 `deepseek-v4.1-flash-1214` 真实 API 单批次实测 **4/4 PASSED（64.37s）**：Session A 用自定义门禁命令修复舍入 Bug 后成功提炼并被 FTS5 召回且零秘钥泄露；全新 Session B Turn 1 命中预置经验并由模型准确复述，Turn 2 静态 `system`/`workspace`/`tools` 逐字节一致且 `cache_reason="stable"`；Plan 模式真实调用 `memory_recall` 成功、三类秘钥写入全部拒绝；FastAPI CRUD/提炼与 CLI `/memories` `/learn` 全链路通过。全量离线测试 **`363 passed, 2 skipped`**，真实云端题库由 **82 → 86 题**。
+
+## 下一阶段规划（v0.58.0 → v0.60.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)（含全局工程铁律、SQLite DDL、函数签名、REST 契约、权限与 KV-Cache 约束、每版本 4 题阿里云真 API 验收用例，以及可直接复制给其他 AI 模型执行的启动提示词）。
 
-- [ ] **v0.57.0　跨会话情景记忆与 FTS5 经验自学习（Episodic Memory）**（82 → 86 题真 API）
+- [x] **v0.57.0　跨会话情景记忆与 FTS5 经验自学习（Episodic Memory）**（82 → 86 题真 API）
 - [ ] **v0.58.0　编辑后毫秒级增量诊断闭环与跨文件影响面分析**（86 → 90 题真 API）
 - [ ] **v0.59.0　审查-修复全自动自愈闭环与多 Worker 批量无冲突合并**（90 → 94 题真 API）
 - [ ] **v0.60.0　全局观测与评测控制台、云端回归对比与 1.0 准正式收口**（94+ 题单次连续大通关）
