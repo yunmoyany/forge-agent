@@ -179,11 +179,15 @@ class ReviewSelfHealPipeline:
         llm: LLMClient,
         sandbox: SandboxBackend | None = None,
         *,
+        reviewer_llm: LLMClient | None = None,
+        worker_llm: LLMClient | None = None,
         store: SessionStore | None = None,
         review_max_steps: int = 6,
         worker_max_steps: int = 10,
     ) -> None:
         self.llm = llm
+        self.reviewer_llm = reviewer_llm or llm
+        self.worker_llm = worker_llm or llm
         self.sandbox = sandbox
         self.store = store
         self.review_max_steps = max(2, min(10, int(review_max_steps)))
@@ -219,7 +223,7 @@ class ReviewSelfHealPipeline:
             raise ValueError("Either workspace_root or sandbox must be provided.")
 
         reviewer = ReviewerSubagent(
-            llm=self.llm,
+            llm=self.reviewer_llm,
             sandbox=active_sandbox,
             max_steps=self.review_max_steps,
             store=self.store,
@@ -306,7 +310,7 @@ class ReviewSelfHealPipeline:
                 )
             )
             worker = WorkerSubagent(
-                llm=self.llm,
+                llm=self.worker_llm,
                 sandbox=active_sandbox,
                 max_steps=self.worker_max_steps,
                 store=self.store,

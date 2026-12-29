@@ -34,6 +34,7 @@ import pytest
 
 from forge_agent.api.server import create_app
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
+from forge_agent.core.delivery_pipeline import ReviewSelfHealPipeline
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.llm import OpenAICompatibleClient
 from forge_agent.core.model_limits import ensure_model_limits, resolve_model_limits
@@ -359,7 +360,18 @@ async def test_live_v61_02_role_based_model_routing_independent_limits(
     assert reloaded_rt.resolve_role_model("reviewer") == live_llm_config.model
     assert reloaded_rt.resolve_role_model("compactor") == "gpt-4o-mini"
 
-    # Verify build_role_clients deduplicates shared models while isolating overridden roles
+    # Verify build_role_clients deduplicates shared models (including raw OpenAICompatibleClient via raw_base_url)
+    raw_main = _live_llm(live_llm_config)
+    raw_role_map, raw_created = reloaded_rt.build_role_clients(
+        main_llm=raw_main, provider="openai", fallback_model=live_llm_config.model
+    )
+    try:
+        assert raw_role_map["main"] is raw_main
+        assert raw_role_map["reviewer"] is raw_main
+        assert raw_role_map["compactor"] is not raw_main
+    finally:
+        await close_llm_clients([raw_main, *raw_created])
+
     role_map, created = reloaded_rt.build_role_clients(
         provider="openai", fallback_model=live_llm_config.model
     )
@@ -436,6 +448,13 @@ async def test_live_v61_02_role_based_model_routing_independent_limits(
     all_clients = [main_llm, explorer_llm, reviewer_llm, compactor_llm]
     assert reviewer_llm is not main_llm
     assert explorer_llm is not main_llm
+    heal_pipe = ReviewSelfHealPipeline(
+        llm=main_llm,
+        reviewer_llm=reviewer_llm,
+        worker_llm=explorer_llm,
+    )
+    assert heal_pipe.reviewer_llm is reviewer_llm
+    assert heal_pipe.worker_llm is explorer_llm
 
     store = SessionStore(tmp_path / "v61_02_run.db")
     try:
@@ -524,6 +543,7 @@ async def test_live_v61_03_harbor_profile_switching_baseline_vs_full_harness(
     assert f_prof["enable_failure_reflexion"] is True
     assert f_prof["enable_step_budget_guard"] is True
     assert f_prof["post_edit_diagnostics"] is True
+    assert ForgeAgentHarborAgent.capabilities.skills is True
     with pytest.raises(ValueError, match="Unsupported harness_profile"):
         resolve_harbor_profile_config("nonexistent_profile")
 
@@ -808,6 +828,7 @@ async def test_live_v61_04_ablation_report_comparator_live_end_to_end(
     assert comp["both_fail"] == ["task-both-fail"]
     assert comp["kv_cache_hit_rate_delta"] > 0
     assert comp["cost_delta_usd"] < 0
+    assert "$-" not in md_text and "-$" in md_text
     assert fake_secret not in json.dumps(comp)
     assert fake_secret not in md_text
     assert "**FIXED**" in md_text and "**REGRESSED**" in md_text

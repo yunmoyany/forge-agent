@@ -42,8 +42,18 @@ from forge_agent.tools.registry import Tool, ToolExecutionResult
 
 try:  # pragma: no cover - exercised inside Harbor runtime
     from harbor.agents.base import BaseAgent
+    from harbor.agents.capabilities import AgentCapabilities
 except ImportError:  # Local unit tests on machines without Harbor installed.
+    @dataclass(frozen=True)
+    class AgentCapabilities:  # type: ignore[no-redef]
+        skills: bool = False
+        windows: bool = False
+        mcp_servers: bool = False
+        mcp_http_headers: bool = False
+
     class BaseAgent:  # type: ignore[no-redef]
+        capabilities = AgentCapabilities()
+
         def __init__(self, logs_dir: Path, model_name: str | None = None, **kwargs: Any) -> None:
             self.logs_dir = Path(logs_dir)
             self.model_name = model_name
@@ -1414,6 +1424,8 @@ def resolve_harbor_profile_config(
 class ForgeAgentHarborAgent(BaseAgent):
     """External Harbor agent running ForgeAgent's native loop against task containers."""
 
+    capabilities = AgentCapabilities(skills=True)
+
     @staticmethod
     def name() -> str:
         return "forge-agent"
@@ -1455,6 +1467,7 @@ class ForgeAgentHarborAgent(BaseAgent):
         self.explorer_model = str(kwargs.pop("explorer_model", "") or "").strip()
         self.reviewer_model = str(kwargs.pop("reviewer_model", "") or "").strip()
         self.compactor_model = str(kwargs.pop("compactor_model", "") or "").strip()
+        self.skills_dir = str(kwargs.pop("skills_dir", "") or "").strip()
         raw_perm = str(kwargs.pop("permission_mode", "turbo") or "turbo").strip().lower()
         self.permission_mode = raw_perm if raw_perm in {"strict", "default", "auto", "turbo"} else "turbo"
         self.allow_web_fetch = _parse_bool(kwargs.pop("allow_web_fetch", False), False)
@@ -1621,6 +1634,14 @@ class ForgeAgentHarborAgent(BaseAgent):
         async def _auto_approve(_req: dict[str, Any]) -> ApprovalResult:
             return ApprovalResult(approved=True, comment="Auto-approved in isolated Harbor task container")
 
+        skills_hint = ""
+        eff_skills_dir = self.skills_dir or str(getattr(environment, "skills_dir", "") or "").strip()
+        if eff_skills_dir:
+            skills_hint = (
+                f"\n- Task-provided local skill files are located at `{eff_skills_dir}`; "
+                "inspect relevant `SKILL.md` / reference files there via `glob_files` or `read_file` when helpful."
+            )
+
         prompt = (
             instruction.rstrip()
             + "\n\n[Execution Environment Notes]\n"
@@ -1628,6 +1649,7 @@ class ForgeAgentHarborAgent(BaseAgent):
             "- File tools (`read_file`, `write_file`, `edit_file`, `multi_edit`, `grep_search`, `glob_files`) operate on the container filesystem; pass absolute paths (e.g. `/app/...`, `/etc/...`) when unsure of the current directory.\n"
             "- Verify your deliverables by running commands/tests yourself before finishing. If the task requires a background daemon/service to be running when you finish, start it detached (e.g. `nohup ... >/tmp/svc.log 2>&1 &`) and verify it responds.\n"
             "- Do not look up benchmark solutions online; solve from the requirements and local workspace."
+            + skills_hint
         )
 
         summary: dict[str, Any] = {

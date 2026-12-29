@@ -9,11 +9,77 @@
 
 ## 1. 核心结论
 
-1. **严格统一预算单次 Pass@1（Run A，全量 30 题一次性跑完）：25/30（83.3%）**。分母包含全部 30 题（含 2 道验证器超时题，不做剔除；Harbor 终端表格的 Mean 会剔除异常题，本报告统一按 `reward==1.0 题数 / 全部题数` 统计）。
-2. **强项高度集中且稳定**：软件工程 **9/9（100%）**、系统管理 **4/4（100%）**、安全 **4/4（100%）**、调试 **2/2（100%）**、科学计算 **1/1**、数据查询 **1/1**、easy 难度 **2/2**。
-3. **缓存与成本控制极佳**：Run A 累计消耗 **11,504,626 Token**，整体 KV-Cache 命中率 **96.51%**，估算总 API 成本仅 **$0.4064（约 ¥3）**；平均单题 Agent 执行 **192.9s**（中位数 **156.4s**）、平均 **19.3 步**。
-4. **Token 硬顶是长任务的主要约束（Run B 对照证实）**：Run A 给 Harness 设了 `max_token_budget=800,000` 的累计 Token 硬顶（含缓存 Token），共有 **8/30 题触顶**（其中 6 题在触顶前已生成交付物而判过，2 题被提前截断）。针对 Run A 的 5 道非通过题做补测（`max_token_budget=0` 取消 Token 硬顶、仅受原题时间/80 步上限约束，并修复验证器镜像源缓存）后，**5 题中 4 题转为 PASS**，仅剩 `gcode-to-text`（跑满 80 步未落盘答案）未通过。
-5. **严禁把 Run A 与定向补测混算成统一 Pass@1**：定向挑失败题复测存在选择偏差。若仅作能力上限的参考性观察，两轮并集有 **29/30** 题至少通过一次；严格可对外报告的单次统一预算 Pass@1 仍为 **83.3%（25/30）**。
+> **2026-12-29 干净零宿主挂载隔离正式重跑（`forge_tb30_clean_v2`，推荐引用口径）**：在完成第 6.5 节全部 6 项内核/桥接修复并改用**零宿主目录挂载**（`compose-overlay-isolated.yaml` + `--ve` 仅 Verifier 阶段注入镜像）后，全量 30 题一次性单跑取得 **Pass@1 = 28/30（93.3%）**，整体 KV-Cache 命中率 **98.32%**（759 次热请求 **0 次静态前缀击穿**），估算总 API 费用 **$0.7006（约 ¥5）**，全部审计指标归零（`hook_errs=0`、`denied=0`、`mount_hits=0`、`budget_exceeded=0`、容器文件工具崩溃 `=0`）。详见 [第 1.5 节](#15-干净零宿主挂载隔离正式重跑forge_tb30_clean_v2--2830--933)。
+
+以下 1～6 节同步保留早期 Run A / Run B 历史对照与审计排查全过程，不做覆盖篡改：
+
+1. **早期 Run A（修复前，含 80 万累计 Token 硬顶与宿主机挂卷）：25/30（83.3%）**。分母包含全部 30 题（含 2 道验证器超时题，不做剔除；Harbor 终端表格的 Mean 会剔除异常题，本报告统一按 `reward==1.0 题数 / 全部题数` 统计）。
+2. **强项高度集中且稳定**：干净隔离 v2 中系统管理 **4/4（100%）**、安全 **4/4（100%）**、数据处理 **3/3（100%）**、调试 **2/2（100%）**、科学计算 **1/1**、数据查询 **1/1**、机器学习 **1/1**、数学 **1/1**、easy 难度 **2/2（100%）**、medium 难度 **22/23（95.7%）**、hard 难度 **4/5（80.0%）**。
+3. **缓存与成本控制极佳**：干净隔离 v2 累计总 Token **34,262,592**，其中未缓存输入仅 **559,480**、有效 Token（未缓存输入+输出）**1,506,944**，整体 KV-Cache 命中率 **98.32%**（较 Run A 96.51% 再升 +1.81pp），估算总 API 成本仅 **$0.7006（约 ¥5）**；平均 **26.3 步**、中位数耗时 **152.75s**（均耗 335.86s）。
+4. **严禁将不同轮次混算成统一 Pass@1**：早期 Run A（25/30 = 83.3%）、定向补测 Run B（4/5）与修复后的干净隔离全量单跑 `forge_tb30_clean_v2`（**28/30 = 93.3%**）分开留档，严格各自按 `通过题数 / 全量 30 题` 独立口径披露。
+
+---
+
+## 1.5 干净零宿主挂载隔离正式重跑（`forge_tb30_clean_v2` · 28/30 = 93.3%）
+
+在修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890) 的 6 项工程问题（`remote_filesystem` 远端守卫、容器内 `allow_container_secrets`、无 Python 容器 POSIX 文件工具回退、`budget_counts_cached_tokens=False`、`step_budget_guard`、`reraise_cancelled=True`）并将验证器镜像改为**零宿主目录挂载**（`compose-overlay-isolated.yaml` 仅加 `host.docker.internal`，`INSTALLER_DOWNLOAD_URL` / `UV_PYTHON_INSTALL_MIRROR` / `UV_INDEX_URL` 仅通过 Harbor `--ve` 在 Verifier 阶段注入，Agent 阶段对宿主机零可见）后，对全部 30 题一次性统一重跑：
+
+### 修复前后与隔离审计对比（30 题全量单跑）
+
+| 指标 | 早期 Run A（修复前） | **干净隔离 v2（`forge_tb30_clean_v2`）** |
+|---|---:|---:|
+| **严格单次统一 Pass@1** | 25 / 30（83.3%） | **28 / 30（93.3%，+10.0pp）** |
+| 按难度（easy / medium / hard） | 2/2 · 20/23 · 3/5 | **2/2 (100%) · 22/23 (95.7%) · 4/5 (80.0%)** |
+| 整体 KV-Cache 命中率 / 热请求前缀击穿 | 96.51% / - | **98.32% / 0 次（0 / 759）** |
+| 累计总 Token / 有效 Token（未缓存输入+输出） | 11,504,626 / - | **34,262,592 / 1,506,944**（未缓存输入 559,480） |
+| 估算总 API 费用（30 题合计） | $0.4064 | **$0.7006（约 ¥5）** |
+| 平均步数 / 中位耗时（均耗） | 19.3 步 / 156.4s (192.9s) | **26.3 步 / 152.75s (335.86s)** |
+| `PostToolUse` 宿主机误报（`hook_errs`） | 77 | **0** |
+| `SecurityPolicyHook` 容器误拦（`denied`） | 14 | **0** |
+| `/root/bench` 宿主机挂载泄露（`mount_hits`） | 多题 | **0** |
+| `budget_exceeded` 缓存误计截断 | 8 题 | **0** |
+| 容器文件工具崩溃（无 Python 镜像等） | 6 题崩溃 | **0 崩溃**（2 次常规模型调用报错：1 次幻觉工具名、1 次 `old_text` 未匹配） |
+
+> **透明边界披露**：
+> - 此前最难/双轮失败的 5 题本次**全部通过**，其中 `gcode-to-text`（59 步、545.37s、`completed`）、`llm-inference-batching-scheduler`（63 步、655.20s、`completed`）、`extract-elf`（14 步、147.78s、`completed`）、`multi-source-data-merger`（7 步、36.09s、`completed`）均干净完赛；
+> - `model-extraction-relu-logits` 在 **888.98s / 900s** 正常 `completed` 通过（因超过 93% 阈值被报告脚本保守标注 `timeout`，实际无超时异常）；
+> - `schemelike-metacircular-eval` 在 **2400.04s** 触发 `AgentTimeoutError`（`n_exceptions=1`，超时异常如实上抛不再被吞），超时前已完成落盘并通过官方验证器（`PASS (timeout)`）；严格无异常完赛口径为 `27/30（90.0%）`，全量 30 题统一 Pass@1 为 **`28/30（93.3%）`**；
+> - 仅剩 2 题未过且均正常 `completed` 结束，属于单条业务断言细节：`cancel-async-tasks`（5/6 子测试通过，仅 `test_tasks_cancel_above_max_concurrent` 漏打印 `Cleaned up.`）与 `large-scale-text-editing`（4/5 子测试通过，宏输出与预期文件等价，仅 `test_apply_macros_well_formed` 缺字面量 `:wq` 或 `:x`）。
+
+### 干净隔离 v2 逐题明细（30 题全量）
+
+| 题目 | 结果 | 类别 / 难度 | 步数 | 工具调用 | 总 Token | 有效 Token | 缓存命中率 | Agent 耗时(s) | 说明 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| `break-filter-js-from-html` | PASS | security / medium | 9 | 9 | 55,304 | 6,408 | 95.0% | 30.43 | passed |
+| `cancel-async-tasks` | **FAIL** | software-engineering / hard | 14 | 15 | 299,753 | 31,913 | 97.2% | 151.55 | 5/6 通过；仅 `test_tasks_cancel_above_max_concurrent` 失败 |
+| `cobol-modernization` | PASS | software-engineering / easy | 41 | 42 | 2,333,089 | 108,897 | 98.4% | 413.95 | passed |
+| `configure-git-webserver` | PASS | system-administration / hard | 28 | 31 | 419,624 | 28,776 | 97.4% | 183.42 | passed |
+| `db-wal-recovery` | PASS | file-operations / medium | 11 | 12 | 65,991 | 10,119 | 91.7% | 29.68 | passed |
+| `extract-elf` | PASS | file-operations / medium | 14 | 20 | 287,795 | 35,123 | 96.4% | 147.78 | passed |
+| `fix-git` | PASS | software-engineering / easy | 14 | 20 | 94,406 | 11,014 | 92.0% | 27.92 | passed |
+| `gcode-to-text` | PASS | file-operations / medium | 59 | 59 | 3,715,531 | 155,147 | 98.4% | 545.37 | passed |
+| `git-leak-recovery` | PASS | software-engineering / medium | 9 | 14 | 55,976 | 9,448 | 89.9% | 25.34 | passed |
+| `git-multibranch` | PASS | system-administration / medium | 44 | 52 | 874,271 | 43,871 | 97.6% | 176.88 | passed |
+| `headless-terminal` | PASS | software-engineering / medium | 56 | 55 | 2,026,065 | 76,561 | 98.3% | 806.39 | passed |
+| `kv-store-grpc` | PASS | software-engineering / medium | 25 | 27 | 186,334 | 16,926 | 95.4% | 648.99 | passed |
+| `large-scale-text-editing` | **FAIL** | file-operations / medium | 22 | 29 | 538,251 | 46,219 | 98.3% | 1055.73 | 4/5 通过；仅 `test_apply_macros_well_formed` 缺 `:wq`/`:x` |
+| `llm-inference-batching-scheduler` | PASS | machine-learning / hard | 63 | 64 | 4,194,202 | 126,170 | 98.8% | 655.20 | passed |
+| `log-summary-date-ranges` | PASS | data-processing / medium | 13 | 14 | 91,082 | 9,546 | 94.2% | 33.88 | passed |
+| `merge-diff-arc-agi-task` | PASS | debugging / medium | 16 | 17 | 149,609 | 17,321 | 95.3% | 124.60 | passed |
+| `model-extraction-relu-logits` | PASS (near-timeout) | mathematics / hard | 60 | 60 | 5,941,621 | 162,677 | 99.1% | 888.98 | passed（`status=completed`，888.98s/900s 无异常） |
+| `modernize-scientific-stack` | PASS | scientific-computing / medium | 15 | 23 | 165,588 | 18,772 | 93.0% | 52.29 | passed |
+| `multi-source-data-merger` | PASS | data-processing / medium | 7 | 7 | 47,356 | 8,700 | 93.7% | 36.09 | passed |
+| `nginx-request-logging` | PASS | system-administration / medium | 13 | 15 | 95,246 | 11,406 | 93.0% | 160.76 | passed |
+| `openssl-selfsigned-cert` | PASS | security / medium | 14 | 13 | 73,228 | 10,060 | 92.5% | 31.92 | passed |
+| `polyglot-c-py` | PASS | software-engineering / medium | 17 | 17 | 317,375 | 26,559 | 98.1% | 153.96 | passed |
+| `pypi-server` | PASS | software-engineering / medium | 28 | 38 | 405,529 | 30,233 | 96.0% | 337.55 | passed |
+| `regex-log` | PASS | data-processing / medium | 10 | 10 | 243,962 | 32,570 | 98.6% | 143.85 | passed |
+| `sanitize-git-repo` | PASS | security / medium | 43 | 46 | 1,347,430 | 62,310 | 97.0% | 232.00 | passed |
+| `schemelike-metacircular-eval` | PASS (timeout) | software-engineering / medium | 64 | 65 | 8,389,119 | 286,143 | 99.1% | 2400.04 | passed（`AgentTimeoutError`，超时前已交付并通过验分） |
+| `sparql-university` | PASS | data-querying / hard | 12 | 12 | 124,264 | 15,464 | 92.9% | 81.93 | passed |
+| `sqlite-db-truncate` | PASS | debugging / medium | 9 | 9 | 102,700 | 23,340 | 88.3% | 69.11 | passed |
+| `sqlite-with-gcov` | PASS | system-administration / medium | 50 | 62 | 1,540,030 | 71,294 | 97.3% | 408.32 | passed |
+| `vulnerable-secret` | PASS | security / medium | 9 | 12 | 81,861 | 13,957 | 86.3% | 22.00 | passed |
 
 ---
 
@@ -162,36 +228,38 @@
    - 本次运行关闭了 Skills、Explorer、Worker 与 TodoWrite，且全程动态上下文压缩与 `StuckDetector` 均 **0 次触发**，结果不能直接代表这些组件的独立贡献；
    - 缺少同题目集上的消融对照组（裸 ReAct vs 完整 Harness），无法将通过率严格归因拆解；
    - 题目容器未断网（沿用 Harbor 默认网络），且 30 题子集抽样自 `legacy/`（共 106 题），官方 Oracle 参考解在同一子集上仅通过 **27/30**。
-4. **后续修复与历史数据口径声明**  
-   上述桥接器、Harness 及汇总脚本（`scripts/summarize_harbor_run.py` 已移除硬编码模型名与网关标签、按 `--tasks-dir` 严格补全缺失 trial 分母、单独统计并显式标注 `PASS (timeout)` / `PASS (budget_exceeded)` 以及未缓存/有效 Token 拆分）等缺陷已在后续修复中解决。**在基于修复后版本与严格隔离环境重跑完整干净评测并补充对照组之前，本文 2026-12-29 的 Run A（25/30）与 Run B（4/5）数据应始终附带上述审计披露口径一并解读。**
+4. **后续修复与干净隔离复测闭环**  
+   上述桥接器、Harness 及汇总脚本（`scripts/summarize_harbor_run.py` 已移除硬编码模型名与网关标签、按 `--tasks-dir` 严格补全缺失 trial 分母、单独统计并显式标注 `PASS (timeout)` / `PASS (budget_exceeded)` 以及未缓存/有效 Token 拆分）等 6 项缺陷已在提交 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890) 中全部修复，并已完成零宿主挂载隔离的全量 30 题干净重跑 **`forge_tb30_clean_v2`（Pass@1 = 28/30 = 93.3%，`hook_errs=0`、`denied=0`、`mount_hits=0`、`budget_exceeded=0`、0 缓存击穿）**，完整结果见本文 [第 1.5 节](#15-干净零宿主挂载隔离正式重跑forge_tb30_clean_v2--2830--933)。
 
 ---
 
 ## 7. 复现方式
 
-本地仓库新增文件：
-- `integrations/harbor_bridge/forge_harbor_agent.py`：Harbor 外部 Agent 桥接器
-- `scripts/summarize_harbor_run.py`：严格分母汇总与报告生成脚本
-- `tests/test_harbor_bridge.py`、`tests/test_summarize_harbor_run.py`：离线单元测试（无需 Docker/LLM）
-- `eval_results/harbor_tb30_20261229/`：两轮 `summary.json`、`report.md` 及逐题 `result.json` / `forge_traces.json` 归档
+本地仓库相关文件：
+- `integrations/harbor_bridge/forge_harbor_agent.py`：Harbor 外部 Agent 桥接器（支持 `baseline_react` / `minimal` / `full_harness` 档位切换与 `capabilities.skills = True`）
+- `scripts/summarize_harbor_run.py`：严格分母汇总与 `--compare-json` 成对消融报告脚本
 
-服务器（`tx4c4g`）上复现命令（镜像与 uv 缓存已预热）：
+服务器（`tx4c4g`）上零宿主挂载隔离复现命令（`compose-overlay-isolated.yaml` 不挂载任何宿主机目录，镜像源仅 `--ve` 注入 Verifier 阶段）：
 
 ```bash
-# 确保本地 uv 安装包 HTTP 服务在跑（供 test.sh 内 install.sh 下载）
+# 确保本地 uv + Python 3.13.9 镜像 HTTP 服务在跑（供 Verifier 阶段拉取）
 cd /root/bench
 pgrep -f "http.server 18765" || nohup python3 -m http.server 18765 --bind 0.0.0.0 --directory /root/bench/uv-release > /root/bench/uv-http.log 2>&1 &
 
-# 全量 30 题评测（Run A 参数；若要不设 Token 硬顶改为 --ak max_token_budget=0）
+# 零宿主挂载隔离全量 30 题评测
 PYTHONPATH=/root/bench:/root/forge-agent /root/harbor-venv/bin/harbor run \
   -p /root/bench/subset30 \
   -a integrations.harbor_bridge.forge_harbor_agent:ForgeAgentHarborAgent \
   -m deepseek-v4.1-flash-1214 \
   -n 3 --n-concurrent-agents 2 \
-  --job-name forge_tb30_repro \
+  --job-name forge_tb30_clean_repro \
   --jobs-dir /root/bench/jobs \
   --memory ignore \
-  --extra-docker-compose /root/bench/compose-overlay.yaml \
+  --extra-docker-compose /root/bench/compose-overlay-isolated.yaml \
+  --ve INSTALLER_DOWNLOAD_URL=http://host.docker.internal:18765 \
+  --ve UV_PYTHON_INSTALL_MIRROR=http://host.docker.internal:18765/python-mirror \
+  --ve UV_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple \
+  --ve UV_DEFAULT_INDEX=https://mirrors.cloud.tencent.com/pypi/simple \
   --ak max_steps=80 \
   --ak max_token_budget=0 \
   --ak compact_threshold_tokens=0 \
@@ -200,8 +268,9 @@ PYTHONPATH=/root/bench:/root/forge-agent /root/harbor-venv/bin/harbor run \
 
 # 汇总（严格按通过题数 / 全部题目数）
 python3 /root/bench/summarize_harbor_run.py \
-  --job-dir /root/bench/jobs/forge_tb30_repro \
+  --job-dir /root/bench/jobs/forge_tb30_clean_repro \
   --tasks-dir /root/bench/subset30 \
+  --provider-label "阿里云千问 OpenAI 兼容网关" \
   --out-json /root/bench/repro_summary.json \
   --out-md /root/bench/repro_report.md
 ```

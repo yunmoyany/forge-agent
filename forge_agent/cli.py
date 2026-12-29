@@ -36,7 +36,7 @@ from forge_agent.paths import get_default_workspace
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
-from forge_agent.core.runtime_config import RuntimeLLMConfig
+from forge_agent.core.runtime_config import RuntimeLLMConfig, close_llm_clients
 from forge_agent.eval.report import format_markdown_report
 from forge_agent.eval.runner import EVAL_STRATEGIES, EvalRunner
 from forge_agent.eval.tasks import BENCHMARK_TASKS, select_rotating_tasks
@@ -266,7 +266,12 @@ async def _run_async(
         if cmd_obj is not None:
             run_prompt = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
 
-    llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
+    role_clients, owned_llm_clients = llm_cfg.build_role_clients(
+        provider=chosen_provider,
+        fallback_model=chosen_model,
+        provider_id=chosen_provider_id,
+    )
+    llm = role_clients["main"]
 
     mcp_manager = MCPManager()
     mcp_path_str = mcp_config or ("" if quiet_chrome and mcp_config is None else cfg.forge_mcp_config.strip())
@@ -284,6 +289,10 @@ async def _run_async(
         harness, skill_registry = assemble_harness(
             cfg=cfg,
             llm=llm,
+            explorer_llm=role_clients.get("explorer"),
+            reviewer_llm=role_clients.get("reviewer"),
+            worker_llm=role_clients.get("worker"),
+            compactor_llm=role_clients.get("compactor"),
             sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
             store=store,
             approvals=ApprovalManager(store=store),
@@ -438,9 +447,7 @@ async def _run_async(
             return 2
         return 1
     finally:
-        closer = getattr(llm, "aclose", None)
-        if callable(closer):
-            await closer()
+        await close_llm_clients(owned_llm_clients)
         await mcp_manager.close_all()
 
 
@@ -1038,7 +1045,12 @@ async def _chat_repl_async(
         )
     )
 
-    llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
+    role_clients, owned_llm_clients = llm_cfg.build_role_clients(
+        provider=chosen_provider,
+        fallback_model=chosen_model,
+        provider_id=chosen_provider_id,
+    )
+    llm = role_clients["main"]
     try:
         while True:
             try:
@@ -1092,6 +1104,10 @@ async def _chat_repl_async(
             harness, _ = assemble_harness(
                 cfg=cfg,
                 llm=llm,
+                explorer_llm=role_clients.get("explorer"),
+                reviewer_llm=role_clients.get("reviewer"),
+                worker_llm=role_clients.get("worker"),
+                compactor_llm=role_clients.get("compactor"),
                 sandbox=create_sandbox(chosen_sandbox, str(ws_path), cfg.forge_docker_image),
                 store=store,
                 approvals=ApprovalManager(store=store),
@@ -1136,9 +1152,7 @@ async def _chat_repl_async(
                 f"[dim][{res.status} | {res.acceptance} | steps={res.steps} | tokens={res.total_tokens} | est=${res.estimated_cost_usd:.4f}][/dim]"
             )
     finally:
-        closer = getattr(llm, "aclose", None)
-        if callable(closer):
-            await closer()
+        await close_llm_clients(owned_llm_clients)
 
 
 @recipe_app.command("list")

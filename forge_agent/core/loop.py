@@ -1539,6 +1539,11 @@ class AgentHarness:
                         if stuck_sig.recovery_stage == "halt":
                             stuck_halt_reason["message"] = stuck_sig.message
                             break
+                        if self.enable_failure_reflexion and failure_history:
+                            pending_reflexion_reason = (
+                                f"stuck_{stuck_sig.pattern} after {len(failure_history)} failure(s) "
+                                f"(tool={tc.name})"
+                            )
                         continue
 
                     # PreToolUse security hook

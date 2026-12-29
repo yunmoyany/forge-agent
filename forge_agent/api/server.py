@@ -3247,11 +3247,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if _active_run_for_session(session_id):
                 raise HTTPException(status_code=409, detail="任务正在运行，请等待结束后再执行审查自动修复")
             try:
-                heal_llm = llm_config.build_client(
+                heal_role_clients, owned_heal_clients = llm_config.build_role_clients(
                     provider=session["provider"],
                     provider_id=session.get("provider_id") or None,
-                    model=session["model"] or None,
+                    fallback_model=session["model"] or None,
                 )
+                heal_llm = heal_role_clients["main"]
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3259,9 +3260,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 tenant_id=x_tenant_id, estimated_tokens=4000
             )
             if not allowed:
-                closer = getattr(heal_llm, "aclose", None)
-                if callable(closer):
-                    await closer()
+                await close_llm_clients(owned_heal_clients)
                 raise HTTPException(
                     status_code=429,
                     detail=reason or "Rate limit exceeded",
@@ -3279,6 +3278,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 pipeline = ReviewSelfHealPipeline(
                     llm=heal_llm,
+                    reviewer_llm=heal_role_clients.get("reviewer"),
+                    worker_llm=heal_role_clients.get("worker"),
                     sandbox=sandbox,
                     store=store,
                     review_max_steps=body.review_max_steps,
@@ -3299,9 +3300,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             finally:
                 if not tokens_recorded:
                     rate_limiter.record_token_usage(x_tenant_id, 0)
-                closer = getattr(heal_llm, "aclose", None)
-                if callable(closer):
-                    await closer()
+                await close_llm_clients(owned_heal_clients)
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
     async def rollback_session_checkpoint(

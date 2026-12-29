@@ -704,8 +704,13 @@ class RuntimeLLMConfig:
             created.append(primary)
 
         main_creds = self.resolve_credentials(provider_id=provider_id, model=fallback_model)
+        main_url = (
+            getattr(primary, "raw_base_url", "")
+            or getattr(primary, "base_url", "")
+            or main_creds["base_url"]
+        )
         main_key = (
-            (getattr(primary, "base_url", "") or main_creds["base_url"]).strip().rstrip("/"),
+            str(main_url).strip().rstrip("/"),
             (getattr(primary, "model", "") or main_creds["model"]).strip(),
         )
         pool: dict[tuple[str, str], LLMClient] = {main_key: primary}

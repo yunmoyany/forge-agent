@@ -632,7 +632,13 @@ def render_ablation_markdown(
     eff_delta_str = _fmt_signed(comp.get("effective_tokens_delta"))
     if eff_pct is not None:
         eff_delta_str += f" ({'+' if eff_pct > 0 else ''}{eff_pct:.1f}%)"
-    cost_delta_str = f"{'+' if comp['cost_delta_usd'] > 0 else ''}${comp['cost_delta_usd']:.4f}"
+    cost_delta_val = float(comp["cost_delta_usd"])
+    if cost_delta_val > 0:
+        cost_delta_str = f"+${cost_delta_val:.4f}"
+    elif cost_delta_val < 0:
+        cost_delta_str = f"-${abs(cost_delta_val):.4f}"
+    else:
+        cost_delta_str = "$0.0000"
     if cost_pct is not None:
         cost_delta_str += f" ({'+' if cost_pct > 0 else ''}{cost_pct:.1f}%)"
 

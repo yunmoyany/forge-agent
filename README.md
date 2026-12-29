@@ -10,7 +10,7 @@
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
 > 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、深浅色可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
 
-[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
+[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
 
@@ -20,7 +20,7 @@
 
 - **结构化失败反思护栏（`Failure Reflexion Guard`）**：提取 `extract_failure_signature`（去噪规范化命令/退出码/高信号报错行）与 `extract_requested_deliverable_paths`；同一失败签名或连续工具失败达阈值（默认 3 次）或 `StuckDetector` 触发 Nudge 时，在消息尾部 append-only 注入结构化 `[Failure Reflexion Guard]`（零 KV-Cache 静态前缀击穿、零连续 `[user, user]`、同步登记进 `_SYNTHETIC_USER_NAMES`），强制模型先写清已证伪假设再切换全新路线；`[Step Budget Guard]` 临近步数上限时自动列出目标交付文件路径提醒保底落盘。
 - **按角色多模型分级路由**：新增 `forge_explorer_model` / `forge_reviewer_model` / `forge_worker_model` / `forge_compactor_model` 配置与持久化（接入 `GET/POST /api/config/settings`）；`RuntimeLLMConfig.build_role_client` / `build_role_clients` 按 `(base_url, model)` 自动去重共享连接池并独立探测 `ensure_model_limits()`，经 `assemble_harness` 透传至 `ExplorerSubagent`、`ReviewerSubagent`、`WorkerSubagent`、`ParallelWorkerOrchestrator` 与语义压缩调用；`ReviewerSubagent` 同步将 LLM 消耗写入 `traces` 与 `usage_ledger`，配合 `close_llm_clients` 确保零连接池泄漏。
-- **Harbor 消融档位切换与成对对比引擎**：`ForgeAgentHarborAgent` 支持 `--ak harness_profile=baseline_react | minimal | full_harness`（默认 `minimal` 100% 兼容在跑基准，`baseline_react` 精简至基础 4 工具并关闭动态压缩/反思/步数护栏/写盘诊断，`full_harness` 启用全部护栏与容器内 Python/JSON 写盘即时诊断，同时修复 `_py_command` 复用探活 `caps.python_bin` 与 heredoc 换行）；`scripts/summarize_harbor_run.py` 新增 `--compare-json <baseline.json> <harness.json>` 模式，强制分母一致性校验、输出 `FIXED / REGRESSED / BOTH_PASS / BOTH_FAIL` 翻转矩阵与缓存/费用/有效 Token 差值表并脱敏凭据。阿里云 `deepseek-v4.1-flash-1214` 本地真 API 验收 **4/4 PASSED**。
+- **Harbor 消融档位切换与成对对比引擎**：`ForgeAgentHarborAgent` 支持 `--ak harness_profile=baseline_react | minimal | full_harness` 与 Harbor 0.32 `capabilities.skills = True` 声明（默认 `minimal` 100% 兼容在跑基准，`baseline_react` 精简至基础 4 工具并关闭动态压缩/反思/步数护栏/写盘诊断，`full_harness` 启用全部护栏与容器内 Python/JSON 写盘即时诊断，同时修复 `_py_command` 复用探活 `caps.python_bin` 与 heredoc 换行）；`scripts/summarize_harbor_run.py` 新增 `--compare-json <baseline.json> <harness.json>` 模式，强制分母一致性校验、输出 `FIXED / REGRESSED / BOTH_PASS / BOTH_FAIL` 翻转矩阵与缓存/费用/有效 Token 差值表并脱敏凭据。在零宿主挂载隔离的 Terminal-Bench 30 题精选集（`forge_tb30_clean_v2`，`deepseek-v4.1-flash-1214`）取得 **Pass@1 = 28/30（93.3%）**、整体 KV-Cache **98.32%**（0 次热请求前缀击穿，总费用 `$0.7006`，详见 [EVAL_TERMINAL_BENCH_30.md](docs/EVAL_TERMINAL_BENCH_30.md)）；阿里云本地 + 腾讯云双端真 API 验收 **4/4 PASSED**。
 
 ## v0.60.0 全局工程观测台与云端测试服回归对比
 
