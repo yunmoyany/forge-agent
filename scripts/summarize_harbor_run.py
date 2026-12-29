@@ -12,12 +12,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import tomllib
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    from forge_agent.core.redaction import redact_text as _forge_redact_text
+except Exception:  # Standalone invocation without forge_agent on PYTHONPATH
+    _forge_redact_text = None
+
+_FALLBACK_SECRET_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+    r"Bearer\s+[A-Za-z0-9._-]{16,}|(?:api[_-]?key|token|secret)\s*[=:]\s*['\"]?[A-Za-z0-9._-]{12,}['\"]?)",
+    re.IGNORECASE,
+)
+
+
+def _scrub_text(value: Any) -> str:
+    text = str(value or "")
+    if not text:
+        return ""
+    if _forge_redact_text is not None:
+        text = _forge_redact_text(text)
+    return _FALLBACK_SECRET_RE.sub("[REDACTED]", text)
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -126,12 +147,15 @@ def summarize(job_dir: Path, tasks_dir: Path) -> dict[str, Any]:
     outcomes: list[dict[str, Any]] = []
     seen_tasks: set[str] = set()
     detected_model: str | None = None
+    detected_profile: str | None = None
     fallback_model: str | None = None
     trial_dirs = sorted(p for p in job_dir.iterdir() if p.is_dir()) if job_dir.is_dir() else []
     for trial_dir in trial_dirs:
         f_summary = _load_json(trial_dir / "agent" / "forge_summary.json")
         if detected_model is None and f_summary and f_summary.get("model"):
             detected_model = str(f_summary["model"])
+        if detected_profile is None and f_summary and f_summary.get("harness_profile"):
+            detected_profile = str(f_summary["harness_profile"])
 
         res = _load_json(trial_dir / "result.json")
         if not res:
@@ -288,6 +312,7 @@ def summarize(job_dir: Path, tasks_dir: Path) -> dict[str, Any]:
     summary = {
         "job_dir": str(job_dir),
         "model": model_name,
+        "harness_profile": detected_profile or "minimal",
         "n_total": n_total,
         "n_passed": n_passed,
         "pass_rate": round(n_passed / n_total, 4) if n_total else 0.0,
@@ -408,10 +433,280 @@ def render_markdown(summary: dict[str, Any], provider_label: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
+def _num_delta(a: float | int | None, b: float | int | None, digits: int = 4) -> float | None:
+    if a is None or b is None:
+        return None
+    return round(float(b) - float(a), digits)
+
+
+def _pct_delta(base: float | int | None, head: float | int | None) -> float | None:
+    if base is None or head is None or float(base) == 0.0:
+        return None
+    return round(((float(head) - float(base)) / float(base)) * 100.0, 2)
+
+
+def compare_summaries(
+    baseline: dict[str, Any],
+    harness: dict[str, Any],
+    *,
+    strict_denominator: bool = True,
+) -> dict[str, Any]:
+    """Build a paired ablation comparison between two Harbor run summary JSON objects."""
+    base_outcomes = {
+        str(o["task"]): o
+        for o in (baseline.get("outcomes") or [])
+        if isinstance(o, dict) and o.get("task")
+    }
+    head_outcomes = {
+        str(o["task"]): o
+        for o in (harness.get("outcomes") or [])
+        if isinstance(o, dict) and o.get("task")
+    }
+    base_tasks = set(base_outcomes.keys())
+    head_tasks = set(head_outcomes.keys())
+    only_in_baseline = sorted(base_tasks - head_tasks)
+    only_in_harness = sorted(head_tasks - base_tasks)
+    common_tasks = sorted(base_tasks & head_tasks)
+    denominator_match = bool(base_tasks) and (base_tasks == head_tasks)
+
+    if strict_denominator and not denominator_match:
+        raise ValueError(
+            "Ablation denominator mismatch: "
+            f"baseline={len(base_tasks)} tasks, harness={len(head_tasks)} tasks, "
+            f"only_in_baseline={only_in_baseline[:8]}, only_in_harness={only_in_harness[:8]}."
+        )
+
+    fixed: list[str] = []
+    regressed: list[str] = []
+    both_pass: list[str] = []
+    both_fail: list[str] = []
+    per_task: list[dict[str, Any]] = []
+
+    for task in common_tasks:
+        bo = base_outcomes[task]
+        ho = head_outcomes[task]
+        b_pass = bool(bo.get("passed"))
+        h_pass = bool(ho.get("passed"))
+        if not b_pass and h_pass:
+            flip = "FIXED"
+            fixed.append(task)
+        elif b_pass and not h_pass:
+            flip = "REGRESSED"
+            regressed.append(task)
+        elif b_pass and h_pass:
+            flip = "BOTH_PASS"
+            both_pass.append(task)
+        else:
+            flip = "BOTH_FAIL"
+            both_fail.append(task)
+
+        b_c_prompt = bo.get("cache_prompt_tokens") or 0
+        h_c_prompt = ho.get("cache_prompt_tokens") or 0
+        b_cache_rate = round((bo.get("cached_tokens") or 0) / b_c_prompt, 4) if b_c_prompt else None
+        h_cache_rate = round((ho.get("cached_tokens") or 0) / h_c_prompt, 4) if h_c_prompt else None
+
+        per_task.append(
+            {
+                "task": _scrub_text(task),
+                "category": _scrub_text(ho.get("category") or bo.get("category") or "unknown"),
+                "difficulty": _scrub_text(ho.get("difficulty") or bo.get("difficulty") or "unknown"),
+                "flip": flip,
+                "baseline_passed": b_pass,
+                "harness_passed": h_pass,
+                "baseline_steps": bo.get("steps"),
+                "harness_steps": ho.get("steps"),
+                "steps_delta": _num_delta(bo.get("steps"), ho.get("steps"), digits=1),
+                "baseline_effective_tokens": bo.get("effective_tokens"),
+                "harness_effective_tokens": ho.get("effective_tokens"),
+                "effective_tokens_delta": _num_delta(
+                    bo.get("effective_tokens"), ho.get("effective_tokens"), digits=0
+                ),
+                "baseline_cache_hit_rate": b_cache_rate,
+                "harness_cache_hit_rate": h_cache_rate,
+                "baseline_cost_usd": bo.get("estimated_cost_usd"),
+                "harness_cost_usd": ho.get("estimated_cost_usd"),
+                "baseline_failure_class": _scrub_text(bo.get("failure_class") or ""),
+                "harness_failure_class": _scrub_text(ho.get("failure_class") or ""),
+            }
+        )
+
+    n_common = len(common_tasks)
+    base_passed = sum(1 for t in common_tasks if base_outcomes[t].get("passed"))
+    head_passed = sum(1 for t in common_tasks if head_outcomes[t].get("passed"))
+    base_rate = round(base_passed / n_common, 4) if n_common else 0.0
+    head_rate = round(head_passed / n_common, 4) if n_common else 0.0
+
+    def _agg_subset(outcomes_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        rows = [outcomes_map[t] for t in common_tasks]
+        steps_vals = [r["steps"] for r in rows if isinstance(r.get("steps"), (int, float))]
+        elapsed_vals = [r["agent_elapsed_s"] for r in rows if isinstance(r.get("agent_elapsed_s"), (int, float))]
+        c_prompt = sum(int(r.get("cache_prompt_tokens") or 0) for r in rows)
+        c_hits = sum(int(r.get("cached_tokens") or 0) for r in rows)
+        return {
+            "total_tokens": sum(int(r.get("total_tokens") or 0) for r in rows),
+            "effective_tokens": sum(int(r.get("effective_tokens") or 0) for r in rows),
+            "cost_usd": round(sum(float(r.get("estimated_cost_usd") or 0.0) for r in rows), 4),
+            "kv_cache_hit_rate": round(c_hits / c_prompt, 4) if c_prompt else None,
+            "avg_steps": round(statistics.fmean(steps_vals), 2) if steps_vals else None,
+            "avg_elapsed_s": round(statistics.fmean(elapsed_vals), 2) if elapsed_vals else None,
+            "timeouts": sum(1 for r in rows if r.get("agent_timed_out")),
+        }
+
+    b_agg = _agg_subset(base_outcomes)
+    h_agg = _agg_subset(head_outcomes)
+
+    return {
+        "n_tasks": n_common,
+        "denominator_match": denominator_match,
+        "only_in_baseline": only_in_baseline,
+        "only_in_harness": only_in_harness,
+        "baseline_model": _scrub_text(baseline.get("model") or "unknown"),
+        "harness_model": _scrub_text(harness.get("model") or "unknown"),
+        "baseline_profile": _scrub_text(baseline.get("harness_profile") or "baseline_react"),
+        "harness_profile": _scrub_text(harness.get("harness_profile") or "full_harness"),
+        "baseline_passed": base_passed,
+        "harness_passed": head_passed,
+        "baseline_pass_rate": base_rate,
+        "harness_pass_rate": head_rate,
+        "pass_rate_delta": round(head_rate - base_rate, 4),
+        "pass_rate_delta_pp": round((head_rate - base_rate) * 100.0, 2),
+        "net_gain_tasks": len(fixed) - len(regressed),
+        "fixed": fixed,
+        "regressed": regressed,
+        "both_pass": both_pass,
+        "both_fail": both_fail,
+        "baseline_kv_cache_hit_rate": b_agg["kv_cache_hit_rate"],
+        "harness_kv_cache_hit_rate": h_agg["kv_cache_hit_rate"],
+        "kv_cache_hit_rate_delta": _num_delta(b_agg["kv_cache_hit_rate"], h_agg["kv_cache_hit_rate"], digits=4),
+        "baseline_effective_tokens": b_agg["effective_tokens"],
+        "harness_effective_tokens": h_agg["effective_tokens"],
+        "effective_tokens_delta": h_agg["effective_tokens"] - b_agg["effective_tokens"],
+        "effective_tokens_delta_pct": _pct_delta(b_agg["effective_tokens"], h_agg["effective_tokens"]),
+        "baseline_total_tokens": b_agg["total_tokens"],
+        "harness_total_tokens": h_agg["total_tokens"],
+        "total_tokens_delta": h_agg["total_tokens"] - b_agg["total_tokens"],
+        "baseline_cost_usd": b_agg["cost_usd"],
+        "harness_cost_usd": h_agg["cost_usd"],
+        "cost_delta_usd": round(h_agg["cost_usd"] - b_agg["cost_usd"], 4),
+        "cost_delta_pct": _pct_delta(b_agg["cost_usd"], h_agg["cost_usd"]),
+        "baseline_avg_steps": b_agg["avg_steps"],
+        "harness_avg_steps": h_agg["avg_steps"],
+        "avg_steps_delta": _num_delta(b_agg["avg_steps"], h_agg["avg_steps"], digits=2),
+        "baseline_avg_elapsed_s": b_agg["avg_elapsed_s"],
+        "harness_avg_elapsed_s": h_agg["avg_elapsed_s"],
+        "avg_elapsed_s_delta": _num_delta(b_agg["avg_elapsed_s"], h_agg["avg_elapsed_s"], digits=2),
+        "baseline_timeouts": b_agg["timeouts"],
+        "harness_timeouts": h_agg["timeouts"],
+        "timeouts_delta": h_agg["timeouts"] - b_agg["timeouts"],
+        "per_task": per_task,
+    }
+
+
+def render_ablation_markdown(
+    comp: dict[str, Any],
+    *,
+    baseline_label: str = "",
+    harness_label: str = "",
+) -> str:
+    """Render a zero-secret-leakage Markdown paired ablation table."""
+    b_lbl = _scrub_text(baseline_label or comp.get("baseline_profile") or "baseline_react")
+    h_lbl = _scrub_text(harness_label or comp.get("harness_profile") or "full_harness")
+
+    def _fmt_pct(v: float | None) -> str:
+        return f"{v * 100:.2f}%" if v is not None else "N/A"
+
+    def _fmt_signed_pp(v: float | None) -> str:
+        if v is None:
+            return "N/A"
+        sign = "+" if v > 0 else ""
+        return f"{sign}{v * 100:.2f}pp"
+
+    def _fmt_signed(v: float | int | None, suffix: str = "") -> str:
+        if v is None:
+            return "N/A"
+        sign = "+" if v > 0 else ""
+        return f"{sign}{v}{suffix}"
+
+    eff_pct = comp.get("effective_tokens_delta_pct")
+    cost_pct = comp.get("cost_delta_pct")
+    eff_delta_str = _fmt_signed(comp.get("effective_tokens_delta"))
+    if eff_pct is not None:
+        eff_delta_str += f" ({'+' if eff_pct > 0 else ''}{eff_pct:.1f}%)"
+    cost_delta_str = f"{'+' if comp['cost_delta_usd'] > 0 else ''}${comp['cost_delta_usd']:.4f}"
+    if cost_pct is not None:
+        cost_delta_str += f" ({'+' if cost_pct > 0 else ''}{cost_pct:.1f}%)"
+
+    lines = [
+        f"# ForgeAgent Harbor 成对消融报告（{b_lbl} vs {h_lbl} · {comp['n_tasks']} 题）",
+        "",
+        f"- 基线模型 / 档位：`{comp['baseline_model']}` / `{b_lbl}`",
+        f"- 对比模型 / 档位：`{comp['harness_model']}` / `{h_lbl}`",
+        f"- 分母一致性校验：{'严格一致' if comp['denominator_match'] else '存在差异（仅统计交集）'}（共 {comp['n_tasks']} 题）",
+        "",
+        "## 核心指标对照",
+        "",
+        f"| 指标 | {b_lbl} | {h_lbl} | 差值（Harness - Baseline） |",
+        "|---|---:|---:|---:|",
+        f"| Pass@1 | {comp['baseline_passed']}/{comp['n_tasks']} ({comp['baseline_pass_rate'] * 100:.1f}%) | "
+        f"{comp['harness_passed']}/{comp['n_tasks']} ({comp['harness_pass_rate'] * 100:.1f}%) | "
+        f"{_fmt_signed(comp['net_gain_tasks'], ' 题')} ({'+' if comp['pass_rate_delta_pp'] > 0 else ''}{comp['pass_rate_delta_pp']:.2f}pp) |",
+        f"| KV-Cache 命中率 | {_fmt_pct(comp['baseline_kv_cache_hit_rate'])} | "
+        f"{_fmt_pct(comp['harness_kv_cache_hit_rate'])} | {_fmt_signed_pp(comp['kv_cache_hit_rate_delta'])} |",
+        f"| 有效 Token（未缓存输入+输出） | {comp['baseline_effective_tokens']:,} | "
+        f"{comp['harness_effective_tokens']:,} | {eff_delta_str} |",
+        f"| 估算总费用 (USD) | ${comp['baseline_cost_usd']:.4f} | "
+        f"${comp['harness_cost_usd']:.4f} | {cost_delta_str} |",
+        f"| 平均步数 | {comp['baseline_avg_steps'] if comp['baseline_avg_steps'] is not None else 'N/A'} | "
+        f"{comp['harness_avg_steps'] if comp['harness_avg_steps'] is not None else 'N/A'} | {_fmt_signed(comp['avg_steps_delta'])} |",
+        f"| 平均耗时 (s) | {comp['baseline_avg_elapsed_s'] if comp['baseline_avg_elapsed_s'] is not None else 'N/A'} | "
+        f"{comp['harness_avg_elapsed_s'] if comp['harness_avg_elapsed_s'] is not None else 'N/A'} | {_fmt_signed(comp['avg_elapsed_s_delta'], 's')} |",
+        f"| Agent 超时题数 | {comp['baseline_timeouts']} | {comp['harness_timeouts']} | {_fmt_signed(comp['timeouts_delta'])} |",
+        "",
+        "## 翻转矩阵（Per-Task Flips）",
+        "",
+        f"- **FIXED（基线失败 → Harness 通过）**（{len(comp['fixed'])} 题）："
+        + (", ".join(f"`{t}`" for t in comp["fixed"]) if comp["fixed"] else "无"),
+        f"- **REGRESSED（基线通过 → Harness 失败）**（{len(comp['regressed'])} 题）："
+        + (", ".join(f"`{t}`" for t in comp["regressed"]) if comp["regressed"] else "无"),
+        f"- **BOTH_PASS**：{len(comp['both_pass'])} 题 ｜ **BOTH_FAIL**：{len(comp['both_fail'])} 题",
+        "",
+        "## 逐题对照表",
+        "",
+        f"| 题目 | 类别 / 难度 | 翻转状态 | {b_lbl} | {h_lbl} | 步数变化 | 有效 Token 变化 | 归因对比 |",
+        "|---|---|---|---|---|---:|---:|---|",
+    ]
+    for row in comp["per_task"]:
+        b_res = "PASS" if row["baseline_passed"] else "FAIL"
+        h_res = "PASS" if row["harness_passed"] else "FAIL"
+        s_delta = _fmt_signed(row["steps_delta"]) if row["steps_delta"] is not None else "-"
+        t_delta = _fmt_signed(int(row["effective_tokens_delta"])) if row["effective_tokens_delta"] is not None else "-"
+        reason = f"{row['baseline_failure_class']} -> {row['harness_failure_class']}"
+        lines.append(
+            f"| `{row['task']}` | {row['category']} / {row['difficulty']} | **{row['flip']}** | "
+            f"{b_res} | {h_res} | {s_delta} | {t_delta} | {reason} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--job-dir", type=Path, required=True)
-    ap.add_argument("--tasks-dir", type=Path, required=True)
+    ap.add_argument("--job-dir", type=Path, required=False, default=None)
+    ap.add_argument("--tasks-dir", type=Path, required=False, default=None)
+    ap.add_argument(
+        "--compare-json",
+        type=Path,
+        nargs=2,
+        metavar=("BASELINE_JSON", "HARNESS_JSON"),
+        default=None,
+        help="Compare two Harbor summary JSON files and emit a paired ablation report",
+    )
+    ap.add_argument("--baseline-label", type=str, default="")
+    ap.add_argument("--harness-label", type=str, default="")
+    ap.add_argument(
+        "--allow-denominator-mismatch",
+        action="store_true",
+        help="Allow comparing summaries whose task sets differ (intersections only); disabled by default.",
+    )
     ap.add_argument("--out-json", type=Path)
     ap.add_argument("--out-md", type=Path)
     ap.add_argument("--model", type=str, default=None, help="Explicitly override auto-detected model name")
@@ -422,6 +717,35 @@ def main(argv: list[str] | None = None) -> None:
         help="Optional provider label appended in markdown report (omitted if empty)",
     )
     args = ap.parse_args(argv)
+
+    if args.compare_json is not None:
+        base_path, head_path = args.compare_json
+        base_data = _load_json(base_path)
+        head_data = _load_json(head_path)
+        if base_data is None:
+            raise SystemExit(f"Error: failed to read baseline summary JSON: {base_path}")
+        if head_data is None:
+            raise SystemExit(f"Error: failed to read harness summary JSON: {head_path}")
+        comp = compare_summaries(
+            base_data,
+            head_data,
+            strict_denominator=not args.allow_denominator_mismatch,
+        )
+        md = render_ablation_markdown(
+            comp,
+            baseline_label=args.baseline_label,
+            harness_label=args.harness_label,
+        )
+        if args.out_json:
+            args.out_json.write_text(json.dumps(comp, ensure_ascii=False, indent=2), encoding="utf-8")
+        if args.out_md:
+            args.out_md.write_text(md, encoding="utf-8")
+        print(md)
+        return
+
+    if args.job_dir is None or args.tasks_dir is None:
+        ap.error("--job-dir and --tasks-dir are required unless --compare-json is specified.")
+
     summary = summarize(args.job_dir, args.tasks_dir)
     if args.model:
         summary["model"] = args.model

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,34 @@ VENDOR_PRESETS: list[dict[str, Any]] = [
     }
     for p in PROVIDER_PRESETS
 ]
+
+
+# Role -> Settings attribute mapping for v0.61 multi-model routing
+ROLE_MODEL_SETTINGS_MAP: dict[str, str] = {
+    "main": "forge_model",
+    "explorer": "forge_explorer_model",
+    "reviewer": "forge_reviewer_model",
+    "worker": "forge_worker_model",
+    "compactor": "forge_compactor_model",
+}
+
+
+async def close_llm_clients(clients: Iterable[Any]) -> None:
+    """Idempotently close a collection of LLM clients without leaking HTTP pools."""
+    seen: set[int] = set()
+    for client in clients:
+        if client is None:
+            continue
+        cid = id(client)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        closer = getattr(client, "aclose", None)
+        if callable(closer):
+            try:
+                await asyncio.wait_for(closer(), timeout=5.0)
+            except BaseException:
+                pass
 
 
 class RuntimeLLMConfig:
@@ -157,6 +187,14 @@ class RuntimeLLMConfig:
                 s.forge_max_cost_usd = max(0.0, min(100.0, float(data["max_cost_usd"])))
             if isinstance(data.get("otlp_endpoint"), str):
                 s.forge_otlp_endpoint = data["otlp_endpoint"].strip()
+            for r_key, r_attr in (
+                ("explorer_model", "forge_explorer_model"),
+                ("reviewer_model", "forge_reviewer_model"),
+                ("worker_model", "forge_worker_model"),
+                ("compactor_model", "forge_compactor_model"),
+            ):
+                if isinstance(data.get(r_key), str):
+                    setattr(s, r_attr, data[r_key].strip())
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -191,6 +229,10 @@ class RuntimeLLMConfig:
             "tenant_rpm_limit": s.forge_tenant_rpm_limit,
             "tenant_tpm_limit": s.forge_tenant_tpm_limit,
             "otlp_endpoint": s.forge_otlp_endpoint,
+            "explorer_model": s.forge_explorer_model,
+            "reviewer_model": s.forge_reviewer_model,
+            "worker_model": s.forge_worker_model,
+            "compactor_model": s.forge_compactor_model,
         }
         self.config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
@@ -366,6 +408,10 @@ class RuntimeLLMConfig:
             "tenant_rpm_limit": s.forge_tenant_rpm_limit,
             "tenant_tpm_limit": s.forge_tenant_tpm_limit,
             "otlp_endpoint": s.forge_otlp_endpoint,
+            "explorer_model": s.forge_explorer_model,
+            "reviewer_model": s.forge_reviewer_model,
+            "worker_model": s.forge_worker_model,
+            "compactor_model": s.forge_compactor_model,
         }
 
     def update_full_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
@@ -466,6 +512,15 @@ class RuntimeLLMConfig:
                 if not ok_o:
                     raise ValueError(o_err)
             s.forge_otlp_endpoint = otlp_url
+
+        for r_key, r_attr in (
+            ("explorer_model", "forge_explorer_model"),
+            ("reviewer_model", "forge_reviewer_model"),
+            ("worker_model", "forge_worker_model"),
+            ("compactor_model", "forge_compactor_model"),
+        ):
+            if isinstance(updates.get(r_key), str):
+                setattr(s, r_attr, updates[r_key].strip())
 
         self._save()
         return self.to_full_settings_dict()
@@ -583,6 +638,104 @@ class RuntimeLLMConfig:
             max_retries_per_provider=retries,
             base_backoff_sec=backoff,
         )
+
+    def role_model_override(self, role: str) -> str:
+        """Return explicit model override configured for a subagent/auxiliary role ('' if unset)."""
+        clean_role = (role or "").strip().lower()
+        if clean_role == "main":
+            return ""
+        attr = ROLE_MODEL_SETTINGS_MAP.get(clean_role)
+        if not attr:
+            raise ValueError(
+                f"Unknown model routing role '{role}'. Expected one of: {', '.join(sorted(ROLE_MODEL_SETTINGS_MAP))}."
+            )
+        return str(getattr(self._settings, attr, "") or "").strip()
+
+    def resolve_role_model(self, role: str, *, fallback_model: str | None = None) -> str:
+        """Resolve effective model name for `role`, falling back to `fallback_model` or default model."""
+        override = self.role_model_override(role)
+        if override:
+            return override
+        fb = (fallback_model or "").strip()
+        return fb or self.effective_default_model()
+
+    def build_role_client(
+        self,
+        role: str,
+        *,
+        provider: str | None = None,
+        provider_id: str | None = None,
+        fallback_model: str | None = None,
+    ) -> LLMClient:
+        """Build an `LLMClient` routed to the configured model/provider for `role`.
+
+        When a role overrides the model name, provider resolution first looks for a configured
+        provider advertising that model, falling back to `provider_id` / default credentials.
+        Callers must close returned clients via `aclose()` / `close_llm_clients(...)`.
+        """
+        override = self.role_model_override(role)
+        if override:
+            matched_prov = self.providers.find_provider_for_model(override, include_secret=False)
+            eff_pid = str(matched_prov["id"]) if matched_prov else provider_id
+            return self.build_client(provider=provider, model=override, provider_id=eff_pid)
+        return self.build_client(provider=provider, model=fallback_model, provider_id=provider_id)
+
+    def build_role_clients(
+        self,
+        *,
+        main_llm: LLMClient | None = None,
+        provider: str | None = None,
+        provider_id: str | None = None,
+        fallback_model: str | None = None,
+    ) -> tuple[dict[str, LLMClient], list[LLMClient]]:
+        """Build deduplicated per-role LLM clients `(clients_by_role, created_clients)`.
+
+        Roles without an explicit override (or resolving to the exact same `(base_url, model)`)
+        share the primary client instance to avoid redundant HTTP connection pools.
+        """
+        created: list[LLMClient] = []
+        primary = main_llm
+        if primary is None:
+            primary = self.build_client(
+                provider=provider,
+                model=fallback_model,
+                provider_id=provider_id,
+            )
+            created.append(primary)
+
+        main_creds = self.resolve_credentials(provider_id=provider_id, model=fallback_model)
+        main_key = (
+            (getattr(primary, "base_url", "") or main_creds["base_url"]).strip().rstrip("/"),
+            (getattr(primary, "model", "") or main_creds["model"]).strip(),
+        )
+        pool: dict[tuple[str, str], LLMClient] = {main_key: primary}
+        by_role: dict[str, LLMClient] = {"main": primary}
+
+        for role in ("explorer", "reviewer", "worker", "compactor"):
+            override = self.role_model_override(role)
+            if not override:
+                by_role[role] = primary
+                continue
+            matched_prov = self.providers.find_provider_for_model(override, include_secret=False)
+            eff_pid = str(matched_prov["id"]) if matched_prov else provider_id
+            role_creds = self.resolve_credentials(provider_id=eff_pid, model=override)
+            role_key = (
+                role_creds["base_url"].strip().rstrip("/"),
+                role_creds["model"].strip(),
+            )
+            if role_key in pool:
+                by_role[role] = pool[role_key]
+            else:
+                client = self.build_client(
+                    provider=provider,
+                    model=override,
+                    provider_id=eff_pid,
+                )
+                pool[role_key] = client
+                created.append(client)
+                by_role[role] = client
+
+        return by_role, created
 
     async def test_connection(
         self,

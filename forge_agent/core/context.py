@@ -22,6 +22,18 @@ if TYPE_CHECKING:
 
 _IGNORED_PREVIEW_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".forge"}
 
+_SYNTHETIC_USER_NAMES = frozenset(
+    {
+        "scoped_rules",
+        "stuck_guard",
+        "step_budget_guard",
+        "failure_reflexion",
+        "continuation",
+        "stop_gate",
+        "mode_switch",
+    }
+)
+
 # Kept strictly static at prefix to maximize LLM Prompt / KV Cache hit rates.
 SYSTEM_PROMPT = """You are ForgeAgent, a disciplined software engineering and debugging AI agent.
 
@@ -593,14 +605,6 @@ class ContextManager:
         regular_turn_seqs: list[int | None] = []
         active_raw = [m for m in stored_messages if not m.get("is_compacted")]
         total_active = len(active_raw)
-        _SYNTHETIC_USER_NAMES = {
-            "scoped_rules",
-            "stuck_guard",
-            "step_budget_guard",
-            "continuation",
-            "stop_gate",
-            "mode_switch",
-        }
         last_user_idx = -1
         for idx in range(total_active - 1, -1, -1):
             m_cand = active_raw[idx]
@@ -870,14 +874,6 @@ class ContextManager:
         prunable_tools = 0
         total_active = len(active_raw)
         pruned_wm = self._pruned_through_seq
-        _SYNTHETIC_USER_NAMES = {
-            "scoped_rules",
-            "stuck_guard",
-            "step_budget_guard",
-            "continuation",
-            "stop_gate",
-            "mode_switch",
-        }
         last_user_idx = -1
         for idx in range(total_active - 1, -1, -1):
             m_cand = active_raw[idx]
@@ -1373,7 +1369,26 @@ class ContextManager:
             probed_max_out: int | None = None
             transcript_cap = base_cap
             if llm_model:
-                from forge_agent.core.model_limits import resolve_model_limits
+                from forge_agent.core.model_limits import ensure_model_limits, resolve_model_limits
+
+                if llm_url.lower().startswith(("http://", "https://")):
+                    raw_clients = getattr(llm, "clients", None)
+                    first_client = (
+                        raw_clients[0]
+                        if isinstance(raw_clients, (list, tuple)) and raw_clients
+                        else llm
+                    )
+                    raw_key = getattr(first_client, "_api_key", "") or getattr(llm, "_api_key", "")
+                    llm_key = raw_key.strip() if isinstance(raw_key, str) else ""
+                    try:
+                        await asyncio.wait_for(
+                            ensure_model_limits(
+                                llm_model, base_url=llm_url, api_key=llm_key, timeout=2.5
+                            ),
+                            timeout=2.8,
+                        )
+                    except (asyncio.TimeoutError, Exception):
+                        pass
 
                 lim = resolve_model_limits(llm_model, base_url=llm_url)
                 eff_in = lim.effective_input_limit()

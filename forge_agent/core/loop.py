@@ -38,7 +38,13 @@ from forge_agent.core.post_hooks import (
     format_post_hook_feedback,
     format_stop_gate_feedback,
 )
-from forge_agent.core.recovery import inspect_session_recovery
+from forge_agent.core.recovery import (
+    build_failure_reflexion_prompt,
+    build_step_budget_guard_prompt,
+    extract_failure_signature,
+    extract_requested_deliverable_paths,
+    inspect_session_recovery,
+)
 from forge_agent.core.rule_provenance import (
     RuleResolution,
     build_rule_snapshot,
@@ -161,8 +167,14 @@ class AgentHarness:
         enable_episodic_memory: bool = True,
         budget_counts_cached_tokens: bool = False,
         reraise_cancelled: bool = False,
+        compactor_llm: LLMClient | None = None,
+        enable_failure_reflexion: bool = True,
+        enable_step_budget_guard: bool = True,
+        reflexion_threshold: int = 3,
+        post_edit_diagnostics: bool = True,
     ) -> None:
         self.llm = llm
+        self.compactor_llm = compactor_llm
         self.tools = tools
         self.sandbox = sandbox
         self.store = store
@@ -178,6 +190,10 @@ class AgentHarness:
         self.enable_episodic_memory = bool(enable_episodic_memory)
         self.budget_counts_cached_tokens = bool(budget_counts_cached_tokens)
         self.reraise_cancelled = bool(reraise_cancelled)
+        self.enable_failure_reflexion = bool(enable_failure_reflexion)
+        self.enable_step_budget_guard = bool(enable_step_budget_guard)
+        self.reflexion_threshold = max(2, int(reflexion_threshold))
+        self.post_edit_diagnostics = bool(post_edit_diagnostics)
 
     def _record_trace(
         self,
@@ -554,6 +570,11 @@ class AgentHarness:
                 if self.max_steps >= 6
                 else 0
             )
+            requested_deliverable_paths = extract_requested_deliverable_paths(user_input)
+            failure_history: list[dict[str, Any]] = []
+            consecutive_failures = 0
+            last_reflexion_idx = 0
+            reflexion_count = 0
             for step in range(1, self.max_steps + 1):
                 current_step = step
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
@@ -565,7 +586,7 @@ class AgentHarness:
                     workspace_root=workspace_root,
                     sandbox_mode=self.sandbox.mode,
                     observed_prompt_tokens=last_prompt_tokens or None,
-                    llm=self.llm,
+                    llm=self.compactor_llm or self.llm,
                 )
                 if compaction_info is not None:
                     if usage := compaction_info.get("usage"):
@@ -1168,8 +1189,10 @@ class AgentHarness:
                     record_usage=record_child_usage,
                     budget_exhausted=budget_exhausted,
                     file_fingerprints=run_file_fingerprints,
+                    post_edit_diagnostics=self.post_edit_diagnostics,
                 )
                 read_only_set = self.tools.read_only_names()
+                pending_reflexion_reason = ""
 
                 async def _record_tool_execution(
                     tc_item: Any,
@@ -1177,7 +1200,7 @@ class AgentHarness:
                     t_ms: int,
                     parallel_batch_size: int = 1,
                 ) -> None:
-                    nonlocal discovered_subdir_files
+                    nonlocal discovered_subdir_files, consecutive_failures, pending_reflexion_reason
                     safe_output, redaction_count = redact_secrets(exec_res.output)
                     if is_remote_fs and len(safe_output) > self.context.tool_output_max_chars:
                         orig_len = len(safe_output)
@@ -1321,6 +1344,35 @@ class AgentHarness:
                             # are never orphaned by a mid-batch non-tool message, and never emit mid-chat system role.
                             pending_stuck_nudges.append(f"[Stuck Guard] {err_sig.message}")
 
+                    if exec_res.is_error:
+                        sig, fail_rec = extract_failure_signature(
+                            tc_item.name,
+                            tc_item.arguments,
+                            clipped_output,
+                            metadata=exec_res.metadata if isinstance(exec_res.metadata, dict) else None,
+                        )
+                        fail_rec["step"] = step
+                        failure_history.append(fail_rec)
+                        consecutive_failures += 1
+                        if self.enable_failure_reflexion and (
+                            len(failure_history) - last_reflexion_idx >= self.reflexion_threshold
+                        ):
+                            recent_window = failure_history[-(self.reflexion_threshold * 4) :]
+                            same_sig_hits = sum(
+                                1 for item in recent_window if item.get("signature") == sig
+                            )
+                            if same_sig_hits >= self.reflexion_threshold:
+                                pending_reflexion_reason = (
+                                    f"same failure repeated {same_sig_hits} times "
+                                    f"(tool={tc_item.name})"
+                                )
+                            elif consecutive_failures >= self.reflexion_threshold:
+                                pending_reflexion_reason = (
+                                    f"{consecutive_failures} consecutive tool failures"
+                                )
+                    else:
+                        consecutive_failures = 0
+
                 async def _flush_readonly_wave(wave: list[Any]) -> None:
                     if not wave:
                         return
@@ -1346,6 +1398,7 @@ class AgentHarness:
                             record_usage=record_child_usage,
                             budget_exhausted=budget_exhausted,
                             file_fingerprints=run_file_fingerprints,
+                            post_edit_diagnostics=self.post_edit_diagnostics,
                         )
                         res_item = await self.tools.execute(tc_item.name, tc_item.arguments, per_call_ctx)
                         return tc_item, res_item, int((time.perf_counter() - t0) * 1000)
@@ -1814,6 +1867,7 @@ class AgentHarness:
                         record_usage=record_child_usage,
                         budget_exhausted=budget_exhausted,
                         file_fingerprints=run_file_fingerprints,
+                        post_edit_diagnostics=self.post_edit_diagnostics,
                     )
                     t_start = time.perf_counter()
                     exec_res = await self.tools.execute(tc.name, tc.arguments, seq_ctx)
@@ -1922,13 +1976,58 @@ class AgentHarness:
                     await _flush_readonly_wave(pending_readonly_wave)
                     pending_readonly_wave.clear()
 
-                if pending_stuck_nudges and not stuck_halt_reason.get("message"):
-                    self.store.append_message(
-                        session_id=session_id,
-                        role="user",
-                        content="\n\n".join(pending_stuck_nudges),
-                        name="stuck_guard",
+                if not stuck_halt_reason.get("message"):
+                    trigger_reflexion = bool(
+                        self.enable_failure_reflexion
+                        and (
+                            pending_reflexion_reason
+                            or (pending_stuck_nudges and failure_history)
+                        )
                     )
+                    if trigger_reflexion:
+                        tail_msgs = self.store.get_messages(session_id, include_compacted=False)
+                        if not tail_msgs or tail_msgs[-1].get("role") != "user":
+                            reason_str = pending_reflexion_reason or "stuck_guard_escalation"
+                            recent_fails = failure_history[-3:]
+                            reflexion_text = build_failure_reflexion_prompt(
+                                recent_fails,
+                                trigger_reason=reason_str,
+                                deliverable_paths=requested_deliverable_paths,
+                                stuck_notes=pending_stuck_nudges or None,
+                            )
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="user",
+                                content=reflexion_text,
+                                name="failure_reflexion",
+                            )
+                            last_reflexion_idx = len(failure_history)
+                            reflexion_count += 1
+                            self._record_trace(
+                                session_id=session_id,
+                                run_id=run_id,
+                                step=step,
+                                kind="guard",
+                                name="failure_reflexion",
+                                status="nudge",
+                                metadata={
+                                    "trigger": reason_str,
+                                    "reflexion_count": reflexion_count,
+                                    "recent_failure_count": len(recent_fails),
+                                    "recent_tools": [r.get("tool", "") for r in recent_fails],
+                                    "deliverable_paths": requested_deliverable_paths,
+                                },
+                            )
+                            pending_stuck_nudges.clear()
+                    elif pending_stuck_nudges:
+                        tail_msgs = self.store.get_messages(session_id, include_compacted=False)
+                        if not tail_msgs or tail_msgs[-1].get("role") != "user":
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="user",
+                                content="\n\n".join(pending_stuck_nudges),
+                                name="stuck_guard",
+                            )
 
                 if exceeded := await check_budget():
                     return exceeded
@@ -1938,7 +2037,8 @@ class AgentHarness:
                 # One-shot step-budget wrap-up nudge (append-only after tool results so KV-Cache static
                 # prefix stays intact and consecutive `[user, user]` messages are never emitted).
                 if (
-                    not step_budget_nudged
+                    self.enable_step_budget_guard
+                    and not step_budget_nudged
                     and wrap_up_step > 1
                     and step >= wrap_up_step - 1
                     and step < self.max_steps
@@ -1950,11 +2050,10 @@ class AgentHarness:
                         self.store.append_message(
                             session_id=session_id,
                             role="user",
-                            content=(
-                                f"[Step Budget Guard] You have used {step}/{self.max_steps} steps "
-                                f"({remaining_steps} steps remaining). Stop open-ended exploration, "
-                                "finalize and write all required deliverable files now, run a final "
-                                "verification check, and conclude with your summary."
+                            content=build_step_budget_guard_prompt(
+                                step,
+                                self.max_steps,
+                                deliverable_paths=requested_deliverable_paths,
                             ),
                             name="step_budget_guard",
                         )
@@ -1969,6 +2068,7 @@ class AgentHarness:
                                 "step": step,
                                 "max_steps": self.max_steps,
                                 "remaining_steps": remaining_steps,
+                                "deliverable_paths": requested_deliverable_paths,
                             },
                         )
 

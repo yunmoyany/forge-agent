@@ -19,12 +19,14 @@ Produces:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forge_agent.core.checkpoints import file_version
+from forge_agent.core.redaction import redact_text
 
 if TYPE_CHECKING:
     from forge_agent.storage.store import SessionStore
@@ -39,6 +41,7 @@ _SYNTHETIC_USER_NAMES = frozenset(
         "scoped_rules",
         "stuck_guard",
         "step_budget_guard",
+        "failure_reflexion",
         "mode_switch",
         "stop_gate",
         "continuation",
@@ -50,12 +53,224 @@ _SYNTHETIC_USER_PREFIXES = (
     "[Scoped Rules Applied]",
     "[Stuck Guard]",
     "[Step Budget Guard]",
+    "[Failure Reflexion Guard]",
     "[Mode Switch]",
     "[Execution Mode Update]",
     "[Active Task Checklist]",
     "[Stop Completion Gate Blocked",
     "Output limit reached. Continue exactly where you stopped",
 )
+
+_DELIVERABLE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/])"
+    r"(?P<path>"
+    r"(?:/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,10})"
+    r"|(?:(?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9]{1,10})"
+    r")"
+    r"(?![A-Za-z0-9_./])"
+)
+_DELIVERABLE_EXTS = frozenset(
+    {
+        "txt",
+        "md",
+        "json",
+        "jsonl",
+        "yaml",
+        "yml",
+        "toml",
+        "csv",
+        "tsv",
+        "xml",
+        "html",
+        "py",
+        "sh",
+        "bash",
+        "js",
+        "ts",
+        "mjs",
+        "cjs",
+        "c",
+        "cc",
+        "cpp",
+        "h",
+        "hpp",
+        "rs",
+        "go",
+        "java",
+        "sql",
+        "conf",
+        "cfg",
+        "ini",
+        "env",
+        "out",
+        "log",
+        "bin",
+        "png",
+        "jpg",
+        "svg",
+        "pdf",
+        "patch",
+        "diff",
+        "tar",
+        "gz",
+        "zip",
+    }
+)
+_URL_SCHEME_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_HIGH_SIGNAL_ERROR_RE = re.compile(
+    r"(?:AssertionError|SyntaxError|IndentationError|NameError|TypeError|ValueError|"
+    r"ImportError|ModuleNotFoundError|FileNotFoundError|PermissionError|RuntimeError|"
+    r"KeyError|AttributeError|ZeroDivisionError|Traceback|FAILED\b|ERROR\b|Error:|"
+    r"Exception:|No such file|command not found|exit_code=-?[1-9]|timed out|denied)",
+    re.IGNORECASE,
+)
+_VOLATILE_TOKEN_RE = re.compile(
+    r"(?:0x[0-9a-fA-F]+|\b\d+(?:\.\d+)?(?:ms|s)\b|\bline\s+\d+\b|\b[0-9a-f]{8,}\b)"
+)
+
+
+def extract_requested_deliverable_paths(user_input: str, *, limit: int = 8) -> list[str]:
+    """Extract likely deliverable file paths referenced in a task instruction (excluding URLs)."""
+    if not user_input or limit <= 0:
+        return []
+    cleaned = _URL_SCHEME_RE.sub(" ", str(user_input))
+    results: list[str] = []
+    seen: set[str] = set()
+    for match in _DELIVERABLE_PATH_RE.finditer(cleaned):
+        raw = match.group("path").strip().strip("`'\".,;:()[]")
+        if not raw or raw.startswith("//") or ".." in raw.split("/"):
+            continue
+        ext = raw.rsplit(".", 1)[-1].lower() if "." in raw else ""
+        if ext not in _DELIVERABLE_EXTS:
+            continue
+        # Skip version numbers like `v0.61.0` or `3.12`
+        base_name = raw.rsplit("/", 1)[-1]
+        if re.fullmatch(r"v?\d+(?:\.\d+)+", base_name, re.IGNORECASE):
+            continue
+        if raw not in seen:
+            seen.add(raw)
+            results.append(raw)
+            if len(results) >= limit:
+                break
+    return results
+
+
+def _extract_error_excerpt(output: str, max_chars: int = 220) -> str:
+    text = redact_text(str(output or "")).strip()
+    if not text:
+        return "(no error output)"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if _HIGH_SIGNAL_ERROR_RE.search(ln):
+            return ln[:max_chars]
+    for ln in lines:
+        if not ln.startswith("--- ") and not ln.startswith("[sandbox="):
+            return ln[:max_chars]
+    return lines[0][:max_chars]
+
+
+def extract_failure_signature(
+    tool_name: str,
+    arguments: dict[str, Any],
+    output: str,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build a stable `(signature, summary_dict)` for a failed tool call (redacted & normalized)."""
+    target = redact_text(_extract_tool_call_path(tool_name, arguments or {}))[:120]
+    exit_code: int | None = None
+    if isinstance(metadata, dict) and isinstance(metadata.get("exit_code"), int):
+        exit_code = int(metadata["exit_code"])
+    if exit_code is None:
+        exit_code = _parse_exit_code(output)
+    excerpt = _extract_error_excerpt(output)
+
+    # Normalize volatile numbers/durations/line refs so repeating the same failing approach hashes identically.
+    norm_target = " ".join(target.split())[:80].lower()
+    norm_excerpt = _VOLATILE_TOKEN_RE.sub("#", excerpt).lower()
+    norm_excerpt = " ".join(norm_excerpt.split())[:140]
+    sig_raw = f"{tool_name}|{norm_target}|{exit_code}|{norm_excerpt}"
+    sig = hashlib.sha1(sig_raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    record = {
+        "signature": sig,
+        "tool": tool_name,
+        "target": target,
+        "exit_code": exit_code,
+        "excerpt": excerpt,
+    }
+    return sig, record
+
+
+def build_failure_reflexion_prompt(
+    recent_failures: list[dict[str, Any]],
+    *,
+    trigger_reason: str = "repeated_failure",
+    deliverable_paths: list[str] | None = None,
+    stuck_notes: list[str] | None = None,
+) -> str:
+    """Render an append-only structured `[Failure Reflexion Guard]` prompt that forces strategy pivot."""
+    lines = [
+        f"[Failure Reflexion Guard] Triggered ({trigger_reason}).",
+        "Recent failing attempts:",
+    ]
+    shown = recent_failures[-3:]
+    if shown:
+        for idx, rec in enumerate(shown, start=1):
+            tool = str(rec.get("tool") or "tool")
+            target = str(rec.get("target") or "").strip()
+            ec = rec.get("exit_code")
+            excerpt = str(rec.get("excerpt") or "").strip()
+            parts = [f"{idx}. tool={tool}"]
+            if target:
+                parts.append(f"target={target!r}")
+            if ec is not None:
+                parts.append(f"exit_code={ec}")
+            parts.append(f"error={excerpt}")
+            lines.append("  " + " | ".join(parts))
+    else:
+        lines.append("  (Repeated stuck pattern detected without new progress.)")
+
+    if stuck_notes:
+        for note in stuck_notes[:2]:
+            clean_note = redact_text(str(note or "").strip())
+            if clean_note:
+                lines.append(f"Loop note: {clean_note}")
+
+    lines.extend(
+        [
+            "Before issuing your next tool call, pause and explicitly state in 2 concise sentences:",
+            "1. Falsified hypothesis: what exact assumption did the failures above disprove?",
+            "2. New distinct strategy: what fundamentally different diagnostic or implementation path will you take next (do NOT repeat the same command, edit pattern, or heuristic)?",
+        ]
+    )
+    if deliverable_paths:
+        lines.append(
+            "Target deliverable path(s) referenced in the task: "
+            + ", ".join(deliverable_paths[:6])
+        )
+    return "\n".join(lines)
+
+
+def build_step_budget_guard_prompt(
+    step: int,
+    max_steps: int,
+    *,
+    deliverable_paths: list[str] | None = None,
+) -> str:
+    """Render `[Step Budget Guard]` with concrete deliverable file reminders when detected."""
+    remaining_steps = max(0, int(max_steps) - int(step))
+    lines = [
+        f"[Step Budget Guard] You have used {step}/{max_steps} steps "
+        f"({remaining_steps} steps remaining). Stop open-ended exploration, "
+        "finalize and write all required deliverable files now, run a final "
+        "verification check, and conclude with your summary."
+    ]
+    if deliverable_paths:
+        lines.append(
+            "Ensure these required deliverable path(s) exist and are verified before stopping: "
+            + ", ".join(deliverable_paths[:8])
+        )
+    return "\n".join(lines)
 
 
 def _is_synthetic_user_message(msg: dict[str, Any]) -> bool:

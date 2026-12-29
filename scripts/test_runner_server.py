@@ -177,11 +177,11 @@ def list_run_records(
 
 _PYTEST_CASE_LINE_RES = (
     re.compile(
-        r"^(?P<node>\S+::\S+)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b",
+        r"^(?P<node>\S+::.+?)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s+\[|\s+\(|\s+-\s+|\s*$)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<node>\S+::\S+)",
+        r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<node>\S+::.+?)(?:\s+-\s+.*|\s*$)",
         re.IGNORECASE,
     ),
 )

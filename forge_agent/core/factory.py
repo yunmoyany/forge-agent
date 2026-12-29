@@ -65,6 +65,13 @@ def assemble_harness(
     allow_container_secrets: bool = False,
     reraise_cancelled: bool = False,
     budget_counts_cached_tokens: bool = False,
+    explorer_llm: LLMClient | None = None,
+    reviewer_llm: LLMClient | None = None,
+    worker_llm: LLMClient | None = None,
+    compactor_llm: LLMClient | None = None,
+    enable_failure_reflexion: bool = True,
+    enable_step_budget_guard: bool = True,
+    post_edit_diagnostics: bool = True,
 ) -> tuple[AgentHarness, SkillRegistry]:
     """Build a fully configured AgentHarness with Skills, MCP, Explorer/Worker Subagents, and Adaptive Gating.
 
@@ -158,10 +165,13 @@ def assemble_harness(
     ) and is_complex_repo
     use_explorer = pinned_explorer if pinned_explorer is not None else want_explorer
     subagent_compact_threshold = None if dynamic_auto_compact else resolved_compact_threshold
+    eff_explorer_llm = explorer_llm or llm
+    eff_reviewer_llm = reviewer_llm or llm
+    eff_worker_llm = worker_llm or llm
     if use_explorer:
         registry.register(
             build_explorer_subagent_tool(
-                llm=llm,
+                llm=eff_explorer_llm,
                 sandbox=sandbox,
                 max_steps=cfg.forge_subagent_max_steps,
                 max_token_budget=None,
@@ -173,7 +183,7 @@ def assemble_harness(
         )
         registry.register(
             build_reviewer_subagent_tool(
-                llm=llm,
+                llm=eff_reviewer_llm,
                 sandbox=sandbox,
                 max_steps=6,
                 tool_output_max_chars=min(24_000, cfg.forge_tool_output_max_chars),
@@ -183,7 +193,7 @@ def assemble_harness(
         if enable_worker_subagent:
             registry.register(
                 build_worker_subagent_tool(
-                    llm=llm,
+                    llm=eff_worker_llm,
                     sandbox=sandbox,
                     max_steps=max(25, cfg.forge_subagent_max_steps + 10),
                     max_token_budget=None,
@@ -197,7 +207,8 @@ def assemble_harness(
             )
             registry.register(
                 build_parallel_workers_tool(
-                    llm=llm,
+                    llm=eff_worker_llm,
+                    reviewer_llm=eff_reviewer_llm,
                     sandbox=sandbox,
                     store=store,
                     post_hooks=post_hooks,
@@ -297,5 +308,9 @@ def assemble_harness(
         enable_episodic_memory=enable_episodic_memory,
         budget_counts_cached_tokens=budget_counts_cached_tokens,
         reraise_cancelled=reraise_cancelled,
+        compactor_llm=compactor_llm,
+        enable_failure_reflexion=enable_failure_reflexion,
+        enable_step_budget_guard=enable_step_budget_guard,
+        post_edit_diagnostics=post_edit_diagnostics,
     )
     return harness, skill_registry

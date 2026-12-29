@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.cache_metrics import rate
 from forge_agent.core.context import ContextManager
 from forge_agent.core.llm import (
     LLMClient,
@@ -373,6 +374,7 @@ class ReviewerSubagent:
         handoff_id: str = "",
         session_id: str = "",
         run_id: str = "",
+        parent_ctx: ToolContext | None = None,
     ) -> ReviewReport:
         t0 = time.perf_counter()
         review_id = f"rev_{uuid.uuid4().hex[:10]}"
@@ -392,9 +394,26 @@ class ReviewerSubagent:
                     files_reviewed.append(p)
 
         diff_hash = compute_diff_hash(effective_diff)
-        model_name = str(getattr(self.llm, "model", "") or "")
-        base_url = str(getattr(self.llm, "raw_base_url", "") or getattr(self.llm, "base_url", "") or "")
-        api_key = str(getattr(self.llm, "_api_key", "") or getattr(self.llm, "api_key", "") or "")
+        raw_clients = getattr(self.llm, "clients", None)
+        first_client = (
+            raw_clients[0]
+            if isinstance(raw_clients, (list, tuple)) and raw_clients
+            else self.llm
+        )
+        model_name = str(getattr(first_client, "model", "") or getattr(self.llm, "model", "") or "")
+        base_url = str(
+            getattr(first_client, "raw_base_url", "")
+            or getattr(first_client, "base_url", "")
+            or getattr(self.llm, "raw_base_url", "")
+            or getattr(self.llm, "base_url", "")
+            or ""
+        )
+        api_key = str(
+            getattr(first_client, "_api_key", "")
+            or getattr(self.llm, "_api_key", "")
+            or getattr(self.llm, "api_key", "")
+            or ""
+        )
 
         if not effective_diff:
             report = ReviewReport(
@@ -462,13 +481,44 @@ class ReviewerSubagent:
             total_prompt += resp.prompt_tokens
             total_completion += resp.completion_tokens
             total_cached += resp.cached_tokens
-            total_cost += estimate_llm_cost_usd(
+            step_cost = estimate_llm_cost_usd(
                 served_model,
                 resp.prompt_tokens,
                 resp.completion_tokens,
                 resp.cached_tokens,
                 base_url=served_ep,
             )
+            total_cost += step_cost
+            usage_rec = {
+                "subagent_id": review_id,
+                "purpose": "code_review",
+                "model": served_model,
+                "prompt_tokens": resp.prompt_tokens,
+                "completion_tokens": resp.completion_tokens,
+                "cached_tokens": resp.cached_tokens,
+                "cache_reported": resp.has_cache_usage,
+                "cache_hit_rate": rate(resp.cached_tokens, resp.prompt_tokens) if resp.has_cache_usage else None,
+                "cost_usd": step_cost,
+                "latency_ms": resp.latency_ms,
+            }
+            if parent_ctx is not None and parent_ctx.record_usage is not None:
+                parent_ctx.record_usage(usage_rec)
+            elif self.store is not None and session_id:
+                try:
+                    self.store.add_trace(
+                        session_id=session_id,
+                        run_id=run_id or review_id,
+                        step=step,
+                        kind="llm",
+                        name=served_model,
+                        status="ok",
+                        latency_ms=resp.latency_ms,
+                        prompt_tokens=resp.prompt_tokens,
+                        completion_tokens=resp.completion_tokens,
+                        metadata=usage_rec,
+                    )
+                except Exception:
+                    pass
 
             if not resp.tool_calls:
                 final_text = (resp.content or "").strip()
@@ -589,6 +639,7 @@ def build_reviewer_subagent_tool(
             handoff_id=handoff_id,
             session_id=ctx.session_id,
             run_id=ctx.run_id,
+            parent_ctx=ctx,
         )
         return ToolExecutionResult(
             output=report.render_markdown(),

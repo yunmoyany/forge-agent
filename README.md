@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.60.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.61.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,14 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.61.0 结构化失败反思、按角色多模型路由与 Harbor 消融评测引擎
+
+针对 Terminal-Bench 实战中暴露的反复试错与缺少同题消融对照两大瓶颈，补齐结构化失败反思、角色分级路由与 Harbor 消融评测脚手架（`forge_agent/core/recovery.py`、`forge_agent/core/loop.py`、`forge_agent/core/runtime_config.py`、`forge_agent/core/factory.py`、`integrations/harbor_bridge/forge_harbor_agent.py`、`scripts/summarize_harbor_run.py`），真实云端 `@pytest.mark.live` 题库由 **102 → 106 题**：
+
+- **结构化失败反思护栏（`Failure Reflexion Guard`）**：提取 `extract_failure_signature`（去噪规范化命令/退出码/高信号报错行）与 `extract_requested_deliverable_paths`；同一失败签名或连续工具失败达阈值（默认 3 次）或 `StuckDetector` 触发 Nudge 时，在消息尾部 append-only 注入结构化 `[Failure Reflexion Guard]`（零 KV-Cache 静态前缀击穿、零连续 `[user, user]`、同步登记进 `_SYNTHETIC_USER_NAMES`），强制模型先写清已证伪假设再切换全新路线；`[Step Budget Guard]` 临近步数上限时自动列出目标交付文件路径提醒保底落盘。
+- **按角色多模型分级路由**：新增 `forge_explorer_model` / `forge_reviewer_model` / `forge_worker_model` / `forge_compactor_model` 配置与持久化（接入 `GET/POST /api/config/settings`）；`RuntimeLLMConfig.build_role_client` / `build_role_clients` 按 `(base_url, model)` 自动去重共享连接池并独立探测 `ensure_model_limits()`，经 `assemble_harness` 透传至 `ExplorerSubagent`、`ReviewerSubagent`、`WorkerSubagent`、`ParallelWorkerOrchestrator` 与语义压缩调用；`ReviewerSubagent` 同步将 LLM 消耗写入 `traces` 与 `usage_ledger`，配合 `close_llm_clients` 确保零连接池泄漏。
+- **Harbor 消融档位切换与成对对比引擎**：`ForgeAgentHarborAgent` 支持 `--ak harness_profile=baseline_react | minimal | full_harness`（默认 `minimal` 100% 兼容在跑基准，`baseline_react` 精简至基础 4 工具并关闭动态压缩/反思/步数护栏/写盘诊断，`full_harness` 启用全部护栏与容器内 Python/JSON 写盘即时诊断，同时修复 `_py_command` 复用探活 `caps.python_bin` 与 heredoc 换行）；`scripts/summarize_harbor_run.py` 新增 `--compare-json <baseline.json> <harness.json>` 模式，强制分母一致性校验、输出 `FIXED / REGRESSED / BOTH_PASS / BOTH_FAIL` 翻转矩阵与缓存/费用/有效 Token 差值表并脱敏凭据。阿里云 `deepseek-v4.1-flash-1214` 本地真 API 验收 **4/4 PASSED**。
 
 ## v0.60.0 全局工程观测台与云端测试服回归对比
 

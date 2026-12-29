@@ -265,6 +265,10 @@ class UpdateGlobalSettingsRequest(BaseModel):
     tenant_rpm_limit: int | None = None
     tenant_tpm_limit: int | None = None
     otlp_endpoint: str | None = None
+    explorer_model: str | None = Field(default=None, max_length=200)
+    reviewer_model: str | None = Field(default=None, max_length=200)
+    worker_model: str | None = Field(default=None, max_length=200)
+    compactor_model: str | None = Field(default=None, max_length=200)
 
 
 class SaveSkillRequest(BaseModel):

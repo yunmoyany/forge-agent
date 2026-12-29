@@ -34,7 +34,7 @@ from forge_agent.config import Settings
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.rules import match_posix_glob
-from forge_agent.core.runtime_config import RuntimeLLMConfig
+from forge_agent.core.runtime_config import RuntimeLLMConfig, close_llm_clients
 from forge_agent.sandbox.base import CommandResult
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.builtin import build_default_registry
@@ -185,6 +185,25 @@ def read_text_safe(target, display_path):
         return None, f"Error: '{display_path}' appears to be a binary file ({len(raw)} bytes) and cannot be read as UTF-8 text."
     return raw.decode("utf-8", errors="replace"), None
 
+def fast_post_edit_diag(target, content, display_path):
+    if not payload.get("post_edit_diagnostics"):
+        return ""
+    ext = target.suffix.lower()
+    if ext == ".py":
+        import ast
+        try:
+            ast.parse(content, filename=str(display_path))
+        except SyntaxError as exc:
+            ln = exc.lineno or 1
+            col = exc.offset or 1
+            return f"\n\n[Post-Edit Diagnostics: 1 error(s) detected in '{display_path}']\n- [syntax] line {ln}:{col}: {exc.msg}"
+    elif ext == ".json":
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as exc:
+            return f"\n\n[Post-Edit Diagnostics: 1 error(s) detected in '{display_path}']\n- [json] line {exc.lineno}:{exc.colno}: {exc.msg}"
+    return ""
+
 try:
     if op == "read_file":
         target = resolve(payload["path"])
@@ -217,7 +236,8 @@ try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("w", encoding="utf-8", newline="") as fh:
             fh.write(content)
-        out(f"Wrote {len(content.encode('utf-8'))} bytes ({len(content.splitlines())} lines) to {target}")
+        diag = fast_post_edit_diag(target, content, payload["path"])
+        out(f"Wrote {len(content.encode('utf-8'))} bytes ({len(content.splitlines())} lines) to {target}{diag}")
     elif op == "edit_file":
         target = resolve(payload["path"])
         if not target.is_file():
@@ -248,7 +268,8 @@ try:
                         with target.open("w", encoding="utf-8", newline="") as fh:
                             fh.write(updated)
                         diff = "".join(difflib.unified_diff(text.splitlines(True), updated.splitlines(True), fromfile="a/" + str(payload["path"]), tofile="b/" + str(payload["path"])))[:12000]
-                        out(f"Updated {target}\n{diff}")
+                        diag = fast_post_edit_diag(target, updated, payload["path"])
+                        out(f"Updated {target}\n{diff}{diag}")
     elif op == "multi_edit":
         target = resolve(payload["path"])
         edits = payload.get("edits")
@@ -288,7 +309,8 @@ try:
                     with target.open("w", encoding="utf-8", newline="") as fh:
                         fh.write(cur)
                     diff = "".join(difflib.unified_diff(orig.splitlines(True), cur.splitlines(True), fromfile="a/" + str(payload["path"]), tofile="b/" + str(payload["path"])))[:12000]
-                    out(f"Applied {len(edits)} edits to {target}\n{diff}")
+                    diag = fast_post_edit_diag(target, cur, payload["path"])
+                    out(f"Applied {len(edits)} edits to {target}\n{diff}{diag}")
     elif op == "grep_search":
         base = resolve(payload.get("path") or ".")
         if not base.exists():
@@ -553,7 +575,7 @@ def _printf_escape_bytes(chunk: bytes) -> str:
     return "".join(parts)
 
 
-def _py_command(code: str, payload: dict[str, Any]) -> str:
+def _py_command(code: str, payload: dict[str, Any], *, python_bin: str = "") -> str:
     """Single-invocation stdin-heredoc Python command (no CLI argv payload, no `|| python` double-exec)."""
     payload_b64 = _b64_wrapped(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     heredoc_body = (
@@ -563,12 +585,25 @@ def _py_command(code: str, payload: dict[str, Any]) -> str:
         + '\n""").decode("utf-8"))\n'
         + code.lstrip("\n")
     )
+    if python_bin and re.fullmatch(r"[A-Za-z0-9_./-]+", python_bin):
+        py_select = f"PY={shlex.quote(python_bin)}\n"
+    else:
+        py_select = (
+            'PY=""\n'
+            "for p in python3 python; do\n"
+            '  if command -v "$p" >/dev/null 2>&1 && '
+            "\"$p\" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)' >/dev/null 2>&1; then\n"
+            '    PY="$p"\n'
+            "    break\n"
+            "  fi\n"
+            "done\n"
+        )
     return (
-        "PY=$(command -v python3 || command -v python || true)\n"
-        'if [ -z "$PY" ]; then printf \'__FORGE_NO_PY__\\n\'; exit 127; fi\n'
+        py_select
+        + 'if [ -z "$PY" ]; then printf \'__FORGE_NO_PY__\\n\'; exit 127; fi\n'
         '"$PY" - <<\'__FORGE_EOF__\'\n'
         + heredoc_body.rstrip("\n")
-        + "\n__FORGE_EOF__"
+        + "\n__FORGE_EOF__\n"
     )
 
 
@@ -698,7 +733,7 @@ async def _posix_write_bytes(
         if multi and idx == len(chunks) - 1:
             lines.append(f'mv -f -- "${{_T}}.forge_tmp_{uid}" "$_T"')
 
-        res = await sandbox.run_command("\n".join(lines), timeout=timeout)
+        res = await sandbox.run_command("\n".join(lines) + "\n", timeout=timeout)
         if res.exit_code != 0:
             if multi:
                 await sandbox.run_command(
@@ -1241,6 +1276,8 @@ def _make_file_handler(
     environment: Any,
     op: str,
     sandbox: HarborExecSandbox | None = None,
+    *,
+    post_edit_diagnostics: bool = False,
 ):
     async def _handler(args: dict[str, Any], _ctx: Any) -> ToolExecutionResult:
         sb = sandbox or HarborExecSandbox(environment)
@@ -1261,7 +1298,13 @@ def _make_file_handler(
             return await _dispatch_posix_op(sb, caps, op, args, timeout=timeout)
 
         # Path A: single-invocation stdin-heredoc Python inside container.
-        res = await sb.run_command(_py_command(_CONTAINER_PY, {"op": op, **args}), timeout=timeout)
+        payload_dict: dict[str, Any] = {"op": op, **args}
+        if post_edit_diagnostics and op in {"write_file", "edit_file", "multi_edit"}:
+            payload_dict["post_edit_diagnostics"] = True
+        res = await sb.run_command(
+            _py_command(_CONTAINER_PY, payload_dict, python_bin=caps.python_bin),
+            timeout=timeout,
+        )
         if "__FORGE_NO_PY__" in res.stdout or (res.exit_code == 127 and "__FORGE_JSON__" not in res.stdout):
             fallback_caps = _ContainerCaps(python_bin="", b64_tool=caps.b64_tool)
             _set_cached_caps(sb, fallback_caps)
@@ -1285,6 +1328,89 @@ def _make_file_handler(
     return _handler
 
 
+VALID_HARNESS_PROFILES = ("baseline_react", "minimal", "full_harness")
+
+_HARNESS_PROFILE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "baseline_react": {
+        "enable_skills": False,
+        "enable_explorer": False,
+        "include_todo_tool": False,
+        "enable_failure_reflexion": False,
+        "enable_step_budget_guard": False,
+        "post_edit_diagnostics": False,
+        "doom_loop_threshold": 999,
+        "compact_threshold_tokens": -1,
+        "base_tools": ("run_bash", "read_file", "write_file", "edit_file"),
+    },
+    "minimal": {
+        "enable_skills": False,
+        "enable_explorer": False,
+        "include_todo_tool": False,
+        "enable_failure_reflexion": False,
+        "enable_step_budget_guard": True,
+        "post_edit_diagnostics": False,
+        "doom_loop_threshold": 4,
+        "compact_threshold_tokens": 0,
+        "base_tools": (
+            "run_bash",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "grep_search",
+            "glob_files",
+        ),
+    },
+    "full_harness": {
+        "enable_skills": False,
+        "enable_explorer": False,
+        "include_todo_tool": True,
+        "enable_failure_reflexion": True,
+        "enable_step_budget_guard": True,
+        "post_edit_diagnostics": True,
+        "doom_loop_threshold": 4,
+        "compact_threshold_tokens": 0,
+        "base_tools": (
+            "run_bash",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "grep_search",
+            "glob_files",
+        ),
+    },
+}
+
+
+def resolve_harbor_profile_config(
+    profile: str | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Resolve effective Harbor harness profile settings (`baseline_react` | `minimal` | `full_harness`)."""
+    raw = str(profile or "minimal").strip().lower() or "minimal"
+    if raw not in _HARNESS_PROFILE_DEFAULTS:
+        raise ValueError(
+            f"Unsupported harness_profile '{profile}'. Expected one of: {', '.join(VALID_HARNESS_PROFILES)}."
+        )
+    cfg = dict(_HARNESS_PROFILE_DEFAULTS[raw])
+    cfg["harness_profile"] = raw
+    for key in (
+        "enable_skills",
+        "enable_explorer",
+        "include_todo_tool",
+        "enable_failure_reflexion",
+        "enable_step_budget_guard",
+        "post_edit_diagnostics",
+    ):
+        if key in overrides and overrides[key] is not None:
+            cfg[key] = _parse_bool(overrides[key], bool(cfg[key]))
+    for key in ("doom_loop_threshold", "compact_threshold_tokens"):
+        if key in overrides and overrides[key] is not None:
+            cfg[key] = int(overrides[key])
+    return cfg
+
+
 class ForgeAgentHarborAgent(BaseAgent):
     """External Harbor agent running ForgeAgent's native loop against task containers."""
 
@@ -1296,14 +1422,39 @@ class ForgeAgentHarborAgent(BaseAgent):
         return f"{__version__}-harbor"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        raw_profile = kwargs.pop("harness_profile", None)
+        explicit_overrides: dict[str, Any] = {}
+        for k in (
+            "enable_skills",
+            "enable_explorer",
+            "include_todo_tool",
+            "enable_failure_reflexion",
+            "enable_step_budget_guard",
+            "post_edit_diagnostics",
+            "doom_loop_threshold",
+            "compact_threshold_tokens",
+        ):
+            if k in kwargs:
+                explicit_overrides[k] = kwargs.pop(k)
+        prof = resolve_harbor_profile_config(raw_profile, **explicit_overrides)
+
+        self.harness_profile: str = str(prof["harness_profile"])
+        self._profile_base_tools: tuple[str, ...] = tuple(prof["base_tools"])
         self.max_steps = int(kwargs.pop("max_steps", 80))
         self.max_token_budget = int(kwargs.pop("max_token_budget", 0))
-        self.compact_threshold_tokens = int(kwargs.pop("compact_threshold_tokens", 0))
+        self.compact_threshold_tokens = int(prof["compact_threshold_tokens"])
         self.tool_output_max_chars = int(kwargs.pop("tool_output_max_chars", 16_000))
         self.dotenv_path = _resolve_dotenv_path(str(kwargs.pop("dotenv_path", "") or ""))
-        self.enable_skills = _parse_bool(kwargs.pop("enable_skills", False), False)
-        self.enable_explorer = _parse_bool(kwargs.pop("enable_explorer", False), False)
-        self.include_todo_tool = _parse_bool(kwargs.pop("include_todo_tool", False), False)
+        self.enable_skills = bool(prof["enable_skills"])
+        self.enable_explorer = bool(prof["enable_explorer"])
+        self.include_todo_tool = bool(prof["include_todo_tool"])
+        self.enable_failure_reflexion = bool(prof["enable_failure_reflexion"])
+        self.enable_step_budget_guard = bool(prof["enable_step_budget_guard"])
+        self.post_edit_diagnostics = bool(prof["post_edit_diagnostics"])
+        self.doom_loop_threshold = int(prof["doom_loop_threshold"])
+        self.explorer_model = str(kwargs.pop("explorer_model", "") or "").strip()
+        self.reviewer_model = str(kwargs.pop("reviewer_model", "") or "").strip()
+        self.compactor_model = str(kwargs.pop("compactor_model", "") or "").strip()
         raw_perm = str(kwargs.pop("permission_mode", "turbo") or "turbo").strip().lower()
         self.permission_mode = raw_perm if raw_perm in {"strict", "default", "auto", "turbo"} else "turbo"
         self.allow_web_fetch = _parse_bool(kwargs.pop("allow_web_fetch", False), False)
@@ -1345,6 +1496,12 @@ class ForgeAgentHarborAgent(BaseAgent):
             )
             if "/" not in clean:
                 updates["forge_model"] = clean
+        if self.explorer_model:
+            updates["forge_explorer_model"] = self.explorer_model
+        if self.reviewer_model:
+            updates["forge_reviewer_model"] = self.reviewer_model
+        if self.compactor_model:
+            updates["forge_compactor_model"] = self.compactor_model
         settings = Settings(_env_file=dotenv, **updates)
         if self.compact_threshold_tokens == 0:
             settings.model_fields_set.discard("forge_compact_threshold_tokens")
@@ -1363,7 +1520,11 @@ class ForgeAgentHarborAgent(BaseAgent):
         llm_cfg = RuntimeLLMConfig(
             settings, config_path=logs_dir / "forge_state" / "nonexistent_llm_config.json"
         )
-        llm = llm_cfg.build_client(provider="openai", model=settings.forge_model)
+        role_clients, owned_llm_clients = llm_cfg.build_role_clients(
+            provider="openai",
+            fallback_model=settings.forge_model,
+        )
+        llm = role_clients["main"]
 
         if self.compact_threshold_tokens == 0:
             compact_override: int | None = None
@@ -1385,7 +1546,7 @@ class ForgeAgentHarborAgent(BaseAgent):
             "include_todo_tool": self.include_todo_tool,
             "enable_episodic_memory": False,
             "compact_threshold_tokens": compact_override,
-            "doom_loop_threshold": 4,
+            "doom_loop_threshold": self.doom_loop_threshold,
             "max_steps": self.max_steps,
             "permission_mode": self.permission_mode,
             "use_personal_context": False,
@@ -1399,20 +1560,24 @@ class ForgeAgentHarborAgent(BaseAgent):
             assemble_kwargs["reraise_cancelled"] = True
         if _supports_kwarg(assemble_harness, "budget_counts_cached_tokens"):
             assemble_kwargs["budget_counts_cached_tokens"] = False
+        if _supports_kwarg(assemble_harness, "explorer_llm"):
+            assemble_kwargs["explorer_llm"] = role_clients.get("explorer")
+        if _supports_kwarg(assemble_harness, "reviewer_llm"):
+            assemble_kwargs["reviewer_llm"] = role_clients.get("reviewer")
+        if _supports_kwarg(assemble_harness, "compactor_llm"):
+            assemble_kwargs["compactor_llm"] = role_clients.get("compactor")
+        if _supports_kwarg(assemble_harness, "enable_failure_reflexion"):
+            assemble_kwargs["enable_failure_reflexion"] = self.enable_failure_reflexion
+        if _supports_kwarg(assemble_harness, "enable_step_budget_guard"):
+            assemble_kwargs["enable_step_budget_guard"] = self.enable_step_budget_guard
+        if _supports_kwarg(assemble_harness, "post_edit_diagnostics"):
+            assemble_kwargs["post_edit_diagnostics"] = self.post_edit_diagnostics
 
         harness, _ = assemble_harness(**assemble_kwargs)
 
-        # Restrict to container-bridged tools + native run_bash (plus explicitly opted-in features).
+        # Restrict to profile-selected container-bridged tools + native run_bash (plus opted-in features).
         # `web_fetch` stays unregistered by default so evaluations cannot look up solutions online.
-        keep = {
-            "run_bash",
-            "read_file",
-            "write_file",
-            "edit_file",
-            "multi_edit",
-            "grep_search",
-            "glob_files",
-        }
+        keep = set(self._profile_base_tools)
         if self.enable_skills:
             keep.add("load_skill")
         if self.enable_explorer:
@@ -1428,12 +1593,19 @@ class ForgeAgentHarborAgent(BaseAgent):
 
         file_defaults = {t.name: t for t in self._default_file_tools()}
         for tname, tool in file_defaults.items():
+            if tname not in keep:
+                continue
             harness.tools.register(
                 Tool(
                     name=tool.name,
                     description=tool.description,
                     parameters=tool.parameters,
-                    handler=_make_file_handler(environment, tname, sandbox=sandbox),
+                    handler=_make_file_handler(
+                        environment,
+                        tname,
+                        sandbox=sandbox,
+                        post_edit_diagnostics=self.post_edit_diagnostics,
+                    ),
                     read_only=tool.read_only,
                 )
             )
@@ -1460,12 +1632,18 @@ class ForgeAgentHarborAgent(BaseAgent):
 
         summary: dict[str, Any] = {
             "model": settings.forge_model,
+            "harness_profile": self.harness_profile,
             "max_steps": self.max_steps,
             "max_token_budget": self.max_token_budget,
             "permission_mode": self.permission_mode,
             "enable_skills": self.enable_skills,
             "enable_explorer": self.enable_explorer,
             "include_todo_tool": self.include_todo_tool,
+            "enable_failure_reflexion": self.enable_failure_reflexion,
+            "enable_step_budget_guard": self.enable_step_budget_guard,
+            "post_edit_diagnostics": self.post_edit_diagnostics,
+            "doom_loop_threshold": self.doom_loop_threshold,
+            "tools": harness.tools.list_names(),
         }
         run_res: Any = None
         try:
@@ -1506,12 +1684,7 @@ class ForgeAgentHarborAgent(BaseAgent):
             summary["status"] = "exception"
             summary["error"] = f"{type(exc).__name__}: {exc}"
         finally:
-            closer = getattr(llm, "aclose", None)
-            if callable(closer):
-                try:
-                    await asyncio.wait_for(closer(), timeout=5.0)
-                except BaseException:
-                    pass
+            await close_llm_clients(owned_llm_clients)
             traces = store.get_traces(session["id"])
             if run_res is None or summary.get("status") in {"timeout_or_cancelled", "exception"}:
                 recovered = _summarize_traces_usage(traces)
@@ -1537,7 +1710,7 @@ class ForgeAgentHarborAgent(BaseAgent):
                 context.cost_usd = float(summary.get("estimated_cost_usd") or 0.0)
                 context.metadata = {
                     k: summary.get(k)
-                    for k in ("status", "steps", "total_tokens", "cache_hit_rate")
+                    for k in ("harness_profile", "status", "steps", "total_tokens", "cache_hit_rate")
                 }
             (logs_dir / "forge_summary.json").write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

@@ -110,7 +110,7 @@ from forge_agent.core.verification import workspace_revision
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.replay_html import render_session_replay_html
 from forge_agent.core.rules import ScopedRuleRegistry
-from forge_agent.core.runtime_config import RuntimeLLMConfig
+from forge_agent.core.runtime_config import RuntimeLLMConfig, close_llm_clients
 from forge_agent.core.shadow_git import apply_restore, preview_restore
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.core.worker_handoff import (
@@ -2684,10 +2684,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             quota_consumed = False
             if use_llm and llm_config.has_available_llm():
                 try:
-                    condense_llm = llm_config.build_client(
+                    condense_llm = llm_config.build_role_client(
+                        "compactor",
                         provider=session["provider"],
                         provider_id=session.get("provider_id") or None,
-                        model=session["model"] or None,
+                        fallback_model=session["model"] or None,
                     )
                 except Exception:
                     condense_llm = None
@@ -3144,10 +3145,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 eff_instructions = f"Worker task: {handoff['task_prompt']}"
 
         try:
-            review_llm = llm_config.build_client(
+            review_llm = llm_config.build_role_client(
+                "reviewer",
                 provider=session["provider"],
                 provider_id=session.get("provider_id") or None,
-                model=session["model"] or None,
+                fallback_model=session["model"] or None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3499,11 +3501,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         # Validate LLM client configuration BEFORE consuming RPM/TPM so 400 errors never drain quotas
         try:
-            llm = llm_config.build_client(
+            role_clients, owned_llm_clients = llm_config.build_role_clients(
                 provider=session["provider"],
                 provider_id=session.get("provider_id") or None,
-                model=session["model"] or None,
+                fallback_model=session["model"] or None,
             )
+            llm = role_clients["main"]
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -3547,6 +3550,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     permission_store=permission_store,
                     post_hook_store=post_hook_store,
                     session_id=session_id,
+                    explorer_llm=role_clients.get("explorer"),
+                    reviewer_llm=role_clients.get("reviewer"),
+                    worker_llm=role_clients.get("worker"),
+                    compactor_llm=role_clients.get("compactor"),
                 )
 
                 run_id = f"run_{uuid.uuid4().hex[:10]}"
@@ -3622,12 +3629,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if llm_closed:
                         return
                     llm_closed = True
-                    closer = getattr(llm, "aclose", None)
-                    if callable(closer):
-                        try:
-                            await closer()
-                        except Exception:
-                            pass
+                    await close_llm_clients(owned_llm_clients)
 
                 async def _worker() -> None:
                     nonlocal tokens_recorded
@@ -3716,9 +3718,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     rate_limiter.record_token_usage(x_tenant_id, 0)
                 if run_id:
                     channels.pop(run_id, None)
-                closer = getattr(llm, "aclose", None)
-                if callable(closer):
-                    await closer()
+                await close_llm_clients(owned_llm_clients)
 
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel_run(run_id: str) -> dict[str, Any]:

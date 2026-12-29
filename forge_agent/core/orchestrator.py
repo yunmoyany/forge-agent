@@ -208,6 +208,7 @@ class ParallelWorkerOrchestrator:
         *,
         llm: LLMClient,
         sandbox: SandboxBackend,
+        reviewer_llm: LLMClient | None = None,
         store: SessionStore | None = None,
         post_hooks: PostToolHookRunner | None = None,
         max_steps: int = 20,
@@ -218,6 +219,7 @@ class ParallelWorkerOrchestrator:
         compact_threshold_ratio: float = 0.60,
     ) -> None:
         self.llm = llm
+        self.reviewer_llm = reviewer_llm or llm
         self.sandbox = sandbox
         self.store = store
         self.post_hooks = post_hooks
@@ -343,7 +345,7 @@ class ParallelWorkerOrchestrator:
         # Optional automated ReviewerSubagent audit across all produced handoffs (runs in parallel!)
         if auto_review and self.store is not None:
             reviewer = ReviewerSubagent(
-                llm=self.llm,
+                llm=self.reviewer_llm,
                 sandbox=self.sandbox,
                 max_steps=5,
                 tool_output_max_chars=min(24_000, self.tool_output_max_chars),
@@ -388,6 +390,7 @@ def build_parallel_workers_tool(
     *,
     llm: LLMClient,
     sandbox: SandboxBackend,
+    reviewer_llm: LLMClient | None = None,
     store: SessionStore | None = None,
     post_hooks: PostToolHookRunner | None = None,
     max_steps: int = 20,
@@ -400,6 +403,7 @@ def build_parallel_workers_tool(
     """Expose `delegate_workers_parallel` for multi-worker isolated Git Worktree DAG execution."""
     orchestrator = ParallelWorkerOrchestrator(
         llm=llm,
+        reviewer_llm=reviewer_llm,
         sandbox=sandbox,
         store=store,
         post_hooks=post_hooks,
