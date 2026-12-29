@@ -1527,7 +1527,13 @@ class ForgeAgentHarborAgent(BaseAgent):
         )
 
     def _build_settings(self, model_name: str | None) -> Settings:
-        dotenv = self.dotenv_path if self.dotenv_path and Path(self.dotenv_path).is_file() else None
+        dotenv: str | None = None
+        if self.dotenv_path:
+            try:
+                if Path(self.dotenv_path).is_file():
+                    dotenv = self.dotenv_path
+            except OSError:
+                dotenv = None
         env_map = dict(self._extra_env or {})
         updates: dict[str, Any] = {
             "forge_db_path": str(Path(self.logs_dir) / "forge_state" / "forge.db"),

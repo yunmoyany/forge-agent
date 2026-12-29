@@ -101,7 +101,7 @@ def test_version_bound_evidence_and_manual_recheck(tmp_path):
     script = Script(LLMResponse("", [ToolCall("e", "write_file", {"path": "result.txt", "content": "fixed"})]),
                     LLMResponse("done"))
     with TestClient(app, base_url="http://127.0.0.1:8000") as client, patch.object(
-        app.state.llm_config, "build_client", return_value=script
+        app.state.llm_config, "build_role_clients", return_value=({"main": script}, [script])
     ) as build:
         resp = client.post(path + "/runs", json={"prompt": "fix", "require_approval_for_edits": False,
                                                   "require_verification": True, "permission_mode": "auto"})

@@ -870,11 +870,15 @@ def test_u2_cli_windows_encoding_repl_context_and_ctrl_c_approval(
         async def aclose(self) -> None:
             closed_llm["closed"] = True
 
+    def _fake_build_role_clients(self: Any, **kwargs: Any) -> tuple[dict[str, Any], list[Any]]:
+        inst = _ApprovalTriggerLLM()
+        return {"main": inst}, [inst]
+
     monkeypatch.setattr(cli_mod, "get_settings", lambda: test_cfg)
     monkeypatch.setattr(
         cli_mod.RuntimeLLMConfig,
-        "build_client",
-        lambda self, **kwargs: _ApprovalTriggerLLM(),
+        "build_role_clients",
+        _fake_build_role_clients,
     )
     monkeypatch.setattr(cli_mod.typer, "prompt", lambda *a, **kw: (_ for _ in ()).throw(click.Abort()))
 

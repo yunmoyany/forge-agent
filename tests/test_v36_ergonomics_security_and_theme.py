@@ -490,7 +490,11 @@ async def test_api_recipes_run_endpoint(tmp_path: Path, monkeypatch: pytest.Monk
     )
 
     app = create_app(Settings(forge_provider="openai", forge_db_path=str(tmp_path / "rec.db")))
-    monkeypatch.setattr(app.state.llm_config, "build_client", lambda **kwargs: _StubRecipeLLM())
+    def _fake_role_clients(**kwargs: Any) -> tuple[dict[str, Any], list[Any]]:
+        stub = _StubRecipeLLM()
+        return {"main": stub}, [stub]
+
+    monkeypatch.setattr(app.state.llm_config, "build_role_clients", _fake_role_clients)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
         resp = await client.post(

@@ -538,7 +538,9 @@ async def test_r3_crash_scenario_3_after_test_return_recovers_without_repeat_exe
                 )
             ]
         )
-        with patch.object(app2.state.llm_config, "build_client", return_value=resume_llm):
+        with patch.object(
+            app2.state.llm_config, "build_role_clients", return_value=({"main": resume_llm}, [resume_llm])
+        ):
             run_resp = client.post(
                 f"/api/sessions/{sid}/runs",
                 json={"prompt": rec["safe_resume_prompt"], "permission_mode": "auto"},
