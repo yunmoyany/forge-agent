@@ -95,7 +95,7 @@
 - [x] **S3　FastAPI 与 Web UI 全端接入。** 在 [schemas.py](../forge_agent/api/schemas.py) 与 [server.py](../forge_agent/api/server.py) 新增 `POST /api/sessions/{id}/review-and-fix`（受 `_session_exclusive` 保护且 `finally` 释放 LLM）与 `POST /api/sessions/{id}/handoffs/batch-adopt`（重叠冲突返回 `409` 及结构化 `overlapping_paths`）；在 [index.html](../forge_agent/web/index.html) 审查报告弹窗（`blocking_count > 0`）新增「按审查意见自动修复」按钮，在待采纳交接 `≥ 2` 份时展示「批量无冲突采纳」按钮（全 `esc` 转义 + `data-action` 委托）。
 - [x] **S4　阿里云真 API 端到端验收（总题库 94 → 98 题）。** 新增 [test_live_api_v59_review_self_heal_and_batch_merge.py](../tests/test_live_api_v59_review_self_heal_and_batch_merge.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 用例（越权+除零缺陷审查打回→自修→复审收敛 `approve`、双并行 Worktree 无重叠原子批量采纳+单次 Stop 复验+未跟踪草稿零触碰、双并行 Worker 同改 `shared.py` 重叠冲突拦截、FastAPI `/review-and-fix` & `/handoffs/batch-adopt` 与 `409` 全链路）；同步将 Python 与桌面端清单统一升版至 `0.59.0`。
 
-**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 真实 API **4/4 PASSED**（`v59_01`～`v59_03` 首跑全绿，`v59_04` 31.79s 全绿）；真实云端 `@pytest.mark.live` 题库由 **94 题**（含 Harbor/TB30 专项修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890) 4 题）扩充至 **98 题**。
+**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 真实 API **4/4 PASSED**（`v59_01`～`v59_03` 首跑全绿，`v59_04` 31.79s 全绿）；腾讯云 `tx4c4g` 以 `suite="live"` 实测记录 `tr_20261229_054123_a01517` **4/4 PASSED（98.58s，commit `54338ec`）**；真实云端 `@pytest.mark.live` 题库由 **94 题**（含 Harbor/TB30 专项修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890) 4 题）扩充至 **98 题**。
 
 ## 下一阶段规划（v0.60.0 → v1.0.0）
 
@@ -104,7 +104,7 @@
 - [x] **v0.57.0　跨会话情景记忆与 FTS5 经验自学习（Episodic Memory）**（82 → 86 题真 API）
 - [x] **v0.58.0　编辑后毫秒级增量诊断闭环与跨文件影响面分析**（86 → 90 题真 API）
 - [x] **v0.59.0　审查-修复全自动自愈闭环与多 Worker 批量无冲突合并**（94 → 98 题真 API）
-- [ ] **v0.60.0　全局观测台、云端回归对比与干净基准收口**（98 → 102 题真 API + 干净 TB30 正式报告）
+- [ ] **v0.60.0　全局观测台、云端回归对比与干净基准收口**（98 → 102 题真 API，WorkBuddy 执行规格书见 [SPEC_V60_FOR_WORKBUDDY.md](SPEC_V60_FOR_WORKBUDDY.md)）
 - [ ] **v0.61.0　Harness 消融实证、结构化失败反思与按角色多模型路由**（102 → 106 题真 API）
 - [ ] **v0.62.0　无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理**（106 → 110 题真 API）
 - [ ] **v1.0.0　1.0 正式版发布、双端打包终验与公开基准白皮书**（110+ 题单次连续大通关）
