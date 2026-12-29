@@ -612,7 +612,7 @@ class SecurityPolicyHook:
         # 1. Check secret file access across file & inspection tools (including multi-file apply_patch & git_inspect refs)
         if tool_name in {
             "read_file", "write_file", "edit_file", "multi_edit",
-            "grep_search", "lsp_diagnostics", "code_symbols", "git_inspect",
+            "grep_search", "lsp_diagnostics", "code_symbols", "codebase_search", "git_inspect",
         }:
             raw_path = str(arguments.get("path", "")).strip()
             if raw_path and self._is_denied_secret_path(raw_path):
@@ -675,7 +675,7 @@ class SecurityPolicyHook:
         if (
             tool_name in {
                 "read_file", "grep_search", "glob_files", "repo_map",
-                "lsp_diagnostics", "code_symbols", "git_inspect", "mcp_read_resource",
+                "lsp_diagnostics", "code_symbols", "codebase_search", "git_inspect", "mcp_read_resource",
                 "todo_write", "load_skill", "delegate_explore", "review_diff",
                 "process_output", "process_list", "memory_recall",
             }

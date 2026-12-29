@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.63.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.64.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,15 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.64.0 混合代码库索引与 PageRank 符号图谱
+
+新增零外部向量库依赖的增量代码库混合索引引擎（`forge_agent/core/code_index.py`），把 AST/多语言分块、SQLite FTS5 BM25、符号引用图 PageRank 与可选 Embedding RRF 融合接入只读工具 `codebase_search`、`repo_map`、Explorer 子代理与 REST，真实云端 `@pytest.mark.live` 题库由 **134 → 138 题**：
+
+- **独立 SQLite 索引库**：落盘于 `<data_dir>/indexes/<sha1(workspace)[:16]>.db`（WAL + `busy_timeout=5000`），绝不污染主会话库 `forge.db`；入库前硬拦截 `.env*`/`.pem`/`.key`/`id_rsa*`/`.aws/credentials`/`.docker/config.json`、数据目录控制文件、软链接逃逸与二进制文件；`indexed_files` / `code_chunks` / `symbol_edges` 与外部内容 FTS5 触发器事务同步，单文件变更增量重解析并清理已删除文件。
+- **多语言分块与图谱排序**：Python 用 AST 抽取顶层函数、类与方法精确起止行；JS/TS/Go/Rust/Java/Markdown 按正则定义边界 + 80 行滑窗（步长 60）分块；基于文件 `import` 与符号引用构造有向图，运行 20 轮阻尼系数 0.85 的 PageRank 写入 `indexed_files.pagerank`，`build_repo_map` 在索引存在时按 PageRank 文件中心度排序。
+- **双语 RRF 混合检索**：FTS5 BM25 安全转义查询 + 中文 2/3-gram 切分与 LIKE 加权回退；RRF 打分 `1/(60+r_bm25) + 0.35·PageRank_norm + I[vec]·1/(60+r_cos)`，支持 `update_embeddings` 写入归一化向量与 `query_embedding` 余弦通道；所有 snippet ≤ 600 字符并强制 `redact_secrets()` 脱敏。
+- **工具、权限与接口**：新增只读工具 `codebase_search`（`query`/`path`/`top_k`），自动快速增量同步并输出 `file:start-end`、符号、分数、PageRank 与脱敏片段；加入 `SecurityPolicyHook` 只读集合、用户 DENY 规则与 Explorer 只读工具集；新增 `POST /api/workspace/index/rebuild`、`GET /api/workspace/index/status`、`GET /api/workspace/search/semantic`（越界/秘钥路径 403、缺失 404、空查询 400）。同时修复 v0.63.0 审查发现的 5 处 P1 与 2 处 P2 隐患（半开熔断探测释放、hover 超时降级、驱逐/回收竞态与诊断等待器唤醒、工作区根路径与 `deny_data_dirs` 透传、会话级 LSPManager 注入、`clientInfo.version` 动态版本、`prepareRename` 缺失回退与保留服务端 `newText`）。阿里云 `deepseek-v4.1-flash-1214` 本地真 API 实测 **4/4 PASSED**，v63/v58 既有 live 回归 **8/8 PASSED**。
 
 ## v0.63.0 真 LSP 协议客户端与多语言语义引擎
 

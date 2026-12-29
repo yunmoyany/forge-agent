@@ -19,6 +19,7 @@ from typing import Any
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.diagnostics import DiagnosticReport
 from forge_agent.core.diagnostics import run_diagnostics, run_fast_file_diagnostics
+from forge_agent.core.code_index import WorkspaceCodeIndex
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
 from forge_agent.core.redaction import redact_text
@@ -1806,6 +1807,124 @@ async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
     )
 
 
+async def _codebase_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return ToolExecutionResult(output="Error: 'query' is required.", is_error=True)
+    query = query[:1000]
+    top_k = _opt_int(args, "top_k", 8, lo=1, hi=20)
+    raw_path = str(args.get("path") or "").strip()
+    ws = ctx.workspace_root
+    try:
+        target = resolve_safe_path(ws, raw_path or ".")
+    except PermissionError as exc:
+        return ToolExecutionResult(output=f"Error: {redact_text(str(exc))}", is_error=True)
+    if not target.exists():
+        return ToolExecutionResult(
+            output=f"Error: path '{raw_path}' does not exist under the workspace.",
+            is_error=True,
+        )
+    if raw_path and raw_path != ".":
+        secret_err = _check_resolved_secret_path(target, raw_path, ctx)
+        if secret_err:
+            return ToolExecutionResult(output=secret_err, is_error=True)
+    ws_res = ws.resolve()
+    prefix = ""
+    if target != ws_res:
+        try:
+            rel_prefix = target.relative_to(ws_res).as_posix()
+        except ValueError:
+            return ToolExecutionResult(
+                output="Error: search path escapes the workspace root.", is_error=True
+            )
+        prefix = rel_prefix + ("/" if target.is_dir() else "")
+
+    def _run() -> tuple[WorkspaceCodeIndex, Any, list[Any]]:
+        idx = WorkspaceCodeIndex(ws_res)
+        sync = idx.sync_incremental()
+        hits = idx.search(query, top_k=top_k, path_prefix=prefix)
+        return idx, sync, hits
+
+    try:
+        idx, sync, hits = await asyncio.to_thread(_run)
+    except Exception as exc:
+        return ToolExecutionResult(
+            output=f"Error: codebase index/search failed: {redact_text(f'{type(exc).__name__}: {exc}')[:300]}",
+            is_error=True,
+        )
+    if not hits:
+        return ToolExecutionResult(
+            output=(
+                f"[Codebase Search] query='{redact_text(query)}' — no matches "
+                f"(indexed_files={sync.indexed_files}, chunks_written={sync.chunks_written}, "
+                f"truncated={sync.truncated}). Try broader keywords or call again after editing."
+            ),
+            metadata={
+                "backend": "fts5+pagerank",
+                "query": query,
+                "path_prefix": prefix,
+                "hit_count": 0,
+                "hits": [],
+                "sync": sync.to_dict(),
+                "index_db": str(idx.index_db_path),
+                "secrets_redacted": 0,
+            },
+        )
+    header = (
+        f"[Codebase Search] query='{redact_text(query)}' hits={len(hits)} "
+        f"(backend: fts5+pagerank) indexed_files={sync.indexed_files} "
+        f"reparsed={sync.reparsed_files} truncated={sync.truncated}"
+    )
+    lines: list[str] = [header]
+    used = len(header)
+    output_truncated = False
+    secrets_redacted = 0
+    max_output = 8000
+    for i, h in enumerate(hits, start=1):
+        sym_label = h.symbol_name or "(block)"
+        head_lines = [
+            f"{i}. {h.rel_path}:{h.start_line}-{h.end_line} [{h.kind}] {sym_label} "
+            f"(score={h.score:.4f}, pagerank={h.pagerank:.4f})"
+        ]
+        if h.signature:
+            head_lines.append(f"   sig: {redact_text(h.signature)[:240]}")
+        snippet = redact_text(h.snippet)
+        snippet_line = "   " + snippet
+        entry = "\n".join([*head_lines, snippet_line])
+        if used + 2 + len(entry) > max_output:
+            remaining = max_output - used - 2 - sum(len(x) + 1 for x in head_lines) - 4
+            if remaining >= 80:
+                snippet_line = "   " + snippet[:remaining] + "…"
+                entry = "\n".join([*head_lines, snippet_line])
+                lines.append(entry)
+                used += len(entry) + 2
+            output_truncated = True
+            break
+        lines.append(entry)
+        used += len(entry) + 2
+        secrets_redacted += int(h.secrets_redacted or 0)
+    if output_truncated:
+        lines.append("... (output truncated at 8000 chars)")
+    output = "\n".join(lines)
+    if len(output) > max_output:
+        output = output[: max_output - 1] + "…"
+    return ToolExecutionResult(
+        output=output,
+        metadata={
+            "backend": "fts5+pagerank",
+            "query": query,
+            "path_prefix": prefix,
+            "top_k": top_k,
+            "hit_count": len(hits),
+            "hits": [h.to_dict() for h in hits],
+            "sync": sync.to_dict(),
+            "index_db": str(idx.index_db_path),
+            "secrets_redacted": secrets_redacted,
+            "output_truncated": output_truncated,
+        },
+    )
+
+
 def build_todo_write_tool(store: Any) -> Tool:
     """Build a session-scoped persistent task checklist tool (Claude Code / Goose TodoWrite pattern)."""
 
@@ -2575,6 +2694,37 @@ def build_default_registry() -> ToolRegistry:
                 },
             },
             handler=_repo_map,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="codebase_search",
+            description=(
+                "Hybrid codebase search over an incremental SQLite index: AST/regex code chunks + "
+                "FTS5 BM25 keyword recall (English and Chinese) fused with symbol-graph PageRank "
+                "centrality. Automatically re-indexes changed files; secret files are never indexed. "
+                "Returns ranked file:line ranges, symbols, scores, and redacted code snippets."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Natural-language concept question or symbol/keyword query.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional relative directory or file prefix to scope the search.",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "Max ranked code chunks to return (1..20, default 8).",
+                    },
+                },
+                "required": ["query"],
+            },
+            handler=_codebase_search,
             read_only=True,
         )
     )

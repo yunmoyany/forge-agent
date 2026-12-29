@@ -73,6 +73,7 @@ from forge_agent.core.checkpoints import rollback_batch, rollback_checkpoint, ro
 from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import SYSTEM_PROMPT, ContextManager
 from forge_agent.core.diagnostics import detect_available_providers, run_diagnostics
+from forge_agent.core.code_index import WorkspaceCodeIndex
 from forge_agent.lsp.manager import get_lsp_manager
 from forge_agent.core.diff_hunks import parse_diff_hunks, revert_single_hunk
 from forge_agent.core.events import AgentEvent, EventType
@@ -2647,6 +2648,114 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         matches = await asyncio.to_thread(_scan)
         return {"workspace": str(ws), "query": query, "matches": matches}
+
+    @app.post("/api/workspace/index/rebuild")
+    async def rebuild_workspace_index(
+        payload: dict[str, Any] | None = Body(default=None),
+        workspace: str = "",
+    ) -> dict[str, Any]:
+        body = payload or {}
+        ws_raw = str(body.get("workspace") or workspace or "").strip()
+        ws = _resolve_workspace_dir(ws_raw)
+        if not ws.is_dir():
+            raise HTTPException(status_code=400, detail=f"Workspace '{ws}' does not exist.")
+        try:
+            max_files = int(body.get("max_files", 2000))
+            max_file_bytes = int(body.get("max_file_bytes", 256_000))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="'max_files' and 'max_file_bytes' must be integers.") from exc
+        max_files = max(1, min(10_000, max_files))
+        max_file_bytes = max(1024, min(2_000_000, max_file_bytes))
+        idx = WorkspaceCodeIndex(ws)
+        try:
+            stats = await asyncio.to_thread(
+                idx.sync_incremental, max_files=max_files, max_file_bytes=max_file_bytes
+            )
+            status = await asyncio.to_thread(idx.status)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Index rebuild failed: {redact_text(f'{type(exc).__name__}: {exc}')[:300]}",
+            ) from exc
+        return {
+            "workspace": str(ws),
+            "index_db": str(idx.index_db_path),
+            "stats": stats.to_dict(),
+            "status": status,
+        }
+
+    @app.get("/api/workspace/index/status")
+    async def get_workspace_index_status(workspace: str = "") -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        idx = WorkspaceCodeIndex(ws)
+        status = await asyncio.to_thread(idx.status)
+        return {"workspace": str(ws), "db_path": str(idx.index_db_path), **status}
+
+    @app.get("/api/workspace/search/semantic")
+    async def search_workspace_semantic(
+        workspace: str = "",
+        q: str = "",
+        top_k: int = 8,
+        path: str = "",
+        refresh: bool = True,
+    ) -> dict[str, Any]:
+        ws = _resolve_workspace_dir(workspace)
+        query = (q or "").strip()
+        if not query:
+            raise HTTPException(status_code=400, detail="Query parameter 'q' is required.")
+        query = query[:1000]
+        safe_k = max(1, min(20, int(top_k or 8)))
+        prefix = ""
+        raw_prefix = (path or "").strip()
+        if raw_prefix and raw_prefix != ".":
+            try:
+                target = resolve_safe_path(ws, raw_prefix)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+            if not target.is_relative_to(ws):
+                raise HTTPException(status_code=403, detail=f"Path '{raw_prefix}' escapes workspace root.")
+            if matches_denied_secret_path(
+                raw_prefix,
+                resolved_path=target,
+                extra_deny_dirs=(cfg.resolved_db_path().parent,),
+                workspace_root=ws,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Blocked access to sensitive secret path '{raw_prefix}'.",
+                )
+            if not target.exists():
+                raise HTTPException(status_code=404, detail=f"Path '{raw_prefix}' not found.")
+            rel_prefix = target.relative_to(ws).as_posix()
+            prefix = rel_prefix + ("/" if target.is_dir() else "")
+        idx = WorkspaceCodeIndex(ws)
+
+        def _run() -> tuple[Any, list[Any]]:
+            sync = idx.sync_incremental() if refresh else None
+            hits = idx.search(query, top_k=safe_k, path_prefix=prefix)
+            return sync, hits
+
+        try:
+            sync, hits = await asyncio.to_thread(_run)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Semantic search failed: {redact_text(f'{type(exc).__name__}: {exc}')[:300]}",
+            ) from exc
+        return {
+            "workspace": str(ws),
+            "query": query,
+            "top_k": safe_k,
+            "path_prefix": prefix,
+            "hit_count": len(hits),
+            "hits": [h.to_dict() for h in hits],
+            "sync": sync.to_dict() if sync is not None else None,
+            "index_db": str(idx.index_db_path),
+        }
 
     @app.get("/api/workspace/diff")
     async def get_workspace_diff(

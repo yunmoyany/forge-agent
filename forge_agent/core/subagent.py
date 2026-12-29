@@ -51,7 +51,7 @@ EXPLORER_SYSTEM_PROMPT = """You are the Explorer Subagent of ForgeAgent — a st
 
 Rules:
 1. You operate inside an isolated context window so the parent agent's context stays clean and compact.
-2. You ONLY have read-only tools (`read_file`, `grep_search`, `glob_files`, `repo_map`). Never claim to edit files or run tests.
+2. You ONLY have read-only tools (`read_file`, `grep_search`, `glob_files`, `repo_map`, `code_symbols`, `codebase_search`). Never claim to edit files or run tests. Prefer `codebase_search` for concept questions and cross-file symbol discovery before reading full files.
 3. Call multiple read-only tools in parallel when inspecting several files—they execute concurrently.
 4. Locate relevant files, symbols, call paths, and root-cause clues quickly in as few steps as possible.
 5. Return a concise, high-signal report with exact file paths, line numbers, and key code observations."""
@@ -559,7 +559,7 @@ def build_readonly_explorer_registry() -> ToolRegistry:
 
     full = build_default_registry()
     readonly = ToolRegistry()
-    for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map", "code_symbols"):
+    for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map", "code_symbols", "codebase_search"):
         tool = full.get(allowed_name)
         if tool is not None:
             readonly.register(tool)

@@ -270,18 +270,33 @@ def build_repo_map(
             ref_counts[r] = ref_counts.get(r, 0) + 1
         parsed_files.append({"path": rel, "symbols": symbols, "refs": refs})
 
-    # Phase 2: Lightweight Personalized Reference Ranking (Aider PageRank intuition)
+    # Phase 2: Persistent index PageRank centrality when available; otherwise legacy reference ranking.
+    pagerank_map: dict[str, float] = {}
+    try:
+        from forge_agent.core.code_index import WorkspaceCodeIndex
 
+        _idx = WorkspaceCodeIndex(root)
+        if _idx.exists():
+            pagerank_map = _idx.pagerank_map()
+    except Exception:
+        pagerank_map = {}
+    pr_max = max(pagerank_map.values()) if pagerank_map else 0.0
     for item in parsed_files:
         rel: str = item["path"]
         stem = Path(rel).stem
         symbols: list[dict[str, Any]] = item["symbols"]
-        score = 1.0 + min(len(symbols), 15) * 0.15
-        # Boost files whose module name or defined symbols are imported/referenced elsewhere
-        score += ref_counts.get(stem, 0) * 1.8
-        for sym in symbols:
-            base_name = sym["name"].split(".")[-1]
-            score += ref_counts.get(base_name, 0) * 0.7
+        pr_value = pagerank_map.get(rel)
+        item["pagerank"] = pr_value
+        if pagerank_map and pr_value is not None:
+            # PageRank file centrality replaces pure symbol-count ordering once an index exists.
+            score = 1.0 + ((pr_value / pr_max) if pr_max > 0 else 0.0) * 60.0
+        else:
+            score = 1.0 + min(len(symbols), 15) * 0.15
+            # Boost files whose module name or defined symbols are imported/referenced elsewhere
+            score += ref_counts.get(stem, 0) * 1.8
+            for sym in symbols:
+                base_name = sym["name"].split(".")[-1]
+                score += ref_counts.get(base_name, 0) * 0.7
         # Slightly de-prioritize tests unless queried explicitly
         low_path = rel.lower()
         if ("test_" in low_path or low_path.startswith("tests/")) and not any("test" in t for t in q_tokens):
@@ -370,6 +385,7 @@ def build_repo_map(
             {
                 "path": item["path"],
                 "score": item["score"],
+                "pagerank": item.get("pagerank"),
                 "symbols": shown_syms,
             }
         )
