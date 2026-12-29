@@ -49,8 +49,10 @@ from forge_agent.storage.store import SessionStore
 app = typer.Typer(help="ForgeAgent — Observable, Sandboxed, HITL-Safe AI Agent Harness")
 eval_app = typer.Typer(help="Mini-SWE-Bench automated evaluation & A/B strategy benchmarking")
 recipe_app = typer.Typer(help="Parameterized multi-stage YAML workflow recipes (`forge recipe run`)")
+ci_app = typer.Typer(help="Headless CI / GitHub PR code review and self-healing gates (`forge ci review/autofix`)")
 app.add_typer(eval_app, name="eval")
 app.add_typer(recipe_app, name="recipe")
+app.add_typer(ci_app, name="ci")
 verify_app = typer.Typer(help="Run local browser checks or inspect a JUnit report")
 app.add_typer(verify_app, name="verify")
 def _configure_windows_console() -> None:
@@ -1251,6 +1253,176 @@ def recipe_run(
             await close_llm_clients(owned_recipe_clients)
 
     code = asyncio.run(_exec())
+    if code != 0:
+        raise typer.Exit(code=code)
+
+
+@ci_app.command("review")
+def ci_review(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Git repository workspace path"),
+    base: str = typer.Option("", "--base", help="Git base ref to diff against (e.g. origin/main or HEAD~1)"),
+    output_format: str = typer.Option("markdown", "--format", "-f", help="Output format: markdown | json"),
+    fail_on: str = typer.Option("high", "--fail-on", help="Fail CI gate (exit 2) on severity >= critical|high|medium|low|none"),
+    max_steps: int = typer.Option(6, "--max-steps", help="Maximum read-only inspection steps (2..12)"),
+    focus: list[str] | None = typer.Option(None, "--focus", help="Relative file path filter (repeatable)"),
+    instructions: str = typer.Option("", "--instructions", help="Optional extra review guidance"),
+    output: str = typer.Option("", "--output", "-o", help="Optional file path to write the rendered report"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID"),
+    model: str | None = typer.Option(None, "--model", "-m", help="Override review model name"),
+) -> None:
+    """Headless read-only CI code review gate (exits 0 on pass, 2 on blocking findings, 1 on error)."""
+    from forge_agent.core.ci_gate import (
+        CI_EXIT_ERROR,
+        VALID_FAIL_ON_LEVELS,
+        VALID_OUTPUT_FORMATS,
+        run_ci_review,
+        validate_git_ref,
+    )
+
+    try:
+        validate_git_ref(base)
+        if (output_format or "").strip().lower() not in VALID_OUTPUT_FORMATS:
+            raise ValueError(
+                f"Invalid --format '{output_format}'. Expected one of: {', '.join(VALID_OUTPUT_FORMATS)}"
+            )
+        if (fail_on or "").strip().lower() not in VALID_FAIL_ON_LEVELS:
+            raise ValueError(
+                f"Invalid --fail-on '{fail_on}'. Expected one of: {', '.join(VALID_FAIL_ON_LEVELS)}"
+            )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=CI_EXIT_ERROR) from exc
+
+    ws = Path(workspace or get_default_workspace()).resolve()
+
+    async def _exec() -> int:
+        cfg = get_settings()
+        llm_cfg = RuntimeLLMConfig(cfg)
+        db_path = cfg.resolved_db_path()
+        data_dir = db_path.parent
+        store = SessionStore(db_path)
+        perm_store = PermissionRuleStore(data_dir / "permissions.json")
+        chosen_provider = "openai"
+        chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
+        chosen_model = model or llm_cfg.effective_default_model()
+        role_clients, owned_clients = llm_cfg.build_role_clients(
+            provider=chosen_provider,
+            fallback_model=chosen_model,
+            provider_id=chosen_provider_id,
+        )
+        try:
+            review_llm = role_clients.get("reviewer") or role_clients["main"]
+            outcome = await run_ci_review(
+                workspace_root=ws,
+                llm=review_llm,
+                store=store,
+                permission_store=perm_store,
+                deny_data_dirs=(data_dir,),
+                base=base,
+                fail_on=fail_on,
+                output_format=output_format,
+                max_steps=max_steps,
+                focus_paths=list(focus or []),
+                instructions=instructions,
+            )
+            if output.strip():
+                out_path = Path(output.strip())
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(outcome.rendered, encoding="utf-8")
+            typer.echo(outcome.rendered, nl=not outcome.rendered.endswith("\n"))
+            return outcome.exit_code
+        finally:
+            await close_llm_clients(owned_clients)
+
+    try:
+        code = asyncio.run(_exec())
+    except Exception as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=CI_EXIT_ERROR) from exc
+    if code != 0:
+        raise typer.Exit(code=code)
+
+
+@ci_app.command("autofix")
+def ci_autofix(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Git repository workspace path"),
+    verify_cmd: str = typer.Option("", "--verify-cmd", help="Deterministic verification command (e.g. 'pytest -q')"),
+    max_fix_rounds: int = typer.Option(2, "--max-fix-rounds", help="Maximum review-fix self-heal rounds (1..3)"),
+    review_max_steps: int = typer.Option(6, "--review-max-steps", help="Maximum steps per review round (2..12)"),
+    worker_max_steps: int = typer.Option(12, "--worker-max-steps", help="Maximum steps per worker fix round (3..25)"),
+    output_format: str = typer.Option("markdown", "--format", "-f", help="Output format: markdown | json"),
+    permission_mode: str = typer.Option("auto", "--permission-mode", help="Permission policy: auto | turbo"),
+    focus: list[str] | None = typer.Option(None, "--focus", help="Relative file path filter (repeatable)"),
+    instructions: str = typer.Option("", "--instructions", help="Optional extra review/fix guidance"),
+    output: str = typer.Option("", "--output", "-o", help="Optional file path to write the rendered report"),
+    provider: str | None = typer.Option(None, "--provider", "-p", help="OpenAI-compatible provider (openai)"),
+    provider_id: str | None = typer.Option(None, "--provider-id", help="Configured provider ID"),
+    model: str | None = typer.Option(None, "--model", "-m", help="Override model name"),
+) -> None:
+    """Headless CI review-and-autofix self-healing gate (exits 0 when converged, 2 when blocked, 1 on error)."""
+    from forge_agent.core.ci_gate import CI_EXIT_ERROR, VALID_OUTPUT_FORMATS, run_ci_autofix
+
+    ws = Path(workspace or get_default_workspace()).resolve()
+    eff_perm_mode = permission_mode.strip().lower()
+    if eff_perm_mode not in {"auto", "turbo"}:
+        typer.echo("Error: --permission-mode must be 'auto' or 'turbo'.", err=True)
+        raise typer.Exit(code=CI_EXIT_ERROR)
+    if (output_format or "").strip().lower() not in VALID_OUTPUT_FORMATS:
+        typer.echo(
+            f"Error: Invalid --format '{output_format}'. Expected one of: {', '.join(VALID_OUTPUT_FORMATS)}",
+            err=True,
+        )
+        raise typer.Exit(code=CI_EXIT_ERROR)
+
+    async def _exec() -> int:
+        cfg = get_settings()
+        llm_cfg = RuntimeLLMConfig(cfg)
+        db_path = cfg.resolved_db_path()
+        data_dir = db_path.parent
+        store = SessionStore(db_path)
+        perm_store = PermissionRuleStore(data_dir / "permissions.json")
+        chosen_provider = "openai"
+        chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
+        chosen_model = model or llm_cfg.effective_default_model()
+        role_clients, owned_clients = llm_cfg.build_role_clients(
+            provider=chosen_provider,
+            fallback_model=chosen_model,
+            provider_id=chosen_provider_id,
+        )
+        try:
+            review_llm = role_clients.get("reviewer") or role_clients["main"]
+            worker_llm = role_clients.get("worker") or role_clients["main"]
+            outcome = await run_ci_autofix(
+                workspace_root=ws,
+                reviewer_llm=review_llm,
+                worker_llm=worker_llm,
+                store=store,
+                permission_store=perm_store,
+                deny_data_dirs=(data_dir,),
+                verify_cmd=verify_cmd,
+                max_fix_rounds=max_fix_rounds,
+                review_max_steps=review_max_steps,
+                worker_max_steps=worker_max_steps,
+                permission_mode=eff_perm_mode,
+                output_format=output_format,
+                focus_paths=list(focus or []),
+                instructions=instructions,
+            )
+            if output.strip():
+                out_path = Path(output.strip())
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(outcome.rendered, encoding="utf-8")
+            typer.echo(outcome.rendered, nl=not outcome.rendered.endswith("\n"))
+            return outcome.exit_code
+        finally:
+            await close_llm_clients(owned_clients)
+
+    try:
+        code = asyncio.run(_exec())
+    except Exception as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=CI_EXIT_ERROR) from exc
     if code != 0:
         raise typer.Exit(code=code)
 

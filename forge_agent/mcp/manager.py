@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from forge_agent.core.crypto import SecretCipher, is_encrypted_secret
+from forge_agent.core.redaction import redact_text
 from forge_agent.mcp.client import (
+    MCPCircuitBreaker,
     MCPClient,
     MCPPromptDef,
     MCPResourceDef,
     MCPServerConfig,
     MCPToolDef,
+    MCPToolMetrics,
     StdioMCPClient,
     StreamableHttpMCPClient,
+    VALID_MCP_POLICIES,
+    normalize_mcp_policy,
 )
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
 
@@ -31,6 +38,8 @@ class ConnectedMCPServer:
     tools: list[MCPToolDef] = field(default_factory=list)
     resources: list[MCPResourceDef] = field(default_factory=list)
     prompts: list[MCPPromptDef] = field(default_factory=list)
+    breaker: MCPCircuitBreaker = field(default_factory=MCPCircuitBreaker)
+    tool_metrics: dict[str, MCPToolMetrics] = field(default_factory=dict)
     error: str | None = None
 
 
@@ -101,6 +110,11 @@ class MCPManager:
                     headers=MCPManager._decrypt_map(spec.get("headers"), cipher),
                     timeout=float(spec.get("timeout", 30.0)),
                     enabled=True,
+                    policy=normalize_mcp_policy(spec.get("policy")),
+                    circuit_breaker_threshold=max(1, min(20, int(spec.get("circuit_breaker_threshold", 3) or 3))),
+                    circuit_breaker_cooldown_s=max(
+                        1.0, min(3600.0, float(spec.get("circuit_breaker_cooldown_s", 60.0) or 60.0))
+                    ),
                 )
             )
         return configs
@@ -153,6 +167,11 @@ class MCPManager:
             tools=tools_sorted,
             resources=resources_sorted,
             prompts=prompts_sorted,
+            breaker=MCPCircuitBreaker(
+                threshold=config.circuit_breaker_threshold,
+                cooldown_s=config.circuit_breaker_cooldown_s,
+            ),
+            tool_metrics={t.name: MCPToolMetrics() for t in tools_sorted},
         )
         return tools_sorted
 
@@ -183,6 +202,9 @@ class MCPManager:
                     "url": c.url,
                     "timeout": c.timeout,
                     "enabled": True,
+                    "policy": normalize_mcp_policy(c.policy),
+                    "circuit_breaker_threshold": c.circuit_breaker_threshold,
+                    "circuit_breaker_cooldown_s": c.circuit_breaker_cooldown_s,
                 }
                 if c.headers:
                     item["headers"] = self._encrypt_map(c.headers, cipher)
@@ -193,6 +215,9 @@ class MCPManager:
                     "args": c.args,
                     "timeout": c.timeout,
                     "enabled": True,
+                    "policy": normalize_mcp_policy(c.policy),
+                    "circuit_breaker_threshold": c.circuit_breaker_threshold,
+                    "circuit_breaker_cooldown_s": c.circuit_breaker_cooldown_s,
                 }
                 if c.env:
                     item["env"] = self._encrypt_map(c.env, cipher)
@@ -230,6 +255,11 @@ class MCPManager:
                 headers={str(k): str(v) for k, v in (spec.get("headers") or {}).items()},
                 timeout=float(spec.get("timeout", 30.0)),
                 enabled=True,
+                policy=normalize_mcp_policy(spec.get("policy")),
+                circuit_breaker_threshold=max(1, min(20, int(spec.get("circuit_breaker_threshold", 3) or 3))),
+                circuit_breaker_cooldown_s=max(
+                    1.0, min(3600.0, float(spec.get("circuit_breaker_cooldown_s", 60.0) or 60.0))
+                ),
             )
             try:
                 await self.connect_server(cfg)
@@ -278,7 +308,22 @@ class MCPManager:
         entry = self._servers.get(server_name)
         if entry is None:
             raise KeyError(f"MCP server '{server_name}' is not connected.")
-        return await entry.client.read_resource(uri)
+        if normalize_mcp_policy(entry.config.policy) == "deny":
+            raise PermissionError(
+                f"MCP server '{server_name}' resource access is blocked by policy ('deny')."
+            )
+        allowed, retry_after = entry.breaker.allow_request()
+        if not allowed:
+            raise RuntimeError(
+                f"MCP server '{server_name}' circuit is open (retry in {retry_after:.0f}s)."
+            )
+        try:
+            content = await entry.client.read_resource(uri)
+        except Exception as exc:
+            entry.breaker.record_failure(f"{type(exc).__name__}: {exc}")
+            raise
+        entry.breaker.record_success()
+        return redact_text(content)
 
     def list_prompts(self) -> list[MCPPromptDef]:
         result: list[MCPPromptDef] = []
@@ -302,7 +347,159 @@ class MCPManager:
         entry = self._servers.get(server_name)
         if entry is None:
             raise KeyError(f"MCP server '{server_name}' is not connected.")
-        return await entry.client.get_prompt(prompt_name, arguments)
+        allowed, retry_after = entry.breaker.allow_request()
+        if not allowed:
+            raise RuntimeError(
+                f"MCP server '{server_name}' circuit is open (retry in {retry_after:.0f}s)."
+            )
+        try:
+            text = await entry.client.get_prompt(prompt_name, arguments)
+        except Exception as exc:
+            entry.breaker.record_failure(f"{type(exc).__name__}: {exc}")
+            raise
+        entry.breaker.record_success()
+        return redact_text(text)
+
+    def set_server_policy(self, server_name: str, policy: str) -> str:
+        entry = self._servers.get(server_name)
+        if entry is None:
+            raise KeyError(f"MCP server '{server_name}' is not connected.")
+        clean = (policy or "").strip().lower()
+        if clean not in VALID_MCP_POLICIES:
+            raise ValueError(
+                f"Invalid MCP policy '{policy}'. Expected one of: {', '.join(VALID_MCP_POLICIES)}"
+            )
+        entry.config.policy = clean  # type: ignore[assignment]
+        return clean
+
+    def reset_circuit(self, server_name: str) -> dict[str, Any]:
+        entry = self._servers.get(server_name)
+        if entry is None:
+            raise KeyError(f"MCP server '{server_name}' is not connected.")
+        entry.breaker.reset()
+        return entry.breaker.snapshot()
+
+    def server_policies(self) -> dict[str, str]:
+        """Return policy map indexed by both server name and mounted qualified tool names."""
+        policies: dict[str, str] = {}
+        claimed_by: dict[str, str] = {}
+        for name in sorted(self._servers):
+            entry = self._servers[name]
+            pol = normalize_mcp_policy(entry.config.policy)
+            policies[name] = pol
+            for tool_def in sorted(entry.tools, key=lambda t: (t.server_name, t.name)):
+                qname = tool_def.qualified_name
+                prev_owner = claimed_by.get(qname)
+                if prev_owner is not None and prev_owner != entry.config.name:
+                    suffix = hashlib.sha1(entry.config.name.encode("utf-8")).hexdigest()[:6]
+                    max_base = 64 - 1 - len(suffix)
+                    base = qname[:max_base] if len(qname) > max_base else qname
+                    qname = f"{base}_{suffix}"
+                claimed_by[qname] = entry.config.name
+                policies[qname] = pol
+        return policies
+
+    async def call_tool(
+        self, server_name: str, remote_name: str, arguments: dict[str, Any]
+    ) -> ToolExecutionResult:
+        """Invoke a remote MCP tool with circuit-breaker isolation, latency/failure telemetry, and redaction."""
+        entry = self._servers.get(server_name)
+        if entry is None:
+            return ToolExecutionResult(
+                output=f"[MCP Error] Server '{server_name}' is not connected.",
+                is_error=True,
+                metadata={"mcp_server": server_name, "mcp_tool": remote_name},
+            )
+        metrics = entry.tool_metrics.setdefault(remote_name, MCPToolMetrics())
+        t0 = time.perf_counter()
+        allowed, retry_after = entry.breaker.allow_request()
+        if not allowed:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            msg = (
+                f"[MCP Circuit Open] Server '{server_name}' is temporarily isolated after "
+                f"{entry.breaker.consecutive_failures} consecutive failures "
+                f"(retry in {retry_after:.0f}s). Use alternative tools."
+            )
+            metrics.record(elapsed_ms, ok=False, short_circuited=True, error="circuit_open")
+            return ToolExecutionResult(
+                output=msg,
+                is_error=True,
+                metadata={
+                    "mcp_server": server_name,
+                    "mcp_tool": remote_name,
+                    "circuit_state": "open",
+                    "retry_after_s": round(retry_after, 1),
+                    "latency_ms": elapsed_ms,
+                },
+            )
+
+        try:
+            text, is_error = await entry.client.call_tool(remote_name, arguments)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            tripped = entry.breaker.record_failure(f"TimeoutError: {exc}")
+            metrics.record(elapsed_ms, ok=False, timed_out=True, error=str(exc))
+            suffix = (
+                f" Circuit breaker for '{server_name}' is now OPEN; subsequent calls will fail fast."
+                if tripped
+                else ""
+            )
+            return ToolExecutionResult(
+                output=redact_text(
+                    f"[MCP Timeout] Tool '{remote_name}' on server '{server_name}' timed out: {exc}.{suffix}"
+                ),
+                is_error=True,
+                metadata={
+                    "mcp_server": server_name,
+                    "mcp_tool": remote_name,
+                    "circuit_state": entry.breaker.state,
+                    "circuit_tripped": tripped,
+                    "timed_out": True,
+                    "latency_ms": elapsed_ms,
+                },
+            )
+        except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            err_label = f"{type(exc).__name__}: {exc}"
+            tripped = entry.breaker.record_failure(err_label)
+            metrics.record(elapsed_ms, ok=False, error=err_label)
+            suffix = (
+                f" Circuit breaker for '{server_name}' is now OPEN; subsequent calls will fail fast."
+                if tripped
+                else ""
+            )
+            return ToolExecutionResult(
+                output=redact_text(
+                    f"[MCP Error] Tool '{remote_name}' on server '{server_name}' failed: {err_label}.{suffix}"
+                ),
+                is_error=True,
+                metadata={
+                    "mcp_server": server_name,
+                    "mcp_tool": remote_name,
+                    "circuit_state": entry.breaker.state,
+                    "circuit_tripped": tripped,
+                    "latency_ms": elapsed_ms,
+                },
+            )
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        entry.breaker.record_success()
+        safe_text = redact_text(text)
+        metrics.record(
+            elapsed_ms,
+            ok=not is_error,
+            error=(safe_text[:180] if is_error else ""),
+        )
+        return ToolExecutionResult(
+            output=safe_text,
+            is_error=is_error,
+            metadata={
+                "mcp_server": server_name,
+                "mcp_tool": remote_name,
+                "circuit_state": entry.breaker.state,
+                "latency_ms": elapsed_ms,
+            },
+        )
 
     def mount_into_registry(self, registry: ToolRegistry) -> list[str]:
         """Register all discovered MCP tools (and static read-only resource tools) into ToolRegistry."""
@@ -320,21 +517,11 @@ class MCPManager:
                     qname = f"{base}_{suffix}"
                 claimed_by[qname] = entry.config.name
 
-                def _make_handler(
-                    client: MCPClient, remote_name: str, server_name: str
-                ):
+                def _make_handler(remote_name: str, server_name: str):
                     async def _handler(
                         arguments: dict[str, Any], ctx: ToolContext
                     ) -> ToolExecutionResult:
-                        text, is_error = await client.call_tool(remote_name, arguments)
-                        return ToolExecutionResult(
-                            output=text,
-                            is_error=is_error,
-                            metadata={
-                                "mcp_server": server_name,
-                                "mcp_tool": remote_name,
-                            },
-                        )
+                        return await self.call_tool(server_name, remote_name, arguments)
 
                     return _handler
 
@@ -347,7 +534,7 @@ class MCPManager:
                         name=qname,
                         description=raw_desc,
                         parameters=tool_def.input_schema,
-                        handler=_make_handler(entry.client, tool_def.name, entry.config.name),
+                        handler=_make_handler(tool_def.name, entry.config.name),
                         read_only=tool_def.read_only,
                     )
                 )
@@ -462,11 +649,23 @@ class MCPManager:
             sorted_tools = sorted(entry.tools, key=lambda t: (t.server_name, t.name))
             sorted_resources = sorted(entry.resources, key=lambda r: (r.server_name, r.uri))
             sorted_prompts = sorted(entry.prompts, key=lambda p: (p.server_name, p.name))
+            total_calls = sum(m.calls for m in entry.tool_metrics.values())
+            total_failures = sum(m.failures for m in entry.tool_metrics.values())
+            total_latency_ms = sum(m.total_latency_ms for m in entry.tool_metrics.values())
+            health = {
+                **entry.breaker.snapshot(),
+                "total_calls": total_calls,
+                "total_tool_failures": total_failures,
+                "failure_rate": round(total_failures / total_calls, 4) if total_calls > 0 else 0.0,
+                "avg_latency_ms": round(total_latency_ms / total_calls, 1) if total_calls > 0 else 0.0,
+            }
             rows.append(
                 {
                     "name": name,
                     "transport": entry.config.transport,
-                    "status": "connected",
+                    "status": "degraded" if health["state"] == "open" else "connected",
+                    "policy": normalize_mcp_policy(entry.config.policy),
+                    "health": health,
                     "server_info": entry.client.server_info,
                     "tools": [
                         {
@@ -474,6 +673,7 @@ class MCPManager:
                             "qualified_name": t.qualified_name,
                             "description": t.description,
                             "read_only": t.read_only,
+                            "metrics": entry.tool_metrics.get(t.name, MCPToolMetrics()).to_dict(),
                         }
                         for t in sorted_tools
                     ],
@@ -488,7 +688,20 @@ class MCPManager:
                     "name": name,
                     "transport": "unknown",
                     "status": "error",
-                    "error": err,
+                    "policy": "default",
+                    "health": {
+                        "state": "error",
+                        "consecutive_failures": 1,
+                        "threshold": 3,
+                        "cooldown_s": 60.0,
+                        "retry_after_s": 0.0,
+                        "total_calls": 0,
+                        "total_tool_failures": 0,
+                        "failure_rate": 0.0,
+                        "avg_latency_ms": 0.0,
+                        "last_error": redact_text(err)[:300],
+                    },
+                    "error": redact_text(err),
                     "tools": [],
                     "resources": [],
                     "prompts": [],

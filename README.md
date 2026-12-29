@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.61.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.62.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,14 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.62.0 无头 CI / GitHub PR 自动化门禁与 MCP 熔断治理
+
+把 ForgeAgent 扩展为可直接嵌入 GitHub Actions / CI 流水线的无头代码审查与自动修复门禁，并补强 MCP 外部工具的超时熔断、调用延迟/失败率遥测与分服务权限治理（`forge_agent/core/ci_gate.py`、`forge_agent/cli.py`、`.github/workflows/forge-pr-review.yml.example`、`forge_agent/mcp/client.py`、`forge_agent/mcp/manager.py`、`forge_agent/core/hooks.py`、`forge_agent/api/server.py`、`forge_agent/web/index.html`），真实云端 `@pytest.mark.live` 题库由 **126 → 130 题**：
+
+- **无头 CI 门禁子命令（`forge ci review` / `forge ci autofix`）**：零交互运行 `ReviewerSubagent` 审查指定分支基线（`--base origin/main`）或未提交 Diff，全程启用 `SAFE_GIT_GLOBAL_FLAGS` + `SAFE_GIT_DIFF_FLAGS` 与 `--base` 参数防注入校验，支持 `--format markdown|json`、`--output` 落盘与 `--fail-on critical|high|medium|low|none` 门禁阻断（通过退出 `0`、命中阻塞项退出 `2`、运行错误退出 `1`）；`forge ci autofix` 驱动 `ReviewSelfHealPipeline` 自动修复阻塞缺陷并在 `--verify-cmd` 复验通过后收敛退出 `0`（同时补强首轮 `verify_cmd` 校验与干净回滚收敛判断）；附开箱即用 GitHub Actions PR 审查模板 [forge-pr-review.yml.example](.github/workflows/forge-pr-review.yml.example)。
+- **MCP 熔断器与调用遥测**：新增 `MCPCircuitBreaker`（`closed → open → half_open`，默认连续失败/超时 3 次自动熔断隔离，后续调用毫秒级快速失败不拖死主循环，冷却期后自动半开探测并支持手动重置）与 `MCPToolMetrics`（逐工具统计调用次数、失败率、超时数、熔断拦截数与平均耗时），同时所有 MCP 工具返回、资源与 Prompt 均在边界强制 `redact_text` 脱敏。
+- **分服务 MCP 权限策略与全端接入**：支持按 MCP Server 粒度配置 `default` / `read_only` / `require_approval` / `deny` 策略（落盘持久化至 `mcp_servers.json` 并透传至 `SecurityPolicyHook` 与 `read_resource` 防线）；新增 `PATCH /api/mcp/servers/{name}/policy` 与 `POST /api/mcp/servers/{name}/reset-circuit` 接口；Web 工作台 MCP 插件面板实时展示熔断状态、工具平均延迟/失败率、在线策略切换与一键重置熔断（零内联 `onclick`、全 `esc` 转义、零外部 CDN）。阿里云 `deepseek-v4.1-flash-1214` 端到端实测 **4/4 PASSED**。
 
 ## v0.61.0 结构化失败反思、按角色多模型路由与 Harbor 消融评测引擎
 

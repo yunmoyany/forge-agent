@@ -1,0 +1,101 @@
+# ForgeAgent Automated Read-Only PR Code Review Gate (v0.62.0+)
+#
+# Copy this template to `.github/workflows/forge-pr-review.yml` and configure repository secrets:
+#   - FORGE_API_KEY:  OpenAI-compatible LLM API key (never hardcode secrets in workflow files)
+#   - FORGE_BASE_URL: OpenAI-compatible API endpoint (e.g. https://api.openai.com/v1 or your gateway)
+#   - FORGE_MODEL:    Target review model name (optional; defaults to configured gateway model)
+
+name: ForgeAgent PR Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: forge-pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  code-review:
+    name: AI Diff Review Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository (with base branch history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ForgeAgent
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+
+      - name: Run headless ForgeAgent CI Review
+        id: forge_review
+        continue-on-error: true
+        env:
+          OPENAI_API_KEY: ${{ secrets.FORGE_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.FORGE_BASE_URL }}
+          FORGE_MODEL: ${{ secrets.FORGE_MODEL }}
+          FORGE_PROVIDER: openai
+        run: |
+          set +e
+          forge ci review \
+            --base "origin/${{ github.base_ref }}" \
+            --format markdown \
+            --fail-on high \
+            --output forge-review.md
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Post or update PR Review comment
+        if: always() && hashFiles('forge-review.md') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- forge-agent-ci-review -->';
+            const body = marker + '\n' + fs.readFileSync('forge-review.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number,
+              per_page: 50,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Enforce CI review exit code
+        run: |
+          rc="${{ steps.forge_review.outputs.exit_code }}"
+          echo "ForgeAgent CI review exited with code $rc"
+          if [ "$rc" != "0" ]; then
+            exit "$rc"
+          fi

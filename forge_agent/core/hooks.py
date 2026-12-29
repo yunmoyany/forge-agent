@@ -404,6 +404,7 @@ class SecurityPolicyHook:
         is_windows: bool | None = None,
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
         allow_container_secrets: bool = False,
+        mcp_server_policies: dict[str, str] | None = None,
     ) -> None:
         self.require_approval_for_edits = require_approval_for_edits
         self.read_only_tools: set[str] = set(read_only_tools or set())
@@ -414,10 +415,45 @@ class SecurityPolicyHook:
         self.is_windows: bool | None = is_windows
         self.deny_data_dirs: tuple[Path, ...] = tuple(Path(p) for p in (deny_data_dirs or ()))
         self.allow_container_secrets: bool = bool(allow_container_secrets)
+        self.mcp_server_policies: dict[str, str] = {}
+        for k, v in (mcp_server_policies or {}).items():
+            clean_v = str(v or "default").strip().lower()
+            if clean_v not in {"default", "read_only", "require_approval", "deny"}:
+                clean_v = "default"
+            raw_k = str(k or "").strip()
+            if raw_k:
+                self.mcp_server_policies[raw_k] = clean_v
+                safe_k = "".join(c if c.isalnum() or c == "_" else "_" for c in raw_k).lower()
+                if safe_k:
+                    self.mcp_server_policies.setdefault(safe_k, clean_v)
         if permission_mode in {"strict", "default", "auto", "turbo"}:
             self.permission_mode = permission_mode
         else:
             self.permission_mode = "default" if require_approval_for_edits else "turbo"
+
+    def _resolve_mcp_policy(self, tool_name: str, arguments: dict[str, Any] | None = None) -> str:
+        """Resolve per-server MCP policy (`default | read_only | require_approval | deny`)."""
+        if not self.mcp_server_policies:
+            return "default"
+        if tool_name in self.mcp_server_policies:
+            return self.mcp_server_policies[tool_name]
+        if tool_name.startswith("mcp__"):
+            rest = tool_name[5:]
+            server_part = rest.split("__", 1)[0]
+            safe_srv = "".join(c if c.isalnum() or c == "_" else "_" for c in server_part).lower()
+            if server_part in self.mcp_server_policies:
+                return self.mcp_server_policies[server_part]
+            if safe_srv in self.mcp_server_policies:
+                return self.mcp_server_policies[safe_srv]
+        if tool_name == "mcp_read_resource" and isinstance(arguments, dict):
+            srv = str(arguments.get("server") or "").strip()
+            if srv:
+                if srv in self.mcp_server_policies:
+                    return self.mcp_server_policies[srv]
+                safe_srv = "".join(c if c.isalnum() or c == "_" else "_" for c in srv).lower()
+                if safe_srv in self.mcp_server_policies:
+                    return self.mcp_server_policies[safe_srv]
+        return "default"
 
     def _is_denied_secret_path(self, raw_path: str) -> bool:
         if not raw_path:
@@ -538,17 +574,66 @@ class SecurityPolicyHook:
             user_rule = self._check_user_permission_rules(tool_name, arguments)
             if user_rule is not None and user_rule.action == HookAction.DENY:
                 return user_rule
+            if tool_name == "mcp_read_resource":
+                res_pol = self._resolve_mcp_policy(tool_name, arguments)
+                if res_pol == "deny":
+                    return HookDecision(
+                        action=HookAction.DENY,
+                        reason=f"MCP resource access denied by server policy ('deny').",
+                        risk_level="high",
+                    )
+                if res_pol == "require_approval":
+                    if self.plan_only:
+                        return HookDecision(
+                            action=HookAction.DENY,
+                            reason="Plan Mode is active (read-only): approval-gated MCP resource access is disabled.",
+                            risk_level="high",
+                        )
+                    if user_rule is not None:
+                        return user_rule
+                    return HookDecision(
+                        action=HookAction.REQUIRE_APPROVAL,
+                        reason="MCP resource read requires approval under server policy ('require_approval').",
+                        risk_level="medium",
+                    )
             return HookDecision(
                 action=HookAction.ALLOW,
                 reason="Read-only inspection or context-isolated helper tool.",
                 risk_level="low",
             )
 
-        # 2b. External MCP tools: allow if explicitly annotated readOnlyHint=true, else DENY in plan_only / require approval
+        # 2b. External MCP tools: enforce per-server policy (`deny` / `read_only` / `require_approval` / `default`)
         if tool_name.startswith("mcp__"):
             user_rule = self._check_user_permission_rules(tool_name, arguments)
             if user_rule is not None and user_rule.action == HookAction.DENY:
                 return user_rule
+            server_policy = self._resolve_mcp_policy(tool_name, arguments)
+            if server_policy == "deny":
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=f"External MCP tool '{tool_name}' is blocked by server policy ('deny').",
+                    risk_level="high",
+                )
+            if server_policy == "read_only" and tool_name not in self.read_only_tools:
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=f"External MCP tool '{tool_name}' is blocked by server policy ('read_only').",
+                    risk_level="high",
+                )
+            if server_policy == "require_approval":
+                if self.plan_only:
+                    return HookDecision(
+                        action=HookAction.DENY,
+                        reason=f"Plan Mode is active (read-only): restricted MCP tool '{tool_name}' is disabled.",
+                        risk_level="high",
+                    )
+                if user_rule is not None:
+                    return user_rule
+                return HookDecision(
+                    action=HookAction.REQUIRE_APPROVAL,
+                    reason=f"External MCP tool '{tool_name}' requires approval under server policy ('require_approval').",
+                    risk_level="medium",
+                )
             if tool_name in self.read_only_tools:
                 return HookDecision(
                     action=HookAction.ALLOW,

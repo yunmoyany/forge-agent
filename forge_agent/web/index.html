@@ -1058,6 +1058,7 @@
       <!-- Detail Pane (Connected Server Inspection) -->
       <div class="skill-sheet-body" id="mcpSheetDetailPane" style="display:none;">
         <div id="mcpDetailError" class="test-box"></div>
+        <div id="mcpDetailHealthBar" style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px;"></div>
         <div class="skills-sec-head" style="margin-bottom:4px;">
           <div class="skills-sec-title"><span>已发现工具</span><span class="skills-sec-count" id="mcpDetailToolsCount">0</span></div>
         </div>
@@ -1087,6 +1088,15 @@
                 <option value="http">http（Streamable HTTP）</option>
               </select>
             </div>
+          </div>
+          <div>
+            <label>权限策略 (Server Policy)</label>
+            <select id="mcpPolicy">
+              <option value="default">default（按 readOnlyHint 判定）</option>
+              <option value="read_only">read_only（仅允许只读工具）</option>
+              <option value="require_approval">require_approval（全部工具需审批）</option>
+              <option value="deny">deny（完全禁用该服务工具）</option>
+            </select>
           </div>
           <div id="mcpStdioFields" style="display:flex;flex-direction:column;gap:10px;">
             <div class="row">
@@ -4111,6 +4121,7 @@
       if (prefill) {
         $('mcpName').value = prefill.name || '';
         $('mcpTransport').value = prefill.transport || 'stdio';
+        if ($('mcpPolicy')) $('mcpPolicy').value = prefill.policy || 'default';
         $('mcpCommand').value = prefill.command || '';
         $('mcpArgs').value = prefill.args || '';
         $('mcpCwd').value = prefill.cwd || '';
@@ -4118,6 +4129,7 @@
         $('mcpHeaders').value = prefill.headers || '';
       } else if (tab === 'add') {
         $('mcpName').value = '';
+        if ($('mcpPolicy')) $('mcpPolicy').value = 'default';
         $('mcpCommand').value = '';
         $('mcpArgs').value = '';
         $('mcpCwd').value = '';
@@ -4142,27 +4154,74 @@
       $('mcpSheetDetailFoot').style.display = 'flex';
       $('mcpSheetTitle').textContent = s.name;
       $('mcpSheetBadge').textContent = `${s.transport || 'stdio'} · ${s.status}`;
-      $('mcpSheetSub').textContent = s.status === 'connected' ? '已连接并动态挂载至工具注册表' : '连接异常，请检查服务配置';
+      $('mcpSheetSub').textContent = s.status === 'degraded'
+        ? '熔断隔离中（连续故障自动降级，避免拖死主循环）'
+        : (s.status === 'connected' ? '已连接并动态挂载至工具注册表' : '连接异常，请检查服务配置');
       const errBox = $('mcpDetailError');
-      if (s.error) {
+      const h = s.health || {};
+      const errMsg = s.error || h.last_error || '';
+      if (errMsg) {
         errBox.className = 'test-box show err';
-        errBox.textContent = s.error;
+        errBox.textContent = errMsg;
       } else {
         errBox.className = 'test-box';
         errBox.textContent = '';
       }
+      const healthBar = $('mcpDetailHealthBar');
+      if (healthBar) {
+        const cState = h.state || (s.status === 'connected' ? 'closed' : 'error');
+        const cLabel = cState === 'open'
+          ? `熔断隔离 (OPEN · ${Number(h.retry_after_s || 0).toFixed(0)}s 后探测)`
+          : (cState === 'half_open' ? '半开探测 (HALF-OPEN)' : (cState === 'closed' ? '熔断正常 (CLOSED)' : '连接异常'));
+        const cCls = cState === 'closed' ? 'ok' : (cState === 'half_open' ? 'warn' : 'err');
+        const totalCalls = Number(h.total_calls || 0);
+        const failPct = (Number(h.failure_rate || 0) * 100).toFixed(1);
+        const avgMs = Number(h.avg_latency_ms || 0).toFixed(0);
+        const curPol = s.policy || 'default';
+        const resetBtn = (cState === 'open' || cState === 'half_open' || Number(h.consecutive_failures || 0) > 0)
+          ? `<button type="button" class="skill-install-btn" data-action="reset-mcp-circuit" data-arg="${esc(s.name)}">重置熔断</button>`
+          : '';
+        healthBar.innerHTML = `
+          <div class="skill-md-card" style="padding:10px 12px;display:flex;flex-direction:column;gap:8px;">
+            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
+              <span class="pill ${cCls}" style="font-size:11px;">${esc(cLabel)}</span>
+              <span style="font-size:11.5px;color:var(--ink-2);font-family:var(--mono);">调用 ${totalCalls} · 失败率 ${failPct}% · 均耗时 ${avgMs}ms</span>
+              ${resetBtn}
+            </div>
+            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;">
+              <span style="font-size:12px;color:var(--ink-2);">服务端权限策略</span>
+              <select data-change-action="update-mcp-policy" data-arg="${esc(s.name)}" style="max-width:240px;font-size:12px;">
+                <option value="default" ${curPol === 'default' ? 'selected' : ''}>default（按 readOnlyHint）</option>
+                <option value="read_only" ${curPol === 'read_only' ? 'selected' : ''}>read_only（仅只读工具）</option>
+                <option value="require_approval" ${curPol === 'require_approval' ? 'selected' : ''}>require_approval（全部需审批）</option>
+                <option value="deny" ${curPol === 'deny' ? 'selected' : ''}>deny（全部拒绝）</option>
+              </select>
+            </div>
+          </div>
+        `;
+      }
       const tools = s.tools || [];
       $('mcpDetailToolsCount').textContent = `${tools.length} 个工具`;
       $('mcpDetailToolsList').innerHTML = tools.length
-        ? tools.map(t => `
+        ? tools.map(t => {
+            const tm = t.metrics || {};
+            const tCalls = Number(tm.calls || 0);
+            const tFailPct = (Number(tm.failure_rate || 0) * 100).toFixed(1);
+            const tAvgMs = Number(tm.avg_latency_ms || 0).toFixed(0);
+            const metricLine = tCalls > 0
+              ? `<div style="margin-top:5px;font-size:11px;color:var(--ink-3);font-family:var(--mono);">调用 ${tCalls} 次 · 均耗时 ${tAvgMs}ms · 失败率 ${tFailPct}%${tm.short_circuited ? ` · 熔断拦截 ${tm.short_circuited}` : ''}</div>`
+              : `<div style="margin-top:5px;font-size:11px;color:var(--ink-3);font-family:var(--mono);">暂无调用记录 · 延迟 0ms · 失败率 0.0%</div>`;
+            return `
             <div class="skill-md-card" style="padding:11px 13px;">
               <div class="row" style="justify-content:space-between;margin-bottom:4px;">
-                <span style="font-family:var(--mono);font-size:12.5px;font-weight:600;color:var(--ink);">mcp__${esc(s.name)}__${esc(t.name)}</span>
+                <span style="font-family:var(--mono);font-size:12.5px;font-weight:600;color:var(--ink);">${esc(t.qualified_name || ('mcp__' + s.name + '__' + t.name))}</span>
                 <span class="pill ${t.read_only ? 'ok' : 'warn'}" style="font-size:10px;">${t.read_only ? '只读自动放行' : '需审批'}</span>
               </div>
               <div style="font-size:12px;color:var(--ink-2);line-height:1.5;">${esc(t.description || '无描述')}</div>
+              ${metricLine}
             </div>
-          `).join('')
+          `;
+          }).join('')
         : '<div class="empty-subtle">该服务尚未暴露任何工具</div>';
       $('mcpSheetBackdrop').classList.add('open');
     };
@@ -4194,9 +4253,17 @@
         } else {
           box.innerHTML = filteredServers.map(s => {
             const ok = s.status === 'connected';
+            const degraded = s.status === 'degraded';
+            const h = s.health || {};
+            const pol = s.policy || 'default';
             const tools = s.tools || [];
             const toolChips = tools.slice(0, 4).map(t => `<span>${esc(t.name)}</span>`).join('');
             const moreChip = tools.length > 4 ? `<span>+${tools.length - 4}</span>` : '';
+            const statsNote = Number(h.total_calls || 0) > 0
+              ? ` · ${h.total_calls} 次调用 · 均 ${Number(h.avg_latency_ms || 0).toFixed(0)}ms · 失败 ${(Number(h.failure_rate || 0) * 100).toFixed(1)}%`
+              : '';
+            const polTag = pol !== 'default' ? `<span class="skill-src-tag custom">${esc(pol)}</span>` : '';
+            const degTag = degraded ? `<span class="skill-src-tag" style="color:var(--rose);">熔断</span>` : '';
             return `
               <div class="skill-card" data-action="open-mcp-detail" data-arg="${esc(s.name)}">
                 <div class="skill-icon ${ok ? 'tone-emerald' : 'tone-warm'}">
@@ -4207,11 +4274,12 @@
                     <span class="dot ${ok ? '' : 'err'}"></span>
                     <span class="skill-card-name" style="font-family:var(--mono);">${esc(s.name)}</span>
                     <span class="skill-src-tag">${esc(s.transport || 'stdio')}</span>
+                    ${polTag}${degTag}
                   </div>
                   <div class="skill-card-desc">${
                     s.error
                       ? esc(s.error)
-                      : `已连接 · 暴露 ${tools.length} 个工具（点击查看工具契约与权限级别）`
+                      : `${degraded ? '熔断隔离中' : '已连接'} · 暴露 ${tools.length} 个工具${statsNote}`
                   }</div>
                   ${toolChips ? `<div class="skill-card-tags">${toolChips}${moreChip}</div>` : ''}
                 </div>
@@ -4294,16 +4362,46 @@
       }
     };
 
+    window.updateMcpPolicy = async (name, policy) => {
+      try {
+        await api(`/api/mcp/servers/${encodeURIComponent(name)}/policy`, {
+          method: 'PATCH',
+          body: JSON.stringify({ policy }),
+        });
+        await refreshCapabilities();
+        if (selectedMcpServer && selectedMcpServer.name === name) {
+          openMcpDetailSheet(name);
+        }
+        showToast(`已更新 MCP "${name}" 策略为 ${policy}`, 'ok');
+      } catch (e) {
+        showToast('更新 MCP 策略失败: ' + e.message, 'err');
+      }
+    };
+
+    window.resetMcpCircuit = async (name) => {
+      try {
+        await api(`/api/mcp/servers/${encodeURIComponent(name)}/reset-circuit`, { method: 'POST' });
+        await refreshCapabilities();
+        if (selectedMcpServer && selectedMcpServer.name === name) {
+          openMcpDetailSheet(name);
+        }
+        showToast(`已重置 MCP "${name}" 熔断器`, 'ok');
+      } catch (e) {
+        showToast('重置熔断器失败: ' + e.message, 'err');
+      }
+    };
+
     async function connectCustomMcpForm() {
       const box = $('mcpAddStatus');
       const name = $('mcpName').value.trim();
       const transport = $('mcpTransport').value;
+      const policy = ($('mcpPolicy')?.value || 'default').trim();
       if (!name) {
         box.className = 'test-box show err';
         box.textContent = '请填写插件名称。';
         return;
       }
-      const payload = { name, transport };
+      const payload = { name, transport, policy };
       if (transport === 'stdio') {
         const command = $('mcpCommand').value.trim();
         if (!command) { box.className = 'test-box show err'; box.textContent = '请填写启动命令 (如 npx / python)。'; return; }
@@ -7885,6 +7983,7 @@
         case 'install-rec-skill': installRecommendedSkill(a1); break;
         case 'open-mcp-detail': openMcpDetailSheet(a1); break;
         case 'disconnect-mcp': disconnectMcp(a1); break;
+        case 'reset-mcp-circuit': resetMcpCircuit(a1); break;
         case 'open-mcp-template': openMcpTemplate(a1); break;
         case 'enable-demo-mcp': toggleDemoMcp(true); break;
         case 'toggle-archive-session': toggleArchiveSession(a1, a2 === '1'); break;
@@ -7916,6 +8015,7 @@
       if (action === 'toggle-provider-enabled') toggleProviderEnabled(a1, Boolean(el.checked));
       else if (action === 'toggle-skill-enabled') toggleSkillEnabled(a1, Boolean(el.checked));
       else if (action === 'toggle-demo-mcp') toggleDemoMcp(Boolean(el.checked));
+      else if (action === 'update-mcp-policy') updateMcpPolicy(a1, String(el.value || 'default'));
     });
 
     document.addEventListener('mousedown', (e) => {

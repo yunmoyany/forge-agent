@@ -259,6 +259,7 @@ def assemble_harness(
                 effective_denied_tools.append(sub_t)
 
     is_windows_sandbox = bool(sandbox.mode == "local" and sys.platform == "win32")
+    mcp_policies = mcp_manager.server_policies() if mcp_manager is not None else None
     security_hook = SecurityPolicyHook(
         require_approval_for_edits=require_approval_for_edits,
         read_only_tools=registry.read_only_names(),
@@ -270,6 +271,7 @@ def assemble_harness(
         is_windows=is_windows_sandbox,
         deny_data_dirs=(data_dir,),
         allow_container_secrets=allow_container_secrets,
+        mcp_server_policies=mcp_policies,
     )
 
     def _check_web_fetch_redirect(original_url: str, next_url: str) -> tuple[bool, str]:

@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal, Protocol, TypeVar
 
 import httpx
 
 from forge_agent import __version__
+from forge_agent.core.redaction import redact_text
 from forge_agent.sandbox.local import (
     attach_windows_process_job,
     build_scrubbed_env,
@@ -27,6 +30,156 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 _MAX_MCP_PAGES = 20
 _MAX_STDIO_FRAME_BYTES = 10 * 1024 * 1024  # 10 MB max single JSON-RPC stdio line
 _T = TypeVar("_T")
+
+MCPPolicyMode = Literal["default", "read_only", "require_approval", "deny"]
+VALID_MCP_POLICIES: tuple[str, ...] = ("default", "read_only", "require_approval", "deny")
+
+
+def normalize_mcp_policy(raw: str | None) -> MCPPolicyMode:
+    val = (raw or "default").strip().lower()
+    if val in VALID_MCP_POLICIES:
+        return val  # type: ignore[return-value]
+    return "default"
+
+
+def normalize_mcp_server_key(name: str) -> str:
+    return "".join(c if c.isalnum() or c == "_" else "_" for c in (name or "")).lower()
+
+
+@dataclass(slots=True)
+class MCPCircuitBreaker:
+    """Per-MCP-server circuit breaker (`closed` -> `open` -> `half_open`) preventing runaway stalls."""
+
+    threshold: int = 3
+    cooldown_s: float = 60.0
+    state: Literal["closed", "open", "half_open"] = "closed"
+    consecutive_failures: int = 0
+    total_failures: int = 0
+    opened_count: int = 0
+    short_circuited_count: int = 0
+    last_error: str = ""
+    _open_until_mono: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.threshold = max(1, min(20, int(self.threshold or 3)))
+        self.cooldown_s = max(1.0, min(3600.0, float(self.cooldown_s or 60.0)))
+
+    def allow_request(self, now: float | None = None) -> tuple[bool, float]:
+        ts = time.monotonic() if now is None else now
+        if self.state == "closed":
+            return True, 0.0
+        if self.state == "open":
+            if ts >= self._open_until_mono:
+                self.state = "half_open"
+                return True, 0.0
+            self.short_circuited_count += 1
+            return False, max(0.0, self._open_until_mono - ts)
+        return True, 0.0
+
+    def record_success(self) -> None:
+        self.state = "closed"
+        self.consecutive_failures = 0
+        self._open_until_mono = 0.0
+
+    def record_failure(self, error: str = "", now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        self.consecutive_failures += 1
+        self.total_failures += 1
+        if error:
+            self.last_error = redact_text(str(error))[:300]
+        if self.state == "half_open" or self.consecutive_failures >= self.threshold:
+            self.state = "open"
+            self.opened_count += 1
+            self._open_until_mono = ts + self.cooldown_s
+            return True
+        return False
+
+    def reset(self) -> None:
+        self.state = "closed"
+        self.consecutive_failures = 0
+        self._open_until_mono = 0.0
+        self.last_error = ""
+
+    def snapshot(self, now: float | None = None) -> dict[str, Any]:
+        ts = time.monotonic() if now is None else now
+        eff_state = self.state
+        retry_after = 0.0
+        if self.state == "open":
+            rem = self._open_until_mono - ts
+            if rem <= 0.0:
+                eff_state = "half_open"
+            else:
+                retry_after = round(rem, 1)
+        return {
+            "state": eff_state,
+            "consecutive_failures": self.consecutive_failures,
+            "threshold": self.threshold,
+            "cooldown_s": self.cooldown_s,
+            "retry_after_s": retry_after,
+            "total_failures": self.total_failures,
+            "opened_count": self.opened_count,
+            "short_circuited_count": self.short_circuited_count,
+            "last_error": self.last_error,
+        }
+
+
+@dataclass(slots=True)
+class MCPToolMetrics:
+    """Per-tool runtime call latency and failure-rate telemetry."""
+
+    calls: int = 0
+    failures: int = 0
+    timeouts: int = 0
+    short_circuited: int = 0
+    total_latency_ms: float = 0.0
+    last_latency_ms: int = 0
+    last_error: str = ""
+    last_called_at: str = ""
+
+    def record(
+        self,
+        latency_ms: int,
+        *,
+        ok: bool,
+        timed_out: bool = False,
+        short_circuited: bool = False,
+        error: str = "",
+    ) -> None:
+        self.calls += 1
+        self.last_latency_ms = max(0, int(latency_ms))
+        self.total_latency_ms += float(self.last_latency_ms)
+        if not ok:
+            self.failures += 1
+        if timed_out:
+            self.timeouts += 1
+        if short_circuited:
+            self.short_circuited += 1
+        if error:
+            self.last_error = redact_text(str(error))[:240]
+        elif ok:
+            self.last_error = ""
+        self.last_called_at = datetime.now(timezone.utc).isoformat()
+
+    @property
+    def avg_latency_ms(self) -> float:
+        return round(self.total_latency_ms / self.calls, 1) if self.calls > 0 else 0.0
+
+    @property
+    def failure_rate(self) -> float:
+        return round(self.failures / self.calls, 4) if self.calls > 0 else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "calls": self.calls,
+            "failures": self.failures,
+            "timeouts": self.timeouts,
+            "short_circuited": self.short_circuited,
+            "failure_rate": self.failure_rate,
+            "avg_latency_ms": self.avg_latency_ms,
+            "last_latency_ms": self.last_latency_ms,
+            "last_error": self.last_error,
+            "last_called_at": self.last_called_at,
+        }
 
 
 @dataclass(slots=True)
@@ -41,6 +194,9 @@ class MCPServerConfig:
     headers: dict[str, str] = field(default_factory=dict)
     timeout: float = 30.0
     enabled: bool = True
+    policy: MCPPolicyMode = "default"
+    circuit_breaker_threshold: int = 3
+    circuit_breaker_cooldown_s: float = 60.0
 
 
 @dataclass(slots=True)
@@ -331,6 +487,7 @@ class StdioMCPClient:
                     "capabilities": {},
                     "clientInfo": {"name": "forge-agent", "version": __version__},
                 },
+                timeout_override=max(self.config.timeout, 5.0),
             )
             self.server_info = init_res.get("serverInfo") or {}
             await self._notify("notifications/initialized", {})
@@ -449,7 +606,13 @@ class StdioMCPClient:
             payload["params"] = params
         await self._send_json(payload)
 
-    async def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
         req_id = self._next_id
         self._next_id += 1
         loop = asyncio.get_running_loop()
@@ -461,12 +624,13 @@ class StdioMCPClient:
             payload["params"] = params
         await self._send_json(payload)
 
+        eff_timeout = self.config.timeout if timeout_override is None else timeout_override
         try:
-            resp = await asyncio.wait_for(fut, timeout=self.config.timeout)
+            resp = await asyncio.wait_for(fut, timeout=eff_timeout)
         except asyncio.TimeoutError as exc:
             self._pending.pop(req_id, None)
             raise TimeoutError(
-                f"MCP stdio request '{method}' to '{self.config.name}' timed out after {self.config.timeout}s."
+                f"MCP stdio request '{method}' to '{self.config.name}' timed out after {eff_timeout}s."
             ) from exc
 
         if "error" in resp and resp["error"] is not None:

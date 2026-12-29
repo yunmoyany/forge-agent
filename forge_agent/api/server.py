@@ -56,6 +56,7 @@ from forge_agent.api.schemas import (
     ToggleSkillRequest,
     UpdateGlobalSettingsRequest,
     UpdateLLMConfigRequest,
+    UpdateMCPServerPolicyRequest,
     UpdateProviderModelLimitsRequest,
     UpdateProviderRequest,
     UpdateSessionRequest,
@@ -1495,6 +1496,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             url=req.url.strip(),
             headers=req.headers,
             timeout=req.timeout,
+            policy=req.policy,
+            circuit_breaker_threshold=req.circuit_breaker_threshold,
+            circuit_breaker_cooldown_s=req.circuit_breaker_cooldown_s,
         )
         try:
             tools = await mcp_manager.connect_server(server_cfg)
@@ -1503,6 +1507,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"MCP connect failed: {exc}") from exc
         return {
             "server": server_cfg.name,
+            "policy": server_cfg.policy,
             "tools": [
                 {
                     "name": t.name,
@@ -1563,6 +1568,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"MCP server '{name}' not connected")
         mcp_manager.save_configs_to_file(user_mcp_path)
         return {"server": name, "status": "disconnected"}
+
+    @app.patch("/api/mcp/servers/{name}/policy")
+    async def update_mcp_server_policy(name: str, req: UpdateMCPServerPolicyRequest) -> dict[str, Any]:
+        try:
+            pol = mcp_manager.set_server_policy(name, req.policy)
+            mcp_manager.save_configs_to_file(user_mcp_path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"server": name, "policy": pol, "servers": mcp_manager.status_summary()}
+
+    @app.post("/api/mcp/servers/{name}/reset-circuit")
+    async def reset_mcp_server_circuit(name: str) -> dict[str, Any]:
+        try:
+            health = mcp_manager.reset_circuit(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"server": name, "health": health, "servers": mcp_manager.status_summary()}
 
     @app.get("/api/mcp/resources")
     async def list_mcp_resources() -> dict[str, Any]:

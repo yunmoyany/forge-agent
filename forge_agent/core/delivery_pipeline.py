@@ -275,6 +275,28 @@ class ReviewSelfHealPipeline:
             except Exception:
                 pass
 
+        async def _execute_verify_cmd() -> tuple[bool, str]:
+            vdecision = verify_policy.evaluate("run_bash", {"command": clean_verify})
+            policy_blocked = vdecision.action == HookAction.DENY or (
+                vdecision.action == HookAction.REQUIRE_APPROVAL and self.permission_mode == "strict"
+            )
+            if policy_blocked:
+                return (
+                    False,
+                    redact_text(
+                        f"Verification command blocked by security policy ({vdecision.action.value}): {vdecision.reason}"
+                    )[:1200],
+                )
+            try:
+                cmd_res = await active_sandbox.run_command(clean_verify, timeout=90)
+                ok = cmd_res.exit_code == 0 and not getattr(cmd_res, "timed_out", False)
+                combined_out = "\n".join(
+                    part for part in (cmd_res.stdout.strip(), cmd_res.stderr.strip()) if part
+                )
+                return ok, redact_text(combined_out)[:1200]
+            except Exception as exc:
+                return False, redact_text(f"Verification error: {exc}")[:1000]
+
         for round_num in range(1, bounded_fix_rounds + 2):
             r_t0 = time.perf_counter()
             rev_instructions = instructions
@@ -309,12 +331,41 @@ class ReviewSelfHealPipeline:
                 cost_usd=round_cost,
             )
 
-            # Empty diff cannot be healed by a fix loop.
+            # Empty diff: on round 1 there is nothing to heal; after a fix attempt (`fix_attempts > 0`),
+            # an empty diff means the worker cleanly reverted the buggy change back to HEAD — verify and converge!
             if not rev.diff_hash:
+                if fix_attempts > 0:
+                    if clean_verify and last_verify_passed is None:
+                        entry.verify_passed, entry.verify_output = await _execute_verify_cmd()
+                        last_verify_passed = entry.verify_passed
+                        last_verify_note = entry.verify_output
+                    if not (clean_verify and last_verify_passed is False):
+                        entry.verdict = "approve"
+                        entry.summary = (
+                            "Working tree diff is clean after autofix and verification passed."
+                            if clean_verify
+                            else "Working tree diff is clean after autofix."
+                        )
+                        converged = True
+                    else:
+                        converged = False
+                else:
+                    converged = rev.verdict == "approve"
                 entry.latency_ms = int((time.perf_counter() - r_t0) * 1000)
                 rounds.append(entry)
-                converged = rev.verdict == "approve"
                 break
+
+            # If a verify_cmd was requested and has not yet been checked, run it before allowing convergence
+            # so a clean-looking review cannot falsely pass while deterministic tests fail.
+            if (
+                clean_verify
+                and last_verify_passed is None
+                and rev.blocking_count == 0
+                and rev.verdict != "request_changes"
+            ):
+                entry.verify_passed, entry.verify_output = await _execute_verify_cmd()
+                last_verify_passed = entry.verify_passed
+                last_verify_note = entry.verify_output
 
             # Never converge when an explicit verify_cmd has failed and remains unpassed.
             verify_still_failing = bool(clean_verify and last_verify_passed is False)
@@ -397,26 +448,7 @@ class ReviewSelfHealPipeline:
                 entry.verify_output = redact_text(f"Worker fix failed: {exc}")[:1000]
 
             if clean_verify:
-                vdecision = verify_policy.evaluate("run_bash", {"command": clean_verify})
-                policy_blocked = vdecision.action == HookAction.DENY or (
-                    vdecision.action == HookAction.REQUIRE_APPROVAL and self.permission_mode == "strict"
-                )
-                if policy_blocked:
-                    entry.verify_passed = False
-                    entry.verify_output = redact_text(
-                        f"Verification command blocked by security policy ({vdecision.action.value}): {vdecision.reason}"
-                    )[:1200]
-                else:
-                    try:
-                        cmd_res = await active_sandbox.run_command(clean_verify, timeout=90)
-                        entry.verify_passed = cmd_res.exit_code == 0 and not getattr(cmd_res, "timed_out", False)
-                        combined_out = "\n".join(
-                            part for part in (cmd_res.stdout.strip(), cmd_res.stderr.strip()) if part
-                        )
-                        entry.verify_output = redact_text(combined_out)[:1200]
-                    except Exception as exc:
-                        entry.verify_passed = False
-                        entry.verify_output = redact_text(f"Verification error: {exc}")[:1000]
+                entry.verify_passed, entry.verify_output = await _execute_verify_cmd()
                 last_verify_passed = entry.verify_passed
                 last_verify_note = entry.verify_output
 

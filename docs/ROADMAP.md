@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52–v0.61 工程主线全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、[v0.58.0 · 037f35e](https://github.com/yunmoyany/forge-agent/commit/037f35e)、Harbor/TB30 修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890)、`v0.59.0`、[v0.60.0 · ec85430](https://github.com/yunmoyany/forge-agent/commit/ec85430)、`v0.61.0`）。下一阶段 `v0.62.0–v1.0.0` 跨模型可执行级详细规格书见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（前序规划 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)）。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
+**状态：v0.52–v0.62 工程主线全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、[v0.58.0 · 037f35e](https://github.com/yunmoyany/forge-agent/commit/037f35e)、Harbor/TB30 修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890)、`v0.59.0`、[v0.60.0 · ec85430](https://github.com/yunmoyany/forge-agent/commit/ec85430)、`v0.61.0` + 8 路全栈安全加固、`v0.62.0`）。下一阶段 `v1.0.0` 正式发布准出规格见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（前序规划 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)）。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
 
 > **验收口径（2026-12-29 起严格执行）**：后续里程碑**只走真实云端 API（`@pytest.mark.live`）与第三方外部权威基准检验**，不运行离线回归、不引用离线通过率；每次版本更新对应的外部真题选型与 4C4G 执行规范详见 [EXTERNAL_BENCHMARK_PLAYBOOK.md](EXTERNAL_BENCHMARK_PLAYBOOK.md)。早期误建的离线测试 `test_v57_episodic_memory.py` 已删除，相关摘要中的离线计数表述已清理。
 
@@ -20,7 +20,7 @@
 | v0.59 | P1（已完成） | 审查打回如何自动修到绿，多 Worker 如何一键无冲突合并？ | 审查-修复自愈闭环（[delivery_pipeline.py](../forge_agent/core/delivery_pipeline.py)）、原子批量采纳（[worker_handoff.py](../forge_agent/core/worker_handoff.py)）与 4 题真 API 实测（[test_live_api_v59_review_self_heal_and_batch_merge.py](../tests/test_live_api_v59_review_self_heal_and_batch_merge.py)） |
 | v0.60 | P1（观测台、回归对比与 TB30 干净隔离收官已完成；全量 106 题云端同跑可择机执行） | 如何可视化全部缓存/费用/审查指标并完成跨版本回归对比与干净 TB30 收口？ | 全局观测聚合与原生 SVG 观测弹窗、`GET /api/test-runs/compare` 逐题回归对比与暗色对比面板、TB30 干净隔离正式报告（**28/30 = 93.3%**，98.32% KV-Cache，0 误报/0 泄露，见 [EVAL_TERMINAL_BENCH_30.md](EVAL_TERMINAL_BENCH_30.md)）与 102 题真 API 题库 |
 | v0.61 | P1（已完成） | 如何量化证明 Harness 增益并减少长程任务反复试错？ | 结构化 `Failure Reflexion` 反思、按角色多模型分级路由、Harbor 消融档位切换与 `--compare-json` 成对对比引擎、106 题真 API 题库（[test_live_api_v61_reflexion_and_routing.py](../tests/test_live_api_v61_reflexion_and_routing.py)） |
-| v0.62 | P2（已规划） | 如何无缝嵌入 GitHub Actions CI 门禁并加固 MCP 容错？ | `forge ci review/autofix` 无头命令、PR 审查模板与 MCP 熔断治理（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#3-v0620--无头-ci--github-pr-自动化机器人与-mcp-插件治理)） |
+| v0.62 | P2（已完成） | 如何无缝嵌入 GitHub Actions CI 门禁并加固 MCP 容错？ | `forge ci review/autofix` 无头门禁、PR 审查模板、MCP 熔断器/遥测/分服务策略与 130 题真 API 题库（[test_live_api_v62_headless_ci_and_mcp.py](../tests/test_live_api_v62_headless_ci_and_mcp.py)） |
 | v1.0.0 | P0（已规划） | 如何完成 1.0 正式版发布、双端打包与完整基准白皮书？ | 110+ 题全量云端大通关、Win/Linux 双端终验与 Release 正式发布（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#4-v100--正式版发布双端打包终验与公开基准白皮书)） |
 
 **已有证据**　[v0.53 真实工单评测报告](EVAL_V53.md)与[84 条脱敏数据](eval-v53.csv)记录了 12 道公开历史真实工单（72 条）与 8/9 文件发票阈值对照（12 条）在 `deepseek-v4.1-flash-1214` 下的 `baseline_react` vs `adaptive_harness` 成对三轮实测，以及将遗留静态 `16k` 压缩阈值修复为按模型上下文窗口动态 `60% / 512k` 后的全量复测前后对照（`adaptive_harness` 严格通过由 14/36=38.9% 升至 **23/36=63.9%**、未命中降 **50.1%**、三轮均通过达 **7/12=58.3%** 反超 `baseline_react` 4/12=33.3%，`baseline_react` 严格通过 24/36=66.7%）。[v0.52 真实开发缓存报告](CACHE_V52.md)与[逐轮脱敏数据](cache-v52.csv)记录了冻结提交 `a4754cb` 上 4 类真实开发场景 × 3 轮的 `v0.51.0` vs `v0.52.0` 云端对照（`deepseek-v4.1-flash-1214` 连续开发热缓存由 94.378% 升至 **96.409%** 达标，`qwen4-35b-a3b` 达 100% 零客户端前缀失效且费用降 20.3%，因 256-token 服务端分页粒度停在 94.526%）。此前[本地缓存报告](CACHE.md)记录了 40 轮固定回放（热缓存 96.014%），另有一份 [14 题历史评测](BENCHMARK_REPORT.md)。各组条件不同，分开保留。
@@ -175,6 +175,15 @@
 
 **验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_git_subagent_approval_mentions.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **126 题**，122 → 126）。本地阿里云 `deepseek-v4.1-flash-1214` 干净单批次实测 **4 passed in 17.31s**（覆盖 `core.fsmonitor`/`diff.external` 恶意仓库配置下 Plan 模式真实 LLM 只读检查且标记文件零生成、`@app.py`/`@diff` 密钥脱敏与真实 LLM 提及问答不泄露明文、DB 锁库异常下 Fail-Closed 拒绝及 default 模式真实 HITL 拒绝写入后模型恢复读取、Worker 真实 LLM 执行中被 `permission_store` DENY 规则拦截 `forbidden/*` 写入同时完成 `allowed_report.txt` 允许写入的正反双向验证）；既有第 6 路本地真 API 回归 **4 passed in 24.85s**、v59 审查自愈/并行 Worker/批量合并本地真 API 回归 **4 passed in 104.32s**。腾讯云 `tx4c4g` Linux 以 `suite="live"`、`target="tests/test_live_api_v61_git_subagent_approval_mentions.py"` 复验，commit `4cbab775`，结果 **`4 passed in 9.11s`**（`exit_code=0`），运行 ID **`tr_20261229_113406_fdc5ed`**。真实云端题库由 **122 → 126 题**。
 
+## v0.62 · 无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理（126 → 130 题真 API）
+
+- [x] **C1　无头 CI 门禁引擎与 CLI 子命令（`forge ci review` / `forge ci autofix`）。** 新增 [ci_gate.py](../forge_agent/core/ci_gate.py) 并扩展 [cli.py](../forge_agent/cli.py) 与 [delivery_pipeline.py](../forge_agent/core/delivery_pipeline.py)：支持 `--base` 分支合并基线安全 Diff 采集（`SAFE_GIT_GLOBAL_FLAGS` + `SAFE_GIT_DIFF_FLAGS` + ref 防参数注入先行校验）、`--fail-on critical|high|medium|low|none` 严重度门禁（通过退出 `0`、阻断退出 `2`、错误退出 `1`）、GitHub PR Comment 友好 Markdown 与纯 JSON 输出（全链路 `redact_text` 脱敏）；`forge ci autofix` 驱动 `ReviewSelfHealPipeline` 自动修复并在首轮未报阻塞时强制校验 `verify_cmd`，同时修复 Worker 干净回滚至 `HEAD` 空 diff 时的收敛判定；新增 [.github/workflows/forge-pr-review.yml.example](../.github/workflows/forge-pr-review.yml.example) 无硬编码密钥 PR 审查模板。
+- [x] **C2　MCP 熔断器、工具延迟/失败率遥测与分服务权限策略。** 扩展 [client.py](../forge_agent/mcp/client.py)、[manager.py](../forge_agent/mcp/manager.py)、[hooks.py](../forge_agent/core/hooks.py) 与 [factory.py](../forge_agent/core/factory.py)：为每个 MCP Server 增加 `MCPCircuitBreaker`（`closed → open → half_open`，连续超时/崩溃达阈值自动隔离并在冷却期内毫秒级快速失败，同时给 `initialize` 握手设置冷启动超时下限）与 `MCPToolMetrics`（逐工具统计调用次数、超时/熔断数、失败率与平均延迟）；按 Server 粒度支持 `default` / `read_only` / `require_approval` / `deny` 策略（持久化至 `mcp_servers.json` 并同时覆盖工具调用与 `mcp_read_resource`），且全部 MCP 工具/资源/Prompt 输出在边界强制 `redact_text` 脱敏。
+- [x] **C3　FastAPI 与 Web 工作台 MCP 治理接入。** 在 [schemas.py](../forge_agent/api/schemas.py) 与 [server.py](../forge_agent/api/server.py) 扩展 `POST /api/mcp/servers` 支持 `policy` 与熔断阈值参数，新增 `PATCH /api/mcp/servers/{name}/policy` 与 `POST /api/mcp/servers/{name}/reset-circuit`；在 [index.html](../forge_agent/web/index.html) MCP 插件卡片与详情页展示熔断状态、逐工具平均延迟/失败率、在线策略切换与一键重置熔断（零内联 `onclick`、全 `esc` 转义、零外部 CDN）。
+- [x] **C4　阿里云真 API 端到端验收（总题库 126 → 130 题）。** 新增 [test_live_api_v62_headless_ci_and_mcp.py](../tests/test_live_api_v62_headless_ci_and_mcp.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 端到端用例（`forge ci review` 阻断含 SQL/命令注入与硬编码秘钥的 PR 分支返回 `exit 2` 且零明文泄露、`forge ci autofix --verify-cmd` 自愈回归并 `pytest` 全绿退出 `0`、故障本地 stdio MCP 3 连超时触发熔断后主 Agent 不卡死自动降级完成任务、四档 MCP 策略矩阵 + HITL 审批 + 凭据脱敏 + REST/UI 校验）；同步将 Python 与桌面端各清单版本统一升至 `0.62.0`。
+
+**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（178.62s）**，`pytest --collect-only -q -m live` 实测收集 **130 题**（126 → 130）。
+
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（含全局工程铁律、SQLite 聚合查询、REST 契约、原生 SVG 观测台、Harbor 消融对照、无头 CI/PR 机器人、1.0 准出标准与可直接复制给其他 AI 模型执行的启动提示词）。
@@ -183,9 +192,9 @@
 - [x] **v0.58.0　编辑后毫秒级增量诊断闭环与跨文件影响面分析**（86 → 90 题真 API）
 - [x] **v0.59.0　审查-修复全自动自愈闭环与多 Worker 批量无冲突合并**（94 → 98 题真 API）
 - [x] **v0.60.0　全局观测台与云端回归对比**（98 → 102 题真 API 扩容与 4/4 云端验收完成；全量 102 题同跑受 TB30 4C4G 内存红线约束留待 TB30 结束后执行）
-- [x] **v0.61.0　Harness 消融实证、结构化失败反思与按角色多模型路由**（102 → 106 题真 API）
-- [ ] **v0.62.0　无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理**（106 → 110 题真 API）
-- [ ] **v1.0.0　1.0 正式版发布、双端打包终验与公开基准白皮书**（110+ 题单次连续大通关）
+- [x] **v0.61.0　Harness 消融实证、结构化失败反思与按角色多模型路由**（102 → 106 题，加 8 路深查加固扩至 126 题真 API）
+- [x] **v0.62.0　无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理**（126 → 130 题真 API）
+- [ ] **v1.0.0　1.0 正式版发布、双端打包终验与公开基准白皮书**（130+ 题单次连续大通关）
 
 ## 进度维护
 

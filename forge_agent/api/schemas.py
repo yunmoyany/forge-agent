@@ -165,6 +165,13 @@ class ConnectMCPServerRequest(BaseModel):
     url: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
     timeout: float = 30.0
+    policy: Literal["default", "read_only", "require_approval", "deny"] = "default"
+    circuit_breaker_threshold: int = Field(default=3, ge=1, le=20)
+    circuit_breaker_cooldown_s: float = Field(default=60.0, ge=1.0, le=3600.0)
+
+
+class UpdateMCPServerPolicyRequest(BaseModel):
+    policy: Literal["default", "read_only", "require_approval", "deny"]
 
 
 class UpdateLLMConfigRequest(BaseModel):
