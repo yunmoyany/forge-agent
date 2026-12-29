@@ -14,8 +14,10 @@ from forge_agent.core.hooks import HookAction, HookEngine, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient, resolve_session_compact_threshold
 from forge_agent.core.loop import AgentHarness
 from forge_agent.core.modes import ModeRegistry
+from forge_agent.core.orchestrator import build_parallel_workers_tool
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
+from forge_agent.core.reviewer import build_reviewer_subagent_tool
 from forge_agent.core.subagent import build_explorer_subagent_tool, build_worker_subagent_tool
 from forge_agent.core.telemetry import OTelSpanExporter
 from forge_agent.mcp.manager import MCPManager
@@ -158,6 +160,15 @@ def assemble_harness(
                 compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
             )
         )
+        registry.register(
+            build_reviewer_subagent_tool(
+                llm=llm,
+                sandbox=sandbox,
+                max_steps=6,
+                tool_output_max_chars=min(24_000, cfg.forge_tool_output_max_chars),
+                store=store,
+            )
+        )
         if enable_worker_subagent:
             registry.register(
                 build_worker_subagent_tool(
@@ -171,6 +182,20 @@ def assemble_harness(
                     compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
                     store=store if include_todo_tool else None,
                     post_hooks=post_hooks,
+                )
+            )
+            registry.register(
+                build_parallel_workers_tool(
+                    llm=llm,
+                    sandbox=sandbox,
+                    store=store,
+                    post_hooks=post_hooks,
+                    max_steps=max(20, cfg.forge_subagent_max_steps + 5),
+                    max_concurrency=3,
+                    tool_output_max_chars=cfg.forge_tool_output_max_chars,
+                    doom_loop_threshold=effective_doom_threshold,
+                    compact_threshold_tokens=subagent_compact_threshold,
+                    compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
                 )
             )
 
@@ -191,7 +216,7 @@ def assemble_harness(
     )
     effective_denied_tools = list(active_mode.denied_tools)
     if use_explorer and not want_explorer:
-        for sub_t in ("delegate_explore", "delegate_task"):
+        for sub_t in ("delegate_explore", "delegate_task", "delegate_workers_parallel", "review_diff"):
             if sub_t not in effective_denied_tools:
                 effective_denied_tools.append(sub_t)
 

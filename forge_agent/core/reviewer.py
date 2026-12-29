@@ -1,0 +1,626 @@
+"""v0.56 Automated Code Review Gate: Independent Read-Only ReviewerSubagent.
+
+Inspects a workspace `git diff` or a `worker_handoff` patch inside an isolated read-only context
+window (zero file-mutation or shell-execution tools) and produces a structured, persisted
+`ReviewReport` with severity-classified findings and deterministic verdict normalization.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import re
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from forge_agent.core.context import ContextManager
+from forge_agent.core.llm import (
+    LLMClient,
+    estimate_llm_cost_usd,
+    repair_tool_arguments_json,
+)
+from forge_agent.core.model_limits import ensure_model_limits
+from forge_agent.core.redaction import redact_text
+from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.storage.store import SessionStore
+from forge_agent.tools.builtin import build_default_registry
+from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
+
+_VALID_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
+_VALID_CATEGORIES = frozenset({"bug", "security", "edge_case", "scope", "test_gap", "style"})
+_VALID_VERDICTS = frozenset({"approve", "request_changes", "comment"})
+_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+
+_REVIEWER_SYSTEM_PROMPT = (
+    "You are ForgeAgent's independent, read-only Code Reviewer.\n"
+    "Your job is to audit a unified diff carefully for correctness bugs, security vulnerabilities, "
+    "missing edge-case handling, broken invariants, scope creep, and missing tests.\n"
+    "Rules:\n"
+    "1. You have read-only inspection tools (`read_file`, `grep_search`, `glob_files`, `code_symbols`, "
+    "`git_inspect`, `repo_map`). Inspect surrounding code if needed to verify callers, types, or tests.\n"
+    "2. Be strictly factual and grounded in the actual diff/code. Do NOT invent hypothetical issues "
+    "that are already handled in the code. Only mark severity `critical` or `high` for real, concrete bugs, "
+    "security flaws, data loss, crashes, or broken test/spec requirements.\n"
+    "3. When done, output ONLY a single valid JSON object (no extra prose outside JSON) with this exact schema:\n"
+    '{\n'
+    '  "verdict": "approve" | "request_changes" | "comment",\n'
+    '  "summary": "1-3 concise sentences summarizing the diff quality and key risk/confirmation",\n'
+    '  "findings": [\n'
+    '    {\n'
+    '      "severity": "critical" | "high" | "medium" | "low",\n'
+    '      "category": "bug" | "security" | "edge_case" | "scope" | "test_gap" | "style",\n'
+    '      "file": "relative/path.py",\n'
+    '      "line": 42,\n'
+    '      "message": "Concrete explanation of the defect",\n'
+    '      "suggestion": "Specific actionable fix"\n'
+    '    }\n'
+    '  ]\n'
+    '}\n'
+    "If the diff is correct and has no `critical` or `high` blocking issues, return `\"verdict\": \"approve\"` "
+    "(you may still include optional non-blocking `low`/`medium` notes in `findings`, or `[]` if clean). "
+    "Use `\"request_changes\"` when at least one `critical` or `high` issue blocks merge. "
+    "Use `\"comment\"` only when the diff is empty or cannot be judged."
+)
+
+
+@dataclass(slots=True)
+class ReviewFinding:
+    severity: str
+    category: str
+    file: str
+    line: int | None
+    message: str
+    suggestion: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "severity": self.severity,
+            "category": self.category,
+            "file": self.file,
+            "line": self.line,
+            "message": self.message,
+            "suggestion": self.suggestion,
+        }
+
+
+@dataclass(slots=True)
+class ReviewReport:
+    review_id: str
+    verdict: str
+    summary: str
+    findings: list[ReviewFinding] = field(default_factory=list)
+    diff_hash: str = ""
+    handoff_id: str = ""
+    files_reviewed: list[str] = field(default_factory=list)
+    model: str = ""
+    steps: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    latency_ms: int = 0
+    raw_output: str = ""
+
+    @property
+    def blocking_count(self) -> int:
+        return sum(1 for f in self.findings if f.severity in {"critical", "high"})
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.review_id,
+            "review_id": self.review_id,
+            "verdict": self.verdict,
+            "blocking_count": self.blocking_count,
+            "summary": self.summary,
+            "findings": [f.to_dict() for f in self.findings],
+            "diff_hash": self.diff_hash,
+            "handoff_id": self.handoff_id,
+            "files_reviewed": list(self.files_reviewed),
+            "model": self.model,
+            "steps": self.steps,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "cached_tokens": self.cached_tokens,
+            "total_tokens": self.total_tokens,
+            "estimated_cost_usd": self.estimated_cost_usd,
+            "latency_ms": self.latency_ms,
+        }
+
+    def render_markdown(self) -> str:
+        badge = {
+            "approve": "APPROVE",
+            "request_changes": "REQUEST_CHANGES",
+            "comment": "COMMENT",
+        }.get(self.verdict, self.verdict.upper())
+        lines = [
+            f"[Code Review {self.review_id} | verdict={badge} | blocking={self.blocking_count} | "
+            f"findings={len(self.findings)} | diff_hash={self.diff_hash or 'none'}]",
+            f"Summary: {self.summary}",
+        ]
+        if self.findings:
+            lines.append("Findings:")
+            for idx, f in enumerate(self.findings, start=1):
+                loc = f"{f.file}:{f.line}" if f.line else f.file
+                sug = f" -> Fix: {f.suggestion}" if f.suggestion else ""
+                lines.append(f"  {idx}. [{f.severity.upper()}][{f.category}] {loc}: {f.message}{sug}")
+        return "\n".join(lines)
+
+
+def compute_diff_hash(diff_text: str) -> str:
+    norm = (diff_text or "").replace("\r\n", "\n").strip()
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _extract_changed_files_from_diff(diff_text: str) -> list[str]:
+    paths: list[str] = []
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/"):
+            p = line[6:].strip()
+            if p and p != "/dev/null" and p not in paths:
+                paths.append(p)
+        elif line.startswith("diff --git a/"):
+            parts = line.split(" b/", 1)
+            if len(parts) == 2:
+                p = parts[1].strip()
+                if p and p not in paths:
+                    paths.append(p)
+    return paths
+
+
+def collect_workspace_git_diff(workspace_root: Path, *, max_chars: int = 80_000) -> tuple[str, list[str]]:
+    """Collect uncommitted git diff (staged + unstaged + untracked text snippets) for review."""
+    ws = Path(workspace_root).resolve()
+    chunks: list[str] = []
+    changed_files: list[str] = []
+
+    def _run_git(args: list[str]) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", *args],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            return proc.stdout or ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    # Prefer `git diff HEAD` (covers both staged and unstaged against HEAD); fallback to unstaged + cached on unborn HEAD
+    diff_head = _run_git(["diff", "HEAD", "--no-color"])
+    if diff_head.strip():
+        chunks.append(diff_head)
+    else:
+        cached = _run_git(["diff", "--cached", "--no-color"])
+        unstaged = _run_git(["diff", "--no-color"])
+        if cached.strip():
+            chunks.append(cached)
+        if unstaged.strip():
+            chunks.append(unstaged)
+
+    untracked_raw = _run_git(["ls-files", "--others", "--exclude-standard"])
+    for rel in [ln.strip() for ln in untracked_raw.splitlines() if ln.strip()][:12]:
+        if rel.startswith(".forge/") or rel.endswith((".db", ".sqlite", ".pyc", ".png", ".jpg", ".zip")):
+            continue
+        fp = ws / rel
+        if fp.is_file() and fp.stat().st_size <= 32_000:
+            try:
+                body = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            added_lines = "\n".join(f"+{ln}" for ln in body.splitlines())
+            chunks.append(f"diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(body.splitlines())} @@\n{added_lines}\n")
+            if rel not in changed_files:
+                changed_files.append(rel)
+
+    full_diff = "\n".join(chunks).strip()
+    for p in _extract_changed_files_from_diff(full_diff):
+        if p not in changed_files:
+            changed_files.append(p)
+    if len(full_diff) > max_chars:
+        full_diff = (
+            full_diff[:max_chars]
+            + f"\n... [diff truncated at {max_chars} chars; use read_file to inspect remaining files] ..."
+        )
+    return redact_text(full_diff), changed_files
+
+
+def _parse_review_json(raw_text: str) -> dict[str, Any] | None:
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    candidates: list[str] = []
+    m = _FENCE_RE.search(text)
+    if m:
+        candidates.append(m.group(1).strip())
+    first_brace = text.find("{")
+    last_brace = text.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        candidates.append(text[first_brace : last_brace + 1])
+    candidates.append(text)
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict) and ("verdict" in parsed or "findings" in parsed or "summary" in parsed):
+                return parsed
+        except json.JSONDecodeError:
+            repaired, ok = repair_tool_arguments_json(cand)
+            if ok and isinstance(repaired, dict) and ("verdict" in repaired or "findings" in repaired or "summary" in repaired):
+                return repaired
+    return None
+
+
+def _normalize_review_payload(
+    parsed: dict[str, Any] | None,
+    raw_text: str,
+) -> tuple[str, str, list[ReviewFinding]]:
+    if parsed is None:
+        clean = (raw_text or "").strip()
+        low = clean.lower()
+        verdict = "request_changes" if any(k in low for k in ("request_changes", "critical", "vulnerability", "bug:")) else "comment"
+        summary = clean[:400] if clean else "Reviewer produced no structured output."
+        return verdict, summary, []
+
+    findings: list[ReviewFinding] = []
+    raw_findings = parsed.get("findings")
+    if isinstance(raw_findings, list):
+        for item in raw_findings[:30]:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity") or "medium").strip().lower()
+            if sev not in _VALID_SEVERITIES:
+                sev = "high" if sev in {"blocker", "error", "severe"} else "medium"
+            cat = str(item.get("category") or "bug").strip().lower()
+            if cat not in _VALID_CATEGORIES:
+                cat = "bug"
+            fpath = str(item.get("file") or item.get("path") or "(diff)").strip() or "(diff)"
+            line_raw = item.get("line")
+            line_no: int | None = None
+            if isinstance(line_raw, int) and not isinstance(line_raw, bool) and line_raw > 0:
+                line_no = line_raw
+            elif isinstance(line_raw, str) and line_raw.strip().isdigit():
+                lv = int(line_raw.strip())
+                line_no = lv if lv > 0 else None
+            msg = str(item.get("message") or item.get("description") or "").strip()
+            if not msg:
+                continue
+            sug = str(item.get("suggestion") or item.get("fix") or "").strip()
+            findings.append(
+                ReviewFinding(
+                    severity=sev,
+                    category=cat,
+                    file=fpath,
+                    line=line_no,
+                    message=msg[:500],
+                    suggestion=sug[:400],
+                )
+            )
+
+    blocking = sum(1 for f in findings if f.severity in {"critical", "high"})
+    raw_verdict = str(parsed.get("verdict") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if raw_verdict in {"approved", "lgtm", "pass", "ok"}:
+        verdict = "approve"
+    elif raw_verdict in {"reject", "changes_requested", "fail", "block"}:
+        verdict = "request_changes"
+    elif raw_verdict in _VALID_VERDICTS:
+        verdict = raw_verdict
+    else:
+        verdict = "request_changes" if blocking > 0 else "approve"
+
+    # Deterministic safety invariant: critical/high findings MUST block approval!
+    if blocking > 0 and verdict == "approve":
+        verdict = "request_changes"
+
+    summary = str(parsed.get("summary") or "").strip()
+    if not summary:
+        summary = (
+            f"Found {len(findings)} issue(s) ({blocking} blocking)."
+            if findings
+            else "Changes look clean with no blocking issues found."
+        )
+    return verdict, summary[:600], findings
+
+
+class ReviewerSubagent:
+    """Isolated read-only code review subagent for diffs and worker handoffs."""
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        sandbox: SandboxBackend,
+        *,
+        max_steps: int = 6,
+        tool_output_max_chars: int = 24_000,
+        store: SessionStore | None = None,
+    ) -> None:
+        self.llm = llm
+        self.sandbox = sandbox
+        self.max_steps = max(2, min(12, int(max_steps)))
+        self.tool_output_max_chars = tool_output_max_chars
+        self.store = store
+        self.tools = self._build_readonly_tools()
+
+    @staticmethod
+    def _build_readonly_tools() -> ToolRegistry:
+        full = build_default_registry()
+        reg = ToolRegistry()
+        for name in ("read_file", "grep_search", "glob_files", "code_symbols", "git_inspect", "repo_map"):
+            tool = full.get(name)
+            if tool is not None:
+                reg.register(tool)
+        return reg
+
+    async def review(
+        self,
+        *,
+        diff_text: str = "",
+        focus_paths: list[str] | None = None,
+        instructions: str = "",
+        handoff_id: str = "",
+        session_id: str = "",
+        run_id: str = "",
+    ) -> ReviewReport:
+        t0 = time.perf_counter()
+        review_id = f"rev_{uuid.uuid4().hex[:10]}"
+        ws = Path(self.sandbox.workspace_root).resolve()
+
+        effective_diff = (diff_text or "").strip()
+        files_reviewed = list(focus_paths or [])
+        if not effective_diff:
+            effective_diff, auto_files = await asyncio.to_thread(collect_workspace_git_diff, ws)
+            for p in auto_files:
+                if p not in files_reviewed:
+                    files_reviewed.append(p)
+        else:
+            effective_diff = redact_text(effective_diff)
+            for p in _extract_changed_files_from_diff(effective_diff):
+                if p not in files_reviewed:
+                    files_reviewed.append(p)
+
+        diff_hash = compute_diff_hash(effective_diff)
+        model_name = str(getattr(self.llm, "model", "") or "")
+        base_url = str(getattr(self.llm, "raw_base_url", "") or getattr(self.llm, "base_url", "") or "")
+        api_key = str(getattr(self.llm, "_api_key", "") or getattr(self.llm, "api_key", "") or "")
+
+        if not effective_diff:
+            report = ReviewReport(
+                review_id=review_id,
+                verdict="comment",
+                summary="No uncommitted changes or patch diff found to review.",
+                findings=[],
+                diff_hash="",
+                handoff_id=handoff_id,
+                files_reviewed=files_reviewed,
+                model=model_name,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+            )
+            self._persist(report, session_id=session_id, run_id=run_id)
+            return report
+
+        if model_name and base_url:
+            try:
+                await ensure_model_limits(model_name, base_url=base_url, api_key=api_key, timeout=3.0)
+            except Exception:
+                pass
+
+        prompt_parts = [
+            "Please perform a thorough, factual code review of the unified diff below.",
+            f"Changed files: {', '.join(files_reviewed) if files_reviewed else '(see diff)'}",
+        ]
+        if instructions.strip():
+            prompt_parts.append(f"Task / review criteria: {instructions.strip()}")
+        prompt_parts.append(f"\n```diff\n{effective_diff[:60_000]}\n```")
+        prompt_parts.append(
+            "Inspect surrounding files with read_file if needed to verify correctness, then return ONLY the JSON review object."
+        )
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _REVIEWER_SYSTEM_PROMPT},
+            {"role": "user", "content": "\n".join(prompt_parts)},
+        ]
+        tool_schemas = self.tools.to_openai_schemas()
+        complete_sig = inspect.signature(self.llm.complete)
+        ctx_mgr = ContextManager(tool_output_max_chars=self.tool_output_max_chars)
+        child_ctx = ToolContext(
+            workspace_root=ws,
+            sandbox=self.sandbox,
+            session_id=session_id or review_id,
+            run_id=run_id or review_id,
+        )
+
+        total_prompt = 0
+        total_completion = 0
+        total_cached = 0
+        total_cost = 0.0
+        steps_taken = 0
+        final_text = ""
+
+        for step in range(1, self.max_steps + 1):
+            steps_taken = step
+            # On the final allowed step, disable tools so the reviewer is forced to emit its JSON verdict cleanly.
+            step_tools = [] if step == self.max_steps else tool_schemas
+            call_kwargs: dict[str, Any] = {"messages": messages, "tools": step_tools}
+            if "prompt_cache_key" in complete_sig.parameters:
+                call_kwargs["prompt_cache_key"] = f"forge:rev:{review_id}"
+            resp = await self.llm.complete(**call_kwargs)
+            served_model = resp.model or model_name
+            served_ep = getattr(resp, "endpoint", "") or base_url
+            total_prompt += resp.prompt_tokens
+            total_completion += resp.completion_tokens
+            total_cached += resp.cached_tokens
+            total_cost += estimate_llm_cost_usd(
+                served_model,
+                resp.prompt_tokens,
+                resp.completion_tokens,
+                resp.cached_tokens,
+                base_url=served_ep,
+            )
+
+            if not resp.tool_calls:
+                final_text = (resp.content or "").strip()
+                break
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": resp.content or "",
+                    "tool_calls": [tc.to_openai_dict() for tc in resp.tool_calls],
+                }
+            )
+            for tc in resp.tool_calls:
+                tool = self.tools.get(tc.name)
+                if tool is None:
+                    out = f"Error: read-only reviewer does not have tool '{tc.name}'."
+                else:
+                    try:
+                        res = await tool.handler(tc.arguments, child_ctx)
+                        out, _ = ctx_mgr.truncate_or_spill(res.output, ws, tc.id)
+                    except Exception as exc:
+                        out = f"Error running {tc.name}: {exc}"
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": out,
+                    }
+                )
+
+        parsed = _parse_review_json(final_text)
+        verdict, summary, findings = _normalize_review_payload(parsed, final_text)
+        report = ReviewReport(
+            review_id=review_id,
+            verdict=verdict,
+            summary=summary,
+            findings=findings,
+            diff_hash=diff_hash,
+            handoff_id=handoff_id,
+            files_reviewed=files_reviewed,
+            model=model_name,
+            steps=steps_taken,
+            prompt_tokens=total_prompt,
+            completion_tokens=total_completion,
+            cached_tokens=total_cached,
+            estimated_cost_usd=round(total_cost, 6),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            raw_output=final_text[:4000],
+        )
+        self._persist(report, session_id=session_id, run_id=run_id)
+        return report
+
+    def _persist(self, report: ReviewReport, *, session_id: str = "", run_id: str = "") -> None:
+        if self.store is None or not session_id:
+            return
+        try:
+            self.store.create_code_review(
+                review_id=report.review_id,
+                session_id=session_id,
+                run_id=run_id,
+                handoff_id=report.handoff_id,
+                diff_hash=report.diff_hash,
+                verdict=report.verdict,
+                blocking_count=report.blocking_count,
+                summary=report.summary,
+                findings=[f.to_dict() for f in report.findings],
+                files_reviewed=report.files_reviewed,
+                model=report.model,
+                total_tokens=report.total_tokens,
+                cost_usd=report.estimated_cost_usd,
+                latency_ms=report.latency_ms,
+            )
+        except Exception:
+            pass
+
+
+def build_reviewer_subagent_tool(
+    *,
+    llm: LLMClient,
+    sandbox: SandboxBackend,
+    max_steps: int = 6,
+    tool_output_max_chars: int = 24_000,
+    store: SessionStore | None = None,
+) -> Tool:
+    """Expose `review_diff` as a read-only automated code review gate tool."""
+    reviewer = ReviewerSubagent(
+        llm=llm,
+        sandbox=sandbox,
+        max_steps=max_steps,
+        tool_output_max_chars=tool_output_max_chars,
+        store=store,
+    )
+
+    async def _review_diff(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+        handoff_id = str(args.get("handoff_id") or "").strip()
+        instructions = str(args.get("instructions") or "").strip()
+        raw_focus = args.get("focus_paths") or []
+        focus_paths = [str(p) for p in raw_focus] if isinstance(raw_focus, list) else []
+        diff_text = str(args.get("diff_text") or "")
+
+        if handoff_id and not diff_text:
+            if store is None:
+                return ToolExecutionResult("Error: handoff store unavailable in this session.", is_error=True)
+            hoff = store.get_worker_handoff(handoff_id)
+            if hoff is None:
+                return ToolExecutionResult(f"Error: handoff '{handoff_id}' not found.", is_error=True)
+            diff_text = str(hoff.get("patch_text") or "")
+            if not focus_paths:
+                focus_paths = list(hoff.get("changed_paths") or [])
+            if not instructions and hoff.get("task_prompt"):
+                instructions = f"Worker task: {hoff['task_prompt']}"
+
+        report = await reviewer.review(
+            diff_text=diff_text,
+            focus_paths=focus_paths,
+            instructions=instructions,
+            handoff_id=handoff_id,
+            session_id=ctx.session_id,
+            run_id=ctx.run_id,
+        )
+        return ToolExecutionResult(
+            output=report.render_markdown(),
+            is_error=False,
+            metadata=report.to_dict(),
+        )
+
+    return Tool(
+        name="review_diff",
+        description=(
+            "Run an independent read-only Code Reviewer subagent against uncommitted git changes or a specific "
+            "worker handoff_id. Returns structured verdict (`approve` / `request_changes` / `comment`) and severity findings."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "handoff_id": {
+                    "type": "string",
+                    "description": "Optional worker handoff ID to review instead of the main workspace git diff.",
+                },
+                "focus_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of files to focus review context on.",
+                },
+                "instructions": {
+                    "type": "string",
+                    "description": "Optional requirements or security/invariant criteria to check.",
+                },
+            },
+            "required": [],
+        },
+        handler=_review_diff,
+        read_only=True,
+    )

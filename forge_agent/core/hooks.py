@@ -458,7 +458,7 @@ class SecurityPolicyHook:
             tool_name in {
                 "read_file", "grep_search", "glob_files", "repo_map",
                 "lsp_diagnostics", "code_symbols", "git_inspect", "mcp_read_resource",
-                "todo_write", "load_skill", "delegate_explore",
+                "todo_write", "load_skill", "delegate_explore", "review_diff",
                 "process_output", "process_list",
             }
             or (
@@ -509,7 +509,16 @@ class SecurityPolicyHook:
 
         # 3. File mutation tools, process termination, memory sedimentation & writable Worker Subagent
         # require HITL approval in strict/default mode, auto-allow in auto/turbo, and DENY in Plan-Only Mode
-        if tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch", "delegate_task", "memory_write", "process_kill"}:
+        if tool_name in {
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "apply_patch",
+            "delegate_task",
+            "delegate_workers_parallel",
+            "memory_write",
+            "process_kill",
+        }:
             if self.plan_only:
                 return HookDecision(
                     action=HookAction.DENY,

@@ -244,6 +244,28 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_approval_requests_session
                     ON approval_requests(session_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS code_reviews (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL DEFAULT '',
+                    handoff_id TEXT NOT NULL DEFAULT '',
+                    diff_hash TEXT NOT NULL DEFAULT '',
+                    verdict TEXT NOT NULL,
+                    blocking_count INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    findings_json TEXT NOT NULL DEFAULT '[]',
+                    files_reviewed_json TEXT NOT NULL DEFAULT '[]',
+                    model TEXT NOT NULL DEFAULT '',
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_code_reviews_session
+                    ON code_reviews(session_id, created_at);
                 """
             )
         # Run schema column migrations atomically under BEGIN IMMEDIATE so concurrent startups never race on ALTER TABLE
@@ -1715,3 +1737,91 @@ class SessionStore:
                     raise ValueError(f"交接记录状态已变更为 '{existing['status']}'，不能执行当前操作。")
                 return None
         return self.get_worker_handoff(handoff_id)
+
+    @staticmethod
+    def _decode_review_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["findings"] = json.loads(d.pop("findings_json", "[]") or "[]")
+        except json.JSONDecodeError:
+            d["findings"] = []
+        try:
+            d["files_reviewed"] = json.loads(d.pop("files_reviewed_json", "[]") or "[]")
+        except json.JSONDecodeError:
+            d["files_reviewed"] = []
+        d["review_id"] = d["id"]
+        return d
+
+    def create_code_review(
+        self,
+        *,
+        review_id: str,
+        session_id: str,
+        run_id: str = "",
+        handoff_id: str = "",
+        diff_hash: str = "",
+        verdict: str = "comment",
+        blocking_count: int = 0,
+        summary: str = "",
+        findings: list[dict[str, Any]] | None = None,
+        files_reviewed: list[str] | None = None,
+        model: str = "",
+        total_tokens: int = 0,
+        cost_usd: float = 0.0,
+        latency_ms: int = 0,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO code_reviews (
+                    id, session_id, run_id, handoff_id, diff_hash, verdict,
+                    blocking_count, summary, findings_json, files_reviewed_json,
+                    model, total_tokens, cost_usd, latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    review_id,
+                    session_id,
+                    run_id,
+                    handoff_id,
+                    diff_hash,
+                    verdict,
+                    int(blocking_count),
+                    summary,
+                    json.dumps(findings or [], ensure_ascii=False),
+                    json.dumps(files_reviewed or [], ensure_ascii=False),
+                    model,
+                    int(total_tokens),
+                    float(cost_usd),
+                    int(latency_ms),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM code_reviews WHERE id = ?", (review_id,)).fetchone()
+        return self._decode_review_row(row)
+
+    def get_code_review(self, review_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM code_reviews WHERE id = ?", (review_id,)).fetchone()
+        return self._decode_review_row(row) if row else None
+
+    def list_code_reviews(
+        self,
+        session_id: str,
+        *,
+        handoff_id: str = "",
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if handoff_id:
+                rows = conn.execute(
+                    "SELECT * FROM code_reviews WHERE session_id = ? AND handoff_id = ? ORDER BY rowid DESC LIMIT ?",
+                    (session_id, handoff_id, max(1, min(100, limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM code_reviews WHERE session_id = ? ORDER BY rowid DESC LIMIT ?",
+                    (session_id, max(1, min(100, limit))),
+                ).fetchall()
+        return [self._decode_review_row(r) for r in rows]

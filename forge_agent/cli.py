@@ -828,6 +828,25 @@ async def handle_repl_command(
         except OSError as exc:
             return False, f"git diff unavailable: {exc}"
 
+    if cmd == "/review":
+        if llm is None:
+            return False, "AI review requires an active LLM client."
+        from forge_agent.core.reviewer import ReviewerSubagent
+        from forge_agent.sandbox.local import LocalSandbox
+
+        reviewer = ReviewerSubagent(
+            llm=llm,
+            sandbox=LocalSandbox(state.workspace),
+            max_steps=6,
+            store=store,
+        )
+        rep = await reviewer.review(
+            instructions=arg,
+            session_id=state.session_id,
+            run_id=f"cli_rev_{uuid.uuid4().hex[:8]}",
+        )
+        return False, rep.render_markdown()
+
     if cmd == "/compact":
         ctx_mgr = ContextManager(compact_threshold_tokens=effective_compact_threshold)
         await asyncio.to_thread(

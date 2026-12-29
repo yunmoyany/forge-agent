@@ -5170,9 +5170,11 @@
       const hoffHtml = hoffs.map(h => {
         const actions = [];
         if (h.status === 'pending' || h.status === 'undone') {
+          actions.push(`<button type="button" class="fork-mini" style="color:var(--accent);" data-action="review-handoff" data-arg="${esc(h.id)}">AI 审查</button>`);
           actions.push(`<button type="button" class="fork-mini" style="color:var(--warm);" data-action="preview-handoff" data-arg="${esc(h.id)}">预览交接</button>`);
           actions.push(`<button type="button" class="fork-mini" data-action="reject-handoff" data-arg="${esc(h.id)}">拒绝</button>`);
         } else if (h.status === 'adopted') {
+          actions.push(`<button type="button" class="fork-mini" style="color:var(--accent);" data-action="review-handoff" data-arg="${esc(h.id)}">AI 审查</button>`);
           actions.push(`<button type="button" class="fork-mini" style="color:var(--rose);" data-action="undo-handoff" data-arg="${esc(h.id)}">撤销采纳</button>`);
           actions.push(`<button type="button" class="fork-mini" data-action="reverify-handoff" data-arg="${esc(h.id)}">复验</button>`);
         }
@@ -5344,6 +5346,54 @@
         await refreshActiveObservability();
       } catch (e) {
         showToast(`复验失败: ${e.message}`, 'err');
+      }
+    };
+
+    window.reviewWorkerHandoffItem = async (handoffId) => {
+      const sid = state.activeSessionId;
+      if (!sid) return;
+      showToast('正在运行只读 AI 代码审查…', 'info');
+      try {
+        const res = await api(`/api/sessions/${sid}/handoffs/${handoffId}/review`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+        const rev = res.review || {};
+        const verdictColor = rev.verdict === 'approve' ? '#22c55e' : (rev.verdict === 'request_changes' ? '#ef4444' : '#f59e0b');
+        const panel = document.createElement('dialog');
+        panel.style.cssText = 'background:var(--bg-surface);color:var(--ink);border:1px solid var(--border);border-radius:14px;width:min(680px,94vw);padding:20px;';
+        const findingsHtml = (rev.findings || []).length
+          ? (rev.findings || []).map(f => {
+              const sevColor = (f.severity === 'critical' || f.severity === 'high') ? '#ef4444' : (f.severity === 'medium' ? '#f59e0b' : '#64748b');
+              const loc = f.line ? `${f.file}:${f.line}` : f.file;
+              return `<div style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;">
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">
+                  <span style="font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;background:${sevColor}22;color:${sevColor};">${esc(String(f.severity || '').toUpperCase())}</span>
+                  <span style="font-size:11px;color:var(--muted);">[${esc(f.category || 'bug')}]</span>
+                  <code style="font-size:12px;">${esc(loc || '')}</code>
+                </div>
+                <div style="font-size:13px;line-height:1.5;">${esc(f.message || '')}</div>
+                ${f.suggestion ? `<div style="font-size:12px;color:var(--muted);margin-top:4px;">建议：${esc(f.suggestion)}</div>` : ''}
+              </div>`;
+            }).join('')
+          : '<div style="padding:12px;color:var(--muted);font-size:13px;">未发现阻塞性问题，Diff 质量良好。</div>';
+        panel.innerHTML = `<form method="dialog">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;">
+            <h3 style="margin:0;">AI 代码审查报告</h3>
+            <span style="font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;background:${verdictColor}22;color:${verdictColor};">${esc(String(rev.verdict || 'comment').toUpperCase())} · 阻塞 ${Number(rev.blocking_count || 0)}</span>
+          </div>
+          <p style="font-size:13px;line-height:1.5;margin:0 0 12px;">${esc(rev.summary || '')}</p>
+          <div style="max-height:52vh;overflow:auto;">${findingsHtml}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;">
+            <small style="color:var(--muted);">Review ID: ${esc(rev.id || '')} · Tokens: ${Number(rev.total_tokens || 0)} · ${Number(rev.latency_ms || 0)}ms</small>
+            <button value="close" style="padding:7px 16px;border-radius:8px;border:1px solid var(--border);background:var(--bg-elev);color:var(--ink);cursor:pointer;">关闭</button>
+          </div>
+        </form>`;
+        document.body.appendChild(panel);
+        await new Promise(resolve => { panel.addEventListener('close', resolve, { once: true }); panel.showModal(); });
+        panel.remove();
+      } catch (e) {
+        showToast(`AI 审查失败: ${e.message}`, 'err');
       }
     };
 
@@ -7298,6 +7348,7 @@
           break;
         case 'reverify': reverify(); break;
         case 'preview-handoff': previewWorkerHandoffDialog(a1); break;
+        case 'review-handoff': reviewWorkerHandoffItem(a1); break;
         case 'reject-handoff': rejectWorkerHandoffItem(a1); break;
         case 'undo-handoff': undoWorkerHandoffItem(a1); break;
         case 'reverify-handoff': reverifyWorkerHandoffItem(a1); break;

@@ -59,6 +59,7 @@ from forge_agent.api.schemas import (
     UpdateProviderRequest,
     UpdateSessionRequest,
     WorkerHandoffAdoptRequest,
+    CodeReviewRequest,
     WorkspaceGitCommitRequest,
     WorkspaceGitDiscardRequest,
 )
@@ -96,6 +97,7 @@ from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.recovery import inspect_session_recovery
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.reviewer import ReviewerSubagent
 from forge_agent.core.rule_provenance import (
     diff_rule_snapshots,
     resolve_effective_rules,
@@ -2889,6 +2891,134 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
             return result
+
+    @app.get("/api/sessions/{session_id}/reviews")
+    async def list_session_reviews(
+        session_id: str,
+        handoff_id: str = "",
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {
+            "reviews": store.list_code_reviews(
+                session_id,
+                handoff_id=handoff_id.strip(),
+                limit=limit,
+            )
+        }
+
+    async def _execute_code_review(
+        session_id: str,
+        *,
+        handoff_id: str = "",
+        focus_paths: list[str] | None = None,
+        instructions: str = "",
+        max_steps: int = 6,
+        tenant_id: str = "default",
+    ) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        diff_text = ""
+        eff_focus = list(focus_paths or [])
+        eff_instructions = (instructions or "").strip()
+        if handoff_id:
+            _, handoff = _handoff_context(session_id, handoff_id)
+            diff_text = str(handoff.get("patch_text") or "")
+            if not eff_focus:
+                eff_focus = list(handoff.get("changed_paths") or [])
+            if not eff_instructions and handoff.get("task_prompt"):
+                eff_instructions = f"Worker task: {handoff['task_prompt']}"
+
+        try:
+            review_llm = llm_config.build_client(
+                provider=session["provider"],
+                provider_id=session.get("provider_id") or None,
+                model=session["model"] or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        allowed, retry_after, reason = rate_limiter.check_and_consume_request(
+            tenant_id=tenant_id, estimated_tokens=2000
+        )
+        if not allowed:
+            closer = getattr(review_llm, "aclose", None)
+            if callable(closer):
+                await closer()
+            raise HTTPException(
+                status_code=429,
+                detail=reason or "Rate limit exceeded",
+                headers={"Retry-After": str(int(retry_after or 1))},
+            )
+        tokens_recorded = False
+        try:
+            ws = Path(session["workspace"])
+            sandbox = create_sandbox(
+                mode=session["sandbox_mode"],
+                workspace_root=str(ws),
+                docker_image=cfg.forge_docker_image,
+                session_id=session_id,
+                docker_pool=docker_pool,
+            )
+            reviewer = ReviewerSubagent(
+                llm=review_llm,
+                sandbox=sandbox,
+                max_steps=max_steps,
+                store=store,
+            )
+            report = await reviewer.review(
+                diff_text=diff_text,
+                focus_paths=eff_focus,
+                instructions=eff_instructions,
+                handoff_id=handoff_id,
+                session_id=session_id,
+                run_id=f"api_rev_{uuid.uuid4().hex[:8]}",
+            )
+            rate_limiter.record_token_usage(tenant_id, report.total_tokens)
+            tokens_recorded = True
+            return {"review": report.to_dict()}
+        finally:
+            if not tokens_recorded:
+                rate_limiter.record_token_usage(tenant_id, 0)
+            closer = getattr(review_llm, "aclose", None)
+            if callable(closer):
+                await closer()
+
+    @app.post("/api/sessions/{session_id}/review")
+    async def review_session_diff(
+        session_id: str,
+        req: CodeReviewRequest | None = None,
+        x_tenant_id: str = Header(default="default"),
+    ) -> dict[str, Any]:
+        body = req or CodeReviewRequest()
+        return await _execute_code_review(
+            session_id,
+            handoff_id=body.handoff_id.strip(),
+            focus_paths=body.focus_paths,
+            instructions=body.instructions,
+            max_steps=body.max_steps,
+            tenant_id=x_tenant_id,
+        )
+
+    @app.post("/api/sessions/{session_id}/handoffs/{handoff_id}/review")
+    async def review_session_handoff(
+        session_id: str,
+        handoff_id: str,
+        req: CodeReviewRequest | None = None,
+        x_tenant_id: str = Header(default="default"),
+    ) -> dict[str, Any]:
+        body = req or CodeReviewRequest()
+        return await _execute_code_review(
+            session_id,
+            handoff_id=handoff_id,
+            focus_paths=body.focus_paths,
+            instructions=body.instructions,
+            max_steps=body.max_steps,
+            tenant_id=x_tenant_id,
+        )
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/rollback")
     async def rollback_session_checkpoint(
