@@ -54,6 +54,39 @@ _DATA_DIR_SENSITIVE_FILENAMES = frozenset(
 )
 
 
+def _path_resolves_in_dirs(raw_path: str, deny_dirs: tuple[Path, ...]) -> bool:
+    """Return True if `raw_path` (raw or normalized) resolves inside any directory in `deny_dirs`."""
+    if not raw_path or not deny_dirs:
+        return False
+    stripped = raw_path.strip()
+    if not stripped:
+        return False
+    cands = [stripped]
+    norm = normalize_secret_check_path(stripped)
+    if norm and norm != stripped:
+        cands.append(norm)
+    resolved_dirs: list[Path] = []
+    for ddir in deny_dirs:
+        try:
+            resolved_dirs.append(ddir.resolve())
+        except (OSError, ValueError, RuntimeError):
+            continue
+    if not resolved_dirs:
+        return False
+    for cand in cands:
+        try:
+            r_obj = Path(cand).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        for d_res in resolved_dirs:
+            try:
+                r_obj.relative_to(d_res)
+                return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
 def matches_denied_secret_path(
     raw_path: str,
     *,
@@ -91,6 +124,27 @@ def matches_denied_secret_path(
                             continue
             except OSError:
                 pass
+    elif extra_deny_dirs and cands:
+        resolved_dirs: list[Path] = []
+        for ddir in extra_deny_dirs:
+            try:
+                resolved_dirs.append(ddir.resolve())
+            except (OSError, ValueError, RuntimeError):
+                continue
+        if resolved_dirs:
+            for cand in cands:
+                try:
+                    r_obj = Path(cand).expanduser().resolve()
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                fname = normalize_secret_check_path(r_obj.name).lower()
+                if fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env"):
+                    for d_res in resolved_dirs:
+                        try:
+                            r_obj.relative_to(d_res)
+                            return True
+                        except (OSError, ValueError):
+                            continue
     for cand in cands:
         for pat in SecurityPolicyHook.DENY_PATH_PATTERNS:
             if pat.search(cand):
@@ -347,6 +401,7 @@ class SecurityPolicyHook:
         allowed_tools: set[str] | tuple[str, ...] | None = None,
         is_windows: bool | None = None,
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+        allow_container_secrets: bool = False,
     ) -> None:
         self.require_approval_for_edits = require_approval_for_edits
         self.read_only_tools: set[str] = set(read_only_tools or set())
@@ -356,10 +411,18 @@ class SecurityPolicyHook:
         self.allowed_tools: set[str] = set(allowed_tools or ())
         self.is_windows: bool | None = is_windows
         self.deny_data_dirs: tuple[Path, ...] = tuple(Path(p) for p in (deny_data_dirs or ()))
+        self.allow_container_secrets: bool = bool(allow_container_secrets)
         if permission_mode in {"strict", "default", "auto", "turbo"}:
             self.permission_mode = permission_mode
         else:
             self.permission_mode = "default" if require_approval_for_edits else "turbo"
+
+    def _is_denied_secret_path(self, raw_path: str) -> bool:
+        if not raw_path:
+            return False
+        if self.allow_container_secrets:
+            return _path_resolves_in_dirs(raw_path, self.deny_data_dirs)
+        return matches_denied_secret_path(raw_path, extra_deny_dirs=self.deny_data_dirs)
 
     def _check_user_permission_rules(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision | None:
         if self.permission_store is None:
@@ -400,7 +463,7 @@ class SecurityPolicyHook:
             "grep_search", "lsp_diagnostics", "code_symbols", "git_inspect",
         }:
             raw_path = str(arguments.get("path", "")).strip()
-            if raw_path and matches_denied_secret_path(raw_path, extra_deny_dirs=self.deny_data_dirs):
+            if raw_path and self._is_denied_secret_path(raw_path):
                 return HookDecision(
                     action=HookAction.DENY,
                     reason=f"Blocked access to sensitive secret path '{raw_path}'.",
@@ -412,7 +475,7 @@ class SecurityPolicyHook:
                     ref_parts = [p.strip() for p in raw_ref.split(":") if p.strip()]
                     ref_parts.append(raw_ref.rsplit(":", 1)[1].strip())
                     for ref_target in ref_parts:
-                        if matches_denied_secret_path(ref_target, extra_deny_dirs=self.deny_data_dirs):
+                        if self._is_denied_secret_path(ref_target):
                             return HookDecision(
                                 action=HookAction.DENY,
                                 reason=f"Blocked git_inspect ref targeting sensitive secret path '{raw_ref}'.",
@@ -423,9 +486,12 @@ class SecurityPolicyHook:
                 if raw_glob:
                     glob_check = raw_glob.lstrip("!*").rstrip(". *")
                     if (
-                        matches_denied_secret_path(raw_glob, extra_deny_dirs=self.deny_data_dirs)
-                        or matches_denied_secret_path(glob_check, extra_deny_dirs=self.deny_data_dirs)
-                        or ".forge" in normalize_secret_check_path(raw_glob).lower()
+                        self._is_denied_secret_path(raw_glob)
+                        or self._is_denied_secret_path(glob_check)
+                        or (
+                            not self.allow_container_secrets
+                            and ".forge" in normalize_secret_check_path(raw_glob).lower()
+                        )
                     ):
                         return HookDecision(
                             action=HookAction.DENY,
@@ -444,7 +510,7 @@ class SecurityPolicyHook:
                     cand = line.split(":", 1)[1].strip()
                     if cand.startswith(("a/", "b/")):
                         cand = cand[2:]
-                if cand and matches_denied_secret_path(cand, extra_deny_dirs=self.deny_data_dirs):
+                if cand and self._is_denied_secret_path(cand):
                     return HookDecision(
                         action=HookAction.DENY,
                         reason=f"Blocked apply_patch targeting sensitive secret path '{cand}'.",
@@ -579,7 +645,7 @@ class SecurityPolicyHook:
 
             # Block shell commands that reference sensitive secret files (including quote/dot/escape/ADS obfuscations)
             for tok in _extract_shell_secret_candidates(cmd):
-                if matches_denied_secret_path(tok, extra_deny_dirs=self.deny_data_dirs):
+                if self._is_denied_secret_path(tok):
                     return HookDecision(
                         action=HookAction.DENY,
                         reason=f"Blocked shell command referencing sensitive secret file: '{cmd}'.",

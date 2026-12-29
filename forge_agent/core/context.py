@@ -596,6 +596,7 @@ class ContextManager:
         _SYNTHETIC_USER_NAMES = {
             "scoped_rules",
             "stuck_guard",
+            "step_budget_guard",
             "continuation",
             "stop_gate",
             "mode_switch",
@@ -872,6 +873,7 @@ class ContextManager:
         _SYNTHETIC_USER_NAMES = {
             "scoped_rules",
             "stuck_guard",
+            "step_budget_guard",
             "continuation",
             "stop_gate",
             "mode_switch",

@@ -24,6 +24,10 @@ Thumbs.db
 # Keep local personal notes out of public repository
 docs/INTERVIEW_GUIDE.md
 
+# Raw per-trial Harbor archives (keep summary JSON/MD tracked)
+eval_results/**/trials/
+eval_results/**/*.tar.gz
+
 # Desktop (Tauri + PyInstaller sidecar) build artifacts
 desktop/node_modules/
 desktop/src-tauri/target/

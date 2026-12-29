@@ -62,6 +62,9 @@ def assemble_harness(
     use_user_post_hooks: bool = True,
     use_personal_context: bool = True,
     session_id: str | None = None,
+    allow_container_secrets: bool = False,
+    reraise_cancelled: bool = False,
+    budget_counts_cached_tokens: bool = False,
 ) -> tuple[AgentHarness, SkillRegistry]:
     """Build a fully configured AgentHarness with Skills, MCP, Explorer/Worker Subagents, and Adaptive Gating.
 
@@ -242,6 +245,7 @@ def assemble_harness(
         allowed_tools=active_mode.allowed_tools,
         is_windows=is_windows_sandbox,
         deny_data_dirs=(data_dir,),
+        allow_container_secrets=allow_container_secrets,
     )
 
     def _check_web_fetch_redirect(original_url: str, next_url: str) -> tuple[bool, str]:
@@ -291,5 +295,7 @@ def assemble_harness(
         max_cost_usd=cfg.forge_max_cost_usd,
         doom_loop_threshold=effective_doom_threshold,
         enable_episodic_memory=enable_episodic_memory,
+        budget_counts_cached_tokens=budget_counts_cached_tokens,
+        reraise_cancelled=reraise_cancelled,
     )
     return harness, skill_registry

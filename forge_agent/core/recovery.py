@@ -38,6 +38,7 @@ _SYNTHETIC_USER_NAMES = frozenset(
     {
         "scoped_rules",
         "stuck_guard",
+        "step_budget_guard",
         "mode_switch",
         "stop_gate",
         "continuation",
@@ -48,6 +49,7 @@ _SYNTHETIC_USER_PREFIXES = (
     "[Scoped Rules Activated]",
     "[Scoped Rules Applied]",
     "[Stuck Guard]",
+    "[Step Budget Guard]",
     "[Mode Switch]",
     "[Execution Mode Update]",
     "[Active Task Checklist]",

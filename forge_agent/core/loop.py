@@ -31,7 +31,7 @@ from forge_agent.core.model_limits import (
     normalize_base_url_key,
     resolve_model_limits,
 )
-from forge_agent.core.mentions import resolve_at_mentions
+from forge_agent.core.mentions import MentionResolutionResult, resolve_at_mentions
 from forge_agent.core.redaction import format_redaction_notice, redact_secrets, redact_text, redact_value
 from forge_agent.core.post_hooks import (
     PostToolHookRunner,
@@ -159,6 +159,8 @@ class AgentHarness:
         max_cost_usd: float = 0.0,
         doom_loop_threshold: int = 3,
         enable_episodic_memory: bool = True,
+        budget_counts_cached_tokens: bool = False,
+        reraise_cancelled: bool = False,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -174,6 +176,8 @@ class AgentHarness:
         self.max_cost_usd = max(0.0, float(max_cost_usd))
         self.doom_loop_threshold = doom_loop_threshold
         self.enable_episodic_memory = bool(enable_episodic_memory)
+        self.budget_counts_cached_tokens = bool(budget_counts_cached_tokens)
+        self.reraise_cancelled = bool(reraise_cancelled)
 
     def _record_trace(
         self,
@@ -226,9 +230,14 @@ class AgentHarness:
         required_task_ids: list[str] | None = None,
         require_verification: bool = False,
         recovery_context: dict[str, Any] | None = None,
+        reraise_cancelled: bool | None = None,
     ) -> RunResult:
         run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
         workspace_root: Path = self.sandbox.workspace_root
+        is_remote_fs = bool(getattr(self.sandbox, "remote_filesystem", False))
+        effective_reraise = (
+            self.reraise_cancelled if reraise_cancelled is None else bool(reraise_cancelled)
+        )
 
         if recovery_context is None:
             recovery_context = inspect_session_recovery(
@@ -263,7 +272,10 @@ class AgentHarness:
                 )
 
         # Resolve explicit `@file` / `@file:start-end` mentions before step 1 so the LLM skips redundant reads
-        mention_res = resolve_at_mentions(user_input, workspace_root)
+        if is_remote_fs or not workspace_root.exists():
+            mention_res = MentionResolutionResult()
+        else:
+            mention_res = resolve_at_mentions(user_input, workspace_root)
         attached_mentions_ctx = mention_res.format_context_block()
         rule_registry = ScopedRuleRegistry(workspace_root)
         touched_files: set[str] = {m.rel_path for m in mention_res.mentions}
@@ -351,8 +363,13 @@ class AgentHarness:
             })
             return result
 
+        def effective_budget_tokens() -> int:
+            if self.budget_counts_cached_tokens:
+                return total_tokens
+            return max(0, total_prompt_tokens - total_cached_tokens) + total_completion_tokens
+
         def budget_exhausted() -> bool:
-            return (self.max_token_budget > 0 and total_tokens >= self.max_token_budget) or (
+            return (self.max_token_budget > 0 and effective_budget_tokens() >= self.max_token_budget) or (
                 self.max_cost_usd > 0 and total_cost_usd >= self.max_cost_usd
             )
 
@@ -374,8 +391,13 @@ class AgentHarness:
             total_cost_usd = round(total_cost_usd + call["cost_usd"], 6)
 
         async def check_budget() -> RunResult | None:
-            if self.max_token_budget > 0 and total_tokens >= self.max_token_budget:
-                reason = f"Stopped: token budget exceeded ({total_tokens} >= {self.max_token_budget})."
+            eff_tokens = effective_budget_tokens()
+            if self.max_token_budget > 0 and eff_tokens >= self.max_token_budget:
+                reason = (
+                    f"Stopped: token budget exceeded "
+                    f"(effective_tokens={eff_tokens} >= max_token_budget={self.max_token_budget}; "
+                    f"total_tokens={total_tokens}, cached_tokens={total_cached_tokens})."
+                )
             elif self.max_cost_usd > 0 and total_cost_usd >= self.max_cost_usd:
                 reason = f"Stopped: cost budget exceeded (${total_cost_usd:.4f} >= ${self.max_cost_usd:.4f})."
             else:
@@ -383,9 +405,16 @@ class AgentHarness:
             self._record_trace(
                 session_id=session_id, run_id=run_id, step=current_step, kind="guard",
                 name="budget_guardrail", status="halted",
-                metadata={"reason": reason, "total_tokens": total_tokens,
-                          "max_token_budget": self.max_token_budget, "estimated_cost_usd": total_cost_usd,
-                          "max_cost_usd": self.max_cost_usd},
+                metadata={
+                    "reason": reason,
+                    "effective_tokens": eff_tokens,
+                    "total_tokens": total_tokens,
+                    "cached_tokens": total_cached_tokens,
+                    "max_token_budget": self.max_token_budget,
+                    "budget_counts_cached_tokens": self.budget_counts_cached_tokens,
+                    "estimated_cost_usd": total_cost_usd,
+                    "max_cost_usd": self.max_cost_usd,
+                },
             )
             return await finish("budget_exceeded", reason)
 
@@ -426,8 +455,10 @@ class AgentHarness:
                 self.context.anchor_turn_attachment(user_msg_seq, self.context._mode_transition_note)
             if recovery_note:
                 self.context.anchor_turn_attachment(user_msg_seq, recovery_note)
-            discovered_subdir_files: list[tuple[str, str, Path]] | None = await asyncio.to_thread(
-                discover_subdir_instruction_files, workspace_root
+            discovered_subdir_files: list[tuple[str, str, Path]] | None = (
+                []
+                if (is_remote_fs or not workspace_root.exists())
+                else await asyncio.to_thread(discover_subdir_instruction_files, workspace_root)
             )
             frozen_prefix_rules: RuleResolution = resolve_effective_rules(
                 workspace_root,
@@ -517,6 +548,12 @@ class AgentHarness:
                     )
                     if cl:
                         run_initial_checklist_text = cl
+            step_budget_nudged = False
+            wrap_up_step = (
+                self.max_steps - max(2, int(self.max_steps * 0.15))
+                if self.max_steps >= 6
+                else 0
+            )
             for step in range(1, self.max_steps + 1):
                 current_step = step
                 await emit(EventType.STEP_STARTED, step, {"step": step, "max_steps": self.max_steps})
@@ -564,8 +601,10 @@ class AgentHarness:
                     live_tail_rules = initial_tail_rules
                 else:
                     if discovered_subdir_files is None:
-                        discovered_subdir_files = await asyncio.to_thread(
-                            discover_subdir_instruction_files, workspace_root
+                        discovered_subdir_files = (
+                            []
+                            if (is_remote_fs or not workspace_root.exists())
+                            else await asyncio.to_thread(discover_subdir_instruction_files, workspace_root)
                         )
                     live_tail_rules = resolve_effective_rules(
                         workspace_root,
@@ -1140,9 +1179,24 @@ class AgentHarness:
                 ) -> None:
                     nonlocal discovered_subdir_files
                     safe_output, redaction_count = redact_secrets(exec_res.output)
-                    clipped_output, spill_meta = self.context.truncate_or_spill(
-                        safe_output, workspace_root=workspace_root, tool_call_id=tc_item.id
-                    )
+                    if is_remote_fs and len(safe_output) > self.context.tool_output_max_chars:
+                        orig_len = len(safe_output)
+                        max_c = max(0, int(self.context.tool_output_max_chars))
+                        head_chars = int(max_c * 0.65)
+                        tail_chars = int(max_c * 0.25)
+                        total_lines = len(safe_output.splitlines())
+                        tail_part = safe_output[-tail_chars:] if tail_chars > 0 else ""
+                        clipped_output = (
+                            f"{safe_output[:head_chars]}\n\n"
+                            f"... [OUTPUT TRUNCATED: {orig_len} chars / {total_lines} lines total; "
+                            f"re-run with narrower filters or head/tail/grep if more detail is needed.] ...\n\n"
+                            f"{tail_part}"
+                        )
+                        spill_meta = {"truncated": True, "original_chars": orig_len}
+                    else:
+                        clipped_output, spill_meta = self.context.truncate_or_spill(
+                            safe_output, workspace_root=workspace_root, tool_call_id=tc_item.id
+                        )
                     if redaction_count > 0:
                         clipped_output = clipped_output + format_redaction_notice(redaction_count)
                     if tc_item.name in {"read_file", "write_file", "edit_file", "multi_edit", "lsp_diagnostics"}:
@@ -1545,7 +1599,11 @@ class AgentHarness:
                     # R3 Crash-Recovery Duplicate-Write Guard: prevent re-writing an already-persisted file
                     # from the immediately interrupted run if the proposed write is a duplicate no-op.
                     dup_guarded_result: ToolExecutionResult | None = None
-                    if protected_writes and tc.name in {"write_file", "edit_file", "multi_edit", "apply_patch"}:
+                    if (
+                        protected_writes
+                        and not is_remote_fs
+                        and tc.name in {"write_file", "edit_file", "multi_edit", "apply_patch"}
+                    ):
                         from forge_agent.core.diff_hunks import apply_selected_hunks, parse_diff_hunks
                         from forge_agent.core.recovery import _clean_patch_path, _extract_apply_patch_paths
                         from forge_agent.core.rules import strip_dot_slash
@@ -1724,25 +1782,26 @@ class AgentHarness:
                     # Execute sequential / mutating tool (with pre-edit checkpoint & Shadow Git snapshot capture!)
                     pre_snapshots: list[tuple[str, tuple[bool, str | None]]] = []
                     pre_shadow_sha: str | None = None
-                    if tc.name in {"edit_file", "write_file", "multi_edit"}:
-                        edit_rel_path = str(tc.arguments.get("path", "")).strip()
-                        snap = capture_pre_edit_snapshot(workspace_root, edit_rel_path)
-                        if snap is not None and edit_rel_path:
-                            pre_snapshots.append((edit_rel_path, snap))
-                    elif tc.name == "apply_patch":
-                        from forge_agent.tools.builtin import _parse_unified_diff
+                    if not is_remote_fs:
+                        if tc.name in {"edit_file", "write_file", "multi_edit"}:
+                            edit_rel_path = str(tc.arguments.get("path", "")).strip()
+                            snap = capture_pre_edit_snapshot(workspace_root, edit_rel_path)
+                            if snap is not None and edit_rel_path:
+                                pre_snapshots.append((edit_rel_path, snap))
+                        elif tc.name == "apply_patch":
+                            from forge_agent.tools.builtin import _parse_unified_diff
 
-                        patch_targets: list[str] = []
-                        for fpatch in _parse_unified_diff(str(tc.arguments.get("patch", ""))):
-                            for cand in (fpatch.get("new_path", ""), fpatch.get("old_path", "")):
-                                if cand and cand not in {"/dev/null", "dev/null"} and cand not in patch_targets:
-                                    patch_targets.append(cand)
-                        for rel_p in patch_targets:
-                            snap = capture_pre_edit_snapshot(workspace_root, rel_p)
-                            if snap is not None:
-                                pre_snapshots.append((rel_p, snap))
-                    elif tc.name == "run_bash" and decision.risk_level != "low":
-                        pre_shadow_sha = await capture_workspace_snapshot(workspace_root)
+                            patch_targets: list[str] = []
+                            for fpatch in _parse_unified_diff(str(tc.arguments.get("patch", ""))):
+                                for cand in (fpatch.get("new_path", ""), fpatch.get("old_path", "")):
+                                    if cand and cand not in {"/dev/null", "dev/null"} and cand not in patch_targets:
+                                        patch_targets.append(cand)
+                            for rel_p in patch_targets:
+                                snap = capture_pre_edit_snapshot(workspace_root, rel_p)
+                                if snap is not None:
+                                    pre_snapshots.append((rel_p, snap))
+                        elif tc.name == "run_bash" and decision.risk_level != "low":
+                            pre_shadow_sha = await capture_workspace_snapshot(workspace_root)
 
                     seq_ctx = ToolContext(
                         workspace_root=workspace_root,
@@ -1876,28 +1935,73 @@ class AgentHarness:
                 if stuck_halt_reason.get("message"):
                     return await finish("stuck", f"Stopped (Stuck Guard): {stuck_halt_reason['message']}")
 
+                # One-shot step-budget wrap-up nudge (append-only after tool results so KV-Cache static
+                # prefix stays intact and consecutive `[user, user]` messages are never emitted).
+                if (
+                    not step_budget_nudged
+                    and wrap_up_step > 1
+                    and step >= wrap_up_step - 1
+                    and step < self.max_steps
+                ):
+                    tail_msgs = self.store.get_messages(session_id, include_compacted=False)
+                    if not tail_msgs or tail_msgs[-1].get("role") != "user":
+                        step_budget_nudged = True
+                        remaining_steps = self.max_steps - step
+                        self.store.append_message(
+                            session_id=session_id,
+                            role="user",
+                            content=(
+                                f"[Step Budget Guard] You have used {step}/{self.max_steps} steps "
+                                f"({remaining_steps} steps remaining). Stop open-ended exploration, "
+                                "finalize and write all required deliverable files now, run a final "
+                                "verification check, and conclude with your summary."
+                            ),
+                            name="step_budget_guard",
+                        )
+                        self._record_trace(
+                            session_id=session_id,
+                            run_id=run_id,
+                            step=step,
+                            kind="guard",
+                            name="step_budget_nudge",
+                            status="nudge",
+                            metadata={
+                                "step": step,
+                                "max_steps": self.max_steps,
+                                "remaining_steps": remaining_steps,
+                            },
+                        )
+
             return await finish("max_steps_exceeded", f"Stopped: reached maximum step limit ({self.max_steps}).")
         except asyncio.CancelledError:
             self.approvals.cancel_for_run(run_id)
-            self._record_trace(
-                session_id=session_id,
-                run_id=run_id,
-                step=0,
-                kind="run",
-                name="run_cancelled",
-                status="cancelled",
-                metadata={"reason": "Cancelled by user"},
-            )
-            await emit(
-                EventType.RUN_CANCELLED,
-                current_step,
-                {
-                    "status": "cancelled",
-                    "reason": "Run cancelled by user.",
-                    "final_answer": "Run cancelled by user.",
-                    "total_tokens": total_tokens,
-                },
-            )
+            try:
+                self._record_trace(
+                    session_id=session_id,
+                    run_id=run_id,
+                    step=0,
+                    kind="run",
+                    name="run_cancelled",
+                    status="cancelled",
+                    metadata={"reason": "Cancelled by user"},
+                )
+            except Exception:
+                pass
+            try:
+                await emit(
+                    EventType.RUN_CANCELLED,
+                    current_step,
+                    {
+                        "status": "cancelled",
+                        "reason": "Run cancelled by user.",
+                        "final_answer": "Run cancelled by user.",
+                        "total_tokens": total_tokens,
+                    },
+                )
+            except BaseException:
+                pass
+            if effective_reraise:
+                raise
             return RunResult(
                 run_id=run_id,
                 session_id=session_id,

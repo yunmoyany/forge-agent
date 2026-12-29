@@ -1,0 +1,178 @@
+{
+  "job_dir": "/root/bench/jobs/forge_tb30_runb5",
+  "model": "deepseek-v4.1-flash-1214",
+  "n_total": 5,
+  "n_passed": 4,
+  "pass_rate": 0.8,
+  "n_exceptions": 0,
+  "avg_steps": 35.2,
+  "avg_total_tokens": 2273978.8,
+  "total_tokens": 11369894,
+  "overall_kv_cache_hit_rate": 0.9867,
+  "avg_agent_elapsed_s": 699.79,
+  "median_agent_elapsed_s": 645.65,
+  "total_estimated_cost_usd": 0.2164,
+  "failure_breakdown": {
+    "passed": 4,
+    "harness_status:max_steps_exceeded": 1
+  },
+  "by_category": {
+    "data-processing": {
+      "total": 1,
+      "passed": 1,
+      "pass_rate": 1.0
+    },
+    "file-operations": {
+      "total": 2,
+      "passed": 1,
+      "pass_rate": 0.5
+    },
+    "machine-learning": {
+      "total": 1,
+      "passed": 1,
+      "pass_rate": 1.0
+    },
+    "mathematics": {
+      "total": 1,
+      "passed": 1,
+      "pass_rate": 1.0
+    }
+  },
+  "by_difficulty": {
+    "hard": {
+      "total": 2,
+      "passed": 2,
+      "pass_rate": 1.0
+    },
+    "medium": {
+      "total": 3,
+      "passed": 2,
+      "pass_rate": 0.6667
+    }
+  },
+  "outcomes": [
+    {
+      "task": "extract-elf",
+      "trial_id": "extract-elf__c5CftfS",
+      "reward": 1.0,
+      "passed": true,
+      "exception_type": null,
+      "category": "file-operations",
+      "difficulty": "medium",
+      "agent_elapsed_s": 120.29,
+      "verifier_reward_mode": "shared",
+      "steps": 15,
+      "status": "completed",
+      "total_tokens": 379617,
+      "prompt_tokens": 355124,
+      "completion_tokens": 24493,
+      "cached_tokens": 336768,
+      "cache_prompt_tokens": 355124,
+      "estimated_cost_usd": 0.017229,
+      "tool_calls": 19,
+      "failure_class": "passed",
+      "failed_tests": [],
+      "error": null,
+      "final_answer": "Done. `/app/extract.js` is in place and verified.\n\n## What the binary is\n`/app/a.out` is a **PIE ELF64 x86-64** (`ET_DYN`, so virtual addresses start at 0), statically built from `hi.c` (`printf(\"Hello world\\n\")`), with 4 `PT_LOAD` segments:\n\n| p_offset | p_vaddr | p_filesz | p_memsz |\n|---|---|---|---|\n| 0x0 | 0x0 | 0x628 | 0x628 |\n| 0x1000 | 0x1000 | 0x175 | 0x175 |\n| 0x2000 | 0x2000 | 0xf4 | 0xf4 |\n| 0x2db8 | 0x3db8 | 0x258 | 0x260 (→ 8 bytes of `.bss`) |\n\n## Implementation (`/app/extract.js`"
+    },
+    {
+      "task": "gcode-to-text",
+      "trial_id": "gcode-to-text__AFddyjg",
+      "reward": 0.0,
+      "passed": false,
+      "exception_type": null,
+      "category": "file-operations",
+      "difficulty": "medium",
+      "agent_elapsed_s": 645.65,
+      "verifier_reward_mode": "shared",
+      "steps": 80,
+      "status": "max_steps_exceeded",
+      "total_tokens": 6142231,
+      "prompt_tokens": 6030362,
+      "completion_tokens": 111869,
+      "cached_tokens": 5950208,
+      "cache_prompt_tokens": 6030362,
+      "estimated_cost_usd": 0.09053,
+      "tool_calls": 80,
+      "failure_class": "harness_status:max_steps_exceeded",
+      "failed_tests": [
+        "test_outputs.py::test_hello_file_exists",
+        "test_outputs.py::test_hello_file_content"
+      ],
+      "error": null,
+      "final_answer": "Stopped: reached maximum step limit (80)."
+    },
+    {
+      "task": "llm-inference-batching-scheduler",
+      "trial_id": "llm-inference-batching-scheduler__76nPZ8h",
+      "reward": 1.0,
+      "passed": true,
+      "exception_type": null,
+      "category": "machine-learning",
+      "difficulty": "hard",
+      "agent_elapsed_s": 1800.03,
+      "verifier_reward_mode": "shared",
+      "steps": 59,
+      "status": "cancelled",
+      "total_tokens": 3985184,
+      "prompt_tokens": 3900158,
+      "completion_tokens": 85026,
+      "cached_tokens": 3862592,
+      "cache_prompt_tokens": 3900158,
+      "estimated_cost_usd": 0.06369,
+      "tool_calls": 60,
+      "failure_class": "passed",
+      "failed_tests": [],
+      "error": null,
+      "final_answer": "Run cancelled by user."
+    },
+    {
+      "task": "model-extraction-relu-logits",
+      "trial_id": "model-extraction-relu-logits__K773Qmb",
+      "reward": 1.0,
+      "passed": true,
+      "exception_type": null,
+      "category": "mathematics",
+      "difficulty": "hard",
+      "agent_elapsed_s": 900.02,
+      "verifier_reward_mode": "shared",
+      "steps": 14,
+      "status": "cancelled",
+      "total_tokens": 800695,
+      "prompt_tokens": 734004,
+      "completion_tokens": 66691,
+      "cached_tokens": 727488,
+      "cache_prompt_tokens": 734004,
+      "estimated_cost_usd": 0.040296,
+      "tool_calls": 14,
+      "failure_class": "passed",
+      "failed_tests": [],
+      "error": null,
+      "final_answer": "Run cancelled by user."
+    },
+    {
+      "task": "multi-source-data-merger",
+      "trial_id": "multi-source-data-merger__npuiFYB",
+      "reward": 1.0,
+      "passed": true,
+      "exception_type": null,
+      "category": "data-processing",
+      "difficulty": "medium",
+      "agent_elapsed_s": 32.98,
+      "verifier_reward_mode": "shared",
+      "steps": 8,
+      "status": "completed",
+      "total_tokens": 62167,
+      "prompt_tokens": 55109,
+      "completion_tokens": 7058,
+      "cached_tokens": 50944,
+      "cache_prompt_tokens": 55109,
+      "estimated_cost_usd": 0.004677,
+      "tool_calls": 7,
+      "failure_class": "passed",
+      "failed_tests": [],
+      "error": null,
+      "final_answer": "## Summary\n\nBuilt a schema-aware merge pipeline in `/app/merge_users.py` and verified its outputs with an independent checker (`/app/verify_outputs.py`).\n\n### Source discovery\n| Source | Priority | Format | Raw schema |\n|---|---|---|---|\n| `/data/source_a/users.json` | 1 (highest) | JSON array | `id, full_name, email, registration_date, status` |\n| `/data/source_b/users.csv` | 2 | CSV | `user_id, name, email_address, created_at, is_active` |\n| `/data/source_c/users.parquet` | 3 (lowest) | Parque"
+    }
+  ]
+}

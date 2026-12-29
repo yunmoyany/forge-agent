@@ -358,8 +358,14 @@ class PostToolHookRunner:
 
         results: list[PostHookResult] = []
         rel_paths = _extract_tool_paths(tool_name, arguments)
+        is_remote_fs = bool(getattr(sandbox, "remote_filesystem", False))
         # 1. Built-in instant syntax check + lightweight LSP/static diagnostics after file mutations
-        if self.enable_builtin_syntax and tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch"}:
+        # Skip host-filesystem checks when the sandbox operates on a detached remote/container filesystem.
+        if (
+            not is_remote_fs
+            and self.enable_builtin_syntax
+            and tool_name in {"write_file", "edit_file", "multi_edit", "apply_patch"}
+        ):
             for rel_path in rel_paths:
                 syn = validate_file_syntax(workspace_root, rel_path)
                 if syn is not None:
