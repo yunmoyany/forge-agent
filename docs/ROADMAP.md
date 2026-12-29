@@ -113,7 +113,7 @@
 - [x] **R3　Harbor 消融档位切换与成对对比引擎。** 扩展 [forge_harbor_agent.py](../integrations/harbor_bridge/forge_harbor_agent.py) 支持 `--ak harness_profile=baseline_react | minimal | full_harness`（默认 `minimal` 保持 100% 兼容在跑 TB30/TB43 基准，`baseline_react` 仅保留基础 4 工具并关闭压缩/反思/步数护栏/诊断，`full_harness` 开启全部护栏与容器内写盘即时语法诊断，顺带修复 `_py_command` 复用探活 `caps.python_bin` 与 heredoc 换行）；扩展 [summarize_harbor_run.py](../scripts/summarize_harbor_run.py) 支持 `--compare-json BASE HARNESS` 成对消融对比（强制分母一致性校验、`FIXED/REGRESSED/BOTH_PASS/BOTH_FAIL` 翻转矩阵、缓存/有效 Token/费用/步数差值与零凭据泄露脱敏）；同步优化 [test_runner_server.py](../scripts/test_runner_server.py) `_parse_pytest_case_outcomes` 支持参数化 `[...]` 含空格用例名。
 - [x] **R4　阿里云真 API 端到端验收（总题库 102 → 106 题）。** 新增 [test_live_api_v61_reflexion_and_routing.py](../tests/test_live_api_v61_reflexion_and_routing.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 用例（3 连败触发 `Failure Reflexion` 零前缀击穿并换路线修通 pytest；多角色模型路由配置持久化、独立窗口探测、Reviewer 记入 `usage_ledger` 与连接池关闭；Harbor `baseline_react` vs `full_harness` 双档位实跑与容器内诊断开关；`summarize_harbor_run.py` 兼容旧单跑模式与 `--compare-json` 成对消融、分母校验和零密钥泄露）；统一升版至 `0.61.0`。
 
-**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（166.44s）**，`pytest --collect-only -q -m live` 实测收集 **106 题**。
+**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（166.44s）**，`pytest --collect-only -q -m live` 实测收集 **106 题**。腾讯云 `tx4c4g` 同步 commit `1f85822d` 并以 `suite="live"`、`target="tests/test_live_api_v61_reflexion_and_routing.py"`、`timeout_s=1200` 单独拉起本版本 4 题，运行 ID **`tr_20261229_063554_713ddf`** 实测 **`4 passed in 53.75s`**（`status="passed"`，`exit_code=0`）；测试前后在跑的干净隔离 `TB30`（`29/30`、通过 `27/29 = 93.1%`）与排队中的 `TB43` 接力守护进程零干扰。
 
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
