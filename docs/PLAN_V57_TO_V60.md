@@ -9,7 +9,7 @@
 
 ### 0.1 测试与模型调用红线
 1. **禁止使用 DeepSeek 官方 API（`api.deepseek.com` / `DEEPSEEK_API_KEY`）**，禁止调用本地 `ollama` CLI。
-2. **禁止仅用离线 Mock 回归代替验收**：所有新功能必须编写并实跑 `@pytest.mark.live` 真实云端 API 端到端测试，统一使用 `.env` 中配置的**阿里云千问 OpenAI 兼容网关**（`maas.qianwenaiapi.com/compatible-mode/v1`，模型 `deepseek-v4.1-flash-1214`）。
+2. **验收只走真实云端 API，禁止离线检验（用户强制要求）**：后续里程碑一律**不运行 `pytest -m "not live"` 离线回归，也不得把离线测试通过数作为验收依据**；所有新功能必须编写并实跑 `@pytest.mark.live` 真实云端 API 端到端测试，统一使用 `.env` 中配置的**阿里云千问 OpenAI 兼容网关**（`maas.qianwenaiapi.com/compatible-mode/v1`，模型 `deepseek-v4.1-flash-1214`）。
 3. **禁止人为压低压缩阈值做假测试**：`deepseek-v4.1-flash-1214` 真实窗口为 1M（`1,048,576` 输入 / `384K` 输出），生产自动压缩阈值由 `ensure_model_limits()` + `resolve_session_compact_threshold()` 动态解析（`< 512K` 走高水位 85%，`≥ 512K` 走 60% 即 `600,000`）。严禁把 `extra_info.default_envs` 等推理采样预设当硬件上限。
 4. **模型难度校准**：测试题默认由 `deepseek-v4.1-flash-1214` 求解——设计**清晰规格、模块化多文件真实工程场景**，避免依赖冷门算法竞赛偏题。
 5. **严禁泄露凭据**：绝不打印、记录或 `git add` `.env`、API Key 或服务器 `/root/forge-agent/.forge/runner_token`；所有工具/日志输出走 `forge_agent.core.redaction.redact_text()`。
@@ -245,7 +245,7 @@ v0.56.0 已经具备 `ReviewerSubagent`（单次审查）和 `ParallelWorkerOrch
 必须遵守的硬性约束：
 1. 严禁修改或破坏 KV-Cache 静态前缀冻结机制（动态上下文只能走 anchor_turn_attachment 或消息尾部）；
 2. 所有新工具必须在 forge_agent/core/hooks.py 明确分类权限，并在 factory.py 遵守自适应工具集锁定；
-3. 严禁使用官方 DeepSeek API (api.deepseek.com / DEEPSEEK_API_KEY) 或 ollama；严禁仅做离线 mock 回归；
+3. 严禁使用官方 DeepSeek API (api.deepseek.com / DEEPSEEK_API_KEY) 或 ollama；验收只走真实云端 API，严禁运行离线回归或离线 mock 检验；
 4. 所有新增验收测试必须使用 .env 中配置的阿里云千问网关 (deepseek-v4.1-flash-1214) 跑真实 @pytest.mark.live 测试并全部通过；
 5. 严禁打印或提交 .env、API Key、runner_token；
 6. 完成后更新 pyproject.toml、forge_agent/__init__.py 与 docs/ROADMAP.md，推送 GitHub main，
