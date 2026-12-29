@@ -24,7 +24,19 @@ from forge_agent.core.memory import append_memory_entry, resolve_global_memory_p
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.rules import match_posix_glob
-from forge_agent.core.symbols import find_callers, find_symbols, trace_symbol_impact
+from forge_agent.core.symbols import (
+    ast_fallback_hover,
+    ast_fallback_locations,
+    ast_fallback_rename_preview,
+    find_callers,
+    find_symbols,
+    identifier_at_position,
+    lsp_definition,
+    lsp_hover,
+    lsp_references,
+    lsp_rename_preview,
+    trace_symbol_impact,
+)
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.sandbox.local import build_scrubbed_env
 from forge_agent.tools.process_manager import get_process_manager
@@ -316,6 +328,15 @@ async def _append_post_edit_diagnostics(
     result: ToolExecutionResult,
 ) -> ToolExecutionResult:
     """Attach fast diagnostics only when `error_count > 0`; clean writes keep byte-identical output."""
+    # Push freshly written content to any already-running LSP server so publishDiagnostics is current
+    # before fast diagnostics merge its cache (never spawns a new server just for a write).
+    for rel in rel_paths:
+        try:
+            from forge_agent.lsp.manager import get_lsp_manager
+
+            await get_lsp_manager().notify_file_changed(ctx.workspace_root, rel)
+        except Exception:
+            pass
     if not getattr(ctx, "post_edit_diagnostics", True):
         return result
     candidates = [p for p in rel_paths if Path(p).suffix.lower() in _POST_EDIT_SUFFIXES]
@@ -1897,24 +1918,236 @@ async def _memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     )
 
 
+def _format_lsp_locations(locs: list[dict[str, Any]], header: str, max_results: int) -> str:
+    lines = [header]
+    for loc in locs[:max_results]:
+        snippet = str(loc.get("snippet") or "").strip()
+        suffix = f"  {snippet}" if snippet else ""
+        lines.append(f"- {loc.get('path')}:{loc.get('line')}:{loc.get('col')}{suffix}")
+    if len(locs) > max_results:
+        lines.append(f"... (truncated at {max_results} locations)")
+    if not locs:
+        lines.append("- (none)")
+    return "\n".join(lines)
+
+
+def _format_rename_preview(
+    preview: dict[str, Any], backend: str, old_name: str, new_name: str, *, approximate: bool = False
+) -> str:
+    approx = ", approximate AST fallback" if approximate else ""
+    lines = [
+        f"Read-only rename preview: {old_name or '<cursor>'} -> {new_name} "
+        f"(backend: {backend}{approx}; files={preview.get('file_count', 0)}, "
+        f"edits={preview.get('edit_count', 0)}; no files modified)"
+    ]
+    if not preview.get("applicable"):
+        lines.append("Rename is not applicable at this position.")
+        return "\n".join(lines)
+    for f in preview.get("files", []):
+        for e in f.get("edits", []):
+            lines.append(
+                f"- {f.get('path')}:{e.get('start_line')}:{e.get('start_col')} -> "
+                f"{e.get('new_text', new_name)}"
+            )
+    return "\n".join(lines)
+
+
 async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     symbol = str(args.get("symbol") or "").strip()
     raw_action = str(args.get("action") or "definition").strip().lower()
     raw_mode = str(args.get("mode") or "").strip().lower()
     subpath = str(args.get("path") or ".").strip() or "."
     max_results = _opt_int(args, "max_results", 100, lo=1, hi=500)
-    if not symbol:
-        return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
+    line = _opt_int(args, "line", 0, lo=0, hi=10_000_000)
+    column = _opt_int(args, "column", 1, lo=1, hi=1_000_000)
+    new_name = str(args.get("new_name") or "").strip()
 
     if raw_mode:
-        mode = {"definition": "definitions"}.get(raw_mode, raw_mode)
+        # Backward compatibility: mode="definition" without a cursor stays the legacy AST definitions alias.
+        mode = "definitions" if (raw_mode == "definition" and line <= 0) else raw_mode
     else:
         mode = "references" if raw_action in {"reference", "references"} else "definitions"
-    if mode not in {"definitions", "references", "all", "callers", "impact"}:
+    allowed_modes = {
+        "definitions", "references", "all", "callers", "impact",
+        "hover", "definition", "rename_preview",
+    }
+    if mode not in allowed_modes:
         return ToolExecutionResult(
-            output="Error: 'mode' must be 'definitions', 'references', 'all', 'callers', or 'impact'.",
+            output=(
+                "Error: 'mode' must be 'definitions', 'references', 'all', 'callers', 'impact', "
+                "'hover', 'definition', or 'rename_preview'."
+            ),
             is_error=True,
         )
+
+    lsp_mode = ""
+    if mode in {"hover", "definition", "rename_preview"}:
+        lsp_mode = mode
+    elif mode == "references" and line > 0:
+        lsp_mode = "references"
+    legacy_needs_symbol = (
+        mode in {"definitions", "all", "callers", "impact"}
+        or (mode == "references" and not lsp_mode)
+    )
+    if legacy_needs_symbol and not symbol:
+        return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
+
+    if lsp_mode:
+        if subpath in {"", "."} or Path(subpath).is_dir():
+            return ToolExecutionResult(
+                output=f"Error: mode='{mode}' requires 'path' to point to a workspace file.",
+                is_error=True,
+            )
+        if line < 1:
+            return ToolExecutionResult(
+                output=f"Error: mode='{mode}' requires a 1-based 'line' number.",
+                is_error=True,
+            )
+        if lsp_mode == "rename_preview" and not new_name:
+            return ToolExecutionResult(
+                output="Error: mode='rename_preview' requires 'new_name'.",
+                is_error=True,
+            )
+        from forge_agent.lsp.manager import get_lsp_manager
+
+        mgr = get_lsp_manager()
+        ws = ctx.workspace_root
+        try:
+            if lsp_mode == "hover":
+                hover = await lsp_hover(ws, subpath, line, column, lsp_manager=mgr)
+                if hover is None:
+                    return ToolExecutionResult(
+                        output=f"No hover information at {subpath}:{line}:{column} (backend: lsp).",
+                        metadata={
+                            "symbol": symbol, "action": "hover", "mode": mode, "backend": "lsp",
+                            "hit_count": 0, "hover": None,
+                        },
+                    )
+                contents = redact_text(str(hover.get("contents") or ""))
+                out = (
+                    f"[Hover] {hover.get('path', subpath)}:{line}:{column} (backend: lsp)\n{contents}"
+                )
+                return ToolExecutionResult(
+                    output=out,
+                    metadata={
+                        "symbol": symbol, "action": "hover", "mode": mode, "backend": "lsp",
+                        "hit_count": 1, "hover": hover,
+                        "secrets_redacted": int(hover.get("secrets_redacted", 0) or 0),
+                    },
+                )
+            if lsp_mode in {"definition", "references"}:
+                if lsp_mode == "definition":
+                    locs = await lsp_definition(ws, subpath, line, column, lsp_manager=mgr)
+                else:
+                    locs = await lsp_references(ws, subpath, line, column, lsp_manager=mgr)
+                red_total = sum(int(loc.get("secrets_redacted", 0) or 0) for loc in locs)
+                label = "definition" if lsp_mode == "definition" else "reference"
+                header = (
+                    f"[LSP {label}] {subpath}:{line}:{column} — {len(locs)} location(s) (backend: lsp)"
+                )
+                return ToolExecutionResult(
+                    output=_format_lsp_locations(locs, header, max_results),
+                    metadata={
+                        "symbol": symbol, "action": lsp_mode, "mode": mode, "backend": "lsp",
+                        "hit_count": len(locs), "hits": locs, "secrets_redacted": red_total,
+                    },
+                )
+            preview = await lsp_rename_preview(ws, subpath, line, column, new_name, lsp_manager=mgr)
+            old_name = symbol or identifier_at_position(ws, subpath, line, column)
+            return ToolExecutionResult(
+                output=_format_rename_preview(preview, "lsp", old_name, new_name),
+                metadata={
+                    "symbol": symbol, "action": "rename_preview", "mode": mode, "backend": "lsp",
+                    "applicable": bool(preview.get("applicable")),
+                    "file_count": int(preview.get("file_count", 0) or 0),
+                    "edit_count": int(preview.get("edit_count", 0) or 0),
+                    "files": preview.get("files", []),
+                    "changes": preview.get("changes", {}),
+                    "new_name": new_name,
+                    "read_only": True,
+                    "preview": preview,
+                },
+            )
+        except PermissionError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "rejected"},
+            )
+        except FileNotFoundError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "lsp"},
+            )
+        except ValueError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "lsp"},
+            )
+        except Exception as exc:
+            # No binary / circuit open / timeout / protocol error: seamlessly degrade to the AST engine.
+            reason = redact_text(f"{type(exc).__name__}: {exc}")[:220]
+            try:
+                if lsp_mode == "hover":
+                    fb = ast_fallback_hover(ws, subpath, line, column, symbol=symbol)
+                    out = (
+                        f"[Hover fallback] {fb.get('path')}:{line}:{column} "
+                        f"(backend: ast_fallback; LSP unavailable: {reason})\n{fb.get('contents', '')}"
+                    )
+                    return ToolExecutionResult(
+                        output=out,
+                        metadata={
+                            "symbol": symbol, "action": "hover", "mode": mode, "backend": "ast_fallback",
+                            "reason": reason, "hit_count": 1 if fb.get("contents") else 0,
+                            "hover": fb, "secrets_redacted": int(fb.get("secrets_redacted", 0) or 0),
+                        },
+                    )
+                if lsp_mode in {"definition", "references"}:
+                    locs = ast_fallback_locations(
+                        ws, subpath, line, column,
+                        action="references" if lsp_mode == "references" else "definition",
+                        symbol=symbol, max_results=max_results,
+                    )
+                    red_total = sum(int(loc.get("secrets_redacted", 0) or 0) for loc in locs)
+                    label = "definition" if lsp_mode == "definition" else "reference"
+                    header = (
+                        f"[LSP {label} fallback] {subpath}:{line}:{column} — {len(locs)} location(s) "
+                        f"(backend: ast_fallback; LSP unavailable: {reason})"
+                    )
+                    return ToolExecutionResult(
+                        output=_format_lsp_locations(locs, header, max_results),
+                        metadata={
+                            "symbol": symbol, "action": lsp_mode, "mode": mode, "backend": "ast_fallback",
+                            "reason": reason, "hit_count": len(locs), "hits": locs,
+                            "secrets_redacted": red_total,
+                        },
+                    )
+                preview = ast_fallback_rename_preview(ws, subpath, line, column, new_name, symbol=symbol)
+                old_name = symbol or identifier_at_position(ws, subpath, line, column)
+                return ToolExecutionResult(
+                    output=_format_rename_preview(preview, "ast_fallback", old_name, new_name, approximate=True),
+                    metadata={
+                        "symbol": symbol, "action": "rename_preview", "mode": mode, "backend": "ast_fallback",
+                        "reason": reason,
+                        "applicable": bool(preview.get("applicable")),
+                        "file_count": int(preview.get("file_count", 0) or 0),
+                        "edit_count": int(preview.get("edit_count", 0) or 0),
+                        "files": preview.get("files", []),
+                        "changes": preview.get("changes", {}),
+                        "new_name": new_name,
+                        "read_only": True,
+                        "approximate": True,
+                        "preview": preview,
+                    },
+                )
+            except Exception as fb_exc:
+                return ToolExecutionResult(
+                    output=f"Error: LSP unavailable ({reason}) and AST fallback failed ({fb_exc}).",
+                    is_error=True,
+                    metadata={"symbol": symbol, "mode": mode, "backend": "ast_fallback"},
+                )
 
     if mode in {"definitions", "references"}:
         action = "definition" if mode == "definitions" else "references"
@@ -1926,7 +2159,10 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         if not hits:
             return ToolExecutionResult(
                 output=f"No {action} hits found for symbol '{symbol}' under '{subpath}'.",
-                metadata={"symbol": symbol, "action": action, "mode": mode, "hit_count": 0, "truncated": False},
+                metadata={
+                    "symbol": symbol, "action": action, "mode": mode, "hit_count": 0,
+                    "truncated": False, "backend": "ast",
+                },
             )
         header = f"Found {len(hits)}{'+' if truncated else ''} {action} hit(s) for '{symbol}':"
         lines = [header] + [f"- {h.format_line()}" for h in hits]
@@ -1936,7 +2172,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
             output="\n".join(lines),
             metadata={
                 "symbol": symbol, "action": action, "mode": mode,
-                "hit_count": len(hits), "truncated": truncated,
+                "hit_count": len(hits), "truncated": truncated, "backend": "ast",
             },
         )
 
@@ -1949,7 +2185,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         return ToolExecutionResult(
             output="\n".join(lines),
             metadata={
-                "symbol": symbol, "action": "all", "mode": "all",
+                "symbol": symbol, "action": "all", "mode": "all", "backend": "ast",
                 "definition_count": len(defs), "reference_count": len(refs),
                 "hit_count": len(combined), "hits": [h.to_dict() for h in combined],
             },
@@ -1961,14 +2197,17 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         if not callers:
             return ToolExecutionResult(
                 output=f"No call sites found for symbol '{symbol}' under '{subpath}'.",
-                metadata={"symbol": symbol, "action": "callers", "mode": "callers", "hit_count": 0, "hits": []},
+                metadata={
+                    "symbol": symbol, "action": "callers", "mode": "callers",
+                    "hit_count": 0, "hits": [], "backend": "ast",
+                },
             )
         lines = [f"Found {len(callers)} call site(s) for '{symbol}':"]
         lines.extend(f"- {h.format_line()}" for h in callers)
         return ToolExecutionResult(
             output="\n".join(lines),
             metadata={
-                "symbol": symbol, "action": "callers", "mode": "callers",
+                "symbol": symbol, "action": "callers", "mode": "callers", "backend": "ast",
                 "hit_count": len(callers), "hits": [h.to_dict() for h in callers],
             },
         )
@@ -1990,6 +2229,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
             "symbol": symbol,
             "action": "impact",
             "mode": "impact",
+            "backend": "ast",
             "depth": impact["depth"],
             "test_files": impact["test_files"],
             "caller_count": len(impact["nodes"]),
@@ -2452,9 +2692,13 @@ def build_default_registry() -> ToolRegistry:
         Tool(
             name="code_symbols",
             description=(
-                "AST-backed IDE symbol navigation & impact graph: locate definitions ('definition' or "
-                "mode='definitions'), usages (action='references' or mode='references'), exact call sites "
-                "(mode='callers'), or 2-hop cross-file caller impact + related test files (mode='impact')."
+                "IDE symbol navigation & impact graph (real LSP + AST fallback): locate definitions "
+                "('definition' or mode='definitions'), usages (action='references' or mode='references'), "
+                "exact call sites (mode='callers'), or 2-hop cross-file caller impact + related test files "
+                "(mode='impact'). For file-level semantic queries pass 'path' to a file plus 1-based 'line' "
+                "and 'column': mode='hover' (type signature), mode='definition', mode='references', or "
+                "mode='rename_preview' with 'new_name' (read-only preview, never edits files). Falls back to "
+                "the AST engine when no LSP server is installed or the circuit breaker is open."
             ),
             parameters={
                 "type": "object",
@@ -2466,8 +2710,27 @@ def build_default_registry() -> ToolRegistry:
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["definitions", "references", "all", "callers", "impact"],
-                        "description": "Query mode: 'callers' lists call sites with scope; 'impact' traces multi-hop callers and related tests.",
+                        "enum": [
+                            "definitions", "references", "all", "callers", "impact",
+                            "hover", "definition", "rename_preview",
+                        ],
+                        "description": (
+                            "Query mode: 'callers' lists call sites with scope; 'impact' traces multi-hop callers "
+                            "and related tests; 'hover'/'definition'/'references'/'rename_preview' use the real "
+                            "LSP backend at 'path'+'line'+'column' (AST fallback if unavailable)."
+                        ),
+                    },
+                    "line": {
+                        "type": "integer",
+                        "description": "1-based line number for LSP modes (hover/definition/references/rename_preview).",
+                    },
+                    "column": {
+                        "type": "integer",
+                        "description": "1-based column number for LSP modes (default 1).",
+                    },
+                    "new_name": {
+                        "type": "string",
+                        "description": "New identifier for mode='rename_preview' (read-only preview).",
                     },
                     "depth": {
                         "type": "integer",
@@ -2490,7 +2753,7 @@ def build_default_registry() -> ToolRegistry:
                         "description": "Optional max symbol hits to return (1..500, default 100).",
                     },
                 },
-                "required": ["symbol"],
+                "required": [],
             },
             handler=_code_symbols,
             read_only=True,

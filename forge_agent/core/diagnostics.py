@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.redaction import redact_secrets
 from forge_agent.sandbox.base import resolve_safe_path
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins)) | {
@@ -46,7 +47,7 @@ class DiagnosticItem:
     severity: str  # error | warning | info
     code: str
     message: str
-    source: str  # ast | ruff | pyright | tsc
+    source: str  # ast | lsp | ruff | pyright | tsc | json | yaml | node
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -582,6 +583,62 @@ async def _run_tsc(
     return items, False
 
 
+_LSP_DIAG_SUFFIXES = frozenset(
+    {".py", ".pyi", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs"}
+)
+_LSP_SEVERITY = {1: "error", 2: "warning", 3: "info", 4: "info"}
+
+
+def _lsp_diag_items(rel_path: str, raw: list[dict[str, Any]] | None) -> tuple[list[DiagnosticItem], int]:
+    """Convert LSP `publishDiagnostics` entries into redacted `DiagnosticItem`s."""
+    items: list[DiagnosticItem] = []
+    redacted_total = 0
+    for diag in raw or []:
+        if not isinstance(diag, dict):
+            continue
+        rng = diag.get("range") if isinstance(diag.get("range"), dict) else {}
+        start = rng.get("start") if isinstance(rng.get("start"), dict) else {}
+        try:
+            line = int(start.get("line", 0) or 0) + 1
+            col = int(start.get("character", 0) or 0) + 1
+        except (TypeError, ValueError):
+            line, col = 1, 1
+        try:
+            severity = _LSP_SEVERITY.get(int(diag.get("severity", 1) or 1), "error")
+        except (TypeError, ValueError):
+            severity = "error"
+        code = diag.get("code")
+        if isinstance(code, dict):
+            code = code.get("value")
+        code_str = str(code if code not in (None, "") else "LSP")[:40]
+        message, count = redact_secrets(str(diag.get("message") or ""))
+        redacted_total += count
+        items.append(
+            DiagnosticItem(rel_path, max(1, line), max(1, col), severity, code_str, message[:600], "lsp")
+        )
+    return items, redacted_total
+
+
+async def _collect_lsp_items(
+    ws: Path,
+    rel_norm: str,
+    *,
+    wait_ms: int,
+    start_if_needed: bool,
+) -> tuple[list[DiagnosticItem], bool]:
+    """Return `(items, lsp_used)`; never raises — unavailable LSP transparently degrades to existing engines."""
+    try:
+        from forge_agent.lsp.manager import get_lsp_manager
+
+        raw = await get_lsp_manager().get_file_diagnostics(
+            ws, rel_norm, wait_ms=wait_ms, start_if_needed=start_if_needed
+        )
+    except Exception:
+        return [], False
+    items, _ = _lsp_diag_items(rel_norm, raw or [])
+    return items, True
+
+
 async def run_diagnostics(
     workspace_root: Path,
     rel_path: str | None = None,
@@ -625,6 +682,32 @@ async def run_diagnostics(
                 items=[DiagnosticItem(target_label, 1, 1, "error", "NOT_FOUND", f"Path '{target_label}' does not exist.", "ast")],
                 latency_ms=int((time.perf_counter() - t0) * 1000),
             )
+
+    # 0. Real LSP `publishDiagnostics` cache takes priority when a language server is available.
+    lsp_items: list[DiagnosticItem] = []
+    lsp_used = False
+    if target_file is not None and ext in _LSP_DIAG_SUFFIXES:
+        lsp_items, lsp_used = await _collect_lsp_items(
+            ws,
+            target_label,
+            wait_ms=min(800, max(100, int(timeout * 1000 / 4))),
+            start_if_needed=True,
+        )
+    elif target_file is None:
+        try:
+            from forge_agent.lsp.manager import get_lsp_manager
+
+            cached = get_lsp_manager().get_cached_workspace_diagnostics(ws)
+        except Exception:
+            cached = {}
+        if cached:
+            lsp_used = True
+            for rel_path, raw_diags in cached.items():
+                cached_items, _ = _lsp_diag_items(rel_path, raw_diags)
+                lsp_items.extend(cached_items)
+    if lsp_used:
+        providers_used.append("lsp")
+        items.extend(lsp_items)
 
     # 1. Built-in zero-dependency Python AST semantic diagnostics
     if target_file is not None and ext == ".py":
@@ -887,6 +970,17 @@ async def run_fast_file_diagnostics(
     providers: list[str] = []
     timed_out: list[str] = []
     items: list[DiagnosticItem] = []
+
+    if ext in _LSP_DIAG_SUFFIXES:
+        lsp_items, lsp_used = await _collect_lsp_items(
+            ws,
+            rel_norm,
+            wait_ms=min(500, max(50, int(safe_timeout * 1000))),
+            start_if_needed=False,
+        )
+        if lsp_used:
+            providers.append("lsp")
+            items.extend(lsp_items)
 
     if ext == ".py":
         providers.append("ast")

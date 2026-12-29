@@ -21,6 +21,7 @@ from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
 from forge_agent.core.reviewer import build_reviewer_subagent_tool
 from forge_agent.core.subagent import build_explorer_subagent_tool, build_worker_subagent_tool
 from forge_agent.core.telemetry import OTelSpanExporter
+from forge_agent.lsp.manager import get_lsp_manager, set_lsp_manager
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.skills.loader import (
@@ -72,12 +73,18 @@ def assemble_harness(
     enable_failure_reflexion: bool = True,
     enable_step_budget_guard: bool = True,
     post_edit_diagnostics: bool = True,
+    lsp_manager: object | None = None,
 ) -> tuple[AgentHarness, SkillRegistry]:
     """Build a fully configured AgentHarness with Skills, MCP, Explorer/Worker Subagents, and Adaptive Gating.
 
     Shared single source of truth used by Web Server, CLI (`forge run`/`chat`/`recipe`), and Mini-SWE-Bench EvalRunner.
     """
     workspace_root: Path = sandbox.workspace_root
+    # LSP is optional and lazily started; pin the shared manager so builtin `code_symbols` / diagnostics see it.
+    if lsp_manager is not None:
+        set_lsp_manager(lsp_manager)  # type: ignore[arg-type]
+    else:
+        get_lsp_manager()
     registry = build_default_registry()
     if include_todo_tool:
         registry.register(build_todo_write_tool(store))

@@ -18,7 +18,7 @@ from typing import Any, AsyncIterator, Literal
 from urllib.parse import urlparse
 
 import yaml
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from forge_agent import __version__
@@ -73,6 +73,7 @@ from forge_agent.core.checkpoints import rollback_batch, rollback_checkpoint, ro
 from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import SYSTEM_PROMPT, ContextManager
 from forge_agent.core.diagnostics import detect_available_providers, run_diagnostics
+from forge_agent.lsp.manager import get_lsp_manager
 from forge_agent.core.diff_hunks import parse_diff_hunks, revert_single_hunk
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
@@ -719,6 +720,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         nonlocal shutting_down, app_loop
         shutting_down = False
         app_loop = asyncio.get_running_loop()
+        from forge_agent.lsp.manager import get_lsp_manager
+
+        get_lsp_manager()
         if cfg.forge_mcp_config.strip():
             mcp_path = Path(cfg.forge_mcp_config.strip())
             if not mcp_path.is_absolute():
@@ -771,12 +775,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await get_process_manager().kill_all()
             await docker_pool.close_all()
             await mcp_manager.close_all()
+            try:
+                await get_lsp_manager().close_all()
+            except Exception:
+                pass
 
     app = FastAPI(title="ForgeAgent", version=__version__, lifespan=lifespan)
     app.state.settings = cfg
     app.state.store = store
     app.state.approvals = approvals
     app.state.mcp_manager = mcp_manager
+    app.state.lsp_manager = get_lsp_manager()
     app.state.docker_pool = docker_pool
     app.state.llm_config = llm_config
     app.state.begin_shutdown = begin_shutdown
@@ -952,6 +961,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         has_docker = shutil.which("docker") is not None
         has_memory = (ws / "FORGE.md").is_file() or (ws / "AGENTS.md").is_file()
         mcp_servers = mcp_manager.status_summary()
+        lsp_servers = get_lsp_manager().detect_servers()
         return {
             "version": __version__,
             "runtime": f"Python {platform.python_version()} ({platform.system()})",
@@ -974,6 +984,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
             "permissions": {"allow": len(perms.allow), "deny": len(perms.deny)},
             "post_hooks": {"builtin": 3, "custom": len(hooks)},
+            "lsp": {
+                "servers": lsp_servers,
+                "active_servers": sum(1 for s in lsp_servers if s.get("active")),
+                "detected_languages": [s["language"] for s in lsp_servers if s.get("detected")],
+            },
             "workspace": {"path": str(ws), "has_memory": has_memory},
             "docker_available": has_docker,
         }
@@ -2105,6 +2120,92 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "workspace": str(ws),
             "available_providers": sorted(detect_available_providers().keys()),
             "report": report.to_dict(),
+        }
+
+    @app.get("/api/lsp/servers")
+    async def get_lsp_servers(workspace: str = "") -> dict[str, Any]:
+        mgr = get_lsp_manager()
+        servers = mgr.detect_servers()
+        ws_label = ""
+        if (workspace or "").strip():
+            ws_label = str(_resolve_workspace_dir(workspace))
+        return {
+            "workspace": ws_label,
+            "servers": servers,
+            "active_servers": sum(1 for s in servers if s.get("active")),
+            "running_servers": sum(int(s.get("running_servers", 0) or 0) for s in servers),
+            "max_active_servers": mgr.max_active_servers,
+            "idle_ttl_s": mgr.idle_ttl_s,
+        }
+
+    @app.get("/api/workspace/lsp/hover")
+    async def get_workspace_lsp_hover(
+        workspace: str = "",
+        path: str = "",
+        line: int = 1,
+        column: int = 1,
+    ) -> dict[str, Any]:
+        from forge_agent.lsp.manager import LSPUnavailableError
+
+        ws = _resolve_workspace_dir(workspace)
+        rel = (path or "").strip()
+        if not rel:
+            raise HTTPException(status_code=400, detail="Query parameter 'path' is required.")
+        try:
+            target = resolve_safe_path(ws, rel)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        if not target.is_relative_to(ws):
+            raise HTTPException(status_code=403, detail=f"Path '{rel}' escapes workspace root.")
+        if matches_denied_secret_path(rel, resolved_path=target, workspace_root=ws):
+            raise HTTPException(status_code=403, detail=f"Blocked access to sensitive secret path '{rel}'.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail=f"File '{rel}' not found.")
+        if line < 1 or column < 1:
+            raise HTTPException(status_code=400, detail="'line' and 'column' must be 1-based positive integers.")
+        rel_norm = target.relative_to(ws).as_posix()
+        try:
+            hover = await get_lsp_manager().get_hover(ws, rel_norm, line, column)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        except LSPUnavailableError as exc:
+            return {
+                "workspace": str(ws),
+                "path": rel_norm,
+                "line": line,
+                "column": column,
+                "backend": "ast_fallback",
+                "available": False,
+                "reason": redact_text(str(exc)),
+                "hover": None,
+            }
+        return {
+            "workspace": str(ws),
+            "path": rel_norm,
+            "line": line,
+            "column": column,
+            "backend": "lsp",
+            "available": True,
+            "hover": hover,
+        }
+
+    @app.post("/api/lsp/restart")
+    async def restart_lsp(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        body = payload or {}
+        ws_raw = str(body.get("workspace") or "").strip()
+        language = str(body.get("language") or "").strip().lower()
+        ws = _resolve_workspace_dir(ws_raw) if ws_raw else None
+        mgr = get_lsp_manager()
+        restarted = await mgr.restart(workspace=ws, language=language or None)
+        servers = mgr.detect_servers()
+        return {
+            "restarted": restarted,
+            "servers": servers,
+            "active_servers": sum(1 for s in servers if s.get("active")),
         }
 
     @app.get("/api/workspace/symbols/impact")

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.62.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.63.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,14 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.63.0 真 LSP 协议客户端与多语言语义引擎
+
+新增零重型依赖的纯 Python 异步 LSP JSON-RPC 2.0 引擎（`forge_agent/lsp/client.py`、`forge_agent/lsp/manager.py`），把真实多语言语义能力接入符号工具、诊断、REST 与 Web 工作台，真实云端 `@pytest.mark.live` 题库由 **130 → 134 题**：
+
+- **标准 `Content-Length` 帧客户端（`StdioLSPClient`）**：严格按 LSP 规范解析头部与 UTF-8 JSON 帧（单帧上限 16 MiB，超限安全丢弃并重启连接）；仅真正 Response 解析 `_pending[id]`，对服务端主动请求（`workspace/configuration` 等）返回合规结果且不劫持客户端请求 id；`publishDiagnostics` 按 URI 缓存并唤醒等待器；`didOpen`/`didChange`/`didSave` 版本同步；`hover` / `definition` / `references` / `prepareRename`+`rename` 只读预览（外部 1-based 行列在边界转 LSP 0-based）；`build_scrubbed_env()` + 进程组/Job Object + `kill_process_tree()` 清理。
+- **多语言管理器（`LSPManager`）**：按 `(workspace, language)` 懒启动复用，复用 `MCPCircuitBreaker`（连续 3 次失败/超时熔断 60s，后续毫秒级降级回 AST）；`max_active_servers=3` LRU 驱逐与 `idle_ttl_s=600` 空闲回收；`definition`/`references` 过滤工作区外与秘钥路径，`rename_preview` 严格拒绝工作区外/秘钥目标；hover 与诊断输出统一 `redact_secrets()` 脱敏并记录 `secrets_redacted`。
+- **工具、诊断与工作台**：`code_symbols` 向后兼容扩展 `mode="hover" | "definition" | "references" | "rename_preview"` 及 `line`/`column`/`new_name` 参数，`metadata["backend"] = "lsp" | "ast_fallback"`；`run_diagnostics` / `run_fast_file_diagnostics` 优先合并 LSP `publishDiagnostics` 缓存并回退原 AST/CLI；四个写盘工具成功后经 `notify_file_changed` 推送新版本；新增 `GET /api/lsp/servers`、`GET /api/workspace/lsp/hover`（越界/秘钥 403、缺失 404、非法行列 400）、`POST /api/lsp/restart`，`/api/doctor` 与 Web UI「环境与安全」展示已探活 LSP 语言状态（零内联 `onclick`、`textContent` 安全渲染）。阿里云 `deepseek-v4.1-flash-1214` 本地真 API 端到端实测 **4/4 PASSED**，既有 v58 诊断/影响面 live 回归 **4/4 PASSED**。
 
 ## v0.62.0 无头 CI / GitHub PR 自动化门禁与 MCP 熔断治理
 

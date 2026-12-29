@@ -709,6 +709,16 @@
             <div class="set-page-title">环境与安全</div>
             <div class="set-page-sub">控制命令隔离沙箱、推理步数、预算熔断与上下文工程护栏。</div>
 
+            <div class="set-sec-title">语言服务（LSP）</div>
+            <div class="set-card">
+              <div class="set-row">
+                <div class="set-row-info">
+                  <div class="set-row-title">真 LSP 语义引擎探活状态</div>
+                  <div class="set-row-desc" id="settingsLspStatus">加载中…</div>
+                </div>
+              </div>
+            </div>
+
             <div class="set-sec-title">执行沙箱</div>
             <div class="set-card">
               <div class="set-row">
@@ -2204,7 +2214,8 @@
         try {
           const d = await api(`/api/doctor?workspace=${encodeURIComponent(currentWorkspacePath())}`);
           const llmLabel = `${d.llm.provider}/${d.llm.model} (${d.llm.has_api_key ? 'Key 已配置' : '未配置 Key'})`;
-          const summary = `v${d.version} · ${d.runtime} · LLM ${llmLabel} · Skills ${d.skills.enabled}/${d.skills.total} · MCP ${d.mcp.connected_servers} 服务(${d.mcp.tools} 工具) · 规则 ${d.permissions.allow}✓/${d.permissions.deny}✕ · 钩子 3内置+${d.post_hooks.custom}自定义 · Docker ${d.docker_available ? '可用' : '未安装'}`;
+          const lspLabel = (d.lsp && d.lsp.detected_languages && d.lsp.detected_languages.length) ? d.lsp.detected_languages.join('/') : '未安装';
+          const summary = `v${d.version} · ${d.runtime} · LLM ${llmLabel} · Skills ${d.skills.enabled}/${d.skills.total} · MCP ${d.mcp.connected_servers} 服务(${d.mcp.tools} 工具) · LSP ${lspLabel} · 规则 ${d.permissions.allow}✓/${d.permissions.deny}✕ · 钩子 3内置+${d.post_hooks.custom}自定义 · Docker ${d.docker_available ? '可用' : '未安装'}`;
           showToast(`环境体检正常：${summary}`, 'ok');
           if (state.activeSessionId && state.messages.length > 0) {
             appendLiveNode(`<div class="event-chip"><span>🩺 <strong>Harness Doctor</strong> · ${esc(summary)}</span></div>`);
@@ -6736,11 +6747,29 @@
     };
 
     /* Unified Settings Center */
+    async function refreshLspStatus() {
+      const box = $('settingsLspStatus');
+      if (!box) return;
+      try {
+        const d = await api(`/api/lsp/servers?workspace=${encodeURIComponent(currentWorkspacePath())}`);
+        const servers = d.servers || [];
+        const text = servers.map(s => {
+          if (!s.detected) return `${s.language}: 未安装`;
+          const state = s.state === 'running' ? '运行中' : (s.breaker_state === 'open' ? '熔断' : '空闲');
+          return `${s.language}: 已检测（${state}）`;
+        }).join(' · ');
+        box.textContent = `${text || '无可用语言服务'} · 活跃 ${d.active_servers || 0}/${d.max_active_servers || 3}`;
+      } catch (e) {
+        box.textContent = 'LSP 状态获取失败: ' + e.message;
+      }
+    }
+
     function setSettingsTab(tab) {
       document.querySelectorAll('[data-stab]').forEach(b => b.classList.toggle('active', b.dataset.stab === tab));
       document.querySelectorAll('.settings-pane').forEach(p => p.classList.toggle('active', p.id === 'spane-' + tab));
       const scroller = document.querySelector('.settings-scroll');
       if (scroller) scroller.scrollTop = 0;
+      if (tab === 'guardrails') refreshLspStatus();
     }
 
     window.openSettingsModal = async (tab = 'general') => {

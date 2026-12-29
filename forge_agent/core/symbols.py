@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from forge_agent.core.ignore import iter_workspace_files
+from forge_agent.core.redaction import redact_secrets
 from forge_agent.sandbox.base import resolve_safe_path
 
 _POLYGLOT_EXTS = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java"}
@@ -537,4 +538,243 @@ def trace_symbol_impact(
         "test_matches": test_matches,
         "truncated": truncated,
         "text": text,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optional real-LSP semantic layer with AST fallback (v0.63)
+# ---------------------------------------------------------------------------
+
+_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+
+
+def _resolve_lsp_manager(lsp_manager: Any = None) -> Any:
+    if lsp_manager is not None:
+        return lsp_manager
+    from forge_agent.lsp.manager import get_lsp_manager
+
+    return get_lsp_manager()
+
+
+async def lsp_hover(
+    workspace_root: Path,
+    rel_path: str,
+    line: int,
+    column: int,
+    *,
+    lsp_manager: Any = None,
+) -> dict[str, Any] | None:
+    """Real LSP `textDocument/hover` (1-based line/column at this boundary)."""
+    mgr = _resolve_lsp_manager(lsp_manager)
+    return await mgr.get_hover(Path(workspace_root), rel_path, line, column)
+
+
+async def lsp_definition(
+    workspace_root: Path,
+    rel_path: str,
+    line: int,
+    column: int,
+    *,
+    lsp_manager: Any = None,
+) -> list[dict[str, Any]]:
+    """Real LSP `textDocument/definition`."""
+    mgr = _resolve_lsp_manager(lsp_manager)
+    return await mgr.get_definition(Path(workspace_root), rel_path, line, column)
+
+
+async def lsp_references(
+    workspace_root: Path,
+    rel_path: str,
+    line: int,
+    column: int,
+    *,
+    lsp_manager: Any = None,
+) -> list[dict[str, Any]]:
+    """Real LSP `textDocument/references`."""
+    mgr = _resolve_lsp_manager(lsp_manager)
+    return await mgr.get_references(Path(workspace_root), rel_path, line, column)
+
+
+async def lsp_rename_preview(
+    workspace_root: Path,
+    rel_path: str,
+    line: int,
+    column: int,
+    new_name: str,
+    *,
+    lsp_manager: Any = None,
+) -> dict[str, Any]:
+    """Real LSP read-only `prepareRename` + `rename` preview (never writes to disk)."""
+    mgr = _resolve_lsp_manager(lsp_manager)
+    return await mgr.preview_rename(Path(workspace_root), rel_path, line, column, new_name)
+
+
+def identifier_at_position(workspace_root: Path, rel_path: str, line: int, column: int) -> str:
+    """Best-effort identifier under a 1-based (line, column) cursor in a workspace file."""
+    try:
+        ws = Path(workspace_root).resolve()
+        target = resolve_safe_path(ws, rel_path)
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+    lines = text.splitlines()
+    if not (1 <= int(line) <= len(lines)):
+        return ""
+    src_line = lines[int(line) - 1]
+    idx = max(0, min(len(src_line), int(column) - 1))
+    for m in _IDENT_RE.finditer(src_line):
+        if m.start() <= idx < m.end():
+            return m.group(0)
+    if idx > 0:
+        for m in _IDENT_RE.finditer(src_line):
+            if m.start() <= idx - 1 < m.end():
+                return m.group(0)
+    return ""
+
+
+def ast_fallback_hover(
+    workspace_root: Path,
+    rel_path: str,
+    line: int,
+    column: int,
+    *,
+    symbol: str = "",
+) -> dict[str, Any]:
+    """AST-based hover approximation used only when LSP is unavailable/circuit-open."""
+    ws = Path(workspace_root).resolve()
+    target = resolve_safe_path(ws, rel_path)
+    rel_norm = target.relative_to(ws).as_posix() if target.is_relative_to(ws) else rel_path
+    name = (symbol or "").strip() or identifier_at_position(ws, rel_norm, line, column)
+    lines: list[str] = []
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        pass
+    contents_lines: list[str] = []
+    if name:
+        defs = find_symbols(ws, name, action="definition", subpath=rel_norm, max_results=10)
+        for d in defs:
+            contents_lines.append(f"{d.file}:{d.line}:{d.col} [{d.kind}] {d.snippet}")
+    if not contents_lines and 1 <= int(line) <= len(lines):
+        contents_lines.append(lines[int(line) - 1].strip())
+    contents, redacted_count = redact_secrets("\n".join(contents_lines))
+    return {
+        "path": rel_norm,
+        "line": int(line),
+        "column": int(column),
+        "symbol": name,
+        "contents": contents,
+        "range": None,
+        "secrets_redacted": redacted_count,
+        "approximate": True,
+    }
+
+
+def ast_fallback_locations(
+    workspace_root: Path,
+    rel_path: str,
+    line: int,
+    column: int,
+    *,
+    action: str = "definition",
+    symbol: str = "",
+    max_results: int = 100,
+) -> list[dict[str, Any]]:
+    """AST-based definition/reference locations used when LSP is unavailable/circuit-open."""
+    ws = Path(workspace_root).resolve()
+    target = resolve_safe_path(ws, rel_path)
+    rel_norm = target.relative_to(ws).as_posix() if target.is_relative_to(ws) else rel_path
+    name = (symbol or "").strip() or identifier_at_position(ws, rel_norm, line, column)
+    if not name:
+        return []
+    hits = find_symbols(ws, name, action="references" if action == "references" else "definition", subpath=".", max_results=max_results)
+    out: list[dict[str, Any]] = []
+    for h in hits:
+        snippet, redacted_count = redact_secrets(h.snippet)
+        out.append(
+            {
+                "path": h.file,
+                "line": h.line,
+                "col": h.col,
+                "kind": h.kind,
+                "name": name,
+                "snippet": snippet,
+                "secrets_redacted": redacted_count,
+            }
+        )
+    return out
+
+
+def ast_fallback_rename_preview(
+    workspace_root: Path,
+    rel_path: str,
+    line: int,
+    column: int,
+    new_name: str,
+    *,
+    symbol: str = "",
+    max_results: int = 300,
+) -> dict[str, Any]:
+    """Scope-unaware AST rename preview (read-only, clearly marked approximate) when LSP is unavailable."""
+    ws = Path(workspace_root).resolve()
+    target = resolve_safe_path(ws, rel_path)
+    rel_norm = target.relative_to(ws).as_posix() if target.is_relative_to(ws) else rel_path
+    name = (symbol or "").strip() or identifier_at_position(ws, rel_norm, line, column)
+    if not name:
+        return {
+            "applicable": False,
+            "new_name": new_name,
+            "file_count": 0,
+            "edit_count": 0,
+            "files": [],
+            "changes": {},
+            "read_only": True,
+            "approximate": True,
+        }
+    hits = find_symbols(ws, name, action="definition", subpath=".", max_results=max_results)
+    hits += find_symbols(ws, name, action="references", subpath=".", max_results=max_results)
+    files_map: dict[str, list[dict[str, Any]]] = {}
+    seen: set[tuple[str, int, int]] = set()
+    for h in hits:
+        try:
+            fp = ws / h.file
+            src_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not (1 <= h.line <= len(src_lines)):
+            continue
+        src_line = src_lines[h.line - 1]
+        start_idx = src_line.find(name, max(0, h.col - 1))
+        if start_idx < 0:
+            start_idx = src_line.find(name)
+        if start_idx < 0:
+            continue
+        edit_key = (h.file, h.line, start_idx)
+        if edit_key in seen:
+            continue
+        seen.add(edit_key)
+        files_map.setdefault(h.file, []).append(
+            {
+                "start_line": h.line,
+                "start_col": start_idx + 1,
+                "end_line": h.line,
+                "end_col": start_idx + 1 + len(name),
+                "new_text": new_name,
+                "newText": new_name,
+                "range": {
+                    "start": {"line": h.line - 1, "character": start_idx},
+                    "end": {"line": h.line - 1, "character": start_idx + len(name)},
+                },
+            }
+        )
+    files = [{"path": p, "edits": edits} for p, edits in sorted(files_map.items())]
+    return {
+        "applicable": bool(files),
+        "new_name": new_name,
+        "file_count": len(files),
+        "edit_count": sum(len(f["edits"]) for f in files),
+        "files": files,
+        "changes": {p: edits for p, edits in sorted(files_map.items())},
+        "read_only": True,
+        "approximate": True,
     }
