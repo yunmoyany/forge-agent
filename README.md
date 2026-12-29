@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.68.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.69.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -10,9 +10,18 @@
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
 > 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、深浅色可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
 
-[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
+[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.69 Harbor 成对消融报告](docs/EVAL_HARNESS_ABLATION_V69.md) · [v0.69 本地定位对比](docs/EVAL_V69_LOCALIZATION.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.69.0 Harness 成对消融实证、定向定位对比与白皮书预汇编
+
+在腾讯云 `tx4c4g` 零宿主挂载隔离 Docker 环境完成 15 题 × 2 档（`baseline_react` vs `full_harness`）Harbor 成对消融，并在本地以真实阿里云 API 完成 6 题 × 2 臂定位对比；同步更新系统架构与路线文档，为 v1.0.0 发布做准备。
+
+- **Harbor 成对消融**（15 题分层抽样，冻结模型 `deepseek-v4.1-flash-1214`，同预算 `max_steps=80`、`max_token_budget=0`、`tool_output_max_chars=16000`，`-n 3 --n-concurrent-agents 2`，零宿主挂载隔离）：`baseline_react` 与 `full_harness` 均为 **13/15（86.7%）**，净增益 0 题；**FIXED 1 题**（`db-wal-recovery`），**REGRESSED 1 题**（`nginx-request-logging`），BOTH_PASS 12 题，BOTH_FAIL 1 题（`extract-elf`）。`full_harness` KV-Cache 命中率 **95.56% vs 94.70%**（+0.86pp），有效 Token **331,021 vs 335,076**（-1.2%），估算总费用 **$0.1250 vs $0.1276**（-2.0%），单成功成本 **$0.009615 vs $0.009815**（-2.0%），平均步数 15.73 vs 15.47，平均耗时 93.61s vs 85.08s；两档 0 异常终止 / 0 Agent 超时 / 0 预算触顶 / 0 缺失 trial。留档汇总与报告零凭据泄露扫描 0 命中。详见 [EVAL_HARNESS_ABLATION_V69.md](docs/EVAL_HARNESS_ABLATION_V69.md) 与 [docs/eval_v69/](docs/eval_v69/) 原始脱敏汇总。
+- **本地定位对比**（6 题 × 2 臂，真实阿里云 API，`temperature=0.0`，`max_steps=6`，同一只读工作区快照）：`grep_only`（`grep_search` + `read_file`）**6/6**；`code_intel`（`codebase_search` + `repo_map` + `code_symbols` + `read_file`）**5/6**，在 `q5_codebase_search_handler` 上达到 `max_steps_exceeded`（6 步 / 9 次工具调用 / 54,094 Prompt Tokens）。`grep_only` 平均 3.33 步 / 20,174 Prompt Tokens / 首轮命中率 100%；`code_intel` 平均 3.83 步 / 31,622 Prompt Tokens（+56.7%）/ 首轮命中率 83.3%。仅 `q6_browser_manager` 一题 `code_intel` 更省（3 步 / 20,654 Prompt Tokens vs 4 步 / 22,208）。如实披露：该样本上混合索引臂未显示步数与 Token 优势。详见 [EVAL_V69_LOCALIZATION.md](docs/EVAL_V69_LOCALIZATION.md)。
+- **全量 154 题单次连续大通关**：live 题库收集 **154/522（368 deselected）** 不变；单次连续全量实测**未完成**，具体原因（`tx4c4g` venv 缺少 `playwright`/`aiohttp`、与 Harbor 消融资源冲突、时长与配额风险）与已完成真实证据登记于 [EVAL_V69_FULL_LIVE.md](docs/EVAL_V69_FULL_LIVE.md)，列为 v1.0.0 发布门禁，不计入 v0.69.0 已完成指标。
+- **回归与文档**：v0.68 真 API 回归在 v0.69.0 树上复验 **4 passed in 16.46s**（无 429 无重试）；6 处版本号同步为 `0.69.0`；[ARCHITECTURE.md](docs/ARCHITECTURE.md) 增补 v0.63 → v0.69 架构与实证数字；README 与 ROADMAP 同步。
 
 ## v0.68.0 企业级哈希链审计日志、Bearer 鉴权与远程守护模式
 

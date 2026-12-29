@@ -1,0 +1,498 @@
+{
+  "meta": {
+    "started_utc": "2026-12-29T19:24:13.080989+00:00",
+    "finished_utc": "2026-12-29T19:25:03.539461+00:00",
+    "model": "deepseek-v4.1-flash-1214",
+    "base_url_host": "maas.qianwenaiapi.com",
+    "temperature": 0.0,
+    "max_steps": 6,
+    "max_token_budget": 0,
+    "arms": {
+      "grep_only": [
+        "grep_search",
+        "read_file"
+      ],
+      "code_intel": [
+        "codebase_search",
+        "repo_map",
+        "code_symbols",
+        "read_file"
+      ]
+    },
+    "questions": [
+      {
+        "id": "q1_sanitize_value",
+        "question": "Where is the function `_sanitize_value` defined? Report the relative file path and line number.",
+        "file": "forge_agent/core/audit.py",
+        "symbol": "_sanitize_value",
+        "needle": "def _sanitize_value",
+        "line": 112
+      },
+      {
+        "id": "q2_audit_append",
+        "question": "Which function atomically appends a new hash-chained audit row to SQLite inside a single write transaction? Report its relative file path, definition line, and function name.",
+        "file": "forge_agent/storage/store.py",
+        "symbol": "append_audit_entry",
+        "needle": "def append_audit_entry",
+        "line": 3119
+      },
+      {
+        "id": "q3_validate_remote_url",
+        "question": "Where is `validate_remote_url` defined? Report the relative file path and line number.",
+        "file": "forge_agent/core/remote_client.py",
+        "symbol": "validate_remote_url",
+        "needle": "def validate_remote_url",
+        "line": 117
+      },
+      {
+        "id": "q4_cron_schedule",
+        "question": "Which class parses standard 5-field cron expressions and computes the next run time? Report the relative file path and the class name.",
+        "file": "forge_agent/core/scheduler.py",
+        "symbol": "CronSchedule",
+        "needle": "class CronSchedule",
+        "line": 105
+      },
+      {
+        "id": "q5_codebase_search_handler",
+        "question": "Which tool handler implements the hybrid FTS5 + PageRank codebase search? Report its relative file path and the handler function name.",
+        "file": "forge_agent/tools/builtin.py",
+        "symbol": "_codebase_search",
+        "needle": "async def _codebase_search",
+        "line": 1828
+      },
+      {
+        "id": "q6_browser_manager",
+        "question": "Which class manages local interactive browser sessions, and in which file is it defined? Report the relative file path and the class name.",
+        "file": "forge_agent/core/browser_session.py",
+        "symbol": "BrowserSessionManager",
+        "needle": "class BrowserSessionManager",
+        "line": 1166
+      }
+    ]
+  },
+  "aggregate": {
+    "grep_only": {
+      "runs": 6,
+      "correct": 6,
+      "accuracy": 1.0,
+      "first_turn_hits": 6,
+      "first_turn_hit_rate": 1.0,
+      "avg_steps": 3.333,
+      "avg_tool_calls": 3.5,
+      "avg_prompt_tokens": 20173.833,
+      "avg_completion_tokens": 398.0,
+      "avg_total_tokens": 20571.833,
+      "total_prompt_tokens": 121043,
+      "total_tokens": 123431,
+      "total_cost_usd": 0.004516,
+      "avg_elapsed_s": 3.847
+    },
+    "code_intel": {
+      "runs": 6,
+      "correct": 5,
+      "accuracy": 0.8333,
+      "first_turn_hits": 5,
+      "first_turn_hit_rate": 0.8333,
+      "avg_steps": 3.833,
+      "avg_tool_calls": 4.5,
+      "avg_prompt_tokens": 31621.5,
+      "avg_completion_tokens": 539.833,
+      "avg_total_tokens": 32161.333,
+      "total_prompt_tokens": 189729,
+      "total_tokens": 192968,
+      "total_cost_usd": 0.0071,
+      "avg_elapsed_s": 4.537
+    }
+  },
+  "runs": [
+    {
+      "arm": "grep_only",
+      "question_id": "q1_sanitize_value",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 3,
+      "tool_calls": 3,
+      "prompt_tokens": 12997,
+      "completion_tokens": 211,
+      "total_tokens": 13208,
+      "estimated_cost_usd": 0.00027,
+      "elapsed_s": 4.88,
+      "expected_file": "forge_agent/core/audit.py",
+      "expected_symbol": "_sanitize_value",
+      "expected_line": 112,
+      "final_answer_excerpt": "Confirmed: `_sanitize_value` is defined in the audit module, used for recursively sanitizing/redacting audit detail values.\n\nANSWER: forge_agent/core/audit.py:112 _sanitize_value",
+      "tools_used": [
+        "grep_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "grep_search",
+        "grep_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"pattern\": \"_sanitize_value\"}\n{\"pattern\": \"def _sanitize\"}\nforge_agent/core/audit.py:112: def _sanitize_value(value: Any, depth: int = 0) -> Any:\nforge_agent/core/audit.py:137: cleaned[clean_key] = _sanitize_value(item, depth + 1)\nforge_agent/core/audit.py:140: return [_sanitize_value(item, depth + 1) for item in items]\nforge_agent/core/audit.py:147: cleaned = _sanitize_value(detail, 0)\nforge_agent/core/audit.py:112: def _sanitize_value(value: Any, depth: int = 0) -> Any:\nforge_agent/core/audit.py:144: def _sanitize_detail(detail: Any) -> dict[str, Any]:\nforge_agent/core/browser_session.py:21",
+      "run_id": "run_d632f408b9",
+      "session_id": "1ebe5935d862"
+    },
+    {
+      "arm": "code_intel",
+      "question_id": "q1_sanitize_value",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 3,
+      "tool_calls": 3,
+      "prompt_tokens": 17397,
+      "completion_tokens": 275,
+      "total_tokens": 17672,
+      "estimated_cost_usd": 0.000491,
+      "elapsed_s": 4.91,
+      "expected_file": "forge_agent/core/audit.py",
+      "expected_symbol": "_sanitize_value",
+      "expected_line": 112,
+      "final_answer_excerpt": "Confirmed: `_sanitize_value` is defined in `forge_agent/core/audit.py` at line 112 (a recursive sanitizer that redacts strings via `redact_text`, truncates at `_MAX_DETAIL_STRING`, and caps nesting at `_MAX_DETAIL_DEPTH`). No other definition exists in the workspace.\n\nANSWER: forge_agent/core/audit.py:112 _sanitize_value",
+      "tools_used": [
+        "code_symbols",
+        "codebase_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "code_symbols",
+        "codebase_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"symbol\": \"_sanitize_value\", \"mode\": \"definitions\"}\n{\"query\": \"_sanitize_value\"}\nFound 1 definition hit(s) for '_sanitize_value':\n- forge_agent/core/audit.py:112:1 [function] def _sanitize_value(value: Any, depth: int = 0) -> Any:\n[Codebase Search] query='_sanitize_value' hits=8 (backend: fts5+pagerank) indexed_files=92 reparsed=92 truncated=False\n1. forge_agent/core/recipes.py:251-318 [function] parse_recipe_yaml (score=0.2574, pagerank=0.0423)\n   sig: def parse_recipe_yaml(raw: str, *, default_name: str='recipe', source: str='file', path: str='') -> RecipeSpec\n   …, default_name: str = \"rec",
+      "run_id": "run_8905ec3b35",
+      "session_id": "0f5ec027d9a7"
+    },
+    {
+      "arm": "grep_only",
+      "question_id": "q2_audit_append",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 3,
+      "tool_calls": 3,
+      "prompt_tokens": 25115,
+      "completion_tokens": 405,
+      "total_tokens": 25520,
+      "estimated_cost_usd": 0.001284,
+      "elapsed_s": 4.15,
+      "expected_file": "forge_agent/storage/store.py",
+      "expected_symbol": "append_audit_entry",
+      "expected_line": 3119,
+      "final_answer_excerpt": "The method `append_audit_entry` in `forge_agent/storage/store.py` appends the hash-chained row inside a single `BEGIN IMMEDIATE` transaction, reading the current chain head and inserting the new entry atomically.\n\nANSWER: forge_agent/storage/store.py:3119 append_audit_entry",
+      "tools_used": [
+        "grep_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "grep_search",
+        "grep_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"context_lines\": 3, \"path\": \"forge_agent/core/audit.py\", \"pattern\": \"hash|chain|audit\"}\n{\"context_lines\": 2, \"path\": \"forge_agent/storage/store.py\", \"pattern\": \"def .*audit|audit_\"}\nforge_agent/core/audit.py:1: \"\"\"Tamper-evident hash-chained audit ledger core.\nforge_agent/core/audit.py:2- \nforge_agent/core/audit.py:3- Every entry is linked to its predecessor with\nforge_agent/core/audit.py:4: `SHA-256(prev_hash + canonical_json(payload))`. All detail data is redacted\nforge_agent/core/audit.py:5: before hashing so persisted rows never contain plaintext credentials and the\nforge_agent/core/audit",
+      "run_id": "run_39391bfe4e",
+      "session_id": "393e059f2f3f"
+    },
+    {
+      "arm": "code_intel",
+      "question_id": "q2_audit_append",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 4,
+      "tool_calls": 5,
+      "prompt_tokens": 45979,
+      "completion_tokens": 826,
+      "total_tokens": 46805,
+      "estimated_cost_usd": 0.002114,
+      "elapsed_s": 5.12,
+      "expected_file": "forge_agent/storage/store.py",
+      "expected_symbol": "append_audit_entry",
+      "expected_line": 3119,
+      "final_answer_excerpt": "Verified the full chain:\n\n- `forge_agent/core/audit.py:153` `record_audit_event` sanitizes/redacts the event, builds a `_build_row(prev_hash)` closure that computes `compute_entry_hash(prev_hash, payload)`, then delegates to `store.append_audit_entry(_build_row, genesis_hash=AUDIT_GENESIS_HASH)`.\n- `forge_agent/storage/store.py:3119` `SessionStore.append_audit_entry` is the function that actually persists to SQLite. Its docstring states: *\"Append one hash-chained audit row under a single BEGIN I",
+      "tools_used": [
+        "code_symbols",
+        "codebase_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "codebase_search",
+        "read_file"
+      ],
+      "first_turn_evidence_excerpt": "{\"query\": \"append audit row hash chain SQLite transaction\", \"top_k\": 10}\n{\"path\": \"forge_agent/core/audit.py\"}\n[Codebase Search] query='append audit row hash chain SQLite transaction' hits=10 (backend: fts5+pagerank) indexed_files=92 reparsed=0 truncated=False\n1. forge_agent/core/approval.py:102-184 [method] ApprovalManager.resolve (score=0.3568, pagerank=0.0597)\n   sig: def resolve(self, approval_id: str, approved: bool, comment: str='') -> bool\n   …=False, comment=\"Approval no longer pending.\")) return False except Exception as exc: # Fail-closed: if terminal status could not be persisted (e",
+      "run_id": "run_5ee8891a2b",
+      "session_id": "3cdef39cdfb3"
+    },
+    {
+      "arm": "grep_only",
+      "question_id": "q3_validate_remote_url",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 3,
+      "tool_calls": 2,
+      "prompt_tokens": 12421,
+      "completion_tokens": 190,
+      "total_tokens": 12611,
+      "estimated_cost_usd": 0.000186,
+      "elapsed_s": 2.3,
+      "expected_file": "forge_agent/core/remote_client.py",
+      "expected_symbol": "validate_remote_url",
+      "expected_line": 117,
+      "final_answer_excerpt": "`validate_remote_url` is defined in `forge_agent/core/remote_client.py` at line 117 (also re-exported in `__all__` at line 39 and used by the client class at line 255).\n\nANSWER: forge_agent/core/remote_client.py:117 validate_remote_url",
+      "tools_used": [
+        "grep_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "grep_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"pattern\": \"validate_remote_url\"}\nforge_agent/core/remote_client.py:39: \"validate_remote_url\",\nforge_agent/core/remote_client.py:117: def validate_remote_url(url: str, *, verify_tls: bool = True) -> str:\nforge_agent/core/remote_client.py:255: self.base_url = validate_remote_url(base_url, verify_tls=verify_tls)",
+      "run_id": "run_d5a17202bb",
+      "session_id": "7d5248109e52"
+    },
+    {
+      "arm": "code_intel",
+      "question_id": "q3_validate_remote_url",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 3,
+      "tool_calls": 3,
+      "prompt_tokens": 19350,
+      "completion_tokens": 274,
+      "total_tokens": 19624,
+      "estimated_cost_usd": 0.000658,
+      "elapsed_s": 2.43,
+      "expected_file": "forge_agent/core/remote_client.py",
+      "expected_symbol": "validate_remote_url",
+      "expected_line": 117,
+      "final_answer_excerpt": "`validate_remote_url` is defined in `forge_agent/core/remote_client.py` at line 117 (module-level function; it validates/normalizes a remote ForgeAgent base URL and raises `RemoteConfigError` for malformed or SSRF-unsafe destinations).\n\nANSWER: forge_agent/core/remote_client.py:117 validate_remote_url",
+      "tools_used": [
+        "code_symbols",
+        "codebase_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "code_symbols",
+        "codebase_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"mode\": \"definitions\", \"symbol\": \"validate_remote_url\"}\n{\"query\": \"validate_remote_url\", \"top_k\": 10}\nFound 1 definition hit(s) for 'validate_remote_url':\n- forge_agent/core/remote_client.py:117:1 [function] def validate_remote_url(url: str, *, verify_tls: bool = True) -> str:\n[Codebase Search] query='validate_remote_url' hits=10 (backend: fts5+pagerank) indexed_files=92 reparsed=0 truncated=False\n1. forge_agent/tools/registry.py:93-99 [method] ToolRegistry.validate_arguments (score=0.2626, pagerank=0.0435)\n   sig: def validate_arguments(self, name: str, arguments: dict[str, Any]) -> str | No",
+      "run_id": "run_8bf5ef6d94",
+      "session_id": "37e6fba7b6bb"
+    },
+    {
+      "arm": "grep_only",
+      "question_id": "q4_cron_schedule",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 3,
+      "tool_calls": 3,
+      "prompt_tokens": 16358,
+      "completion_tokens": 340,
+      "total_tokens": 16698,
+      "estimated_cost_usd": 0.000575,
+      "elapsed_s": 2.91,
+      "expected_file": "forge_agent/core/scheduler.py",
+      "expected_symbol": "CronSchedule",
+      "expected_line": 105,
+      "final_answer_excerpt": "The class is `CronSchedule` in `forge_agent/core/scheduler.py`, which parses standard 5-field cron expressions and provides `next_run`.\n\nANSWER: forge_agent/core/scheduler.py:105 CronSchedule",
+      "tools_used": [
+        "grep_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "grep_search",
+        "grep_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"case_insensitive\": true, \"path\": \"forge_agent/core/scheduler.py\", \"pattern\": \"5-field|cron|next_run\"}\n{\"case_insensitive\": true, \"files_only\": true, \"pattern\": \"class|def .*next|cron\"}\nforge_agent/core/scheduler.py:3: Zero external dependencies: a hand-written standard 5-field Cron parser plus a\nforge_agent/core/scheduler.py:65: _CRON_FIELD_SPECS: tuple[tuple[str, int, int, dict[str, int] | None], ...] = (\nforge_agent/core/scheduler.py:79: \"\"\"Raised when a cron expression, job config, or schedule value is invalid.\"\"\"\nforge_agent/core/scheduler.py:105: class CronSchedule:\nforge_agent/core/sch",
+      "run_id": "run_9affaccaa2",
+      "session_id": "065b3f7a144e"
+    },
+    {
+      "arm": "code_intel",
+      "question_id": "q4_cron_schedule",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 4,
+      "tool_calls": 4,
+      "prompt_tokens": 32255,
+      "completion_tokens": 697,
+      "total_tokens": 32952,
+      "estimated_cost_usd": 0.001368,
+      "elapsed_s": 5.49,
+      "expected_file": "forge_agent/core/scheduler.py",
+      "expected_symbol": "CronSchedule",
+      "expected_line": 105,
+      "final_answer_excerpt": "Confirmed. The module docstring even notes \"a hand-written standard 5-field Cron parser\".\n\n**Findings:**\n\n- **File:** `forge_agent/core/scheduler.py`\n- **Class:** `CronSchedule` (defined at line 105)\n\nSupporting details:\n- `__init__` (lines 108–132) validates that the expression has exactly 5 whitespace-separated fields and parses each against `_CRON_FIELD_SPECS` (minute, hour, day-of-month, month, day-of-week), including month/day-name aliases (`JAN`–`DEC`, `SUN`–`SAT`), ranges, lists, and `/st",
+      "tools_used": [
+        "code_symbols",
+        "codebase_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "codebase_search",
+        "code_symbols"
+      ],
+      "first_turn_evidence_excerpt": "{\"query\": \"cron expression parse next run time\", \"top_k\": 10}\n{\"path\": \"forge_agent/core/scheduler.py\", \"symbol\": \"Cron\"}\n[Codebase Search] query='cron expression parse next run time' hits=10 (backend: fts5+pagerank) indexed_files=92 reparsed=0 truncated=False\n1. forge_agent/core/approval.py:196-206 [method] ApprovalManager.cancel_for_run (score=0.3592, pagerank=0.0597)\n   sig: def cancel_for_run(self, run_id: str) -> None\n   def cancel_for_run(self, run_id: str) -> None: to_remove = [aid for aid, (req, _) in self._pending.items() if req.run_id == run_id] for aid in to_remove: _, fut = self._p",
+      "run_id": "run_0817e62303",
+      "session_id": "cced8a4d791b"
+    },
+    {
+      "arm": "grep_only",
+      "question_id": "q5_codebase_search_handler",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 4,
+      "tool_calls": 5,
+      "prompt_tokens": 31944,
+      "completion_tokens": 510,
+      "total_tokens": 32454,
+      "estimated_cost_usd": 0.00121,
+      "elapsed_s": 3.89,
+      "expected_file": "forge_agent/tools/builtin.py",
+      "expected_symbol": "_codebase_search",
+      "expected_line": 1828,
+      "final_answer_excerpt": "The `codebase_search` tool is the hybrid FTS5 + PageRank search tool, and its handler is `_codebase_search` defined in `forge_agent/tools/builtin.py` at line 1828, registered at line 2911. The underlying hybrid index (FTS5 BM25 + PageRank graph) lives in `forge_agent/core/code_index.py`, but the tool handler is:\n\nANSWER: forge_agent/tools/builtin.py:1828 _codebase_search",
+      "tools_used": [
+        "grep_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "grep_search",
+        "grep_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"context_lines\": 2, \"pattern\": \"pagerank|PageRank\"}\n{\"glob\": \"*.py\", \"pattern\": \"fts5|FTS5\"}\nforge_agent/core/code_index.py:1: \"\"\"Hybrid persistent codebase index: AST/regex chunks + FTS5 BM25 + PageRank graph + optional embeddings.\nforge_agent/core/code_index.py:2- \nforge_agent/core/code_index.py:3- The index lives in an isolated SQLite database under `<data_dir>/indexes/<sha1(workspace)[:16]>.db`\nforge_agent/core/code_index.py:121- sha256 TEXT NOT NULL,\nforge_agent/core/code_index.py:122- language TEXT NOT NULL,\nforge_agent/core/code_index.py:123: pagerank REAL NOT NULL DEFAULT 0.0,\nforge_a",
+      "run_id": "run_6eab0680b5",
+      "session_id": "e7e51ce6e424"
+    },
+    {
+      "arm": "code_intel",
+      "question_id": "q5_codebase_search_handler",
+      "status": "max_steps_exceeded",
+      "correct": false,
+      "path_hit": false,
+      "symbol_hit": false,
+      "line_mentioned": false,
+      "first_turn_hit": false,
+      "steps": 6,
+      "tool_calls": 9,
+      "prompt_tokens": 54094,
+      "completion_tokens": 801,
+      "total_tokens": 54895,
+      "estimated_cost_usd": 0.001674,
+      "elapsed_s": 6.33,
+      "expected_file": "forge_agent/tools/builtin.py",
+      "expected_symbol": "_codebase_search",
+      "expected_line": 1828,
+      "final_answer_excerpt": "Stopped: reached maximum step limit (6).",
+      "tools_used": [
+        "code_symbols",
+        "codebase_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "codebase_search",
+        "code_symbols"
+      ],
+      "first_turn_evidence_excerpt": "{\"query\": \"hybrid FTS5 PageRank codebase search\", \"top_k\": 10}\n{\"mode\": \"definitions\", \"path\": \"forge_agent\", \"symbol\": \"codebase_search\"}\n[Codebase Search] query='hybrid FTS5 PageRank codebase search' hits=10 (backend: fts5+pagerank) indexed_files=92 reparsed=0 truncated=False\n1. forge_agent/core/code_index.py:1-40 [module] code_index (score=0.2608, pagerank=0.0417)\n   sig: module code_index\n   \"\"\"Hybrid persistent codebase index: AST/regex chunks + FTS5 BM25 + PageRank graph + optional embeddings. The index lives in an isolated SQLite database under `<data_dir>/indexes/<sha1(workspace)[:16]>",
+      "run_id": "run_8a393feeec",
+      "session_id": "4a0422a26e69"
+    },
+    {
+      "arm": "grep_only",
+      "question_id": "q6_browser_manager",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 4,
+      "tool_calls": 5,
+      "prompt_tokens": 22208,
+      "completion_tokens": 732,
+      "total_tokens": 22940,
+      "estimated_cost_usd": 0.000991,
+      "elapsed_s": 4.95,
+      "expected_file": "forge_agent/core/browser_session.py",
+      "expected_symbol": "BrowserSessionManager",
+      "expected_line": 1166,
+      "final_answer_excerpt": "**Findings**\n\n- `forge_agent/core/browser_session.py` — module docstring: *\"Same-origin restricted interactive browser sessions for `browser_inspect`.\"*\n- Line 492: `BrowserSession` — represents *one* browser context/page bound to a single session key and workspace (created by the manager).\n- Line 1166: `BrowserSessionManager` — the manager (\"Lazily starts one shared Chromium and at most `max_browser_contexts` contexts\"), holding `_sessions`, per-key locks, idle reaper, `status()`, etc. It is in",
+      "tools_used": [
+        "grep_search",
+        "read_file"
+      ],
+      "first_turn_tools": [
+        "grep_search",
+        "grep_search"
+      ],
+      "first_turn_evidence_excerpt": "{\"pattern\": \"class \\\\w*Browser\\\\w*Session\\\\w*|class \\\\w*Session\\\\w*\", \"path\": \"forge_agent/core/browser_session.py\"}\n{\"pattern\": \"^class \", \"path\": \"forge_agent/core/browser_session.py\"}\nforge_agent/core/browser_session.py:492: class BrowserSession:\nforge_agent/core/browser_session.py:1166: class BrowserSessionManager:\nforge_agent/core/browser_session.py:132: class BrowserPolicyError(ValueError):\nforge_agent/core/browser_session.py:136: class BrowserUnavailableError(RuntimeError):\nforge_agent/core/browser_session.py:140: class _ActionError(RuntimeError):\nforge_agent/core/browser_session.py:492",
+      "run_id": "run_1775a31fa2",
+      "session_id": "e05afef0a6ed"
+    },
+    {
+      "arm": "code_intel",
+      "question_id": "q6_browser_manager",
+      "status": "completed",
+      "correct": true,
+      "path_hit": true,
+      "symbol_hit": true,
+      "line_mentioned": true,
+      "first_turn_hit": true,
+      "steps": 3,
+      "tool_calls": 3,
+      "prompt_tokens": 20654,
+      "completion_tokens": 366,
+      "total_tokens": 21020,
+      "estimated_cost_usd": 0.000795,
+      "elapsed_s": 2.94,
+      "expected_file": "forge_agent/core/browser_session.py",
+      "expected_symbol": "BrowserSessionManager",
+      "expected_line": 1166,
+      "final_answer_excerpt": "ANSWER: forge_agent/core/browser_session.py:1166 BrowserSessionManager",
+      "tools_used": [
+        "code_symbols",
+        "read_file",
+        "repo_map"
+      ],
+      "first_turn_tools": [
+        "code_symbols",
+        "repo_map"
+      ],
+      "first_turn_evidence_excerpt": "{\"max_results\": 50, \"mode\": \"all\", \"path\": \"forge_agent/core/browser_session.py\", \"symbol\": \"BrowserSession\"}\n{\"max_files\": 10, \"max_chars\": 8000, \"query\": \"browser session interactive local\"}\nSymbol summary for 'BrowserSession' (1 definition(s), 8 reference(s)):\n- forge_agent/core/browser_session.py:492:1 [class] class BrowserSession:\n- forge_agent/core/browser_session.py:1183:35 [reference] (in BrowserSessionManager.__init__) self._sessions: dict[str, BrowserSession] = {}\n- forge_agent/core/browser_session.py:1372:34 [reference] (in BrowserSessionManager._cleanup_session_locked) self, key: s",
+      "run_id": "run_79d31994e4",
+      "session_id": "e7874e9e963a"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # ForgeAgent 架构设计文档
 
-> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.61.0`）。
+> **项目定位**：面向工程实践的 **可观测、带安全沙箱、事务回滚与人工审批（HITL）的自研 AI Agent Harness**（当前版本：`v0.69.0`）。
 > **设计哲学**：拒绝重型黑盒框架，显式掌控每一层——**Loop、Context、Tools、Hooks、Sandbox、Storage、Governance 与 Evaluation**。
 
 ---
@@ -12,33 +12,37 @@ flowchart TB
     subgraph UI["交互层 (Interfaces)"]
         Web["Observable Web Workbench (/) & Decoupled Eval Studio (/eval)<br/>(深浅色主题 / 动态工作模式 / Ctrl+K 命令面板 / Skills & MCP 双列画廊 / Hunk Diff)"]
         Desktop["Tauri 2 Desktop App (Windows & Linux)<br/>(原生窗口 + PyInstaller 后端 Sidecar + 进程树清理)"]
-        CLI["Terminal CLI<br/>(forge run / chat / serve / doctor / map / recipe / eval / skills / sessions)"]
+        CLI["Terminal CLI<br/>(forge run / run --remote / chat / serve / doctor / map / recipe / eval / skills / sessions / plugin / schedule / audit / ci)"]
     end
 
     subgraph API["服务与治理层 (FastAPI + SSE)"]
-        Rest["REST API & Security Guard<br/>(Host DNS-Rebinding 防护 / CSRF Origin 拦截 / 可选 FORGE_API_TOKEN / Recipes API)"]
+        Rest["REST API & Security Guard<br/>(Host DNS-Rebinding 防护 / CSRF Origin 拦截 / Bearer FORGE_API_TOKEN / 租户日费用配额 429 / Recipes / Schedules / Plugins / Audit API)"]
         SSE["Replay-Buffered SSE Event Stream<br/>(Last-Event-ID 续传 + 15s Keepalive + Typed AgentEvent)"]
-        Gov["Governance & Providers<br/>(AES-256-GCM 多供应商密钥库 + Tenant RPM/TPM 限流 + ModelRouter 熔断与 Fallback)"]
+        Gov["Governance & Providers<br/>(AES-256-GCM 多供应商密钥库 + Tenant RPM/TPM 限流 + 日费用配额 + 哈希链审计账本 + ModelRouter 熔断与 Fallback)"]
     end
 
     subgraph Harness["核心代理底座 (Agent Harness)"]
-        Loop["AgentHarness Loop<br/>(波次并发 / 多模式 Stuck Detector / 优雅取消)"]
-        Context["Context Engineering<br/>(AST Repo Map / @file 展开 / 冻结 KV-Cache 前缀 / FORGE.md / 两级压缩)"]
-        Hooks["PreToolUse & PostToolUse Hooks<br/>(通配符权限规则 / Plan-Only / 自动语法与自定义校验钩子)"]
-        Approval["HITL Approval (Always Allow) · TodoWrite · File Checkpoints (LIFO Rollback)"]
-        LLM["LLM Adapter<br/>(OpenAI-Compatible Cloud & Local Async Streaming / Cache Usage 解析)"]
+        Loop["AgentHarness Loop<br/>(波次并发 / 多模式 Stuck Detector / 失败反思 / 步数护栏 / 优雅取消)"]
+        Context["Context Engineering<br/>(AST Repo Map / @file 展开 / 冻结 KV-Cache 前缀 / FORGE.md / 两级压缩 / 情景记忆召回)"]
+        Hooks["PreToolUse & PostToolUse Hooks<br/>(通配符权限规则 / Plan-Only / 自动语法与自定义校验钩子 / 编辑后增量诊断)"]
+        Approval["HITL Approval (Always Allow) · TodoWrite · File Checkpoints (LIFO Rollback) · Shadow Git"]
+        LLM["LLM Adapter<br/>(OpenAI-Compatible Cloud & Local Async Streaming / 按角色多模型路由 / Cache Usage 解析)"]
     end
 
     subgraph Execution["工具、扩展与隔离执行层"]
-        Registry["Tool Registry & Dispatch Map<br/>(read/write/edit/multi_edit/apply_patch/grep/glob/repo_map/git_inspect/code_symbols/lsp_diagnostics/web_fetch/bash/process_*/MCP/Skills/Explorer/Worker)"]
+        Registry["Tool Registry & Dispatch Map<br/>(read/write/edit/multi_edit/apply_patch/grep/glob/repo_map/codebase_search/code_symbols/lsp_diagnostics/browser_inspect/git_inspect/web_fetch/bash/process_*/MCP/Skills/Explorer/Worker)"]
+        Intel["Semantic Code Intelligence<br/>(真 LSP JSON-RPC 2.0 Client / 混合 FTS5+PageRank 持久代码索引 / AST 调用图与影响面)"]
+        Browser["Local Interactive Browser Self-Check<br/>(browser_session.py: loopback 同源策略 / Console+Network 抓取 / 截图自查 / 生命周期回收)"]
+        Plugins["Unified Plugin Bundles<br/>(forge-plugin.json / 安全审计门禁 / CLI·REST·Web 与运行时挂载)"]
+        Scheduler["Persistent Cron Scheduler<br/>(SQLite 作业与运行历史 / 预算硬熔断 / 防重叠 / 重启恢复)"]
         Local["LocalSandbox<br/>(路径逃逸防护 + 进程树强杀 + 敏感环境变量擦除 + 流式分块读取)"]
         Docker["DockerSandboxPool<br/>(--network=none / cap-drop=ALL / 常驻复用池 / 超时容器强杀)"]
     end
 
     subgraph Persist["持久化、可观测与评测"]
-        SQLite["SQLite SessionStore<br/>(WAL · Sessions/Fork · Encrypted Providers · Messages+Reasoning · Traces · Checkpoints)"]
+        SQLite["SQLite SessionStore<br/>(WAL · Sessions/Fork · Encrypted Providers · Messages+Reasoning · Traces · Checkpoints · audit_log 哈希链 · scheduler · episodic_memories FTS5 · usage_ledger)"]
         OTel["OTelSpanExporter<br/>(OpenTelemetry GenAI JSONL / OTLP HTTP)"]
-        Eval["Mini-SWE-Bench EvalRunner<br/>(18 题跨语言并发沙箱评测与多策略 A/B 对比)"]
+        Eval["Evaluation & Ablation<br/>(Mini-SWE-Bench EvalRunner · 154 题 @pytest.mark.live 真 API 套件 · Harbor 成对消融 summarize_harbor_run.py --compare-json · 本地定位对比 eval_localization_v69.py)"]
     end
 
     Web <--> Rest
@@ -55,7 +59,14 @@ flowchart TB
     Loop <--> Registry
     Registry --> Local
     Registry --> Docker
+    Registry --> Intel
+    Registry --> Browser
+    Registry --> Plugins
+    Plugins --> Scheduler
+    Scheduler --> Loop
+    Scheduler --> SQLite
     Loop <--> SQLite
+    Loop --> Gov
     Loop --> OTel
     Eval --> Loop
 ```
@@ -97,6 +108,31 @@ flowchart TB
 - **Replay-Buffered SSE & Trace 瀑布图**：`POST /runs` 产生的事件写入带重放缓冲的 Fan-Out 通道，消除前端建连竞态丢消息问题；每个 Span 落盘 SQLite 并同步导出 OpenTelemetry GenAI 规范（JSONL / OTLP HTTP）。
 - **树状会话与工作区工作台**：支持任意历史消息节点一键 **Fork 分叉**、工作区文件树与全文搜索、Git & Checkpoint 双源 Diff 对比、Markdown 会话导出。
 - **高可用与限流治理**：`ModelRouterClient` 内置指数退避重试、主备 Fallback 与**熔断器（Circuit Breaker）**；`TenantRateLimiter` 基于单调时钟双令牌桶实现租户级 RPM/TPM 限流（HTTP `429` + `Retry-After`）。
+
+### 2.6 语义代码智能：真 LSP JSON-RPC 2.0 与混合持久代码索引（v0.63 / v0.64）
+- **真 LSP 引擎（`forge_agent/lsp/client.py`、`manager.py`）**：异步 JSON-RPC 2.0 客户端，支持 `Content-Length` 分帧、`initialize`/`initialized` 握手、`didOpen`/`didChange` 增量同步、`textDocument/definition`、`references`、`hover`、`rename` 预览与 `publishDiagnostics` 收集；`code_symbols` 向后兼容扩展 `mode="hover" | "definition" | "references" | "rename_preview"`，并回退到 AST 引擎。
+- **混合代码索引（`forge_agent/core/code_index.py`）**：SQLite 持久索引（`<data_dir>/indexes/<sha1(workspace)[:16]>.db`）保存 AST/正则分块、FTS5 BM25 全文检索、符号引用图与 PageRank 核心度分数；`codebase_search` 在查询前自动增量同步并输出 `file:start-end`、符号、分数、PageRank 与脱敏片段；索引文件仅存放在数据目录，用户仓库保持干净。
+- **`repo_map` 与调用影响面**：`repo_map` 保留查询优先排序并接入 PageRank 权重；`code_symbols` 的 `definitions`/`callers`/`impact` 模式在单次内存索引上完成 2 跳调用图与测试文件关联。
+
+### 2.7 交互式浏览器自查与多模态调试（v0.65）
+- `forge_agent/core/browser_session.py` 提供本地同源受限的 Playwright 会话管理（`BrowserSession` / `BrowserSessionManager`）：仅允许访问 loopback 目标、抓取 Console 与 Network 错误、按需截图并把图像块回传给多模态模型；会话空闲回收、进程树清理、敏感信息脱敏与策略拦截路径均写入审计/追踪。未安装 Playwright 时以明确的降级错误返回，不影响其他工具。
+
+### 2.8 统一插件包体系与安全审计门禁（v0.66）
+- `forge_agent/core/plugins.py` 定义 `forge-plugin.json` 清单规范，可打包 Skills、Modes、Commands、Recipes、MCP 配置与 Hooks；安装前执行静态安全审计门禁（路径穿越、可执行 Hook、敏感文件、远程来源等风险项），支持签名/哈希校验、启停持久化与 CLI `forge plugin`、REST `/api/plugins*` 与 Web 插件中心。
+
+### 2.9 持久化定时自治调度器（v0.67）
+- `forge_agent/core/scheduler.py` 以 SQLite 表持久化 cron 作业、运行历史与预算状态：支持 5 字段 cron 解析、`recipe` / `ci_review` / `prompt` 三类作业、单作业 `max_cost_usd` 硬熔断、重叠运行防护、失败退避与重启恢复；接入 `forge schedule` CLI、REST `/api/schedules*`、Web 面板与 `ci_gate_result` 审计埋点。
+
+### 2.10 企业级审计、Bearer 鉴权、租户日配额与远程 SSE 客户端（v0.68）
+- **哈希链审计账本（`forge_agent/core/audit.py`）**：`record_audit_event` 先按模式与敏感字典键脱敏，再以 `SHA-256(prev_hash + canonical_json)` 逐条链接；`verify_audit_chain` 重算全链并返回 `tampered_seq`/`first_bad_seq`/`reason`；支持 JSONL 与 CSV 导出（CSV 对 `= + - @ \t \r` 公式前缀加单引号）。
+- **存储与 API**：`audit_log` 表由 `append_audit_entry` 在 `BEGIN IMMEDIATE` 单事务中原子追加，防并发分叉；`GET /api/audit`、`/api/audit/verify`、`/api/audit/export?format=jsonl|csv` 提供过滤、分页、校验与导出。
+- **鉴权与配额**：`FORGE_API_TOKEN` 启用后除 `/api/health` 外全部 `/api/*` 走常量时间 Bearer 校验，失败返回 401 并落 `auth_failed` 审计；`FORGE_TENANT_DAILY_COST_USD` 在四个计费入口（会话 run、recipe run、eval run、schedule run-now）按当日 `usage_ledger` 汇总拦截并返回 429 + `Retry-After` + `quota_exceeded` 审计。
+- **远程客户端与 CLI**：`RemoteForgeClient`（`forge_agent/core/remote_client.py`）实现 URL 白名单与 SSRF 防护、Bearer 头、SSE 分帧与终端事件、401/连接错误分级；`forge run --remote` 与 `forge audit verify | export` 接入 CLI。
+
+### 2.11 评测、消融与真 API 验收体系（v0.61 → v0.69）
+- **Harbor 成对消融**：`integrations/harbor_bridge/forge_harbor_agent.py` 支持 `--ak harness_profile=baseline_react | minimal | full_harness`；`scripts/summarize_harbor_run.py --compare-json BASE HARNESS` 输出严格同分母 Pass@1、FIXED/REGRESSED 翻转明细、KV-Cache 命中率差、有效未命中 Token、费用与步数对比。
+- **本地定向对比**：`scripts/eval_localization_v69.py` 在同一原生 `AgentHarness`、同一冻结模型、同一只读工作区快照上对比 `grep_only` 与 `code_intel`（`codebase_search` + `repo_map` + `code_symbols`）的定位正确率、首轮命中率、步数与 Prompt Token 消耗。
+- **真 API 题库**：`tests/test_live_api_*.py` 共 154 道 `@pytest.mark.live` 真云端 API 验收题（全仓收集 154/522）；离线/桩测试不计入真 API 通过率。v0.69 的 15 题 × 2 档 Harbor 消融与 6 题 × 2 臂本地对比为真实实证交付；154 题单次连续大通关登记为 v1.0.0 发布门禁（见 [EVAL_V69_FULL_LIVE.md](EVAL_V69_FULL_LIVE.md)）。
 
 ---
 
@@ -144,7 +180,16 @@ flowchart TB
 | **v0.57** | ✅ 已完成 | **跨会话情景记忆与 FTS5 经验自学习**：`episodic_memories` + FTS5 BM25（中文二元分词与负值单调排序、秘钥守卫）、Turn 附件锚定零前缀击穿召回、`memory_recall` 只读工具、`EpisodicMemoryExtractor` 提炼器及 REST/CLI/Web 经验面板 |
 | **v0.58** | ✅ 已完成 | **写盘后增量诊断与调用影响面分析**：`run_fast_file_diagnostics` 接入四个写入工具的零噪声紧凑诊断反馈；`find_callers` / `trace_symbol_impact` 单次内存索引 2 跳调用图与全跳测试文件关联，`code_symbols` 新增 `callers`/`impact` 模式及 REST 影响面端点 |
 | **v0.59** | ✅ 已完成 | **审查自愈闭环与批量无冲突合并**：`ReviewSelfHealPipeline` 审查打回→Worker 定点修复→复审收敛 `approve` 有界闭环；`batch_adopt_worker_handoffs` 跨交接路径重叠预检（冲突零写入）+ 单次原子快照与统一 Stop 复验，并接入 FastAPI 与 Web UI |
-| **v0.60（当前）** | ✅ 已完成 | **全局工程观测台与云端回归对比**：`get_observability_overview` 聚合缓存/击穿/压缩/审查自愈/交接/记忆/费用日序列并暴露 `GET /api/observability/overview`；工作台 `#observabilityModal` 原生离线 SVG 观测弹窗；测试服 `runs_dir` 隔离、`compare_run_records` 逐题对比、`GET /api/test-runs/compare`（先于 `/{run_id}` 注册）与暗色「版本对比」面板；真实云端题库扩至 **102 题** |
+| **v0.60** | ✅ 已完成 | **全局工程观测台与云端回归对比**：`get_observability_overview` 聚合缓存/击穿/压缩/审查自愈/交接/记忆/费用日序列并暴露 `GET /api/observability/overview`；工作台 `#observabilityModal` 原生离线 SVG 观测弹窗；测试服 `runs_dir` 隔离、`compare_run_records` 逐题对比、`GET /api/test-runs/compare`（先于 `/{run_id}` 注册）与暗色「版本对比」面板；真实云端题库扩至 **102 题** |
+| **v0.61** | ✅ 已完成 | **Harness 消融实证、结构化失败反思与按角色多模型路由**：Harbor 桥接器支持 `baseline_react` / `minimal` / `full_harness` 档位；失败反思与步骤预算护栏；按角色（explorer / reviewer / worker / compactor）路由模型；真 API 题库 102 → 106 题，叠加 8 路深查加固扩至 126 题 |
+| **v0.62** | ✅ 已完成 | **无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理**：`ci_gate.py` 提供 `forge ci review/autofix` 只读审查门禁与退出码；MCP 分服务策略、熔断与审计；35+ 隐性缺陷加固波次；真 API 题库 126 → 130 题 |
+| **v0.63** | ✅ 已完成 | **真 LSP 协议客户端与多语言语义引擎**：异步 JSON-RPC 2.0 LSP 客户端/管理器、`code_symbols` 语义模式与 `lsp_diagnostics`；真 API 题库 130 → 134 题 |
+| **v0.64** | ✅ 已完成 | **混合代码库索引与 PageRank 符号图谱**：SQLite 持久 AST 分块索引 + FTS5 BM25 + PageRank + `codebase_search`；真 API 题库 134 → 138 题 |
+| **v0.65** | ✅ 已完成 | **交互式前端浏览器自查与多模态调试工具**：`browser_session.py` 本地同源 Playwright 会话、Console/Network 抓取与截图回传；真 API 题库 138 → 142 题 |
+| **v0.66** | ✅ 已完成 | **统一插件包体系与安全审计门禁**：`forge-plugin.json` 规范、`forge_agent/core/plugins.py`、CLI/REST/Web 插件中心与运行时挂载；真 API 题库 142 → 146 题 |
+| **v0.67** | ✅ 已完成 | **持久化定时自治调度器与后台作业引擎**：`scheduler.py` 持久化 cron 作业、预算硬熔断、重叠防护、重启恢复与 CLI/REST/Web 接入；真 API 题库 146 → 150 题 |
+| **v0.68** | ✅ 已完成 | **企业级哈希链审计日志、Bearer 鉴权与远程守护模式**：`audit.py` 哈希链与 JSONL/CSV 导出、`FORGE_API_TOKEN`、租户日费用配额 429、`remote_client.py` SSE 客户端与 `forge run --remote`；真 API 题库 150 → 154 题 |
+| **v0.69（当前）** | ✅ 已完成 | **同题 Harness 消融实证、新能力定向对比与白皮书预汇编**：tx4c4g 零宿主挂载隔离 Docker 上 15 题 × 2 档（`baseline_react` vs `full_harness`）成对消融（见 [EVAL_HARNESS_ABLATION_V69.md](EVAL_HARNESS_ABLATION_V69.md)）；本地 6 题 × 2 臂（`grep_only` vs `code_intel`）真实 API 定位对比（见 [EVAL_V69_LOCALIZATION.md](EVAL_V69_LOCALIZATION.md)）；`ARCHITECTURE.md`/`README.md`/`ROADMAP.md` 更新；154 题单次连续大通关登记为 v1.0.0 门禁（见 [EVAL_V69_FULL_LIVE.md](EVAL_V69_FULL_LIVE.md)） |
 
 ---
 
@@ -155,10 +200,19 @@ forge-agent/
 ├── docs/
 │   ├── ARCHITECTURE.md           # 系统架构设计文档
 │   ├── BENCHMARK_REPORT.md       # 真实大模型 Mini-SWE-Bench 评测报告
+│   ├── EVAL_HARNESS_ABLATION_V69.md  # Harbor 15 题 × 2 档成对消融报告
+│   ├── EVAL_V69_LOCALIZATION.md  # 本地 6 题 × 2 臂定位对比报告
+│   ├── EVAL_V69_FULL_LIVE.md     # 154 题单次连续大通关状态与 v1.0.0 门禁
+│   ├── V68_SECURITY_REVIEW.md    # v0.68 安全红队验证报告
+│   ├── V68_WIRING_REVIEW.md      # v0.68 独立运行时接线审查报告
+│   ├── EVAL_TERMINAL_BENCH_30.md # Terminal-Bench 30 题干净隔离实测报告
 │   └── INTERVIEW_GUIDE.md        # 简历 STAR + 白板讲解 + 高频技术追问指南
 ├── desktop/                      # Tauri 2 跨平台桌面端壳 (Rust + PyInstaller Sidecar)
 ├── scripts/
-│   └── build_sidecar.py          # PyInstaller Sidecar 打包脚本 (含 cryptography / MCP demo)
+│   ├── build_sidecar.py          # PyInstaller Sidecar 打包脚本 (含 cryptography / MCP demo)
+│   ├── summarize_harbor_run.py   # Harbor 严格分母汇总与 --compare-json 成对消融报告
+│   ├── eval_localization_v69.py  # 本地 grep_only vs code_intel 真实 API 定位对比
+│   └── verify_v68_security.py    # v0.68 安全红队验证脚本
 ├── skills/                       # 内置 SKILL.md 渐进式技能库 (python-debugging / code-review / test-writing)
 ├── mcp_servers.example.json      # 标准 MCP Server 配置示例
 ├── forge_agent/
@@ -191,7 +245,17 @@ forge-agent/
 │   │   ├── telemetry.py          # OpenTelemetry GenAI Span 导出器 (JSONL / OTLP HTTP)
 │   │   ├── subagent.py           # 物理只读 Explorer & 隔离 Worktree Worker 子代理
 │   │   ├── factory.py            # 生产与评测统一装配工厂与自适应复杂度门控
-│   │   └── loop.py               # 核心 AgentHarness 主循环 (波次并发 / Stale Read Guard / 熔断 / 优雅取消)
+│   │   ├── loop.py               # 核心 AgentHarness 主循环 (波次并发 / Stale Read Guard / 熔断 / 优雅取消)
+│   │   ├── audit.py              # 哈希链审计账本、脱敏落库、链校验与 JSONL/CSV 导出
+│   │   ├── remote_client.py      # 远程 Forge REST/SSE 客户端 (SSRF/TLS/Bearer/终端事件)
+│   │   ├── scheduler.py          # 持久化定时调度器 (cron/预算熔断/重叠防护/重启恢复)
+│   │   ├── browser_session.py    # 本地同源受限 Playwright 会话、Console/Network/截图
+│   │   ├── code_index.py         # SQLite 持久代码索引 (FTS5 BM25 + PageRank)
+│   │   ├── plugins.py            # 统一插件包规范、安全审计门禁与运行时挂载
+│   │   └── ci_gate.py            # 无头 CI 代码审查/自愈门禁与退出码
+│   ├── lsp/
+│   │   ├── client.py             # 真 LSP JSON-RPC 2.0 异步客户端
+│   │   └── manager.py            # 多语言 LSP 服务器生命周期与请求路由
 │   ├── skills/
 │   │   └── loader.py             # SKILL.md L1-L3 渐进式发现、加载与安装
 │   ├── mcp/
@@ -222,7 +286,7 @@ forge-agent/
 ├── examples/
 │   ├── buggy_calculator/         # 内置带 Bug 的演示仓库
 │   └── mcp_demo_server.py        # 零依赖参考 stdio MCP Server
-├── tests/                        # 160+ 项自动化单元与集成测试 (+ 12 项 @pytest.mark.live 真机测试)
+├── tests/                        # 522 项自动化测试收集，其中 154 项 @pytest.mark.live 真云端 API 验收题
 ├── Dockerfile                    # 多阶段非 root 生产容器镜像定义
 └── .github/workflows/ci.yml      # GitHub Actions 持续集成测试流水线
 ```
