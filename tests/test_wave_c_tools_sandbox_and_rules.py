@@ -342,6 +342,10 @@ async def test_e5_docker_sandbox_name_hash_timeout_124_and_dead_container_recove
         calls.append(list(args))
         if args[1] == "exec" and len(calls) == 1:
             return _FakeProc(1, b"", b"Error response from daemon: Container forge-sb-rec is not running")
+        if args[1] == "inspect":
+            return _FakeProc(0, b"true\n", b"")
+        if args[1] == "rm":
+            return _FakeProc(0, b"", b"")
         if args[1] == "run":
             return _FakeProc(0, b"container_id_new\n", b"")
         return _FakeProc(0, b"recovered!\n", b"")
@@ -353,7 +357,21 @@ async def test_e5_docker_sandbox_name_hash_timeout_124_and_dead_container_recove
     assert res_rec.exit_code == 0
     assert "recovered!" in res_rec.stdout
     assert sb_rec.is_running is True
-    assert [c[1] for c in calls] == ["exec", "run", "exec"]
+    assert [c[1] for c in calls] == ["exec", "inspect", "rm", "run", "exec"]
+
+    # Non-daemon rc=1 stderr must NOT falsely trigger container removal/recovery
+    calls_app: list[list[str]] = []
+
+    async def _fake_app_err(*args: str, **kwargs: Any) -> _FakeProc:
+        calls_app.append(list(args))
+        return _FakeProc(1, b"", b"service redis is not running")
+
+    sb_app = DockerSandbox(tmp_path, persistent=True, session_id="app")
+    sb_app._started = True
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_app_err)
+    res_app = await sb_app.run_command("service redis status", timeout=10)
+    assert res_app.exit_code == 1
+    assert [c[1] for c in calls_app] == ["exec"]
 
 
 # ---------------------------------------------------------------------------

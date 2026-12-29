@@ -36,7 +36,7 @@ async def test_yaml_recipe_parsing_execution_and_verify_gate(tmp_path: Path) -> 
     (recipes_dir / "release-check.yaml").write_text(
         "name: release-check\n"
         "description: Two-stage verification pipeline\n"
-        "mode: ask\n"
+        "mode: code\n"
         "parameters:\n"
         "  - name: module\n"
         "    required: true\n"

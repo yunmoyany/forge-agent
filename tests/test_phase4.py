@@ -176,7 +176,11 @@ async def test_api_governance_429_and_telemetry_endpoints(tmp_path: Path, monkey
             async def aclose(self) -> None:
                 pass
 
-        monkeypatch.setattr(app.state.llm_config, "build_client", lambda **kw: _DummyLLM())
+        def _fake_role_clients(**kw):
+            dummy = _DummyLLM()
+            return {"main": dummy}, [dummy]
+
+        monkeypatch.setattr(app.state.llm_config, "build_role_clients", _fake_role_clients)
         r1 = await client.post(
             f"/api/sessions/{sid1}/runs",
             headers={"X-Tenant-Id": "acme"},

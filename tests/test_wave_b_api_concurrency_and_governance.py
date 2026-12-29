@@ -150,7 +150,11 @@ async def test_r3_unstarted_cancelled_run_task_cleans_up_state_and_llm(
         async def aclose(self) -> None:
             llm_closed["count"] += 1
 
-    monkeypatch.setattr(app.state.llm_config, "build_client", lambda **kw: _FakeLLM())
+    def _fake_role_clients(**kw: Any) -> tuple[dict[str, Any], list[Any]]:
+        fake = _FakeLLM()
+        return {"main": fake}, [fake]
+
+    monkeypatch.setattr(app.state.llm_config, "build_role_clients", _fake_role_clients)
 
     sess = app.state.store.create_session(workspace=str(tmp_path), title="r3")
     sid = sess["id"]

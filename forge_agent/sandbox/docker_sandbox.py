@@ -464,11 +464,20 @@ class DockerSandbox:
             duration_ms = int(elapsed_sec * 1000)
             rc = proc.returncode if proc.returncode is not None else -1
 
-            # Auto-recover ONLY on Docker daemon errors (rc in 125/126/127 with daemon/container error),
+            # Auto-recover on Docker daemon container-missing/stopped errors (Docker CLI exits 1 for
+            # `No such container` / `Container ... is not running`, and 125/126/127 for CLI/daemon errors),
             # and clean up any stopped verified Forge container before restarting.
-            if self.persistent and rc in (125, 126, 127) and not stdout_str:
-                err_low = stderr_str.lower()
-                if "error response from daemon:" in err_low or "no such container" in err_low:
+            if self.persistent and rc in (1, 125, 126, 127) and not stdout_str:
+                err_low = stderr_str.strip().lower()
+                is_daemon_dead = (
+                    rc in (125, 126, 127)
+                    and ("error response from daemon:" in err_low or "no such container" in err_low)
+                ) or (
+                    rc == 1
+                    and err_low.startswith("error response from daemon:")
+                    and ("no such container" in err_low or "is not running" in err_low)
+                )
+                if is_daemon_dead:
                     async with self._start_lock:
                         self._started = False
                         await self._rm_verified_forge_container(self.container_name)

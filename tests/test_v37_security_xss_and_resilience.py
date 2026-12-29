@@ -395,13 +395,17 @@ async def test_telemetry_rotation_tail_otlp_and_ratelimiter_atomicity(tmp_path: 
     assert any(a["key"] == "forge.step" and a["value"] == {"intValue": "159"} for a in otlp_attrs)
     await exp.aclose()
 
-    # RateLimiter: TPM rejection must NOT drain RPM bucket, and tenant count stays capped
+    # RateLimiter: cold post-usage must not fabricate buckets; TPM rejection must NOT drain RPM bucket
     rl = TenantRateLimiter(rpm_limit=5, tpm_limit=2000, max_tenants=20)
-    rl.record_token_usage("t1", 1900)  # only 100 TPM left
+    rl.record_token_usage("ghost", 1900)
+    assert "ghost" not in rl.snapshot()["tenants"]
+    ok0, _, _ = rl.check_and_consume_request("t1", estimated_tokens=100)
+    assert ok0 is True
+    rl.record_token_usage("t1", 1900)  # settle reservation with 1900 actual -> only 100 TPM left
     ok, _, msg = rl.check_and_consume_request("t1", estimated_tokens=1000)
     assert ok is False and "TPM" in msg
     snap = rl.snapshot()["tenants"]["t1"]
-    assert snap["rpm_remaining"] == 5.0  # RPM was NOT consumed on TPM rejection!
+    assert snap["rpm_remaining"] == 4.0  # RPM was NOT consumed on TPM rejection!
 
     for i in range(35):
         rl.check_and_consume_request(f"tenant-{i}", estimated_tokens=100)

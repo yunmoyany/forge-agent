@@ -420,9 +420,9 @@ async def test_t8_recovery_synthetic_user_apply_patch_r3_diff_cap_rules_cache_an
     big_ev = next(e for e in events if e.payload.get("name") == "big_diff_tool" and e.type.value == "tool_result")
     assert big_ev.payload["metadata"].get("diff_truncated") is True
 
-    # 4. rule_provenance.py preserves default truncation caps (test_v55 contract)
-    (ws / "FORGE.md").write_text("P" * 4500, encoding="utf-8")
+    # 4. rule_provenance.py preserves default truncation caps (max_project_chars=12000)
+    (ws / "FORGE.md").write_text("P" * 12500, encoding="utf-8")
     r = resolve_effective_rules(ws)
     proj = next(e for e in r.entries if e.id == "project:FORGE.md")
     assert proj.status == "truncated"
-    assert proj.included_chars <= 4000
+    assert proj.included_chars <= 12000

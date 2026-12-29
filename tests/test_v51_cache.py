@@ -87,7 +87,8 @@ async def test_reopen_change_and_diagnose(tmp_path):
     first, second, third, fourth = client.sent
     assert first[:2] == second[:2] == third[:2]
     assert "newer" in second[-1]["content"] and "task 1" in second[-1]["content"]
-    assert "task 0" not in str(second)
+    assert "task 0" not in second[-1]["content"]
+    assert first[2] == second[2]
     assert "newer" in str(third) and "use new policy" in fourth[1]["content"]
     assert store.get_messages(sid)[0]["content"] == "request 0"
     traces = [t["metadata"] for t in store.get_traces(sid) if t["kind"] == "llm"]

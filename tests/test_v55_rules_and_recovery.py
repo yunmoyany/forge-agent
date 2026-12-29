@@ -45,13 +45,13 @@ class CapturingScriptLLM:
 
 def test_r1_rule_provenance_order_scope_skip_and_truncation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     global_mem = tmp_path / "global_forge.md"
-    global_mem.write_text("GLOBAL_RULE " + ("G" * 2200), encoding="utf-8")
+    global_mem.write_text("GLOBAL_RULE " + ("G" * 4200), encoding="utf-8")
     monkeypatch.setenv("FORGE_GLOBAL_MEMORY_PATH", str(global_mem))
 
     ws = tmp_path / "workspace"
     ws.mkdir()
-    # Root FORGE.md (exceeds 4000 -> truncated) + Root AGENTS.md (overridden by FORGE.md -> skipped)
-    (ws / "FORGE.md").write_text("ROOT_FORGE_RULE " + ("P" * 4200), encoding="utf-8")
+    # Root FORGE.md (exceeds 12000 -> truncated) + Root AGENTS.md (overridden by FORGE.md -> skipped)
+    (ws / "FORGE.md").write_text("ROOT_FORGE_RULE " + ("P" * 12200), encoding="utf-8")
     (ws / "AGENTS.md").write_text("ROOT_AGENTS_RULE should be skipped", encoding="utf-8")
 
     # .forge/rules/*.md: alwaysApply normal, alwaysApply overflow, conditional matched, conditional unmatched,
