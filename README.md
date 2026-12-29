@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.57.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.58.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,14 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.58.0 编辑后毫秒级增量诊断闭环与跨文件影响面分析
+
+补齐写盘当下即时纠错反馈与跨文件调用影响面图谱（`forge_agent/core/diagnostics.py`、`forge_agent/core/symbols.py`、`tests/test_live_api_v58_diagnostics_and_impact.py`）：
+
+- **Post-Edit 增量诊断**：新增 `run_fast_file_diagnostics`（1.5s 外部超时保护）——Python 内置 AST 语法/未定义变量/重复定义分析 + 可选 `ruff`；`.js/.mjs/.cjs` 走 `node --check` 精确行号；`.ts/.tsx`（存在 `tsconfig.json` 与 `tsc` 时）轻量单文件检查；`.json` / `.yaml` 精确行列解析错误。`DiagnosticReport.format_compact_feedback` 仅输出 `error` 与高信号 `warning` 且严格 `<= 1,200` 字符。
+- **写入工具即时反馈与零噪声**：`write_file` / `edit_file` / `multi_edit` / `apply_patch` 写盘成功后仅在 `error_count > 0` 时追加 `[Post-Edit Diagnostics: N error(s) detected in '<path>']` 并写入 `metadata["diagnostics"]`；正常写入保持原简洁输出与 metadata 零变化，支持 `ToolContext.post_edit_diagnostics=False` 关闭。
+- **调用影响面图谱**：新增 `find_callers`（Python AST `Call` 精确识别函数/方法调用及外层 `scope`，多语言正则回退）与 `trace_symbol_impact`（定义 → Hop 1 → Hop 2 BFS + 关联 `test_*`/`*.test.*` 测试文件与紧凑树文本）；`code_symbols` 新增 `mode`（`definitions/references/all/callers/impact`），100% 保留原 `action` 参数兼容；提供只读 `GET /api/workspace/symbols/impact`。阿里云 `deepseek-v4.1-flash-1214` 真机实测 **4/4 PASSED（51.50s）**，真实云端题库扩至 **90 题**。
 
 ## v0.57.0 跨会话情景记忆与 FTS5 经验自学习
 

@@ -22,6 +22,7 @@ class ToolContext:
     file_fingerprints: dict[str, tuple[int, str]] = field(default_factory=dict)
     record_usage: Callable[[dict[str, Any]], None] | None = None
     budget_exhausted: Callable[[], bool] | None = None
+    post_edit_diagnostics: bool = True
 
 
 @dataclass(slots=True)

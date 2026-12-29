@@ -2046,6 +2046,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "report": report.to_dict(),
         }
 
+    @app.get("/api/workspace/symbols/impact")
+    async def get_workspace_symbol_impact(
+        workspace: str = "",
+        symbol: str = "",
+        depth: int = 2,
+    ) -> dict[str, Any]:
+        from forge_agent.core.symbols import trace_symbol_impact
+
+        clean_symbol = (symbol or "").strip()
+        if not clean_symbol:
+            raise HTTPException(status_code=400, detail="Query parameter 'symbol' is required.")
+        if len(clean_symbol) > 120:
+            raise HTTPException(status_code=400, detail="Symbol name is too long (max 120 chars).")
+        ws = _resolve_workspace_dir(workspace)
+        safe_depth = max(1, min(4, int(depth or 2)))
+        impact = await asyncio.to_thread(
+            trace_symbol_impact, ws, clean_symbol, depth=safe_depth, max_nodes=80
+        )
+        return {"workspace": str(ws), **impact}
+
     @app.get("/api/recipes")
     async def list_workspace_recipes(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)

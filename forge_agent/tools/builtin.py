@@ -17,13 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from forge_agent.core.events import AgentEvent, EventType
-from forge_agent.core.diagnostics import run_diagnostics
+from forge_agent.core.diagnostics import DiagnosticReport
+from forge_agent.core.diagnostics import run_diagnostics, run_fast_file_diagnostics
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.rules import match_posix_glob
-from forge_agent.core.symbols import find_symbols
+from forge_agent.core.symbols import find_callers, find_symbols, trace_symbol_impact
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.tools.process_manager import get_process_manager
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
@@ -258,6 +259,52 @@ async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
     )
 
 
+_POST_EDIT_SUFFIXES = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".json", ".yaml", ".yml"})
+
+
+async def _append_post_edit_diagnostics(
+    ctx: ToolContext,
+    rel_paths: list[str],
+    result: ToolExecutionResult,
+) -> ToolExecutionResult:
+    """Attach fast diagnostics only when `error_count > 0`; clean writes keep byte-identical output."""
+    if not getattr(ctx, "post_edit_diagnostics", True):
+        return result
+    candidates = [p for p in rel_paths if Path(p).suffix.lower() in _POST_EDIT_SUFFIXES]
+    if not candidates:
+        return result
+    reports = await asyncio.gather(
+        *(run_fast_file_diagnostics(ctx.workspace_root, p, timeout=1.5) for p in candidates),
+        return_exceptions=True,
+    )
+    sections: list[str] = []
+    diag_dicts: list[dict[str, Any]] = []
+    total_errors = 0
+    for rel, rep in zip(candidates, reports):
+        if not isinstance(rep, DiagnosticReport):
+            continue
+        if rep.error_count > 0:
+            total_errors += rep.error_count
+            feedback = rep.format_compact_feedback(max_items=8)
+            sections.append(
+                f"[Post-Edit Diagnostics: {rep.error_count} error(s) detected in '{rep.target}']"
+                + (f"\n{feedback}" if feedback else "")
+            )
+            diag_dicts.extend(d.to_dict() for d in rep.items)
+    if total_errors <= 0 or not sections:
+        return result
+    metadata = {
+        **result.metadata,
+        "diagnostics": diag_dicts,
+        "diagnostics_error_count": total_errors,
+    }
+    return ToolExecutionResult(
+        output=result.output.rstrip() + "\n\n" + "\n".join(sections),
+        is_error=result.is_error,
+        metadata=metadata,
+    )
+
+
 async def _write_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     rel_path = str(args.get("path", "")).strip()
     content = str(args.get("content", ""))
@@ -275,9 +322,13 @@ async def _write_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     _write_text_preserve_eol(target, content)
     _record_fingerprint(target, ctx)
     line_count = len(content.splitlines())
-    return ToolExecutionResult(
-        output=f"Wrote {len(content)} chars ({line_count} lines) to '{rel_path}'.",
-        metadata={"path": rel_path, "chars": len(content), "lines": line_count},
+    return await _append_post_edit_diagnostics(
+        ctx,
+        [rel_path],
+        ToolExecutionResult(
+            output=f"Wrote {len(content)} chars ({line_count} lines) to '{rel_path}'.",
+            metadata={"path": rel_path, "chars": len(content), "lines": line_count},
+        ),
     )
 
 
@@ -478,15 +529,19 @@ async def _edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRes
         if match_mode == "replace_all"
         else (f" (match={match_mode})" if match_mode != "exact" else "")
     )
-    return ToolExecutionResult(
-        output=f"Edited '{rel_path}' successfully{mode_note}.{note_suffix}\n```diff\n{diff_text}```",
-        metadata={
-            "path": rel_path,
-            "diff": diff_text,
-            "match_mode": match_mode,
-            "replacements": replacements_made,
-            "syntax_ok": syntax_ok,
-        },
+    return await _append_post_edit_diagnostics(
+        ctx,
+        [rel_path],
+        ToolExecutionResult(
+            output=f"Edited '{rel_path}' successfully{mode_note}.{note_suffix}\n```diff\n{diff_text}```",
+            metadata={
+                "path": rel_path,
+                "diff": diff_text,
+                "match_mode": match_mode,
+                "replacements": replacements_made,
+                "syntax_ok": syntax_ok,
+            },
+        ),
     )
 
 
@@ -574,15 +629,19 @@ async def _multi_edit(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     diff_text = "".join(diff_lines)
     syntax_ok, syntax_note = _check_python_syntax(rel_path, working)
     note_suffix = f" {syntax_note}" if syntax_note else ""
-    return ToolExecutionResult(
-        output=f"Applied {len(edits)} atomic edits to '{rel_path}'.{note_suffix}\n```diff\n{diff_text}```",
-        metadata={
-            "path": rel_path,
-            "diff": diff_text,
-            "edits_count": len(edits),
-            "match_modes": modes,
-            "syntax_ok": syntax_ok,
-        },
+    return await _append_post_edit_diagnostics(
+        ctx,
+        [rel_path],
+        ToolExecutionResult(
+            output=f"Applied {len(edits)} atomic edits to '{rel_path}'.{note_suffix}\n```diff\n{diff_text}```",
+            metadata={
+                "path": rel_path,
+                "diff": diff_text,
+                "edits_count": len(edits),
+                "match_modes": modes,
+                "syntax_ok": syntax_ok,
+            },
+        ),
     )
 
 
@@ -965,9 +1024,13 @@ async def _apply_patch(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
         if d:
             diffs.append(d)
 
-    return ToolExecutionResult(
-        output=f"Applied patch atomically across {len(touched)} file(s): {', '.join(touched)}.\n```diff\n{''.join(diffs)}```",
-        metadata={"paths": touched, "path": touched[0] if touched else "", "files_count": len(touched)},
+    return await _append_post_edit_diagnostics(
+        ctx,
+        touched,
+        ToolExecutionResult(
+            output=f"Applied patch atomically across {len(touched)} file(s): {', '.join(touched)}.\n```diff\n{''.join(diffs)}```",
+            metadata={"paths": touched, "path": touched[0] if touched else "", "files_count": len(touched)},
+        ),
     )
 
 
@@ -1669,28 +1732,103 @@ async def _memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
 
 async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     symbol = str(args.get("symbol") or "").strip()
-    action = str(args.get("action") or "definition").strip().lower()
+    raw_action = str(args.get("action") or "definition").strip().lower()
+    raw_mode = str(args.get("mode") or "").strip().lower()
     subpath = str(args.get("path") or ".").strip() or "."
-    max_results = min(500, max(1, int(args.get("max_results", 100))))
+    max_results = min(500, max(1, int(args.get("max_results", 100) or 100)))
     if not symbol:
         return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
-    if action not in {"definition", "references"}:
-        return ToolExecutionResult(output="Error: 'action' must be 'definition' or 'references'.", is_error=True)
-    raw_hits = find_symbols(ctx.workspace_root, symbol, action=action, subpath=subpath, max_results=max_results + 1)
-    truncated = len(raw_hits) > max_results
-    hits = raw_hits[:max_results]
-    if not hits:
+
+    if raw_mode:
+        mode = {"definition": "definitions"}.get(raw_mode, raw_mode)
+    else:
+        mode = "references" if raw_action in {"reference", "references"} else "definitions"
+    if mode not in {"definitions", "references", "all", "callers", "impact"}:
         return ToolExecutionResult(
-            output=f"No {action} hits found for symbol '{symbol}' under '{subpath}'.",
-            metadata={"symbol": symbol, "action": action, "hit_count": 0, "truncated": False},
+            output="Error: 'mode' must be 'definitions', 'references', 'all', 'callers', or 'impact'.",
+            is_error=True,
         )
-    header = f"Found {len(hits)}{'+' if truncated else ''} {action} hit(s) for '{symbol}':"
-    lines = [header] + [f"- {h.format_line()}" for h in hits]
-    if truncated:
-        lines.append(f"... (truncated at {max_results} hits; narrow 'path' or raise 'max_results' up to 500)")
+
+    if mode in {"definitions", "references"}:
+        action = "definition" if mode == "definitions" else "references"
+        raw_hits = find_symbols(
+            ctx.workspace_root, symbol, action=action, subpath=subpath, max_results=max_results + 1
+        )
+        truncated = len(raw_hits) > max_results
+        hits = raw_hits[:max_results]
+        if not hits:
+            return ToolExecutionResult(
+                output=f"No {action} hits found for symbol '{symbol}' under '{subpath}'.",
+                metadata={"symbol": symbol, "action": action, "mode": mode, "hit_count": 0, "truncated": False},
+            )
+        header = f"Found {len(hits)}{'+' if truncated else ''} {action} hit(s) for '{symbol}':"
+        lines = [header] + [f"- {h.format_line()}" for h in hits]
+        if truncated:
+            lines.append(f"... (truncated at {max_results} hits; narrow 'path' or raise 'max_results' up to 500)")
+        return ToolExecutionResult(
+            output="\n".join(lines),
+            metadata={
+                "symbol": symbol, "action": action, "mode": mode,
+                "hit_count": len(hits), "truncated": truncated,
+            },
+        )
+
+    if mode == "all":
+        defs = find_symbols(ctx.workspace_root, symbol, action="definition", subpath=subpath, max_results=max_results)
+        refs = find_symbols(ctx.workspace_root, symbol, action="references", subpath=subpath, max_results=max_results)
+        combined = (defs + refs)[:max_results]
+        lines = [f"Symbol summary for '{symbol}' ({len(defs)} definition(s), {len(refs)} reference(s)):"]
+        lines.extend(f"- {h.format_line()}" for h in combined)
+        return ToolExecutionResult(
+            output="\n".join(lines),
+            metadata={
+                "symbol": symbol, "action": "all", "mode": "all",
+                "definition_count": len(defs), "reference_count": len(refs),
+                "hit_count": len(combined), "hits": [h.to_dict() for h in combined],
+            },
+        )
+
+    if mode == "callers":
+        cap = min(200, max_results)
+        callers = find_callers(ctx.workspace_root, symbol, max_results=cap)
+        if not callers:
+            return ToolExecutionResult(
+                output=f"No call sites found for symbol '{symbol}' under '{subpath}'.",
+                metadata={"symbol": symbol, "action": "callers", "mode": "callers", "hit_count": 0, "hits": []},
+            )
+        lines = [f"Found {len(callers)} call site(s) for '{symbol}':"]
+        lines.extend(f"- {h.format_line()}" for h in callers)
+        return ToolExecutionResult(
+            output="\n".join(lines),
+            metadata={
+                "symbol": symbol, "action": "callers", "mode": "callers",
+                "hit_count": len(callers), "hits": [h.to_dict() for h in callers],
+            },
+        )
+
+    # mode == "impact"
+    try:
+        depth = max(1, min(4, int(args.get("depth") or 2)))
+    except (TypeError, ValueError):
+        depth = 2
+    try:
+        max_nodes = max(5, min(100, int(args.get("max_nodes") or 40)))
+    except (TypeError, ValueError):
+        max_nodes = 40
+    impact = await asyncio.to_thread(
+        trace_symbol_impact, ctx.workspace_root, symbol, depth=depth, max_nodes=max_nodes
+    )
     return ToolExecutionResult(
-        output="\n".join(lines),
-        metadata={"symbol": symbol, "action": action, "hit_count": len(hits), "truncated": truncated},
+        output=str(impact["text"]),
+        metadata={
+            "symbol": symbol,
+            "action": "impact",
+            "mode": "impact",
+            "depth": impact["depth"],
+            "test_files": impact["test_files"],
+            "caller_count": len(impact["nodes"]),
+            "impact": impact,
+        },
     )
 
 
@@ -2130,8 +2268,9 @@ def build_default_registry() -> ToolRegistry:
         Tool(
             name="code_symbols",
             description=(
-                "AST-backed IDE symbol navigation: locate exact symbol definitions ('definition') "
-                "or all semantic usages/imports ('references') across Python and JS/TS/Go/Rust files."
+                "AST-backed IDE symbol navigation & impact graph: locate definitions ('definition' or "
+                "mode='definitions'), usages (action='references' or mode='references'), exact call sites "
+                "(mode='callers'), or 2-hop cross-file caller impact + related test files (mode='impact')."
             ),
             parameters={
                 "type": "object",
@@ -2139,7 +2278,20 @@ def build_default_registry() -> ToolRegistry:
                     "action": {
                         "type": "string",
                         "enum": ["definition", "references"],
-                        "description": "'definition' for Go-to-Definition; 'references' for Find-All-References.",
+                        "description": "Legacy navigation action (ignored when 'mode' is provided).",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["definitions", "references", "all", "callers", "impact"],
+                        "description": "Query mode: 'callers' lists call sites with scope; 'impact' traces multi-hop callers and related tests.",
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "description": "For mode='impact', caller chain depth (default 2, max 4).",
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "description": "For mode='impact', maximum caller nodes to trace (default 40).",
                     },
                     "symbol": {
                         "type": "string",

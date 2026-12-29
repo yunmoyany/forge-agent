@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52–v0.57 全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、`v0.57.0`）。下一阶段 `v0.58.0–v0.60.0` 跨模型可执行级详细规格书见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
+**状态：v0.52–v0.58 全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、`v0.58.0`）。下一阶段 `v0.59.0–v0.60.0` 跨模型可执行级详细规格书见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
 
 下一阶段先回答一个问题：在真实仓库里连续读文件、改代码、跑测试时，ForgeAgent 能否维持 **95% 的热缓存命中率**，同时减少完成一个任务所需的费用？
 
@@ -14,7 +14,7 @@
 | v0.55 | P1（已完成） | 项目规则是否生效，意外中断后能否安全恢复？ | 规则来源视图（[rule_provenance.py](../forge_agent/core/rule_provenance.py)）、恢复检查（[recovery.py](../forge_agent/core/recovery.py)）与[桌面端验收记录](DESKTOP_ACCEPTANCE_V55.md) |
 | v0.56 | P1（已完成） | 如何并行调度多 Worktree Worker 并在采纳前自动代码审查？ | 只读审查代理（[reviewer.py](../forge_agent/core/reviewer.py)）、并行多 Worker DAG 编排器（[orchestrator.py](../forge_agent/core/orchestrator.py)）与 82 题全量真实云端 API 实测（[test_live_api_v56_multi_agent_review.py](../tests/test_live_api_v56_multi_agent_review.py)） |
 | v0.57 | P1（已完成） | 新会话如何自动复用过往排错经验且零击穿 KV-Cache？ | SQLite FTS5 跨会话情景记忆（[episodic_memory.py](../forge_agent/core/episodic_memory.py)）、`memory_recall` 工具、`EpisodicMemoryExtractor` 与 4 题真 API 实测（[test_live_api_v57_episodic_memory.py](../tests/test_live_api_v57_episodic_memory.py)） |
-| v0.58 | P1（已规划） | 如何写盘当下发现低级错误并提前看清跨文件调用影响面？ | 毫秒级编辑后增量诊断闭环与 `code_symbols` `callers`/`impact` 调用图（详见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md#2-v0580--编辑后毫秒级增量诊断闭环与跨文件影响面分析)） |
+| v0.58 | P1（已完成） | 如何写盘当下发现低级错误并提前看清跨文件调用影响面？ | 增量诊断引擎（[diagnostics.py](../forge_agent/core/diagnostics.py)）、调用影响面图谱（[symbols.py](../forge_agent/core/symbols.py)）与 4 题真 API 实测（[test_live_api_v58_diagnostics_and_impact.py](../tests/test_live_api_v58_diagnostics_and_impact.py)） |
 | v0.59 | P1（已规划） | 审查打回如何自动修到绿，多 Worker 如何一键无冲突合并？ | `ReviewSelfHealPipeline` 自愈闭环与 `batch_adopt_worker_handoffs` 原子批量采纳（详见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md#3-v0590--审查-修复全自动自愈闭环与多-worker-批量无冲突合并)） |
 | v0.60 | P1（已规划） | 如何可视化全部缓存/费用/审查指标并完成 94+ 题云端终验？ | 全局观测台、云端回归对比接口、94+ 题全量真 API 验收报告（详见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md#4-v0600--观测与评测控制台云端回归对比与-10-准正式收口)） |
 
@@ -72,14 +72,23 @@
 - [x] **E3　会话提炼器与全端接入。** `EpisodicMemoryExtractor` 单次 `tools=[]` LLM 调用提炼 0～3 条可复用经验并记录用量 Trace；提供 `GET/POST /api/workspace/memories`、`DELETE /api/workspace/memories/{id}`、`POST /api/sessions/{id}/extract-memories`（受 `_session_exclusive` 保护且 `finally` 关闭客户端），CLI `/memories`、`/learn` 与 Web「跨会话项目经验」面板（全 `esc` 转义、`data-action` 委托）。
 - [x] **E4　真机验收与存量错误解析修复。** 新增 [test_live_api_v57_episodic_memory.py](../tests/test_live_api_v57_episodic_memory.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 用例；顺带修复 [llm.py](../forge_agent/core/llm.py) `is_context_overflow_error` 中存量缩进错误导致的 `raw`/`err` 未绑定异常（恢复 19 项离线回归）。同步将 Python 与桌面端各清单版本统一升至 `0.57.0`。
 
-**验收结果**　本地阿里云 `deepseek-v4.1-flash-1214` 真实 API 单批次实测 **4/4 PASSED（64.37s）**：Session A 用自定义门禁命令修复舍入 Bug 后成功提炼并被 FTS5 召回且零秘钥泄露；全新 Session B Turn 1 命中预置经验并由模型准确复述，Turn 2 静态 `system`/`workspace`/`tools` 逐字节一致且 `cache_reason="stable"`；Plan 模式真实调用 `memory_recall` 成功、三类秘钥写入全部拒绝；FastAPI CRUD/提炼与 CLI `/memories` `/learn` 全链路通过。全量离线测试 **`363 passed, 2 skipped`**，真实云端题库由 **82 → 86 题**。
+**验收结果**　本地阿里云 `deepseek-v4.1-flash-1214` 真实 API 单批次实测 **4/4 PASSED（64.37s）**：Session A 用自定义门禁命令修复舍入 Bug 后成功提炼并被 FTS5 召回且零秘钥泄露；全新 Session B Turn 1 命中预置经验并由模型准确复述，Turn 2 静态 `system`/`workspace`/`tools` 逐字节一致且 `cache_reason="stable"`；Plan 模式真实调用 `memory_recall` 成功、三类秘钥写入全部拒绝；FastAPI CRUD/提炼与 CLI `/memories` `/learn` 全链路通过。真实云端题库由 **82 → 86 题**。
 
-## 下一阶段规划（v0.58.0 → v0.60.0）
+## v0.58 · 编辑后毫秒级增量诊断闭环与跨文件影响面分析
+
+- [x] **D1　快速单文件增量诊断。** 在 [diagnostics.py](../forge_agent/core/diagnostics.py) 新增 `run_fast_file_diagnostics`（默认 1.5s 外部超时保护）与 `DiagnosticReport.format_compact_feedback(max_items=8)`（≤1,200 字符）：Python AST 语法/未定义名/重复定义 + 可选 `ruff`；`node --check` 解析 `.js/.mjs/.cjs` 行号；受限 `tsc`（需 `tsconfig.json`）；`json.loads` 与 `yaml.safe_load` 精确行列错误。
+- [x] **D2　写入工具写盘即时反馈。** 在 [builtin.py](../forge_agent/tools/builtin.py) 的 `write_file`、`edit_file`、`multi_edit`、`apply_patch` 写盘成功后接入 `ToolContext.post_edit_diagnostics`（默认开启）；仅 `error_count > 0` 时追加 `[Post-Edit Diagnostics: N error(s) detected in '<path>']` 与 `metadata["diagnostics"]`，干净写入原输出与 metadata 完全不变。
+- [x] **D3　调用方与影响面图谱。** 在 [symbols.py](../forge_agent/core/symbols.py) 新增 `find_callers` 与 `trace_symbol_impact`（AST `Call` 识别 + 外层函数/类 `scope`、2 跳 BFS、关联测试文件与紧凑树文本）；`code_symbols` 在保留原 `action` 兼容的同时支持 `mode`（`definitions/references/all/callers/impact`）；新增 `GET /api/workspace/symbols/impact`（见 [server.py](../forge_agent/api/server.py)）。`code_symbols` 原有只读权限分类不变。
+- [x] **D4　真 API 端到端验收。** 新增 [test_live_api_v58_diagnostics_and_impact.py](../tests/test_live_api_v58_diagnostics_and_impact.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 用例（全部经真实 LLM 工具调用完成任务，测试内统一配置审批解析器与总超时保护）。
+
+**验收结果**　仅采用真实云端 API 验收：本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（51.50s）**——`edit_file` 未定义变量即时反馈与 LLM 修复后零噪声、`.mjs`（`node --check`）与 `.json` 写盘行列诊断及真实 LLM 修通 `node --test`、4 层调用链 `code_symbols(mode='impact')` 追踪后全链路必填参数重构并 AST 审计无遗漏调用方、FastAPI 影响面接口驱动真实 LLM 定点回归全绿。真实云端题库由 **86 → 90 题**。
+
+## 下一阶段规划（v0.59.0 → v0.60.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)（含全局工程铁律、SQLite DDL、函数签名、REST 契约、权限与 KV-Cache 约束、每版本 4 题阿里云真 API 验收用例，以及可直接复制给其他 AI 模型执行的启动提示词）。
 
 - [x] **v0.57.0　跨会话情景记忆与 FTS5 经验自学习（Episodic Memory）**（82 → 86 题真 API）
-- [ ] **v0.58.0　编辑后毫秒级增量诊断闭环与跨文件影响面分析**（86 → 90 题真 API）
+- [x] **v0.58.0　编辑后毫秒级增量诊断闭环与跨文件影响面分析**（86 → 90 题真 API）
 - [ ] **v0.59.0　审查-修复全自动自愈闭环与多 Worker 批量无冲突合并**（90 → 94 题真 API）
 - [ ] **v0.60.0　全局观测与评测控制台、云端回归对比与 1.0 准正式收口**（94+ 题单次连续大通关）
 

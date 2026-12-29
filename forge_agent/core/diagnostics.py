@@ -107,6 +107,29 @@ class DiagnosticReport:
             lines.append(f"... ({len(self.items) - max_items} more diagnostic(s) omitted)")
         return "\n".join(lines)
 
+    def format_compact_feedback(self, max_items: int = 8) -> str:
+        """Render only `error` and high-signal `warning` items, capped at <= 1,200 chars."""
+        high_signal_warn_codes = {"F811", "F401", "W605"}
+        selected = [
+            d
+            for d in self.items
+            if d.severity == "error"
+            or (
+                d.severity == "warning"
+                and (d.code in high_signal_warn_codes or d.code.startswith("TS"))
+            )
+        ]
+        selected.sort(key=lambda d: (0 if d.severity == "error" else 1, d.file, d.line, d.col))
+        limit = max(1, int(max_items or 8))
+        lines = [
+            f"- {d.file}:{d.line}:{d.col} [{d.code}] {str(d.message).splitlines()[0][:220]}"
+            for d in selected[:limit]
+        ]
+        text = "\n".join(lines)
+        if len(text) > 1200:
+            text = text[:1197].rstrip() + "..."
+        return text
+
 
 def detect_available_providers() -> dict[str, str]:
     """Discover installed local static analysis / LSP-backed CLI binaries."""
@@ -339,6 +362,40 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
     for stmt in tree.body:
         _check_stmt(stmt, module_bindings)
 
+    def _has_overload_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        for dec in node.decorator_list:
+            if isinstance(dec, ast.Name) and dec.id == "overload":
+                return True
+            if isinstance(dec, ast.Attribute) and dec.attr == "overload":
+                return True
+        return False
+
+    def _check_duplicate_defs(stmts: list[ast.stmt]) -> None:
+        seen_names: dict[str, ast.stmt] = {}
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                is_overload = not isinstance(stmt, ast.ClassDef) and _has_overload_decorator(stmt)
+                prev = seen_names.get(stmt.name)
+                if prev is not None and not is_overload:
+                    diagnostics.append(
+                        DiagnosticItem(
+                            file=rel_path,
+                            line=stmt.lineno,
+                            col=stmt.col_offset + 1,
+                            severity="warning",
+                            code="F811",
+                            message=f"Duplicate definition of '{stmt.name}' (first defined at line {prev.lineno})",
+                            source="ast",
+                        )
+                    )
+                if not is_overload:
+                    seen_names[stmt.name] = stmt
+                _check_duplicate_defs(stmt.body)
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
+                _check_duplicate_defs(stmt.body)
+                _check_duplicate_defs(stmt.orelse)
+
+    _check_duplicate_defs(tree.body)
     return diagnostics
 
 
@@ -620,3 +677,246 @@ async def run_diagnostics(
         items=deduped,
         latency_ms=int((time.perf_counter() - t0) * 1000),
     )
+
+
+_FAST_DIAG_SUFFIXES = frozenset(
+    {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".json", ".yaml", ".yml"}
+)
+
+
+async def _run_fast_subprocess(
+    args: list[str],
+    cwd: Path,
+    timeout: float,
+) -> tuple[str, str, int, bool]:
+    """Run a fast syntax CLI returning `(stdout, stderr, returncode, timed_out)` with hard timeout."""
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return (
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+            int(proc.returncode or 0),
+            False,
+        )
+    except (OSError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.communicate(), timeout=1.0)
+            except Exception:
+                pass
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return "", "", -1, isinstance(exc, asyncio.TimeoutError)
+    finally:
+        if proc is not None:
+            tr = getattr(proc, "_transport", None)
+            if tr is not None:
+                try:
+                    tr.close()
+                except Exception:
+                    pass
+
+
+def _parse_node_check_error(stderr: str, rel_path: str) -> list[DiagnosticItem]:
+    lines = stderr.splitlines()
+    line_no = 1
+    col_no = 1
+    msg = "JavaScript syntax error"
+    header_idx = -1
+    for idx, raw in enumerate(lines):
+        m = re.search(r":(\d+)(?::(\d+))?\s*$", raw.strip())
+        if m and (str(rel_path).split("/")[-1] in raw or raw.strip().endswith(m.group(0))):
+            line_no = int(m.group(1))
+            col_no = int(m.group(2) or 1)
+            header_idx = idx
+            break
+    if header_idx >= 0:
+        for j in range(header_idx + 1, min(len(lines), header_idx + 7)):
+            stripped = lines[j].strip()
+            if stripped.startswith("^"):
+                col_no = max(1, lines[j].find("^") + 1)
+            if stripped.startswith("SyntaxError:") or stripped.endswith("SyntaxError"):
+                msg = stripped
+                break
+    else:
+        for raw in lines:
+            if "SyntaxError:" in raw:
+                msg = raw.strip()
+                break
+    return [DiagnosticItem(rel_path, line_no, col_no, "error", "NODE_SYNTAX", msg[:300], "node")]
+
+
+async def _run_fast_node_check(
+    node_bin: str, ws: Path, target: Path, rel_path: str, timeout: float
+) -> tuple[list[DiagnosticItem], bool]:
+    out_s, err_s, rc, timed_out = await _run_fast_subprocess(
+        [node_bin, "--check", str(target)], ws, timeout
+    )
+    if timed_out:
+        return [], True
+    combined = (err_s or "").strip() or (out_s or "").strip()
+    if rc != 0 or "SyntaxError:" in combined:
+        return _parse_node_check_error(err_s or out_s, rel_path), False
+    return [], False
+
+
+async def _run_fast_tsc(
+    tsc_bin: str, ws: Path, rel_path: str, timeout: float
+) -> tuple[list[DiagnosticItem], bool]:
+    out_s, err_s, _rc, timed_out = await _run_fast_subprocess(
+        [
+            tsc_bin, "--noEmit", "--pretty", "false", "--skipLibCheck",
+            "--target", "ES2020", "--module", "ESNext", rel_path,
+        ],
+        ws,
+        timeout,
+    )
+    if timed_out:
+        return [], True
+    items: list[DiagnosticItem] = []
+    norm_target = rel_path.replace("\\", "/")
+    for line in (out_s + "\n" + err_s).splitlines():
+        s = line.strip()
+        m = _TSC_LINE_RE.match(s)
+        if m:
+            fpath, lno, cno = m.group("file"), int(m.group("line")), int(m.group("col"))
+            sev, code, msg = m.group("sev"), m.group("code"), m.group("msg").strip()
+        else:
+            m2 = re.match(r"^(.+?)[:(](\d+)[,:](\d+)\)?\s*:?\s*(error|warning)\s+(TS\d+):\s*(.*)$", s)
+            if not m2:
+                continue
+            fpath, lno, cno = m2.group(1), int(m2.group(2)), int(m2.group(3))
+            sev, code, msg = m2.group(4), m2.group(5), m2.group(6).strip()
+        norm_file = fpath.replace("\\", "/")
+        try:
+            norm_file = Path(fpath).resolve().relative_to(ws.resolve()).as_posix()
+        except Exception:
+            pass
+        if norm_file != norm_target and not norm_file.endswith("/" + norm_target):
+            continue
+        items.append(DiagnosticItem(norm_target, lno, cno, sev, code, msg[:300], "tsc"))
+    return items, False
+
+
+async def run_fast_file_diagnostics(
+    workspace_root: Path,
+    rel_path: str,
+    *,
+    timeout: float = 1.5,
+) -> DiagnosticReport:
+    """Fast (<1.5s external cap) post-edit diagnostics for Python/JS/TS/JSON/YAML files."""
+    t0 = time.perf_counter()
+    ws = Path(workspace_root).resolve()
+    label = (rel_path or "").strip()
+    safe_timeout = max(0.1, min(5.0, float(timeout or 1.5)))
+
+    def _finish(
+        items: list[DiagnosticItem],
+        providers: list[str],
+        timed_out: list[str] | None = None,
+    ) -> DiagnosticReport:
+        deduped: list[DiagnosticItem] = []
+        seen: set[tuple[str, int, str]] = set()
+        for d in items:
+            key = (d.file, d.line, d.message.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(d)
+        deduped.sort(key=lambda d: (0 if d.severity == "error" else 1, d.file, d.line, d.col))
+        return DiagnosticReport(
+            target=label,
+            providers_used=providers,
+            providers_timed_out=timed_out or [],
+            items=deduped,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    try:
+        target = resolve_safe_path(ws, label)
+    except PermissionError as exc:
+        return _finish(
+            [DiagnosticItem(label, 1, 1, "error", "PATH", str(exc), "ast")], ["ast"]
+        )
+    rel_norm = target.relative_to(ws).as_posix() if target.is_relative_to(ws) else label
+    if not target.is_file():
+        return _finish(
+            [DiagnosticItem(rel_norm, 1, 1, "error", "NOT_FOUND", f"File '{rel_norm}' does not exist.", "ast")],
+            ["ast"],
+        )
+    ext = target.suffix.lower()
+    if ext not in _FAST_DIAG_SUFFIXES:
+        return _finish([], [])
+
+    try:
+        src = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return _finish([DiagnosticItem(rel_norm, 1, 1, "error", "IO", str(exc), "ast")], ["ast"])
+
+    providers: list[str] = []
+    timed_out: list[str] = []
+    items: list[DiagnosticItem] = []
+
+    if ext == ".py":
+        providers.append("ast")
+        items.extend(analyze_python_ast(rel_norm, src))
+        ruff_bin = shutil.which("ruff")
+        if ruff_bin:
+            ruff_items, r_timed = await _run_ruff(ruff_bin, ws, rel_norm, safe_timeout)
+            if r_timed:
+                timed_out.append("ruff")
+            else:
+                providers.append("ruff")
+                ast_err_lines = {d.line for d in items if d.severity == "error"}
+                for d in ruff_items:
+                    if d.severity == "error" and d.line in ast_err_lines and d.code in {"F821", "E999"}:
+                        continue
+                    items.append(d)
+    elif ext in {".js", ".mjs", ".cjs"}:
+        node_bin = shutil.which("node")
+        if node_bin:
+            n_items, n_timed = await _run_fast_node_check(node_bin, ws, target, rel_norm, safe_timeout)
+            if n_timed:
+                timed_out.append("node")
+            else:
+                providers.append("node")
+                items.extend(n_items)
+    elif ext in {".ts", ".tsx"}:
+        tsc_bin = shutil.which("tsc")
+        if tsc_bin and (ws / "tsconfig.json").is_file():
+            t_items, t_timed = await _run_fast_tsc(tsc_bin, ws, rel_norm, safe_timeout)
+            if t_timed:
+                timed_out.append("tsc")
+            else:
+                providers.append("tsc")
+                items.extend(t_items)
+    elif ext == ".json":
+        providers.append("json")
+        try:
+            json.loads(src)
+        except json.JSONDecodeError as exc:
+            items.append(
+                DiagnosticItem(rel_norm, exc.lineno, exc.colno, "error", "JSON_PARSE", exc.msg, "json")
+            )
+    elif ext in {".yaml", ".yml"}:
+        import yaml
+
+        providers.append("yaml")
+        try:
+            yaml.safe_load(src)
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            line = int(getattr(mark, "line", 0) or 0) + 1
+            col = int(getattr(mark, "column", 0) or 0) + 1
+            msg = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+            items.append(DiagnosticItem(rel_norm, line, col, "error", "YAML_PARSE", str(msg), "yaml"))
+
+    return _finish(items, providers, timed_out)
