@@ -2062,14 +2062,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Symbol name is too long (max 120 chars).")
         ws = _resolve_workspace_dir(workspace)
         safe_depth = max(1, min(4, int(depth or 2)))
-        impact = await asyncio.to_thread(
-            trace_symbol_impact,
-            ws,
-            clean_symbol,
-            depth=safe_depth,
-            max_nodes=80,
-            subpath=path.strip() or ".",
-        )
+        try:
+            impact = await asyncio.to_thread(
+                trace_symbol_impact,
+                ws,
+                clean_symbol,
+                depth=safe_depth,
+                max_nodes=80,
+                subpath=path.strip() or ".",
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         return {"workspace": str(ws), **impact}
 
     @app.get("/api/recipes")

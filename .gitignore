@@ -19,6 +19,7 @@ htmlcov/
 Thumbs.db
 .idea/
 .vscode/
+.workbuddy/
 
 # Keep local personal notes out of public repository
 docs/INTERVIEW_GUIDE.md

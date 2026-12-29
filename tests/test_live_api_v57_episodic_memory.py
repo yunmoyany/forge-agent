@@ -266,6 +266,12 @@ async def test_live_v57_01_extract_memory_from_solved_session_and_fts_recall(
         assert hits, f"FTS5 search failed to recall the command lesson; saved={saved}"
         serialized = json.dumps(hits, ensure_ascii=False)
         assert "orion-amber-gate" in serialized
+        # Mixed Chinese+English natural-language query must NOT drop exact English/FTS5 hits.
+        mixed_hits = store.search_episodic_memories(
+            repo, "请问怎么在本地运行 orion-amber-gate 脚本测试", limit=5
+        )
+        assert mixed_hits, f"Mixed CN+EN query dropped exact English memory; saved={saved}"
+        assert "orion-amber-gate" in json.dumps(mixed_hits[0], ensure_ascii=False)
         assert live_llm_config.api_key not in json.dumps(saved, ensure_ascii=False)
         assert live_llm_config.api_key not in serialized
     finally:

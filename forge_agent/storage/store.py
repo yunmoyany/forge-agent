@@ -2163,20 +2163,21 @@ class SessionStore:
             sol_l = str(item["solution"]).lower()
             tags_l = " ".join(str(t) for t in item["tags"]).lower()
             paths_l = " ".join(str(p) for p in item["related_paths"]).lower()
-            lex = 0.0
+            ascii_lex = 0.0
             for tok in ascii_tokens:
                 if tok in title_l:
-                    lex += 4.0
+                    ascii_lex += 4.0
                 if tok in pat_l:
-                    lex += 3.0
+                    ascii_lex += 3.0
                 if tok in tags_l:
-                    lex += 3.0
+                    ascii_lex += 3.0
                 if tok in cause_l:
-                    lex += 2.0
+                    ascii_lex += 2.0
                 if tok in sol_l:
-                    lex += 1.0
+                    ascii_lex += 1.0
                 if tok in paths_l:
-                    lex += 1.5
+                    ascii_lex += 1.5
+            lex = ascii_lex
 
             # Chinese n-gram overlap scoring: partial bigrams match shorter titles even when the
             # contiguous unicode61 FTS token is the entire CJK phrase.
@@ -2215,7 +2216,13 @@ class SessionStore:
                 lex += 5.0
 
             item_id = str(item["id"])
-            if cjk_bigrams and matched_cjk < min_cjk_matches and not (full_hit or cjk_phrase_hit):
+            has_non_cjk_hit = ascii_lex > 0.0 or item_id in fts_rank
+            if (
+                cjk_bigrams
+                and not has_non_cjk_hit
+                and matched_cjk < min_cjk_matches
+                and not (full_hit or cjk_phrase_hit)
+            ):
                 continue
             if lex <= 0 and item_id not in fts_rank:
                 continue

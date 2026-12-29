@@ -629,6 +629,13 @@ async def test_live_v58_04_fastapi_symbol_impact_endpoint_live_workspace(
         scoped_hop1_files = {n["file"] for n in r_scoped.json()["hops"]["1"]}
         assert scoped_hop1_files == {"cart.py"}, scoped_hop1_files
 
+        # Path traversal attempt must return 403 Forbidden (never unhandled 500).
+        r_escape = await client.get(
+            "/api/workspace/symbols/impact",
+            params={"workspace": str(repo), "symbol": "normalize_sku", "path": "../outside"},
+        )
+        assert r_escape.status_code == 403, r_escape.text
+
         r_sess = await client.post(
             "/api/sessions",
             json={"workspace": str(repo), "provider": "openai", "model": live_llm_config.model},
