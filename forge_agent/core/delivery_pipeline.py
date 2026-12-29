@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 from forge_agent.core.llm import LLMClient
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.reviewer import (
@@ -184,6 +185,9 @@ class ReviewSelfHealPipeline:
         store: SessionStore | None = None,
         review_max_steps: int = 6,
         worker_max_steps: int = 10,
+        permission_store: Any = None,
+        permission_mode: str | None = None,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     ) -> None:
         self.llm = llm
         self.reviewer_llm = reviewer_llm or llm
@@ -192,6 +196,9 @@ class ReviewSelfHealPipeline:
         self.store = store
         self.review_max_steps = max(2, min(10, int(review_max_steps)))
         self.worker_max_steps = max(2, min(15, int(worker_max_steps)))
+        self.permission_store = permission_store
+        self.permission_mode = (permission_mode or "auto").strip().lower() or "auto"
+        self.deny_data_dirs = tuple(Path(d) for d in (deny_data_dirs or ()))
 
     async def run(
         self,
@@ -236,12 +243,47 @@ class ReviewSelfHealPipeline:
         converged = False
         fix_attempts = 0
         clean_verify = (verify_cmd or "").strip()
+        last_verify_passed: bool | None = None
+        last_verify_note = ""
+        verify_policy = SecurityPolicyHook(
+            require_approval_for_edits=True,
+            permission_mode=self.permission_mode,
+            permission_store=self.permission_store,
+            deny_data_dirs=self.deny_data_dirs,
+        )
+
+        def _record_worker_usage(rec: dict[str, Any]) -> None:
+            if self.store is None or not session_id:
+                return
+            try:
+                self.store.add_trace(
+                    session_id=session_id,
+                    run_id=eff_run_id,
+                    step=len(rounds) + 1,
+                    kind="llm",
+                    name=str(rec.get("model") or "worker"),
+                    status="ok",
+                    latency_ms=int(rec.get("latency_ms") or 0),
+                    prompt_tokens=int(rec.get("prompt_tokens") or 0),
+                    completion_tokens=int(rec.get("completion_tokens") or 0),
+                    metadata=rec,
+                )
+            except Exception:
+                pass
 
         for round_num in range(1, bounded_fix_rounds + 2):
             r_t0 = time.perf_counter()
+            rev_instructions = instructions
+            if last_verify_passed is False and clean_verify:
+                rev_instructions = (
+                    (instructions + "\n\n") if instructions else ""
+                ) + (
+                    f"Previous verification command `{clean_verify}` FAILED. Review the diff critically; "
+                    f"do not approve until the verification failure is fixed. Output:\n{last_verify_note[:800]}"
+                )
             rev = await reviewer.review(
                 focus_paths=focus_paths,
-                instructions=instructions,
+                instructions=rev_instructions,
                 session_id=session_id,
                 run_id=eff_run_id,
             )
@@ -270,15 +312,18 @@ class ReviewSelfHealPipeline:
                 converged = rev.verdict == "approve"
                 break
 
-            # Converged: approved with zero blocking issues!
-            if rev.verdict == "approve" and rev.blocking_count == 0:
+            # Never converge when an explicit verify_cmd has failed and remains unpassed.
+            verify_still_failing = bool(clean_verify and last_verify_passed is False)
+
+            # Converged: approved with zero blocking issues and passing verification!
+            if rev.verdict == "approve" and rev.blocking_count == 0 and not verify_still_failing:
                 entry.latency_ms = int((time.perf_counter() - r_t0) * 1000)
                 rounds.append(entry)
                 converged = True
                 break
 
             # Non-blocking comment verdict without blocking findings also needs no code mutation.
-            if rev.blocking_count == 0 and rev.verdict != "request_changes":
+            if rev.blocking_count == 0 and rev.verdict != "request_changes" and not verify_still_failing:
                 entry.latency_ms = int((time.perf_counter() - r_t0) * 1000)
                 rounds.append(entry)
                 converged = True
@@ -298,6 +343,11 @@ class ReviewSelfHealPipeline:
                 verify_cmd=clean_verify,
                 round_num=round_num,
             )
+            if verify_still_failing:
+                fix_prompt += (
+                    f"\n\n[Previous Verification Failure]\n`{clean_verify}` failed with output:\n"
+                    f"{last_verify_note[:1200]}\nFix the underlying defect so the verification command passes."
+                )
             fix_focus = list(
                 dict.fromkeys(
                     [
@@ -321,6 +371,7 @@ class ReviewSelfHealPipeline:
                 session_id=session_id,
                 run_id=eff_run_id,
                 step=round_num,
+                record_usage=_record_worker_usage if (self.store is not None and session_id) else None,
             )
             try:
                 wrk_res = await worker.execute_task(
@@ -340,16 +391,28 @@ class ReviewSelfHealPipeline:
                 entry.verify_output = redact_text(f"Worker fix failed: {exc}")[:1000]
 
             if clean_verify:
-                try:
-                    cmd_res = await active_sandbox.run_command(clean_verify, timeout=90)
-                    entry.verify_passed = cmd_res.exit_code == 0
-                    combined_out = "\n".join(
-                        part for part in (cmd_res.stdout.strip(), cmd_res.stderr.strip()) if part
-                    )
-                    entry.verify_output = redact_text(combined_out)[:1200]
-                except Exception as exc:
+                vdecision = verify_policy.evaluate("run_bash", {"command": clean_verify})
+                policy_blocked = vdecision.action == HookAction.DENY or (
+                    vdecision.action == HookAction.REQUIRE_APPROVAL and self.permission_mode == "strict"
+                )
+                if policy_blocked:
                     entry.verify_passed = False
-                    entry.verify_output = redact_text(f"Verification error: {exc}")[:1000]
+                    entry.verify_output = redact_text(
+                        f"Verification command blocked by security policy ({vdecision.action.value}): {vdecision.reason}"
+                    )[:1200]
+                else:
+                    try:
+                        cmd_res = await active_sandbox.run_command(clean_verify, timeout=90)
+                        entry.verify_passed = cmd_res.exit_code == 0 and not getattr(cmd_res, "timed_out", False)
+                        combined_out = "\n".join(
+                            part for part in (cmd_res.stdout.strip(), cmd_res.stderr.strip()) if part
+                        )
+                        entry.verify_output = redact_text(combined_out)[:1200]
+                    except Exception as exc:
+                        entry.verify_passed = False
+                        entry.verify_output = redact_text(f"Verification error: {exc}")[:1000]
+                last_verify_passed = entry.verify_passed
+                last_verify_note = entry.verify_output
 
             after_diff, _ = await asyncio.to_thread(collect_workspace_git_diff, ws)
             after_hash = compute_diff_hash(after_diff)

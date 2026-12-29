@@ -153,6 +153,8 @@ def validate_worker_dag(tasks: list[ParallelWorkerTask]) -> list[list[ParallelWo
             raise ValueError(f"Duplicate parallel worker task id '{tid}'.")
         if not (t.task or "").strip():
             raise ValueError(f"Parallel worker task '{tid}' has an empty 'task' description.")
+        t.id = tid
+        t.depends_on = list(dict.fromkeys(str(d).strip() for d in (t.depends_on or []) if str(d or "").strip()))
         by_id[tid] = t
 
     indegree: dict[str, int] = {tid: 0 for tid in by_id}
@@ -246,13 +248,39 @@ class ParallelWorkerOrchestrator:
 
         eff_session_id = (parent_ctx.session_id if parent_ctx else "") or session_id
         eff_run_id = (parent_ctx.run_id if parent_ctx else "") or run_id or batch_id
+
+        def _record_worker_usage(rec: dict[str, Any]) -> None:
+            if self.store is None or not eff_session_id:
+                return
+            try:
+                self.store.add_trace(
+                    session_id=eff_session_id,
+                    run_id=eff_run_id,
+                    step=0,
+                    kind="llm",
+                    name=str(rec.get("model") or "worker"),
+                    status="ok",
+                    latency_ms=int(rec.get("latency_ms") or 0),
+                    prompt_tokens=int(rec.get("prompt_tokens") or 0),
+                    completion_tokens=int(rec.get("completion_tokens") or 0),
+                    metadata=rec,
+                )
+            except Exception:
+                pass
+
+        can_record = self.store is not None and bool(eff_session_id)
         if parent_ctx is None and eff_session_id:
             parent_ctx = ToolContext(
                 workspace_root=Path(self.sandbox.workspace_root).resolve(),
                 sandbox=self.sandbox,
                 session_id=eff_session_id,
                 run_id=eff_run_id,
+                record_usage=_record_worker_usage if can_record else None,
             )
+        elif parent_ctx is not None and parent_ctx.record_usage is None and can_record:
+            from dataclasses import replace as _dc_replace
+
+            parent_ctx = _dc_replace(parent_ctx, record_usage=_record_worker_usage)
 
         outcomes_by_id: dict[str, ParallelWorkerOutcome] = {}
 
@@ -353,21 +381,26 @@ class ParallelWorkerOrchestrator:
             )
 
             async def _review_outcome(o: ParallelWorkerOutcome) -> tuple[ParallelWorkerOutcome, ReviewReport | None]:
-                if not o.handoff_id:
+                try:
+                    if not o.handoff_id:
+                        return o, None
+                    hoff = self.store.get_worker_handoff(o.handoff_id) if self.store else None
+                    if hoff is None or not str(hoff.get("patch_text") or "").strip():
+                        return o, None
+                    async with sem:
+                        rep = await reviewer.review(
+                            diff_text=str(hoff.get("patch_text") or ""),
+                            focus_paths=list(hoff.get("changed_paths") or []),
+                            instructions=f"Subtask '{o.task_id}': {hoff.get('task_prompt', '')}",
+                            handoff_id=o.handoff_id,
+                            session_id=eff_session_id,
+                            run_id=eff_run_id,
+                            parent_ctx=parent_ctx,
+                        )
+                        return o, rep
+                except Exception as exc:
+                    o.review = {"error": f"{type(exc).__name__}: {exc}"}
                     return o, None
-                hoff = self.store.get_worker_handoff(o.handoff_id) if self.store else None
-                if hoff is None or not str(hoff.get("patch_text") or "").strip():
-                    return o, None
-                async with sem:
-                    rep = await reviewer.review(
-                        diff_text=str(hoff.get("patch_text") or ""),
-                        focus_paths=list(hoff.get("changed_paths") or []),
-                        instructions=f"Subtask '{o.task_id}': {hoff.get('task_prompt', '')}",
-                        handoff_id=o.handoff_id,
-                        session_id=eff_session_id,
-                        run_id=eff_run_id,
-                    )
-                    return o, rep
 
             reviewed_pairs = await asyncio.gather(*(_review_outcome(o) for o in ordered))
             for o, rep in reviewed_pairs:

@@ -4476,7 +4476,10 @@
       }
       box.innerHTML = html;
       box.querySelectorAll('.session-item').forEach(el => {
-        el.onclick = () => selectSession(el.dataset.id);
+        el.onclick = (e) => {
+          if (e.target.closest('[data-action]')) return;
+          selectSession(el.dataset.id);
+        };
         el.oncontextmenu = (ev) => {
           ev.preventDefault();
           openSessionContextMenu(ev, el.dataset.id);
@@ -5509,7 +5512,16 @@
           method: 'POST',
           body: JSON.stringify({}),
         });
+        if (state.activeSessionId !== sid) return;
         const rev = res.review || {};
+        const handoff = (state.handoffs || []).find(h => h.id === handoffId);
+        const isAdopted = Boolean(handoff && handoff.status === 'adopted');
+        const hasBlocking = Number(rev.blocking_count || 0) > 0;
+        const fixActionHtml = hasBlocking
+          ? (isAdopted
+              ? '<button type="submit" value="autofix" style="padding:7px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer;font-weight:600;">按审查意见自动修复</button>'
+              : '<span style="font-size:12px;color:var(--muted);">请先采纳该交接后再执行自动修复</span>')
+          : '';
         const verdictColor = rev.verdict === 'approve' ? '#22c55e' : (rev.verdict === 'request_changes' ? '#ef4444' : '#f59e0b');
         const panel = document.createElement('dialog');
         panel.style.cssText = 'background:var(--bg-surface);color:var(--ink);border:1px solid var(--border);border-radius:14px;width:min(680px,94vw);padding:20px;';
@@ -5538,7 +5550,7 @@
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:14px;flex-wrap:wrap;">
             <small style="color:var(--muted);">Review ID: ${esc(rev.id || '')} · Tokens: ${Number(rev.total_tokens || 0)} · ${Number(rev.latency_ms || 0)}ms</small>
             <div style="display:flex;gap:8px;align-items:center;">
-              ${Number(rev.blocking_count || 0) > 0 ? '<button type="submit" value="autofix" style="padding:7px 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer;font-weight:600;">按审查意见自动修复</button>' : ''}
+              ${fixActionHtml}
               <button value="close" style="padding:7px 16px;border-radius:8px;border:1px solid var(--border);background:var(--bg-elev);color:var(--ink);cursor:pointer;">关闭</button>
             </div>
           </div>
@@ -5547,30 +5559,41 @@
         await new Promise(resolve => { panel.addEventListener('close', resolve, { once: true }); panel.showModal(); });
         const chosenAction = panel.returnValue;
         panel.remove();
-        if (chosenAction === 'autofix') {
-          await runReviewSelfHeal(rev.summary || '');
+        if (state.activeSessionId !== sid) return;
+        if (chosenAction === 'autofix' && isAdopted) {
+          await runReviewSelfHeal(rev.summary || '', sid, rev.files_reviewed || []);
         }
       } catch (e) {
         showToast(`AI 审查失败: ${e.message}`, 'err');
       }
     };
 
-    window.runReviewSelfHeal = async (instructions = '') => {
-      const sid = state.activeSessionId;
+    window.runReviewSelfHeal = async (instructions = '', sessionId = null, focusPaths = []) => {
+      const sid = sessionId || state.activeSessionId;
       if (!sid) return;
+      const cleanFocus = Array.isArray(focusPaths)
+        ? focusPaths.filter(Boolean).map(String).slice(0, 64)
+        : [];
       showToast('正在执行审查-修复自愈闭环…', 'info');
       try {
         const res = await api(`/api/sessions/${sid}/review-and-fix`, {
           method: 'POST',
-          body: JSON.stringify({ instructions: String(instructions || ''), max_fix_rounds: 2 }),
+          body: JSON.stringify({
+            instructions: String(instructions || '').slice(0, 2000),
+            focus_paths: cleanFocus,
+            max_fix_rounds: 2,
+          }),
         });
         const p = res.pipeline || {};
         const msg = p.converged
           ? `自愈闭环已收敛：${p.initial_verdict} → ${p.final_verdict}（${Number(p.round_count || 0)} 轮）`
           : `自愈结束未完全收敛：${p.final_verdict}（剩余阻塞 ${Number(p.final_blocking_count || 0)}）`;
         showToast(msg, p.converged ? 'ok' : 'warn');
+        if (state.activeSessionId !== sid) return;
         await refreshActiveObservability();
+        if (state.activeSessionId !== sid) return;
         await refreshWorkspaceDiff();
+        await refreshWorkspaceFiles();
       } catch (e) {
         showToast(`自动修复失败: ${e.message}`, 'err');
       }
@@ -5593,8 +5616,11 @@
           body: JSON.stringify({ handoff_ids: ids, run_verification: true }),
         });
         showToast(res.message || `已批量采纳 ${ids.length} 份交接`, 'ok');
+        if (state.activeSessionId !== sid) return;
         await refreshActiveObservability();
+        if (state.activeSessionId !== sid) return;
         await refreshWorkspaceDiff();
+        await refreshWorkspaceFiles();
       } catch (e) {
         showToast(`批量采纳被拦截: ${e.message}`, 'err');
       }
@@ -7027,7 +7053,7 @@
       const ctxGaugeWrap = $('ctxGaugeWrap');
       if (ctxGaugeWrap && !ctxGaugeWrap.contains(e.target)) closeContextBreakdownPopover();
       const ctx = $('sessionContextMenu');
-      if (ctx && !ctx.contains(e.target)) closeSessionContextMenu();
+      if (ctx && !ctx.contains(e.target) && !e.target.closest('[data-action="open-session-menu"]')) closeSessionContextMenu();
     });
 
     $('openSettingsBtn').onclick = () => openSettingsModal('general');

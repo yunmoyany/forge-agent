@@ -72,16 +72,13 @@ def _strip_dot_slash(rel: str) -> str:
 
 
 def _is_secret_rel(rel: str) -> bool:
-    from forge_agent.core.hooks import SecurityPolicyHook
+    from forge_agent.core.hooks import matches_denied_secret_path
 
     norm = _strip_dot_slash(rel)
     if not norm:
         return False
     stripped = norm.rstrip(". ")
-    return any(
-        pat.search(norm) or pat.search(stripped)
-        for pat in SecurityPolicyHook.DENY_PATH_PATTERNS
-    )
+    return bool(matches_denied_secret_path(norm) or matches_denied_secret_path(stripped))
 
 
 def _is_ignored_rel(rel: str) -> bool:
@@ -855,9 +852,11 @@ async def adopt_worker_handoff(
         written_rels: list[str] = []
         try:
             for rel, new_text in planned_writes.items():
-                if _is_secret_rel(rel):
-                    raise ValueError(f"禁止通过 Worker 交接写入敏感凭据路径: {rel}")
+                from forge_agent.core.hooks import matches_denied_secret_path
+
                 target = resolve_safe_path(main_ws, rel)
+                if _is_secret_rel(rel) or matches_denied_secret_path(rel, resolved_path=target):
+                    raise ValueError(f"禁止通过 Worker 交接写入敏感凭据路径: {rel}")
                 _atomic_write_file(target, new_text)
                 written_rels.append(rel)
         except Exception:
@@ -1261,7 +1260,11 @@ async def batch_adopt_worker_handoffs(
         written_rels: list[str] = []
         try:
             for rel, new_text in planned_writes.items():
+                from forge_agent.core.hooks import matches_denied_secret_path
+
                 target = resolve_safe_path(main_ws, rel)
+                if _is_secret_rel(rel) or matches_denied_secret_path(rel, resolved_path=target):
+                    raise ValueError(f"禁止通过 Worker 交接写入敏感凭据路径: {rel}")
                 _atomic_write_file(target, new_text)
                 written_rels.append(rel)
         except Exception:

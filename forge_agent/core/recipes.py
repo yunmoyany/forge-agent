@@ -385,6 +385,10 @@ async def run_recipe(
     sandbox: SandboxBackend,
     store: SessionStore,
     auto_approve: bool = True,
+    explorer_llm: LLMClient | None = None,
+    reviewer_llm: LLMClient | None = None,
+    worker_llm: LLMClient | None = None,
+    compactor_llm: LLMClient | None = None,
 ) -> RecipeRunResult:
     """Execute a multi-stage YAML Recipe sequentially inside one shared session."""
     t0 = time.perf_counter()
@@ -418,6 +422,10 @@ async def run_recipe(
             require_approval_for_edits=not auto_approve,
             agent_mode=step_mode,
             session_id=session["id"],
+            explorer_llm=explorer_llm,
+            reviewer_llm=reviewer_llm,
+            worker_llm=worker_llm,
+            compactor_llm=compactor_llm,
         )
         if step_spec.max_steps > 0:
             harness.max_steps = step_spec.max_steps

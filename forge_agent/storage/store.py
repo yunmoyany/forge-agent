@@ -23,6 +23,17 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _chunked(items: list[Any], size: int = 400) -> Iterator[list[Any]]:
+    step = max(1, int(size))
+    for idx in range(0, len(items), step):
+        yield items[idx : idx + step]
+
+
+def _is_fts5_missing_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "no such module" in msg or "no such table" in msg
+
+
 _EPISODIC_CATEGORIES = frozenset({"bugfix", "build_cmd", "architecture", "pitfall", "convention"})
 
 
@@ -1579,28 +1590,69 @@ class SessionStore:
                 }
                 return out
 
-            if ws_key:
-                placeholders = ",".join("?" for _ in sess_ids)
-                usage_sql = (
-                    "SELECT u.* FROM usage_ledger u "
-                    "JOIN traces t ON t.id = u.trace_id "
-                    f"WHERE t.session_id IN ({placeholders})"
-                )
-                trace_sql = f"SELECT * FROM traces WHERE session_id IN ({placeholders})"
-                review_sql = f"SELECT * FROM code_reviews WHERE session_id IN ({placeholders})"
-                handoff_sql = f"SELECT * FROM worker_handoffs WHERE session_id IN ({placeholders})"
-                base_params: list[Any] = list(sess_ids)
-            else:
-                usage_sql = "SELECT * FROM usage_ledger WHERE 1=1"
-                trace_sql = "SELECT * FROM traces WHERE 1=1"
-                review_sql = "SELECT * FROM code_reviews WHERE 1=1"
-                handoff_sql = "SELECT * FROM worker_handoffs WHERE 1=1"
-                base_params = []
+            usage_cols = (
+                "u.kind, u.model, u.calls, u.prompt_tokens, u.completion_tokens, "
+                "u.cached_tokens, u.cost_usd, u.cache_reported, u.cache_warm, u.created_at"
+            )
+            usage_rows: list[sqlite3.Row] = []
+            trace_rows: list[sqlite3.Row] = []
+            review_rows: list[sqlite3.Row] = []
+            handoff_rows: list[sqlite3.Row] = []
 
-            usage_rows = conn.execute(usage_sql, base_params).fetchall()
-            trace_rows = conn.execute(trace_sql, base_params).fetchall()
-            review_rows = conn.execute(review_sql, base_params).fetchall()
-            handoff_rows = conn.execute(handoff_sql, base_params).fetchall()
+            if ws_key:
+                for batch in _chunked(sess_ids, 400):
+                    placeholders = ",".join("?" for _ in batch)
+                    params = (*batch, cutoff_iso)
+                    usage_rows.extend(
+                        conn.execute(
+                            f"SELECT {usage_cols} FROM usage_ledger u "
+                            "JOIN traces t ON t.id = u.trace_id "
+                            f"WHERE t.session_id IN ({placeholders}) "
+                            "AND COALESCE(u.kind, '') != 'tool' AND u.created_at >= ?",
+                            params,
+                        ).fetchall()
+                    )
+                    trace_rows.extend(
+                        conn.execute(
+                            "SELECT kind, name, metadata_json, created_at FROM traces "
+                            f"WHERE session_id IN ({placeholders}) AND created_at >= ? "
+                            "AND kind IN ('llm', 'compaction', 'pipeline')",
+                            params,
+                        ).fetchall()
+                    )
+                    review_rows.extend(
+                        conn.execute(
+                            "SELECT verdict, created_at FROM code_reviews "
+                            f"WHERE session_id IN ({placeholders}) AND created_at >= ?",
+                            params,
+                        ).fetchall()
+                    )
+                    handoff_rows.extend(
+                        conn.execute(
+                            "SELECT status, acceptance_status, created_at FROM worker_handoffs "
+                            f"WHERE session_id IN ({placeholders}) AND created_at >= ?",
+                            params,
+                        ).fetchall()
+                    )
+            else:
+                usage_rows = conn.execute(
+                    f"SELECT {usage_cols} FROM usage_ledger u "
+                    "WHERE COALESCE(u.kind, '') != 'tool' AND u.created_at >= ?",
+                    (cutoff_iso,),
+                ).fetchall()
+                trace_rows = conn.execute(
+                    "SELECT kind, name, metadata_json, created_at FROM traces "
+                    "WHERE created_at >= ? AND kind IN ('llm', 'compaction', 'pipeline')",
+                    (cutoff_iso,),
+                ).fetchall()
+                review_rows = conn.execute(
+                    "SELECT verdict, created_at FROM code_reviews WHERE created_at >= ?",
+                    (cutoff_iso,),
+                ).fetchall()
+                handoff_rows = conn.execute(
+                    "SELECT status, acceptance_status, created_at FROM worker_handoffs WHERE created_at >= ?",
+                    (cutoff_iso,),
+                ).fetchall()
 
         llm_usage = [
             r for r in usage_rows
@@ -2446,8 +2498,12 @@ class SessionStore:
                             " ".join(clean_tags),
                         ),
                     )
-                except sqlite3.OperationalError:
-                    self._fts5_available = False
+                except sqlite3.OperationalError as exc:
+                    if _is_fts5_missing_error(exc):
+                        self._fts5_available = False
+                    else:
+                        # Roll back the whole write transaction so main table and FTS index never drift apart.
+                        raise
             row = conn.execute("SELECT * FROM episodic_memories WHERE id = ?", (entry_id,)).fetchone()
         return self._decode_episodic_row(row)
 
@@ -2475,8 +2531,10 @@ class SessionStore:
         tokens = _episodic_query_tokens(q_clean)
 
         fts_rank: dict[str, float] = {}
-        if self._fts5_available and tokens:
-            match_expr = " OR ".join(f'"{t.replace(chr(34), "")}"' for t in tokens[:12])
+        clean_fts_tokens = [str(t).replace('"', "").strip() for t in tokens[:12]]
+        clean_fts_tokens = [t for t in clean_fts_tokens if len(t) >= 1 and not t.isspace()]
+        if self._fts5_available and clean_fts_tokens:
+            match_expr = " OR ".join(f'"{t}"' for t in clean_fts_tokens)
             try:
                 with self._connect() as conn:
                     params: list[Any] = [match_expr, ws_key]
@@ -2497,8 +2555,9 @@ class SessionStore:
                 for fr in frows:
                     # Keep raw bm25() value (negative, lower = more relevant); do not use abs() later.
                     fts_rank[str(fr["id"])] = float(fr["rank"] or 0.0)
-            except sqlite3.OperationalError:
-                self._fts5_available = False
+            except sqlite3.OperationalError as exc:
+                if _is_fts5_missing_error(exc):
+                    self._fts5_available = False
                 fts_rank = {}
 
         with self._connect() as conn:
@@ -2631,6 +2690,9 @@ class SessionStore:
             if self._fts5_available:
                 try:
                     conn.execute("DELETE FROM episodic_memories_fts WHERE memory_id = ?", (memory_id,))
-                except sqlite3.OperationalError:
-                    self._fts5_available = False
+                except sqlite3.OperationalError as exc:
+                    if _is_fts5_missing_error(exc):
+                        self._fts5_available = False
+                    else:
+                        raise
             return cur.rowcount > 0

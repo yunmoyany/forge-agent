@@ -43,7 +43,7 @@ class SymbolHit:
 def _py_find_definitions(rel: str, src: str, symbol: str) -> list[SymbolHit]:
     try:
         tree = ast.parse(src, filename=rel)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return []
     lines = src.splitlines()
     hits: list[SymbolHit] = []
@@ -82,7 +82,7 @@ def _py_find_definitions(rel: str, src: str, symbol: str) -> list[SymbolHit]:
 def _py_find_references(rel: str, src: str, symbol: str) -> list[SymbolHit]:
     try:
         tree = ast.parse(src, filename=rel)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return []
     lines = src.splitlines()
     hits: list[SymbolHit] = []
@@ -172,6 +172,9 @@ def find_symbols(
         if ext != ".py" and ext not in _POLYGLOT_EXTS:
             continue
         try:
+            resolved = fp.resolve()
+            if not resolved.is_relative_to(ws):
+                continue
             if fp.stat().st_size > _MAX_SYMBOL_FILE_BYTES:
                 continue
             src = fp.read_text(encoding="utf-8", errors="ignore")
@@ -179,7 +182,7 @@ def find_symbols(
             continue
         if symbol not in src:
             continue
-        rel = fp.resolve().relative_to(ws).as_posix()
+        rel = resolved.relative_to(ws).as_posix()
         if ext == ".py":
             found = (
                 _py_find_references(rel, src, symbol)
@@ -278,12 +281,15 @@ class _SymbolWorkspaceIndex:
             if ext != ".py" and ext not in _POLYGLOT_EXTS:
                 continue
             try:
+                resolved = fp.resolve()
+                if not resolved.is_relative_to(self.ws):
+                    continue
                 if fp.stat().st_size > _MAX_SYMBOL_FILE_BYTES:
                     continue
                 src = fp.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            rel = fp.resolve().relative_to(self.ws).as_posix()
+            rel = resolved.relative_to(self.ws).as_posix()
             if _is_test_file(rel):
                 self.test_sources.append((rel, src))
             if ext == ".py":
@@ -298,10 +304,10 @@ class _SymbolWorkspaceIndex:
     def _index_python(self, rel: str, src: str) -> None:
         try:
             tree = ast.parse(src, filename=rel)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError):
             return
         lines = src.splitlines()
-        seen_calls: set[tuple[int, int]] = set()
+        seen_calls: set[tuple[int, int, int | None, int | None, str]] = set()
 
         def _walk(node: ast.AST, scope: list[str]) -> None:
             if isinstance(node, ast.ClassDef):
@@ -317,7 +323,13 @@ class _SymbolWorkspaceIndex:
                 return
             if isinstance(node, ast.Call):
                 cname = _callee_short_name(node.func)
-                key = (node.lineno, node.col_offset)
+                key = (
+                    int(node.lineno),
+                    int(node.col_offset),
+                    getattr(node, "end_lineno", None),
+                    getattr(node, "end_col_offset", None),
+                    cname,
+                )
                 if cname and key not in seen_calls:
                     seen_calls.add(key)
                     target_node = node.func if isinstance(node.func, (ast.Name, ast.Attribute)) else node
@@ -420,7 +432,7 @@ def trace_symbol_impact(
 
     queue: deque[tuple[str, int]] = deque([(root_symbol, 0)])
     visited_callees: set[str] = {root_symbol} if root_symbol else set()
-    seen_call_sites: set[tuple[str, int, str]] = set()
+    seen_call_sites: set[tuple[str, int, int, str, str]] = set()
 
     while queue:
         callee, hop_done = queue.popleft()
@@ -429,7 +441,7 @@ def trace_symbol_impact(
             continue
         callers = index.get_callers(callee, max_results=200)
         for hit in callers:
-            key = (hit.file, hit.line, hit.scope)
+            key = (hit.file, hit.line, hit.col, hit.scope, callee)
             if key in seen_call_sites:
                 continue
             seen_call_sites.add(key)

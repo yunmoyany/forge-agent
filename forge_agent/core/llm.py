@@ -1180,9 +1180,39 @@ class OpenAICompatibleClient:
         stream: Any = None
         param_retries = 0
         transient_retries = 0
+        # Track sticky compatibility flag toggles tentatively and commit them onto `self`
+        # ONLY after `create(**kwargs)` actually succeeds, so unrelated 400s never poison the client.
+        tentative_use_max_completion_tokens: bool | None = None
+        tentative_disable_stream_options = False
+        tentative_disable_temperature = False
+        tentative_disable_prompt_cache_key = False
+        tentative_disable_anthropic_cache = False
+        tentative_wire_reasoning_override: bool | None = None
+        tentative_backfill_missing_reasoning: bool | None = None
+        tentative_supports_reasoning: bool | None = None
         while True:
             try:
                 stream = await self._client.chat.completions.create(**kwargs)
+                if tentative_use_max_completion_tokens is not None:
+                    self._use_max_completion_tokens = tentative_use_max_completion_tokens
+                if tentative_disable_stream_options:
+                    self._disable_stream_options = True
+                if tentative_disable_temperature:
+                    self._disable_temperature = True
+                if tentative_disable_prompt_cache_key:
+                    self._disable_prompt_cache_key = True
+                if tentative_disable_anthropic_cache:
+                    self._disable_anthropic_cache = True
+                if tentative_wire_reasoning_override is not None:
+                    self._wire_reasoning_override = tentative_wire_reasoning_override
+                if tentative_backfill_missing_reasoning is not None:
+                    self._backfill_missing_reasoning = tentative_backfill_missing_reasoning
+                if tentative_supports_reasoning is not None:
+                    get_model_limits_registry().record_runtime_capability(
+                        limits_base_url,
+                        self.model,
+                        supports_reasoning=tentative_supports_reasoning,
+                    )
                 break
             except BadRequestError as exc:
                 # Self-calibrate exact model limits if the server disclosed context/input/output/vision bounds!
@@ -1211,14 +1241,19 @@ class OpenAICompatibleClient:
                     err_low = str(exc).lower()
 
                 retried_change = False
+                cur_use_max_completion_tokens = (
+                    self._use_max_completion_tokens
+                    if tentative_use_max_completion_tokens is None
+                    else tentative_use_max_completion_tokens
+                )
                 # D1: Automatically adapt between `max_tokens` and `max_completion_tokens`
                 if "max_tokens" in kwargs and "max_completion_tokens" in err_low:
                     old_val = kwargs.pop("max_tokens")
-                    self._use_max_completion_tokens = True
+                    tentative_use_max_completion_tokens = True
                     kwargs["max_completion_tokens"] = old_val
                     retried_change = True
                 elif (
-                    self._use_max_completion_tokens
+                    cur_use_max_completion_tokens
                     and "max_completion_tokens" in kwargs
                     and "max_completion_tokens" in err_low
                     and not (calibrated is not None and calibrated.max_output_tokens)
@@ -1242,7 +1277,7 @@ class OpenAICompatibleClient:
                     )
                 ):
                     old_val = kwargs.pop("max_completion_tokens")
-                    self._use_max_completion_tokens = False
+                    tentative_use_max_completion_tokens = False
                     kwargs["max_tokens"] = old_val
                     retried_change = True
 
@@ -1270,19 +1305,19 @@ class OpenAICompatibleClient:
                 ):
                     if "stream_options" in kwargs:
                         kwargs.pop("stream_options", None)
-                        self._disable_stream_options = True
+                        tentative_disable_stream_options = True
                         retried_change = True
 
                 if "temperature" in err_low and "temperature" in kwargs:
                     kwargs.pop("temperature", None)
-                    self._disable_temperature = True
+                    tentative_disable_temperature = True
                     retried_change = True
 
                 if "prompt_cache_key" in err_low and "extra_body" in kwargs:
                     extra = dict(kwargs["extra_body"])
                     if "prompt_cache_key" in extra:
                         extra.pop("prompt_cache_key", None)
-                        self._disable_prompt_cache_key = True
+                        tentative_disable_prompt_cache_key = True
                         if extra:
                             kwargs["extra_body"] = extra
                         else:
@@ -1301,7 +1336,7 @@ class OpenAICompatibleClient:
                     )
                 )
                 if disable_cache_now:
-                    self._disable_anthropic_cache = True
+                    tentative_disable_anthropic_cache = True
                     use_anthropic_cache = False
                     kwargs["messages"] = sanitized_msgs
                     if tools:
@@ -1315,13 +1350,9 @@ class OpenAICompatibleClient:
                         or ("must" in err_low and "must not" not in err_low)
                     )
                     target_keep = bool(needs_reasoning)
-                    self._wire_reasoning_override = target_keep
-                    self._backfill_missing_reasoning = target_keep
-                    get_model_limits_registry().record_runtime_capability(
-                        limits_base_url,
-                        self.model,
-                        supports_reasoning=target_keep,
-                    )
+                    tentative_wire_reasoning_override = target_keep
+                    tentative_backfill_missing_reasoning = target_keep
+                    tentative_supports_reasoning = target_keep
                     retried_msgs = _prepare_wire_messages(
                         messages,
                         keep_reasoning_content=target_keep,

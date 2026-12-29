@@ -183,6 +183,52 @@ def sanitize_tool_call_history(
     return sanitized
 
 
+def _opt_str(obj: Any, attr: str) -> str:
+    val = getattr(obj, attr, "")
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _resolve_compact_probe_info(llm: Any) -> tuple[str, str, str]:
+    """Resolve `(model, probe_url, api_key)` from the same matched client to avoid cross-provider key leakage."""
+    from forge_agent.core.model_limits import normalize_base_url_key
+
+    raw_clients = getattr(llm, "clients", None)
+    clients = list(raw_clients) if isinstance(raw_clients, (list, tuple)) and raw_clients else [llm]
+    last_ep = _opt_str(llm, "last_base_url")
+    last_ep_key = normalize_base_url_key(last_ep)
+
+    matched = None
+    if last_ep_key:
+        for c in clients:
+            c_keys = {
+                normalize_base_url_key(u)
+                for u in (_opt_str(c, "raw_base_url"), _opt_str(c, "base_url"))
+                if u
+            }
+            if last_ep_key in c_keys:
+                matched = c
+                break
+
+    if matched is not None:
+        model = _opt_str(matched, "model") or _opt_str(llm, "model")
+        probe_url = _opt_str(matched, "raw_base_url") or _opt_str(matched, "base_url") or last_ep
+        api_key = _opt_str(matched, "_api_key")
+        return model, probe_url, api_key
+
+    primary = clients[0]
+    model = _opt_str(primary, "model") or _opt_str(llm, "model")
+    primary_url = _opt_str(primary, "raw_base_url") or _opt_str(primary, "base_url")
+    if last_ep:
+        # `last_base_url` did not match any configured client -> blank API key to prevent credential leakage.
+        return model, last_ep, ""
+    if primary_url:
+        return model, primary_url, _opt_str(primary, "_api_key")
+    fallback_url = _opt_str(llm, "raw_base_url") or _opt_str(llm, "base_url")
+    if fallback_url:
+        return model, fallback_url, ""
+    return model, "", ""
+
+
 class ContextManager:
     """Manages context window budgets, KV-cache prefix stability, project memory, spill-to-disk, and two-tier compaction."""
 
@@ -210,6 +256,7 @@ class ContextManager:
         self.skills_catalog = skills_catalog.strip()
         self.prune_tool_age_messages = prune_tool_age_messages
         self.prune_tool_min_chars = prune_tool_min_chars
+        self._default_prune_tool_min_chars = prune_tool_min_chars
         self.plan_only = plan_only
         self.mode_prompt = mode_prompt.strip()
         self.use_personal_context = use_personal_context
@@ -400,6 +447,14 @@ class ContextManager:
             state["complex_repo"] = pinned_complex
         if isinstance(pinned_explorer, bool):
             state["pinned_explorer"] = pinned_explorer
+        old_min_chars = old.get("pruned_tool_min_chars")
+        if (
+            isinstance(old_min_chars, int)
+            and not isinstance(old_min_chars, bool)
+            and old_min_chars > 0
+        ):
+            # Overflow recovery lowered pruning threshold for this session: persists across modes/compactions.
+            state["pruned_tool_min_chars"] = old_min_chars
         # Preserve anchored turn attachments independently of .gitignore/.forgeignore hash edits
         if same_workspace and isinstance(old.get("turn_attachments"), dict):
             kept_att = {
@@ -437,6 +492,15 @@ class ContextManager:
         self._index_updates = state["updates"]
         self._turn_attachments = dict(state.get("turn_attachments") or {})
         self._pruned_through_seq = state.get("pruned_through_seq")
+        restored_min_chars = state.get("pruned_tool_min_chars")
+        if (
+            isinstance(restored_min_chars, int)
+            and not isinstance(restored_min_chars, bool)
+            and restored_min_chars > 0
+        ):
+            self.prune_tool_min_chars = min(self._default_prune_tool_min_chars, restored_min_chars)
+        else:
+            self.prune_tool_min_chars = self._default_prune_tool_min_chars
         self._pinned_mode_block = pinned_mode_block
         self._prefix_state = state
         initial = state["base"]["files"]
@@ -743,16 +807,51 @@ class ContextManager:
             if seq_val is not None:
                 entry["_forge_seq"] = int(seq_val)
             regular_turns.append(entry)
-        msgs.extend(compaction_notes)
         sanitized_turns = sanitize_tool_call_history(
             regular_turns, interrupted_tool_notes=interrupted_tool_notes
         )
+        if compaction_notes:
+            note_texts = [str(n.get("content") or "") for n in compaction_notes if n.get("content")]
+            compaction_text = "\n\n".join(note_texts)
+            if (
+                compaction_text
+                and sanitized_turns
+                and sanitized_turns[0].get("role") == "user"
+                and isinstance(sanitized_turns[0].get("content"), str)
+            ):
+                first_content = sanitized_turns[0]["content"]
+                sanitized_turns[0] = {
+                    **sanitized_turns[0],
+                    "content": f"{compaction_text}\n\n{first_content}" if first_content else compaction_text,
+                }
+            elif compaction_text:
+                msgs.append({"role": "user", "content": compaction_text})
+            else:
+                msgs.extend(compaction_notes)
         seq_to_msg_idx: dict[int, int] = {}
         for turn in sanitized_turns:
             t_seq = turn.pop("_forge_seq", None)
-            if t_seq is not None:
-                seq_to_msg_idx[int(t_seq)] = len(msgs)
-            msgs.append(turn)
+            if (
+                len(msgs) > 2
+                and turn.get("role") == "user"
+                and isinstance(turn.get("content"), str)
+                and msgs[-1].get("role") == "user"
+                and isinstance(msgs[-1].get("content"), str)
+            ):
+                prev_content = msgs[-1]["content"]
+                curr_content = turn["content"]
+                merged_content = (
+                    f"{prev_content}\n\n{curr_content}"
+                    if prev_content and curr_content
+                    else (prev_content or curr_content)
+                )
+                msgs[-1] = {**msgs[-1], "content": merged_content}
+                if t_seq is not None:
+                    seq_to_msg_idx[int(t_seq)] = len(msgs) - 1
+            else:
+                if t_seq is not None:
+                    seq_to_msg_idx[int(t_seq)] = len(msgs)
+                msgs.append(turn)
         self.history_length = len(msgs)
         expected_todo_out = self._format_todo_tool_output(active_todos) if active_todos else ""
         todos_already_visible = bool(
@@ -769,6 +868,7 @@ class ContextManager:
                 target_idx is not None
                 and msgs[target_idx].get("role") == "user"
                 and isinstance(msgs[target_idx].get("content"), str)
+                and turn_checklist_text not in msgs[target_idx]["content"]
             ):
                 msgs[target_idx] = {
                     **msgs[target_idx],
@@ -797,25 +897,28 @@ class ContextManager:
                     and msgs[target_idx].get("role") == "user"
                     and isinstance(msgs[target_idx].get("content"), str)
                 ):
-                    msgs[target_idx] = {
-                        **msgs[target_idx],
-                        "content": msgs[target_idx]["content"] + "\n" + checklist,
-                    }
-                    if target_idx == len(msgs) - 1:
-                        self.history_length -= 1
+                    if checklist not in msgs[target_idx]["content"]:
+                        msgs[target_idx] = {
+                            **msgs[target_idx],
+                            "content": msgs[target_idx]["content"] + "\n" + checklist,
+                        }
+                        if target_idx == len(msgs) - 1:
+                            self.history_length -= 1
                 elif msgs[-1]["role"] == "user" and isinstance(msgs[-1]["content"], str):
-                    msgs[-1] = {**msgs[-1], "content": msgs[-1]["content"] + "\n" + checklist}
-                    self.history_length -= 1
+                    if checklist not in msgs[-1]["content"]:
+                        msgs[-1] = {**msgs[-1], "content": msgs[-1]["content"] + "\n" + checklist}
+                        self.history_length -= 1
                 else:
                     msgs.append({"role": "user", "content": "[Active Task Checklist]\n" + checklist})
         if attached_images:
-            # Anchor multimodal image blocks onto the exact triggering user turn across Steps 1..N
-            img_idx: int | None = (
-                seq_to_msg_idx.get(int(attached_images_seq))
-                if attached_images_seq is not None
-                else None
-            )
-            if img_idx is None:
+            # Anchor multimodal image blocks onto the exact triggering user turn across Steps 1..N.
+            # If attached_images_seq was explicitly provided and that turn has since been compacted,
+            # do not fall back to attaching images onto a later user message (e.g. compaction summary/guard).
+            img_idx: int | None
+            if attached_images_seq is not None:
+                img_idx = seq_to_msg_idx.get(int(attached_images_seq))
+            else:
+                img_idx = None
                 for idx in range(len(msgs) - 1, -1, -1):
                     if msgs[idx].get("role") == "user" and not str(msgs[idx].get("content") or "").startswith(
                         "[Active Task Checklist]\n"
@@ -1353,33 +1456,13 @@ class ContextManager:
                 if int(self.compact_threshold_tokens) <= 64_000
                 else min(64_000, max(16_000, int(self.compact_threshold_tokens) // 4))
             )
-            raw_m = getattr(llm, "model", "")
-            llm_model = raw_m.strip() if isinstance(raw_m, str) else ""
-            raw_last_url = getattr(llm, "last_base_url", "")
-            raw_orig_url = getattr(llm, "raw_base_url", "")
-            raw_base_url = getattr(llm, "base_url", "")
-            llm_url = next(
-                (
-                    u.strip()
-                    for u in (raw_last_url, raw_orig_url, raw_base_url)
-                    if isinstance(u, str) and u.strip()
-                ),
-                "",
-            )
+            llm_model, llm_url, llm_key = _resolve_compact_probe_info(llm)
             probed_max_out: int | None = None
             transcript_cap = base_cap
             if llm_model:
                 from forge_agent.core.model_limits import ensure_model_limits, resolve_model_limits
 
                 if llm_url.lower().startswith(("http://", "https://")):
-                    raw_clients = getattr(llm, "clients", None)
-                    first_client = (
-                        raw_clients[0]
-                        if isinstance(raw_clients, (list, tuple)) and raw_clients
-                        else llm
-                    )
-                    raw_key = getattr(first_client, "_api_key", "") or getattr(llm, "_api_key", "")
-                    llm_key = raw_key.strip() if isinstance(raw_key, str) else ""
                     try:
                         await asyncio.wait_for(
                             ensure_model_limits(
@@ -1538,23 +1621,34 @@ class ContextManager:
         )
         condensed_tools = 0
         if max_tool_seq is not None and (
-            self._pruned_through_seq is None or max_tool_seq > self._pruned_through_seq
+            self._pruned_through_seq is None
+            or max_tool_seq > self._pruned_through_seq
+            or self.prune_tool_min_chars > 600
         ):
-            # Lower prune_tool_min_chars transiently via watermark + count affected tools
+            target_wm = (
+                max(self._pruned_through_seq, max_tool_seq)
+                if self._pruned_through_seq is not None
+                else max_tool_seq
+            )
+            # Lower prune_tool_min_chars persistently via _prefix_state + count affected tools
             for m in non_summary:
                 if (
                     m.get("role") == "tool"
                     and m.get("seq") is not None
-                    and int(m["seq"]) <= max_tool_seq
+                    and int(m["seq"]) <= target_wm
                     and len(str(m.get("content") or "")) >= min(self.prune_tool_min_chars, 600)
                     and not str(m.get("content") or "").startswith("[Pruned stale ")
                 ):
                     condensed_tools += 1
+            lowered_min_chars = False
             if self.prune_tool_min_chars > 600:
                 self.prune_tool_min_chars = 600
-            self._pruned_through_seq = max_tool_seq
+                lowered_min_chars = True
+            self._pruned_through_seq = target_wm
             if self._prefix_state:
-                self._prefix_state["pruned_through_seq"] = max_tool_seq
+                self._prefix_state["pruned_through_seq"] = target_wm
+                if lowered_min_chars or "pruned_tool_min_chars" in self._prefix_state:
+                    self._prefix_state["pruned_tool_min_chars"] = self.prune_tool_min_chars
                 store.save_prefix(session_id, self._prefix_state)
 
         after_stage_a = self.estimate_tokens(

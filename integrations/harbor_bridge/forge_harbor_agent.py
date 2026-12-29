@@ -41,9 +41,8 @@ from forge_agent.tools.builtin import build_default_registry
 from forge_agent.tools.registry import Tool, ToolExecutionResult
 
 try:  # pragma: no cover - exercised inside Harbor runtime
-    from harbor.agents.base import BaseAgent
     from harbor.agents.capabilities import AgentCapabilities
-except ImportError:  # Local unit tests on machines without Harbor installed.
+except ImportError:  # Harbor <0.32 or local unit tests without capabilities module.
     @dataclass(frozen=True)
     class AgentCapabilities:  # type: ignore[no-redef]
         skills: bool = False
@@ -51,6 +50,9 @@ except ImportError:  # Local unit tests on machines without Harbor installed.
         mcp_servers: bool = False
         mcp_http_headers: bool = False
 
+try:  # pragma: no cover - exercised inside Harbor runtime
+    from harbor.agents.base import BaseAgent
+except ImportError:  # Local unit tests on machines without Harbor installed.
     class BaseAgent:  # type: ignore[no-redef]
         capabilities = AgentCapabilities()
 
@@ -902,12 +904,36 @@ async def _posix_read_file(
     )
 
 
+def _host_post_edit_diag(raw_path: str, content: str) -> str:
+    """Host-side syntax check for POSIX fallback writes/edits when container Python is absent or payload is large."""
+    import ast
+
+    low = (raw_path or "").lower()
+    detail = ""
+    if low.endswith(".py"):
+        try:
+            ast.parse(content or "")
+        except SyntaxError as exc:
+            detail = f"L{exc.lineno}: {exc.msg or 'SyntaxError'}"
+        except ValueError as exc:
+            detail = f"ValueError: {exc}"
+    elif low.endswith(".json"):
+        try:
+            json.loads(content or "")
+        except json.JSONDecodeError as exc:
+            detail = f"L{exc.lineno}:C{exc.colno}: {exc.msg}"
+    if not detail:
+        return ""
+    return f"[Post-Edit Diagnostics: 1 error(s) detected in '{raw_path}']\n- {detail[:220]}"
+
+
 async def _posix_write_file(
     sandbox: HarborExecSandbox,
     caps: _ContainerCaps,
     args: dict[str, Any],
     *,
     timeout: int = 60,
+    post_edit_diagnostics: bool = False,
 ) -> ToolExecutionResult:
     raw_path = str(args.get("path", "")).strip()
     if not raw_path:
@@ -917,9 +943,12 @@ async def _posix_write_file(
     ok, err = await _posix_write_bytes(sandbox, caps, raw_path, raw_bytes, timeout=timeout)
     if not ok:
         return ToolExecutionResult(output=f"Error: {err}", is_error=True)
-    return ToolExecutionResult(
-        output=f"Wrote {len(raw_bytes)} bytes ({len(content.splitlines())} lines) to {raw_path}"
-    )
+    out_text = f"Wrote {len(raw_bytes)} bytes ({len(content.splitlines())} lines) to {raw_path}"
+    if post_edit_diagnostics:
+        diag = _host_post_edit_diag(raw_path, content)
+        if diag:
+            out_text += "\n" + diag
+    return ToolExecutionResult(output=out_text)
 
 
 async def _posix_edit_file(
@@ -928,6 +957,7 @@ async def _posix_edit_file(
     args: dict[str, Any],
     *,
     timeout: int = 60,
+    post_edit_diagnostics: bool = False,
 ) -> ToolExecutionResult:
     raw_path = str(args.get("path", "")).strip()
     old = str(args.get("old_text", ""))
@@ -983,7 +1013,12 @@ async def _posix_edit_file(
         )
     )[:12000]
     display = _display_posix_path(raw_path, cwd)
-    return ToolExecutionResult(output=f"Updated {display}\n{diff}")
+    out_text = f"Updated {display}\n{diff}"
+    if post_edit_diagnostics:
+        diag = _host_post_edit_diag(raw_path, updated)
+        if diag:
+            out_text += "\n" + diag
+    return ToolExecutionResult(output=out_text)
 
 
 async def _posix_multi_edit(
@@ -992,6 +1027,7 @@ async def _posix_multi_edit(
     args: dict[str, Any],
     *,
     timeout: int = 60,
+    post_edit_diagnostics: bool = False,
 ) -> ToolExecutionResult:
     raw_path = str(args.get("path", "")).strip()
     edits = args.get("edits")
@@ -1055,7 +1091,12 @@ async def _posix_multi_edit(
         )
     )[:12000]
     display = _display_posix_path(raw_path, cwd)
-    return ToolExecutionResult(output=f"Applied {len(edits)} edits to {display}\n{diff}")
+    out_text = f"Applied {len(edits)} edits to {display}\n{diff}"
+    if post_edit_diagnostics:
+        diag = _host_post_edit_diag(raw_path, cur)
+        if diag:
+            out_text += "\n" + diag
+    return ToolExecutionResult(output=out_text)
 
 
 _GREP_MATCH_LINE_RE = re.compile(r"^(.+?):(\d+):(.*)$")
@@ -1266,15 +1307,16 @@ async def _dispatch_posix_op(
     args: dict[str, Any],
     *,
     timeout: int,
+    post_edit_diagnostics: bool = False,
 ) -> ToolExecutionResult:
     if op == "read_file":
         return await _posix_read_file(sandbox, args, timeout=timeout)
     if op == "write_file":
-        return await _posix_write_file(sandbox, caps, args, timeout=max(timeout, 60))
+        return await _posix_write_file(sandbox, caps, args, timeout=max(timeout, 60), post_edit_diagnostics=post_edit_diagnostics)
     if op == "edit_file":
-        return await _posix_edit_file(sandbox, caps, args, timeout=max(timeout, 60))
+        return await _posix_edit_file(sandbox, caps, args, timeout=max(timeout, 60), post_edit_diagnostics=post_edit_diagnostics)
     if op == "multi_edit":
-        return await _posix_multi_edit(sandbox, caps, args, timeout=max(timeout, 60))
+        return await _posix_multi_edit(sandbox, caps, args, timeout=max(timeout, 60), post_edit_diagnostics=post_edit_diagnostics)
     if op == "grep_search":
         return await _posix_grep_search(sandbox, args, timeout=timeout)
     if op == "glob_files":
@@ -1299,18 +1341,17 @@ def _make_file_handler(
         if op == "write_file":
             content = str(args.get("content", ""))
             if not caps.python_bin or len(content.encode("utf-8")) > _MAX_INLINE_BYTES:
-                return await _posix_write_file(sb, caps, args, timeout=max(timeout, 60))
+                return await _posix_write_file(sb, caps, args, timeout=max(timeout, 60), post_edit_diagnostics=post_edit_diagnostics)
         elif op in {"edit_file", "multi_edit"}:
             payload_size = len(json.dumps(args, ensure_ascii=False).encode("utf-8"))
             if not caps.python_bin or payload_size > _MAX_INLINE_BYTES:
-                return await _dispatch_posix_op(sb, caps, op, args, timeout=max(timeout, 60))
+                return await _dispatch_posix_op(sb, caps, op, args, timeout=max(timeout, 60), post_edit_diagnostics=post_edit_diagnostics)
         elif not caps.python_bin:
-            return await _dispatch_posix_op(sb, caps, op, args, timeout=timeout)
+            return await _dispatch_posix_op(sb, caps, op, args, timeout=timeout, post_edit_diagnostics=post_edit_diagnostics)
 
         # Path A: single-invocation stdin-heredoc Python inside container.
         payload_dict: dict[str, Any] = {"op": op, **args}
-        if post_edit_diagnostics and op in {"write_file", "edit_file", "multi_edit"}:
-            payload_dict["post_edit_diagnostics"] = True
+        payload_dict["post_edit_diagnostics"] = bool(post_edit_diagnostics)
         res = await sb.run_command(
             _py_command(_CONTAINER_PY, payload_dict, python_bin=caps.python_bin),
             timeout=timeout,
@@ -1318,7 +1359,7 @@ def _make_file_handler(
         if "__FORGE_NO_PY__" in res.stdout or (res.exit_code == 127 and "__FORGE_JSON__" not in res.stdout):
             fallback_caps = _ContainerCaps(python_bin="", b64_tool=caps.b64_tool)
             _set_cached_caps(sb, fallback_caps)
-            return await _dispatch_posix_op(sb, fallback_caps, op, args, timeout=timeout)
+            return await _dispatch_posix_op(sb, fallback_caps, op, args, timeout=timeout, post_edit_diagnostics=post_edit_diagnostics)
         if res.exit_code != 0 or not res.stdout.strip():
             err = res.stderr.strip() or res.stdout.strip() or f"container exec failed (exit={res.exit_code})"
             return ToolExecutionResult(output=f"Error: {err[:1500]}", is_error=True)
@@ -1467,11 +1508,13 @@ class ForgeAgentHarborAgent(BaseAgent):
         self.explorer_model = str(kwargs.pop("explorer_model", "") or "").strip()
         self.reviewer_model = str(kwargs.pop("reviewer_model", "") or "").strip()
         self.compactor_model = str(kwargs.pop("compactor_model", "") or "").strip()
-        self.skills_dir = str(kwargs.pop("skills_dir", "") or "").strip()
+        raw_skills_dir = kwargs.pop("skills_dir", None)
         raw_perm = str(kwargs.pop("permission_mode", "turbo") or "turbo").strip().lower()
         self.permission_mode = raw_perm if raw_perm in {"strict", "default", "auto", "turbo"} else "turbo"
         self.allow_web_fetch = _parse_bool(kwargs.pop("allow_web_fetch", False), False)
         super().__init__(*args, **kwargs)
+        # Assign AFTER super().__init__ so Harbor 0.32 BaseAgent(skills_dir=None) cannot clobber it to None.
+        self.skills_dir = str(getattr(self, "skills_dir", None) or raw_skills_dir or "").strip()
 
     async def setup(self, environment: Any) -> None:
         # Sanity check: confirm we can execute commands in the container and locate cwd.
@@ -1502,13 +1545,16 @@ class ForgeAgentHarborAgent(BaseAgent):
             if env_map.get(key):
                 updates[target] = env_map[key]
         if model_name:
-            clean = (
-                model_name.split("/", 1)[1]
-                if "/" in model_name and model_name.startswith(("openai/", "anthropic/"))
-                else model_name
-            )
-            if "/" not in clean:
-                updates["forge_model"] = clean
+            clean = model_name.strip()
+            for prefix in (
+                "openai/", "anthropic/", "openrouter/", "hosted_vllm/",
+                "together_ai/", "fireworks_ai/", "litellm_proxy/",
+            ):
+                if clean.lower().startswith(prefix):
+                    clean = clean[len(prefix):]
+                    break
+            if clean.strip():
+                updates["forge_model"] = clean.strip()
         if self.explorer_model:
             updates["forge_explorer_model"] = self.explorer_model
         if self.reviewer_model:
@@ -1533,125 +1579,10 @@ class ForgeAgentHarborAgent(BaseAgent):
         llm_cfg = RuntimeLLMConfig(
             settings, config_path=logs_dir / "forge_state" / "nonexistent_llm_config.json"
         )
-        role_clients, owned_llm_clients = llm_cfg.build_role_clients(
-            provider="openai",
-            fallback_model=settings.forge_model,
-        )
-        llm = role_clients["main"]
-
-        if self.compact_threshold_tokens == 0:
-            compact_override: int | None = None
-        elif self.compact_threshold_tokens < 0:
-            compact_override = 10_000_000
-        else:
-            compact_override = self.compact_threshold_tokens
-
-        assemble_kwargs: dict[str, Any] = {
-            "cfg": settings,
-            "llm": llm,
-            "sandbox": sandbox,
-            "store": store,
-            "approvals": ApprovalManager(),
-            "require_approval_for_edits": False,
-            "enable_skills": self.enable_skills,
-            "enable_explorer": self.enable_explorer,
-            "enable_worker_subagent": False,
-            "include_todo_tool": self.include_todo_tool,
-            "enable_episodic_memory": False,
-            "compact_threshold_tokens": compact_override,
-            "doom_loop_threshold": self.doom_loop_threshold,
-            "max_steps": self.max_steps,
-            "permission_mode": self.permission_mode,
-            "use_personal_context": False,
-            "use_user_permissions": False,
-            "use_user_post_hooks": False,
-            "session_id": None,
-        }
-        if _supports_kwarg(assemble_harness, "allow_container_secrets"):
-            assemble_kwargs["allow_container_secrets"] = True
-        if _supports_kwarg(assemble_harness, "reraise_cancelled"):
-            assemble_kwargs["reraise_cancelled"] = True
-        if _supports_kwarg(assemble_harness, "budget_counts_cached_tokens"):
-            assemble_kwargs["budget_counts_cached_tokens"] = False
-        if _supports_kwarg(assemble_harness, "explorer_llm"):
-            assemble_kwargs["explorer_llm"] = role_clients.get("explorer")
-        if _supports_kwarg(assemble_harness, "reviewer_llm"):
-            assemble_kwargs["reviewer_llm"] = role_clients.get("reviewer")
-        if _supports_kwarg(assemble_harness, "compactor_llm"):
-            assemble_kwargs["compactor_llm"] = role_clients.get("compactor")
-        if _supports_kwarg(assemble_harness, "enable_failure_reflexion"):
-            assemble_kwargs["enable_failure_reflexion"] = self.enable_failure_reflexion
-        if _supports_kwarg(assemble_harness, "enable_step_budget_guard"):
-            assemble_kwargs["enable_step_budget_guard"] = self.enable_step_budget_guard
-        if _supports_kwarg(assemble_harness, "post_edit_diagnostics"):
-            assemble_kwargs["post_edit_diagnostics"] = self.post_edit_diagnostics
-
-        harness, _ = assemble_harness(**assemble_kwargs)
-
-        # Restrict to profile-selected container-bridged tools + native run_bash (plus opted-in features).
-        # `web_fetch` stays unregistered by default so evaluations cannot look up solutions online.
-        keep = set(self._profile_base_tools)
-        if self.enable_skills:
-            keep.add("load_skill")
-        if self.enable_explorer:
-            keep.add("delegate_explore")
-        if self.include_todo_tool:
-            keep.add("todo_write")
-        if self.allow_web_fetch:
-            keep.add("web_fetch")
-
-        for name in list(harness.tools.list_names()):
-            if name not in keep:
-                harness.tools.unregister(name)
-
-        file_defaults = {t.name: t for t in self._default_file_tools()}
-        for tname, tool in file_defaults.items():
-            if tname not in keep:
-                continue
-            harness.tools.register(
-                Tool(
-                    name=tool.name,
-                    description=tool.description,
-                    parameters=tool.parameters,
-                    handler=_make_file_handler(
-                        environment,
-                        tname,
-                        sandbox=sandbox,
-                        post_edit_diagnostics=self.post_edit_diagnostics,
-                    ),
-                    read_only=tool.read_only,
-                )
-            )
-
-        session = store.create_session(
-            workspace="/app",
-            title=f"harbor:{settings.forge_model}",
-            sandbox_mode="docker",
-            provider="openai",
-            model=settings.forge_model,
-        )
-
-        async def _auto_approve(_req: dict[str, Any]) -> ApprovalResult:
-            return ApprovalResult(approved=True, comment="Auto-approved in isolated Harbor task container")
-
-        skills_hint = ""
-        eff_skills_dir = self.skills_dir or str(getattr(environment, "skills_dir", "") or "").strip()
-        if eff_skills_dir:
-            skills_hint = (
-                f"\n- Task-provided local skill files are located at `{eff_skills_dir}`; "
-                "inspect relevant `SKILL.md` / reference files there via `glob_files` or `read_file` when helpful."
-            )
-
-        prompt = (
-            instruction.rstrip()
-            + "\n\n[Execution Environment Notes]\n"
-            "- You are running inside the task's Linux container. `run_bash` executes in the container's default working directory.\n"
-            "- File tools (`read_file`, `write_file`, `edit_file`, `multi_edit`, `grep_search`, `glob_files`) operate on the container filesystem; pass absolute paths (e.g. `/app/...`, `/etc/...`) when unsure of the current directory.\n"
-            "- Verify your deliverables by running commands/tests yourself before finishing. If the task requires a background daemon/service to be running when you finish, start it detached (e.g. `nohup ... >/tmp/svc.log 2>&1 &`) and verify it responds.\n"
-            "- Do not look up benchmark solutions online; solve from the requirements and local workspace."
-            + skills_hint
-        )
-
+        owned_llm_clients: list[Any] = []
+        session: dict[str, Any] | None = None
+        harness: Any = None
+        run_res: Any = None
         summary: dict[str, Any] = {
             "model": settings.forge_model,
             "harness_profile": self.harness_profile,
@@ -1665,10 +1596,138 @@ class ForgeAgentHarborAgent(BaseAgent):
             "enable_step_budget_guard": self.enable_step_budget_guard,
             "post_edit_diagnostics": self.post_edit_diagnostics,
             "doom_loop_threshold": self.doom_loop_threshold,
-            "tools": harness.tools.list_names(),
+            "tools": [],
+            "status": "pending",
         }
-        run_res: Any = None
         try:
+            role_clients, created_clients = llm_cfg.build_role_clients(
+                provider="openai",
+                fallback_model=settings.forge_model,
+            )
+            owned_llm_clients.extend(created_clients)
+            llm = role_clients["main"]
+
+            if self.compact_threshold_tokens == 0:
+                compact_override: int | None = None
+            elif self.compact_threshold_tokens < 0:
+                compact_override = 10_000_000
+            else:
+                compact_override = self.compact_threshold_tokens
+
+            # ExplorerSubagent's built-in handlers read the HOST filesystem; never expose it
+            # from inside a Harbor container sandbox where `/app` lives on the container.
+            harbor_enable_explorer = False
+            assemble_kwargs: dict[str, Any] = {
+                "cfg": settings,
+                "llm": llm,
+                "sandbox": sandbox,
+                "store": store,
+                "approvals": ApprovalManager(),
+                "require_approval_for_edits": False,
+                "enable_skills": self.enable_skills,
+                "enable_explorer": harbor_enable_explorer,
+                "enable_worker_subagent": False,
+                "include_todo_tool": self.include_todo_tool,
+                "enable_episodic_memory": False,
+                "compact_threshold_tokens": compact_override,
+                "doom_loop_threshold": self.doom_loop_threshold,
+                "max_steps": self.max_steps,
+                "permission_mode": self.permission_mode,
+                "use_personal_context": False,
+                "use_user_permissions": False,
+                "use_user_post_hooks": False,
+                "session_id": None,
+            }
+            if _supports_kwarg(assemble_harness, "allow_container_secrets"):
+                assemble_kwargs["allow_container_secrets"] = True
+            if _supports_kwarg(assemble_harness, "reraise_cancelled"):
+                assemble_kwargs["reraise_cancelled"] = True
+            if _supports_kwarg(assemble_harness, "budget_counts_cached_tokens"):
+                assemble_kwargs["budget_counts_cached_tokens"] = False
+            if _supports_kwarg(assemble_harness, "explorer_llm"):
+                assemble_kwargs["explorer_llm"] = role_clients.get("explorer")
+            if _supports_kwarg(assemble_harness, "reviewer_llm"):
+                assemble_kwargs["reviewer_llm"] = role_clients.get("reviewer")
+            if _supports_kwarg(assemble_harness, "compactor_llm"):
+                assemble_kwargs["compactor_llm"] = role_clients.get("compactor")
+            if _supports_kwarg(assemble_harness, "enable_failure_reflexion"):
+                assemble_kwargs["enable_failure_reflexion"] = self.enable_failure_reflexion
+            if _supports_kwarg(assemble_harness, "enable_step_budget_guard"):
+                assemble_kwargs["enable_step_budget_guard"] = self.enable_step_budget_guard
+            if _supports_kwarg(assemble_harness, "post_edit_diagnostics"):
+                assemble_kwargs["post_edit_diagnostics"] = self.post_edit_diagnostics
+
+            harness, _ = assemble_harness(**assemble_kwargs)
+
+            keep = set(self._profile_base_tools)
+            if self.enable_skills:
+                keep.add("load_skill")
+            if self.include_todo_tool:
+                keep.add("todo_write")
+            if self.allow_web_fetch:
+                keep.add("web_fetch")
+
+            for name in list(harness.tools.list_names()):
+                if name not in keep:
+                    harness.tools.unregister(name)
+
+            file_defaults = {t.name: t for t in self._default_file_tools()}
+            for tname, tool in file_defaults.items():
+                if tname not in keep:
+                    continue
+                harness.tools.register(
+                    Tool(
+                        name=tool.name,
+                        description=tool.description,
+                        parameters=tool.parameters,
+                        handler=_make_file_handler(
+                            environment,
+                            tname,
+                            sandbox=sandbox,
+                            post_edit_diagnostics=self.post_edit_diagnostics,
+                        ),
+                        read_only=tool.read_only,
+                    )
+                )
+
+            session = store.create_session(
+                workspace="/app",
+                title=f"harbor:{settings.forge_model}",
+                sandbox_mode="docker",
+                provider="openai",
+                model=settings.forge_model,
+            )
+
+            async def _auto_approve(_req: dict[str, Any]) -> ApprovalResult:
+                return ApprovalResult(approved=True, comment="Auto-approved in isolated Harbor task container")
+
+            tool_list = sorted(harness.tools.list_names())
+            file_tool_names = {"read_file", "write_file", "edit_file", "multi_edit", "grep_search", "glob_files"}
+            file_tools_desc = ", ".join(f"`{n}`" for n in sorted(tool_list) if n in file_tool_names)
+            skills_hint = ""
+            eff_skills_dir = self.skills_dir or str(getattr(environment, "skills_dir", "") or "").strip()
+            if eff_skills_dir:
+                locate_tool = "`glob_files` or `read_file`" if "glob_files" in tool_list else "`read_file` or `run_bash` (`find`/`ls`)"
+                skills_hint = (
+                    f"\n- Task-provided local skill files are located at `{eff_skills_dir}`; "
+                    f"inspect relevant `SKILL.md` / reference files there via {locate_tool} when helpful."
+                )
+
+            prompt = (
+                instruction.rstrip()
+                + "\n\n[Execution Environment Notes]\n"
+                "- You are running inside the task's Linux container. `run_bash` executes in the container's default working directory.\n"
+                + (
+                    f"- Container file tools ({file_tools_desc}) operate on the container filesystem; pass absolute paths (e.g. `/app/...`, `/etc/...`) when unsure of the current directory. For files outside those tools, use `run_bash`.\n"
+                    if file_tools_desc
+                    else "- Use `run_bash` to read/write files and inspect the container filesystem (`/app`, `/etc`, etc.).\n"
+                )
+                + "- Verify your deliverables by running commands/tests yourself before finishing. If the task requires a background daemon/service to be running when you finish, start it detached (e.g. `nohup ... >/tmp/svc.log 2>&1 &`) and verify it responds.\n"
+                "- Do not look up benchmark solutions online; solve from the requirements and local workspace."
+                + skills_hint
+            )
+
+            summary["tools"] = tool_list
             run_kwargs: dict[str, Any] = {
                 "session_id": session["id"],
                 "user_input": prompt,
@@ -1707,7 +1766,7 @@ class ForgeAgentHarborAgent(BaseAgent):
             summary["error"] = f"{type(exc).__name__}: {exc}"
         finally:
             await close_llm_clients(owned_llm_clients)
-            traces = store.get_traces(session["id"])
+            traces = store.get_traces(session["id"]) if session else []
             if run_res is None or summary.get("status") in {"timeout_or_cancelled", "exception"}:
                 recovered = _summarize_traces_usage(traces)
                 for key in (

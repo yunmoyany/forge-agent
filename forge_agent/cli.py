@@ -27,7 +27,7 @@ from forge_agent.core.commands import SlashCommandRegistry
 from forge_agent.core.context import ContextManager
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.factory import assemble_harness
-from forge_agent.core.llm import resolve_compact_threshold, resolve_session_compact_threshold
+from forge_agent.core.llm import LLMClient, resolve_compact_threshold, resolve_session_compact_threshold
 from forge_agent.core.model_limits import ensure_model_limits, resolve_model_limits
 from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
@@ -266,26 +266,25 @@ async def _run_async(
         if cmd_obj is not None:
             run_prompt = cmd_obj.expand(sp[1] if len(sp) > 1 else "")
 
+    mcp_manager = MCPManager()
     role_clients, owned_llm_clients = llm_cfg.build_role_clients(
         provider=chosen_provider,
         fallback_model=chosen_model,
         provider_id=chosen_provider_id,
     )
-    llm = role_clients["main"]
-
-    mcp_manager = MCPManager()
-    mcp_path_str = mcp_config or ("" if quiet_chrome and mcp_config is None else cfg.forge_mcp_config.strip())
-    if mcp_path_str:
-        mcp_path = Path(mcp_path_str).resolve()
-        if mcp_path.exists():
-            res = await mcp_manager.connect_from_file(mcp_path)
-            if not quiet_chrome:
-                if res["connected"]:
-                    console.print(f"[green]Connected MCP servers:[/green] {', '.join(res['connected'])}")
-                for sname, err in res["errors"].items():
-                    console.print(f"[yellow]MCP server '{sname}' skipped:[/yellow] {err}")
-
     try:
+        llm = role_clients["main"]
+        mcp_path_str = mcp_config or ("" if quiet_chrome and mcp_config is None else cfg.forge_mcp_config.strip())
+        if mcp_path_str:
+            mcp_path = Path(mcp_path_str).resolve()
+            if mcp_path.exists():
+                res = await mcp_manager.connect_from_file(mcp_path)
+                if not quiet_chrome:
+                    if res["connected"]:
+                        console.print(f"[green]Connected MCP servers:[/green] {', '.join(res['connected'])}")
+                    for sname, err in res["errors"].items():
+                        console.print(f"[yellow]MCP server '{sname}' skipped:[/yellow] {err}")
+
         harness, skill_registry = assemble_harness(
             cfg=cfg,
             llm=llm,
@@ -720,6 +719,8 @@ async def handle_repl_command(
     compact_threshold: int = 0,
     provider_id: str = "",
     llm: Any = None,
+    reviewer_llm: LLMClient | None = None,
+    compactor_llm: LLMClient | None = None,
     base_url: str = "",
     api_key: str = "",
 ) -> tuple[bool, str]:
@@ -838,13 +839,14 @@ async def handle_repl_command(
             return False, f"git diff unavailable: {exc}"
 
     if cmd == "/review":
-        if llm is None:
+        active_reviewer_llm = reviewer_llm or llm
+        if active_reviewer_llm is None:
             return False, "AI review requires an active LLM client."
         from forge_agent.core.reviewer import ReviewerSubagent
         from forge_agent.sandbox.local import LocalSandbox
 
         reviewer = ReviewerSubagent(
-            llm=llm,
+            llm=active_reviewer_llm,
             sandbox=LocalSandbox(state.workspace),
             max_steps=6,
             store=store,
@@ -903,7 +905,7 @@ async def handle_repl_command(
             workspace_root=state.workspace,
             sandbox_mode=sandbox_mode,
             force=True,
-            llm=llm,
+            llm=compactor_llm or llm,
             focus=arg,
         )
         if info is None:
@@ -1086,6 +1088,8 @@ async def _chat_repl_async(
                     ),
                     provider_id=chosen_provider_id,
                     llm=llm,
+                    reviewer_llm=role_clients.get("reviewer"),
+                    compactor_llm=role_clients.get("compactor"),
                     base_url=llm_base_url,
                     api_key=llm_api_key,
                 )
@@ -1202,14 +1206,23 @@ def recipe_run(
         chosen_provider_id = provider_id or llm_cfg.effective_default_provider_id()
         chosen_model = model or llm_cfg.effective_default_model()
         chosen_sandbox = sandbox or cfg.forge_sandbox_mode
-        llm = llm_cfg.build_client(provider=chosen_provider, model=chosen_model, provider_id=chosen_provider_id)
+        recipe_role_clients, owned_recipe_clients = llm_cfg.build_role_clients(
+            provider=chosen_provider,
+            fallback_model=chosen_model,
+            provider_id=chosen_provider_id,
+        )
         try:
+            llm = recipe_role_clients["main"]
             sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)
             res = await run_recipe(
                 spec,
                 params=parsed_params,
                 cfg=cfg,
                 llm=llm,
+                explorer_llm=recipe_role_clients.get("explorer"),
+                reviewer_llm=recipe_role_clients.get("reviewer"),
+                worker_llm=recipe_role_clients.get("worker"),
+                compactor_llm=recipe_role_clients.get("compactor"),
                 sandbox=sb,
                 store=store,
                 auto_approve=auto_approve,
@@ -1224,9 +1237,7 @@ def recipe_run(
             )
             return 0 if res.status == "completed" else 1
         finally:
-            closer = getattr(llm, "aclose", None)
-            if callable(closer):
-                await closer()
+            await close_llm_clients(owned_recipe_clients)
 
     code = asyncio.run(_exec())
     if code != 0:

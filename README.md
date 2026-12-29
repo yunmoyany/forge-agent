@@ -22,6 +22,14 @@
 - **按角色多模型分级路由**：新增 `forge_explorer_model` / `forge_reviewer_model` / `forge_worker_model` / `forge_compactor_model` 配置与持久化（接入 `GET/POST /api/config/settings`）；`RuntimeLLMConfig.build_role_client` / `build_role_clients` 按 `(base_url, model)` 自动去重共享连接池并独立探测 `ensure_model_limits()`，经 `assemble_harness` 透传至 `ExplorerSubagent`、`ReviewerSubagent`、`WorkerSubagent`、`ParallelWorkerOrchestrator` 与语义压缩调用；`ReviewerSubagent` 同步将 LLM 消耗写入 `traces` 与 `usage_ledger`，配合 `close_llm_clients` 确保零连接池泄漏。
 - **Harbor 消融档位切换与成对对比引擎**：`ForgeAgentHarborAgent` 支持 `--ak harness_profile=baseline_react | minimal | full_harness` 与 Harbor 0.32 `capabilities.skills = True` 声明（默认 `minimal` 100% 兼容在跑基准，`baseline_react` 精简至基础 4 工具并关闭动态压缩/反思/步数护栏/写盘诊断，`full_harness` 启用全部护栏与容器内 Python/JSON 写盘即时诊断，同时修复 `_py_command` 复用探活 `caps.python_bin` 与 heredoc 换行）；`scripts/summarize_harbor_run.py` 新增 `--compare-json <baseline.json> <harness.json>` 模式，强制分母一致性校验、输出 `FIXED / REGRESSED / BOTH_PASS / BOTH_FAIL` 翻转矩阵与缓存/费用/有效 Token 差值表并脱敏凭据。在零宿主挂载隔离的 Terminal-Bench 30 题精选集（`forge_tb30_clean_v2`，`deepseek-v4.1-flash-1214`）取得 **Pass@1 = 28/30（93.3%）**、整体 KV-Cache **98.32%**（0 次热请求前缀击穿，总费用 `$0.7006`，详见 [EVAL_TERMINAL_BENCH_30.md](docs/EVAL_TERMINAL_BENCH_30.md)）；阿里云本地 + 腾讯云双端真 API 验收 **4/4 PASSED**。
 
+## v0.61 深度审计与全栈可靠性加固
+
+在 v0.61.0 失败反思与角色多模型路由之上，结合 Terminal-Bench 30 干净隔离复跑（30/30 完赛，`28/30 = 93.3%`）与全仓多路安全/并发/缓存审计，完成一轮跨模块深度加固（详见 [ROADMAP v0.61 审计加固记录](docs/ROADMAP.md)）：
+
+- **凭证与执行安全**：消除模型路由切换后跨供应商 API Key 探活泄露；审查代理工具执行接入安全策略与输出脱敏、拦截跨会话 Handoff 读取；Worker 交接秘钥路径匹配覆盖 NTFS ADS 与尾点变体；自愈 `verify_cmd` 接入 `SecurityPolicyHook` 且验证未通过不判收敛；测试服拦截 `tests/../../` 目标路径穿越、防 4096 字节分块边界秘钥漏脱敏并移除 URL 中的 Token 透传。
+- **KV-Cache 与上下文韧性**：消除压缩后连续 `[user, user]` 400 错误与任务清单跨轮临时注入导致的 Turn 2 缓存击穿；溢出恢复降低的工具裁剪阈值 `pruned_tool_min_chars` 持久化跨压缩/跨模式继承；预算/步数耗尽前不再残留孤立 `user` 守卫消息。
+- **并发、计费与回滚边界**：`ensure_model_limits` 并发探测 `asyncio.shield` 防超时级联取消；自愈与并行 Worker 的 LLM 调用补全 `record_usage` 入账；`shadow_git` 新建文件回滚删除、`checkpoints` 缺失备份防误删、`recovery` 检查点不误配已消费快照、链式调用影响面与 `TryStar`/多文档 YAML/动态路由 glob 兼容修复。新增 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 加固验收用例（本地 4/4 PASSED，既有 v57/v58/v59 12 题真 API 回归 12/12 PASSED），真实云端题库扩至 **110 题**。
+
 ## v0.60.0 全局工程观测台与云端测试服回归对比
 
 补齐工程级观测聚合与多版本回归对比能力（`forge_agent/storage/store.py`、`forge_agent/api/server.py`、`scripts/test_runner_server.py`、`forge_agent/web/index.html`），真实云端 `@pytest.mark.live` 题库由 **98 → 102 题**：

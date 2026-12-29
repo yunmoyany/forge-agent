@@ -145,6 +145,8 @@ def rollback_batch(store: SessionStore, root: Path, checkpoints: list[dict[str, 
                         raise ValueError(f"无法核对文件 {rel}，已停止恢复")
                     original[path] = snap[1]
                     planned[path] = snap[1]
+                if cp["existed"] and cp.get("before_content") is None:
+                    raise ValueError(f"{rel} 缺少备份内容，已停止恢复")
                 if cp.get("after_version") != version(planned[path]):
                     raise ValueError(f"{rel} 已被修改或缺少写入后记录，已保留当前文件。请先检查差异")
                 planned[path] = cp["before_content"] if cp["existed"] else None
@@ -182,11 +184,15 @@ def rollback_batch(store: SessionStore, root: Path, checkpoints: list[dict[str, 
         resolved_root = root.resolve()
         for path in reversed(written):
             try:
-                rel = path.relative_to(resolved_root).as_posix()
-            except ValueError:
-                rel = str(path)
-            if file_version(root, rel) == version(planned[path]):
-                _replace(path, original[path])
+                try:
+                    rel = path.relative_to(resolved_root).as_posix()
+                except ValueError:
+                    rel = str(path)
+                if file_version(root, rel) == version(planned[path]):
+                    _replace(path, original[path])
+            except Exception:
+                # Continue compensating remaining written files even if one compensation fails.
+                pass
         raise
     return results
 

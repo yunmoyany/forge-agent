@@ -77,7 +77,12 @@ def _compile_posix_glob(pattern: str) -> re.Pattern[str]:
                 if inner.startswith("!"):
                     inner = "^" + inner[1:]
                 inner = inner.replace("\\", "\\\\")
-                parts.append(f"[{inner}]")
+                try:
+                    re.compile(f"[{inner}]")
+                    parts.append(f"[{inner}]")
+                except re.error:
+                    # Invalid character ranges (e.g. Next.js dynamic route `[user-id]` or `[z-a]`) -> match literally.
+                    parts.append(re.escape(pattern[i : j + 1]))
                 i = j + 1
         else:
             parts.append(re.escape(ch))

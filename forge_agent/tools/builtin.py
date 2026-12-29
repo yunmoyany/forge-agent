@@ -186,14 +186,40 @@ def _check_binary_or_huge_file(target: Path, rel_path: str) -> str | None:
     return None
 
 
+def _opt_int(
+    args: dict[str, Any],
+    key: str,
+    default: int,
+    lo: int | None = None,
+    hi: int | None = None,
+) -> int:
+    """Safely parse an optional integer argument, tolerating JSON null, booleans, and numeric strings."""
+    raw = args.get(key)
+    if raw is None or isinstance(raw, bool):
+        val = default
+    else:
+        try:
+            if isinstance(raw, str):
+                raw = raw.strip()
+                val = int(raw) if raw else default
+            else:
+                val = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            val = default
+    if lo is not None and val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
+
+
 async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     rel_path = str(args.get("path", "")).strip()
     if not rel_path:
         return ToolExecutionResult(output="Error: 'path' is required.", is_error=True)
 
-    start_line = max(1, int(args.get("start_line", 1)))
-    end_line_raw = args.get("end_line")
-    end_line = int(end_line_raw) if end_line_raw is not None else start_line + 499
+    start_line = _opt_int(args, "start_line", 1, lo=1)
+    end_line = _opt_int(args, "end_line", start_line + 499, lo=start_line)
 
     target = resolve_safe_path(ctx.workspace_root, rel_path)
     sec_err = _check_resolved_secret_path(target, rel_path)
@@ -1270,11 +1296,11 @@ def _match_glob_filter(rel_posix: str, glob_filter: str) -> bool:
 async def _grep_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pattern = str(args.get("pattern", "")).strip()
     subpath = str(args.get("path", ".")).strip() or "."
-    max_results = min(500, max(1, int(args.get("max_results", 100))))
+    max_results = _opt_int(args, "max_results", 100, lo=1, hi=500)
     glob_filter = str(args.get("glob", "") or "").strip()
     case_insensitive = bool(args.get("case_insensitive", False))
     fixed_strings = bool(args.get("fixed_strings", False))
-    context_lines = min(5, max(0, int(args.get("context_lines", 0) or 0)))
+    context_lines = _opt_int(args, "context_lines", 0, lo=0, hi=5)
     files_only = bool(args.get("files_only", False))
     if not pattern:
         return ToolExecutionResult(output="Error: 'pattern' is required.", is_error=True)
@@ -1417,7 +1443,7 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
     """Fast cross-platform workspace glob file finder (ignores .git/.venv/node_modules)."""
     pattern = str(args.get("pattern", "**/*")).strip() or "**/*"
     subpath = str(args.get("path", ".")).strip() or "."
-    max_results = min(1000, max(1, int(args.get("max_results", 200))))
+    max_results = _opt_int(args, "max_results", 200, lo=1, hi=1000)
 
     base = resolve_safe_path(ctx.workspace_root, subpath)
     if err := _check_resolved_secret_path(base, subpath):
@@ -1463,7 +1489,7 @@ async def _glob_files(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionRe
 
 async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     command = str(args.get("command", "")).strip()
-    timeout = min(600, max(1, int(args.get("timeout", 30))))
+    timeout = _opt_int(args, "timeout", 30, lo=1, hi=600)
     background = bool(args.get("background", False))
     if not command:
         return ToolExecutionResult(output="Error: 'command' is required.", is_error=True)
@@ -1533,9 +1559,13 @@ async def _run_bash(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
 
 async def _process_output(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     pid = str(args.get("process_id", "")).strip()
-    tail_lines = min(1000, max(1, int(args.get("tail_lines", 100))))
+    tail_lines = _opt_int(args, "tail_lines", 100, lo=1, hi=1000)
     since_line_raw = args.get("since_line")
-    since_line = int(since_line_raw) if since_line_raw is not None else None
+    since_line: int | None = None
+    if since_line_raw is not None and not isinstance(since_line_raw, bool):
+        parsed_since = _opt_int(args, "since_line", -1, lo=-1)
+        if parsed_since >= 0:
+            since_line = parsed_since
     if not pid:
         return ToolExecutionResult(output="Error: 'process_id' is required.", is_error=True)
     mp, text, actual_next_line, dropped = get_process_manager().read_output_window(
@@ -1585,8 +1615,8 @@ async def _process_kill(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
 
 async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     query = str(args.get("query", "")).strip()
-    max_files = min(120, max(1, int(args.get("max_files", 40))))
-    max_chars = min(30_000, max(400, int(args.get("max_chars", 8000))))
+    max_files = _opt_int(args, "max_files", 40, lo=1, hi=120)
+    max_chars = _opt_int(args, "max_chars", 8000, lo=400, hi=30_000)
     res = build_repo_map(ctx.workspace_root, query=query, max_files=max_files, max_chars=max_chars)
     if not res.text:
         return ToolExecutionResult(
@@ -1694,7 +1724,12 @@ def build_todo_write_tool(store: Any) -> Tool:
 
 async def _lsp_diagnostics(arguments: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     rel_path = str(arguments.get("path") or "").strip() or None
-    timeout = min(60.0, max(5.0, float(arguments.get("timeout", 25.0))))
+    raw_timeout = arguments.get("timeout")
+    try:
+        timeout_val = 25.0 if (raw_timeout is None or isinstance(raw_timeout, bool)) else float(raw_timeout)
+    except (TypeError, ValueError):
+        timeout_val = 25.0
+    timeout = min(60.0, max(5.0, timeout_val)) if timeout_val == timeout_val else 25.0
     report = await run_diagnostics(ctx.workspace_root, rel_path=rel_path, timeout=timeout)
     return ToolExecutionResult(
         output=report.format_text(),
@@ -1735,7 +1770,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     raw_action = str(args.get("action") or "definition").strip().lower()
     raw_mode = str(args.get("mode") or "").strip().lower()
     subpath = str(args.get("path") or ".").strip() or "."
-    max_results = min(500, max(1, int(args.get("max_results", 100) or 100)))
+    max_results = _opt_int(args, "max_results", 100, lo=1, hi=500)
     if not symbol:
         return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
 
@@ -1807,14 +1842,8 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         )
 
     # mode == "impact"
-    try:
-        depth = max(1, min(4, int(args.get("depth") or 2)))
-    except (TypeError, ValueError):
-        depth = 2
-    try:
-        max_nodes = max(5, min(100, int(args.get("max_nodes") or 40)))
-    except (TypeError, ValueError):
-        max_nodes = 40
+    depth = _opt_int(args, "depth", 2, lo=1, hi=4)
+    max_nodes = _opt_int(args, "max_nodes", 40, lo=5, hi=100)
     impact = await asyncio.to_thread(
         trace_symbol_impact,
         ctx.workspace_root,
@@ -1880,7 +1909,7 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             return ToolExecutionResult(output=f"Error: invalid path '{rel_path}': {exc}", is_error=True)
 
     staged = bool(args.get("staged", False))
-    max_count = max(1, min(200, int(args.get("max_count", 25))))
+    max_count = _opt_int(args, "max_count", 25, lo=1, hi=200)
 
     cmd: list[str] = ["git", "-C", str(ctx.workspace_root)]
     if action == "status":
@@ -1913,10 +1942,9 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             return ToolExecutionResult(output="Error: action='blame' requires a relative file 'path'.", is_error=True)
         cmd.extend(["blame", "--date=short"])
         start_ln = args.get("start_line")
-        end_ln = args.get("end_line")
-        if start_ln is not None:
-            s_i = max(1, int(start_ln))
-            e_i = max(s_i, int(end_ln)) if end_ln is not None else s_i + 80
+        if start_ln is not None and not isinstance(start_ln, bool):
+            s_i = _opt_int(args, "start_line", 1, lo=1)
+            e_i = _opt_int(args, "end_line", s_i + 80, lo=s_i)
             cmd.extend(["-L", f"{s_i},{e_i}"])
         if ref:
             cmd.append(ref)

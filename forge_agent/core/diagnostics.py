@@ -122,7 +122,7 @@ class DiagnosticReport:
         selected.sort(key=lambda d: (0 if d.severity == "error" else 1, d.file, d.line, d.col))
         limit = max(1, int(max_items or 8))
         lines = [
-            f"- {d.file}:{d.line}:{d.col} [{d.code}] {str(d.message).splitlines()[0][:220]}"
+            f"- {d.file}:{d.line}:{d.col} [{d.code}] {(str(d.message).splitlines() or [''])[0][:220]}"
             for d in selected[:limit]
         ]
         text = "\n".join(lines)
@@ -164,6 +164,18 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
                 severity="error",
                 code="E999",
                 message=str(exc.msg or "SyntaxError"),
+                source="ast",
+            )
+        ]
+    except ValueError as exc:
+        return [
+            DiagnosticItem(
+                file=rel_path,
+                line=1,
+                col=1,
+                severity="error",
+                code="E999",
+                message=f"Python parse error: {exc}",
                 source="ast",
             )
         ]
@@ -212,7 +224,7 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
             elif isinstance(stmt, ast.While) and recurse_control:
                 _collect_scope_bindings(stmt.body, target_set)
                 _collect_scope_bindings(stmt.orelse, target_set)
-            elif isinstance(stmt, ast.Try) and recurse_control:
+            elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))) and recurse_control:
                 _collect_scope_bindings(stmt.body, target_set)
                 for h in stmt.handlers:
                     if h.name:
@@ -356,6 +368,13 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.stmt):
                 _check_stmt(child, env)
+            elif isinstance(child, ast.ExceptHandler):
+                handler_env = env | ({child.name} if child.name else set())
+                for sub in child.body:
+                    _check_stmt(sub, handler_env)
+            elif isinstance(child, ast.match_case):
+                for sub in child.body:
+                    _check_stmt(sub, env)
             else:
                 _check_expr(child, env)
 
@@ -915,12 +934,12 @@ async def run_fast_file_diagnostics(
 
         providers.append("yaml")
         try:
-            yaml.safe_load(src)
+            list(yaml.safe_load_all(src))
         except yaml.YAMLError as exc:
-            mark = getattr(exc, "problem_mark", None)
+            mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
             line = int(getattr(mark, "line", 0) or 0) + 1
             col = int(getattr(mark, "column", 0) or 0) + 1
-            msg = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+            msg = getattr(exc, "problem", None) or (str(exc).splitlines() or [type(exc).__name__])[0]
             items.append(DiagnosticItem(rel_norm, line, col, "error", "YAML_PARSE", str(msg), "yaml"))
 
     return _finish(items, providers, timed_out)

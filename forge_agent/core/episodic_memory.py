@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
-from forge_agent.core.llm import LLMClient
+from forge_agent.core.llm import LLMClient, estimate_llm_cost_usd
 from forge_agent.core.memory import _SECRET_LIKE_RE
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import redact_text, redact_value
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult
 
@@ -234,6 +235,7 @@ class EpisodicMemoryExtractor:
 
     def __init__(self, llm: LLMClient) -> None:
         self.llm = llm
+        self.last_total_tokens: int = 0
 
     def _build_context_digest(self, store: SessionStore, session_id: str) -> str:
         all_msgs = store.get_messages(session_id, include_compacted=True)
@@ -283,7 +285,8 @@ class EpisodicMemoryExtractor:
             meta = tr.get("metadata") if isinstance(tr.get("metadata"), dict) else {}
             is_error = status not in {"ok", "success", "completed", ""} or bool(meta.get("is_error"))
             if is_error or name in {"run_bash", "Stop", "stop_gate"}:
-                snippet = redact_text(json.dumps(meta, ensure_ascii=False, default=str))[:500]
+                redacted_meta = redact_value(meta)
+                snippet = redact_text(json.dumps(redacted_meta, ensure_ascii=False, default=str))[:500]
                 interesting.append(f"- {name} status={status}: {snippet}")
         if interesting:
             digest_parts.append("[Verification & Tool Signals]\n" + "\n".join(interesting[-12:]))
@@ -313,10 +316,12 @@ class EpisodicMemoryExtractor:
             {"role": "user", "content": user_content},
         ]
 
+        self.last_total_tokens = 0
         try:
             resp = await self.llm.complete(messages=messages, tools=[])
         except Exception:
             return []
+        self.last_total_tokens = int(getattr(resp, "prompt_tokens", 0) or 0) + int(getattr(resp, "completion_tokens", 0) or 0)
 
         try:
             if store.get_session(session_id):
@@ -332,7 +337,20 @@ class EpisodicMemoryExtractor:
                     completion_tokens=int(getattr(resp, "completion_tokens", 0) or 0),
                     metadata={
                         "purpose": "episodic_memory_extract",
+                        "model": str(getattr(resp, "model", "") or getattr(self.llm, "model", "") or ""),
                         "cached_tokens": int(getattr(resp, "cached_tokens", 0) or 0),
+                        "cache_reported": bool(getattr(resp, "has_cache_usage", False)),
+                        "cost_usd": float(
+                            getattr(resp, "cost_usd", None)
+                            if getattr(resp, "cost_usd", None) is not None
+                            else estimate_llm_cost_usd(
+                                str(getattr(resp, "model", "") or getattr(self.llm, "model", "") or ""),
+                                int(getattr(resp, "prompt_tokens", 0) or 0),
+                                int(getattr(resp, "completion_tokens", 0) or 0),
+                                int(getattr(resp, "cached_tokens", 0) or 0),
+                            )
+                            or 0.0
+                        ),
                     },
                 )
         except Exception:
@@ -363,8 +381,22 @@ class EpisodicMemoryExtractor:
                 category = "bugfix"
             raw_paths = item.get("related_paths")
             raw_tags = item.get("tags")
-            paths = [str(p).strip() for p in raw_paths if str(p).strip()][:20] if isinstance(raw_paths, list) else []
-            tags = [str(t).strip()[:40] for t in raw_tags if str(t).strip()][:10] if isinstance(raw_tags, list) else []
+            paths: list[str] = []
+            if isinstance(raw_paths, list):
+                for p in raw_paths:
+                    p_clean = redact_text(str(p or "").strip())[:200]
+                    if p_clean and not _SECRET_LIKE_RE.search(p_clean):
+                        paths.append(p_clean)
+                    if len(paths) >= 20:
+                        break
+            tags: list[str] = []
+            if isinstance(raw_tags, list):
+                for t in raw_tags:
+                    t_clean = redact_text(str(t or "").strip())[:40]
+                    if t_clean and not _SECRET_LIKE_RE.search(t_clean):
+                        tags.append(t_clean)
+                    if len(tags) >= 10:
+                        break
             try:
                 conf = float(item.get("confidence", 0.8))
             except (TypeError, ValueError):
@@ -383,6 +415,6 @@ class EpisodicMemoryExtractor:
                     confidence=conf,
                 )
                 saved.append(row)
-            except (ValueError, OSError):
+            except (ValueError, OSError, sqlite3.Error):
                 continue
         return saved

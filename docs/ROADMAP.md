@@ -115,6 +115,17 @@
 
 **验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（166.44s）**，`pytest --collect-only -q -m live` 实测收集 **106 题**。腾讯云 `tx4c4g` 同步 commit `1f85822d` 并以 `suite="live"`、`target="tests/test_live_api_v61_reflexion_and_routing.py"`、`timeout_s=1200` 单独拉起本版本 4 题，运行 ID **`tr_20261229_063554_713ddf`** 实测 **`4 passed in 53.75s`**（`status="passed"`，`exit_code=0`）；测试前后在跑的干净隔离 `TB30`（`29/30`、通过 `27/29 = 93.1%`）与排队中的 `TB43` 接力守护进程零干扰。
 
+## v0.61 后续深度审计修复加固波次（106 → 110 题真 API）
+
+在 `v0.61.0` 角色路由与失败反思基础上，结合 TB30 干净隔离复跑（`forge_tb30_clean_v2` 30/30 正常完赛，`28 PASS / 2 FAIL = 93.3%`）的审查结论与 4 路全仓代码审计结果，集中修复了 60+ 处安全、KV-Cache、并发、恢复与工具边界缺陷（基线提交 `2eeeb50` 已含首轮 4 处 CLI/自愈角色路由与 `repeat_action` 反思联动修复）：
+
+- **安全与凭证防泄露**：修复压缩探活在 `ModelRouterClient` 主备切换后把主供应商 API Key 发往备用供应商 `/models` 的跨源泄露；`reviewer.py` 非跟踪文件 Diff 采集跳过软链接与秘钥文件，审查子代理工具调用接入 `SecurityPolicyHook` 与 `redact_secrets` 并拦截跨会话 `handoff_id` 读取；`worker_handoff.py` 统一 `matches_denied_secret_path` 覆盖 `.env::$DATA` 与 `.forge./...` 尾点绕过；`ReviewSelfHealPipeline` `verify_cmd` 接入安全策略门禁（`DENY` 命令如读 `.env`/`rm -rf /` 拒绝执行且不泄露内容），且验证命令未通过时绝不误判 `converged=True`；`test_runner_server.py` 拦截 pytest `target` 中的 `..` 路径穿越、`/health` 在开启读令牌时强制鉴权、Dashboard `fetch` 去除 URL 查询串 Token 防访问日志泄露、日志流采用增量 UTF-8 解码器按行脱敏消除跨 4096 字节边界秘钥漏脱敏。
+- **KV-Cache 稳定与消息序列**：`context.py` 将 `compaction_notes` 合并入首条保留 user 消息并对连续 `role="user"` 做合并（消除严格交替角色网关 HTTP 400），修复压缩后图片回退错挂摘要/守卫消息、任务清单临时注入改为 `anchor_turn_attachment` 持久锚定消除 Turn 2 `history` 击穿；`pruned_tool_min_chars` 持久化到 `session_prefix` 并跨 `commit_compaction` 与跨 `scope` 模式切换持续继承；`scoped_rules` 追加遇尾部合成 user 消息改为附件锚定，`stop_gate` 补 `name="stop_gate"`，预算耗尽/达最大步数前不再残留孤立 `user` 守卫消息。
+- **并发、计费与多代理韧性**：`ensure_model_limits` 共享探测任务改为 `asyncio.shield` 防单调用方超时误取消全部并发会话并支持跨事件循环，`observe_runtime_usage` 不再把已知 1M `api_probe` 窗口误降级为观测 prompt_tokens；`ReviewSelfHealPipeline` 与 `ParallelWorkerOrchestrator` 为 Worker LLM 补齐 `record_usage` 落盘（`traces` + `usage_ledger`），`orchestrator` 规范化 DAG 任务 `id`/`depends_on` 空白与重复依赖、向自动审查透传 `parent_ctx` 预算并对单次审查异常做隔离不丢全部交接；`runtime_config.py` `build_role_clients` 提前校验全部角色凭据、池键纳入 `completions_path` 与 `api_key`、`update_full_settings` 在任何内存修改前完成全部 URL 校验。
+- **回滚快照、恢复、诊断与规则边界**：`shadow_git` 回滚新建文件拆分为 `restore` + 删除文件并支持无操作恢复；`checkpoints` 拒绝 `existed=True` 但 `before_content=None` 的损坏检查点避免误删文件、补偿循环单文件失败不阻断其余补偿；`recovery.py` 移除已消费检查点兜底复用且失败/被拒绝写入不计入 `completed_actions`；`symbols.py` 修复链式调用去重键、NUL 字节文件 `ValueError` 与越界软链读取；`diagnostics.py` 支持多文档 YAML `safe_load_all`、`TryStar`（`except*`）与 `except`/`match` 块注解不误报 F821、空消息 `splitlines()` 防 `IndexError`；`rules.py` 非法字符范围 `[user-id]` 回退字面匹配；`rule_provenance.py` 拦截 `FORGE.md` 软链接逃逸并统一记忆预算默认值；`episodic_memory.py` 对 `tags`/`related_paths`/Trace 元数据做值级脱敏与秘钥拒绝、提取 Trace 补全 `model`/`cost_usd` 计费元数据；`store.py` FTS5 写索引仅在缺失模块时降级（瞬时锁回滚防索引漂移）且观测台 `IN` 查询按 400 分批防 SQLite 变量上限。
+
+**验收结果**（仅真实云端 API 证据，模型 `deepseek-v4.1-flash-1214`）　新增 [test_live_api_v61_audit_hardening.py](../tests/test_live_api_v61_audit_hardening.py) 4 道真 API 用例（`harness.run` 全部带 `inline_approval_resolver` + `asyncio.wait_for` 180s 超时）：本地单批次实测 **4/4 PASSED（115.34s）**；既有 v0.59（自愈与批量交接）、v0.57（情景记忆）、v0.58（增量诊断与影响面）三套真 API 回归实测 **12/12 PASSED（195.59s）**，v0.61 既有 `v61_01`/`v61_02` 真 API 用例通过（`v61_04` 内含 POSIX Harbor 模拟任务在 Windows 按测试内置条件跳过，放到 Linux `tx4c4g` 实测）。`pytest --collect-only -q -m live` 实测收集 **110 题**（106 → 110）。腾讯云复验运行编号见补充记录。
+
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（含全局工程铁律、SQLite 聚合查询、REST 契约、原生 SVG 观测台、Harbor 消融对照、无头 CI/PR 机器人、1.0 准出标准与可直接复制给其他 AI 模型执行的启动提示词）。

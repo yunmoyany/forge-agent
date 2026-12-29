@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import hmac
 import json
 import os
@@ -44,7 +45,7 @@ from forge_agent.core.redaction import redact_text
 
 RUNS_DIR = REPO_ROOT / ".forge" / "test_runs"
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
-_SAFE_TARGET_RE = re.compile(r"^tests/[A-Za-z0-9_./-]+\.py(?:::[A-Za-z0-9_\[\]-]+)?$")
+_SAFE_TARGET_RE = re.compile(r"^tests/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.py(?:::[A-Za-z0-9_.\[\]-]+)*$")
 _SAFE_K_RE = re.compile(r"^[A-Za-z0-9_ \-\.\[\]\(\)]+$")
 _PYTEST_SUMMARY_RE = re.compile(
     r"(?:(?P<failed>\d+)\s+failed)?"
@@ -177,12 +178,10 @@ def list_run_records(
 
 _PYTEST_CASE_LINE_RES = (
     re.compile(
-        r"^(?P<node>\S+::.+?)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?:\s+\[|\s+\(|\s+-\s+|\s*$)",
-        re.IGNORECASE,
+        r"^(?P<node>\S+\.py::.+?)\s+(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?=\s+\[|\s*$)"
     ),
     re.compile(
-        r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<node>\S+::.+?)(?:\s+-\s+.*|\s*$)",
-        re.IGNORECASE,
+        r"^(?P<status>PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\s+(?P<node>\S+\.py::.+?)(?:\s+-\s+.*|\s*$)"
     ),
 )
 
@@ -303,9 +302,16 @@ def compare_run_records(
 def _build_pytest_cmd(suite: str, target: str = "", k: str = "") -> list[str]:
     base = [sys.executable, "-m", "pytest", "-v", "--tb=short"]
     targets = [t.strip() for t in target.split(",") if t.strip()] if target else []
+    tests_root = (REPO_ROOT / "tests").resolve()
     for t in targets:
         if not _SAFE_TARGET_RE.fullmatch(t):
             raise ValueError(f"Invalid pytest target path: {t}")
+        file_part = t.split("::", 1)[0].replace("\\", "/")
+        if ".." in file_part.split("/"):
+            raise ValueError(f"Path traversal is not allowed in pytest target: {t}")
+        resolved_file = (REPO_ROOT / file_part).resolve()
+        if not resolved_file.is_relative_to(tests_root):
+            raise ValueError(f"Pytest target must stay under tests/: {t}")
     if suite == "live":
         base += ["-m", "live", *targets]
     elif suite == "offline":
@@ -402,6 +408,19 @@ class RunManager:
         cancelled = False
         timed_out = False
         rc = -1
+        active_proc: asyncio.subprocess.Process | None = None
+
+        def _terminate_proc_tree(target: asyncio.subprocess.Process | None) -> None:
+            if target is None or target.returncode is not None:
+                return
+            try:
+                if os.name != "nt":
+                    os.killpg(os.getpgid(target.pid), signal.SIGKILL)
+                else:
+                    target.kill()
+            except (ProcessLookupError, OSError):
+                pass
+
         try:
             with lp.open("a", encoding="utf-8", errors="replace") as log_fh:
                 log_fh.write(f"=== ForgeAgent Test Run {run_id} ===\n")
@@ -420,10 +439,23 @@ class RunManager:
                         cwd=str(REPO_ROOT),
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
+                        start_new_session=(os.name != "nt"),
                     )
-                    out_p, _ = await pull_proc.communicate()
+                    active_proc = pull_proc
+                    self._active_proc = pull_proc
+                    try:
+                        out_p, _ = await asyncio.wait_for(pull_proc.communicate(), timeout=120.0)
+                    except asyncio.TimeoutError:
+                        _terminate_proc_tree(pull_proc)
+                        raise TimeoutError("git pull --ff-only timed out after 120s") from None
+                    finally:
+                        if active_proc is pull_proc:
+                            self._active_proc = None
+                            active_proc = None
                     log_fh.write(redact_text(out_p.decode("utf-8", errors="replace")))
                     log_fh.flush()
+                    if pull_proc.returncode != 0:
+                        raise RuntimeError(f"git pull --ff-only failed with exit code {pull_proc.returncode}")
                     commit, branch = _git_info()
                     meta["git_commit"] = commit
                     meta["git_branch"] = branch
@@ -444,35 +476,54 @@ class RunManager:
                     stderr=asyncio.subprocess.STDOUT,
                     start_new_session=(os.name != "nt"),
                 )
+                active_proc = proc
                 self._active_proc = proc
                 assert proc.stdout is not None
                 deadline = t0 + timeout_s
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                line_buf = ""
+
+                def _flush_complete_lines(final: bool = False) -> None:
+                    nonlocal line_buf
+                    while True:
+                        nl = line_buf.find("\n")
+                        if nl < 0:
+                            break
+                        piece = line_buf[: nl + 1]
+                        line_buf = line_buf[nl + 1 :]
+                        log_fh.write(redact_text(piece))
+                    if final and line_buf:
+                        log_fh.write(redact_text(line_buf))
+                        line_buf = ""
+                    elif len(line_buf) >= 65536:
+                        log_fh.write(redact_text(line_buf))
+                        line_buf = ""
+                    log_fh.flush()
+
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
                         log_fh.write(f"\n[watchdog timeout] exceeded {timeout_s}s, terminating process group...\n")
                         log_fh.flush()
-                        try:
-                            if os.name != "nt":
-                                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                            else:
-                                proc.kill()
-                        except ProcessLookupError:
-                            pass
+                        _terminate_proc_tree(proc)
                         break
                     try:
                         chunk = await asyncio.wait_for(proc.stdout.read(4096), timeout=min(5.0, remaining))
                     except asyncio.TimeoutError:
                         continue
                     if not chunk:
+                        line_buf += decoder.decode(b"", final=True)
+                        _flush_complete_lines(final=True)
                         break
-                    text = redact_text(chunk.decode("utf-8", errors="replace"))
-                    log_fh.write(text)
-                    log_fh.flush()
-                rc = await proc.wait()
+                    line_buf += decoder.decode(chunk)
+                    _flush_complete_lines()
+                _flush_complete_lines(final=True)
+                rc = await asyncio.wait_for(proc.wait(), timeout=15.0)
+                active_proc = None
         except asyncio.CancelledError:
             cancelled = True
+            _terminate_proc_tree(active_proc)
             raise
         except Exception as exc:
             with lp.open("a", encoding="utf-8", errors="replace") as log_fh:
@@ -601,7 +652,7 @@ function escHtml(s) {
 }
 
 async function api(url) {
-  const r = await fetch(withToken(url), { headers: authHeaders });
+  const r = await fetch(url, { headers: authHeaders });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
 }
@@ -756,7 +807,7 @@ async function selectRun(r) {
 
 async function refreshLog() {
   if (!selectedId) return;
-  const r = await fetch(withToken(`/api/test-runs/${encodeURIComponent(selectedId)}/log?tail=1000`), { headers: authHeaders });
+  const r = await fetch(`/api/test-runs/${encodeURIComponent(selectedId)}/log?tail=1000`, { headers: authHeaders });
   const pre = document.getElementById('logView');
   pre.textContent = await r.text();
   pre.scrollTop = pre.scrollHeight;
@@ -785,6 +836,8 @@ def create_runner_app(
     require_read_token: bool = False,
     runs_dir: Path | None = None,
 ) -> FastAPI:
+    if require_read_token and not require_write_token:
+        require_write_token = uuid.uuid4().hex
     active_runs_dir = Path(runs_dir) if runs_dir is not None else RUNS_DIR
     app = FastAPI(title="ForgeAgent Test Runner & Log API")
     mgr = RunManager(runs_dir=active_runs_dir)
@@ -814,7 +867,12 @@ def create_runner_app(
         return HTMLResponse(_DASHBOARD_HTML)
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
+    async def health(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_forge_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _check_auth(request, authorization, x_forge_token, is_write=False)
         commit, branch = _git_info()
         model, gw_host = _active_model_info()
         return {
@@ -1041,7 +1099,7 @@ def main() -> None:
         import uvicorn
 
         token = os.getenv("FORGE_TEST_RUNNER_TOKEN", "").strip()
-        if not token and args.host not in {"127.0.0.1", "localhost", "::1"}:
+        if not token and (args.require_read_token or args.host not in {"127.0.0.1", "localhost", "::1"}):
             # Generate an ephemeral write token if exposed externally without an explicit env token
             token = uuid.uuid4().hex
             print(

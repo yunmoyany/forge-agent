@@ -200,8 +200,8 @@ def resolve_effective_rules(
     file_paths: list[str] | set[str] = (),
     use_personal_context: bool = True,
     global_memory_path: str | Path | None = None,
-    max_global_chars: int = 2000,
-    max_project_chars: int = 4000,
+    max_global_chars: int = 4000,
+    max_project_chars: int = 12000,
     max_always_chars: int = 3000,
     max_conditional_chars: int = 3000,
     max_directory_chars: int = 3000,
@@ -326,7 +326,7 @@ def resolve_effective_rules(
                 )
                 continue
             try:
-                raw = cand.read_text(encoding="utf-8", errors="replace").strip()
+                raw = resolve_safe_path(ws, fname).read_text(encoding="utf-8", errors="replace").strip()
             except OSError as exc:
                 entries.append(
                     RuleSourceEntry(
@@ -457,7 +457,7 @@ def resolve_effective_rules(
         header = _format_rule_header(rule)
         section = f"{header}{rule.body}"
         sep_len = 2 if always_parts else 0
-        rel_path = f".forge/rules/{rule.name}.md"
+        rel_path = f".forge/rules/{Path(rule.path).name}"
         if always_exhausted:
             entries.append(
                 RuleSourceEntry(
@@ -564,7 +564,7 @@ def resolve_effective_rules(
     cond_total = len(cond_parts[0])
     cond_exhausted = False
     for rule in cond_candidates:
-        rel_path = f".forge/rules/{rule.name}.md"
+        rel_path = f".forge/rules/{Path(rule.path).name}"
         scope_bits: list[str] = []
         if rule.globs:
             scope_bits.append("globs: " + ", ".join(rule.globs))
@@ -755,7 +755,7 @@ def resolve_effective_rules(
             fp for fp in effective_paths if fp == rel_dir or fp.startswith(rel_dir + "/")
         )
         try:
-            raw = full_path.read_text(encoding="utf-8", errors="replace").strip()
+            raw = resolve_safe_path(ws, rel_path).read_text(encoding="utf-8", errors="replace").strip()
         except OSError as exc:
             entries.append(
                 RuleSourceEntry(

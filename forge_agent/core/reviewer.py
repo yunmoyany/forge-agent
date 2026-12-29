@@ -26,9 +26,10 @@ from forge_agent.core.llm import (
     estimate_llm_cost_usd,
     repair_tool_arguments_json,
 )
+from forge_agent.core.hooks import HookAction, SecurityPolicyHook, matches_denied_secret_path
 from forge_agent.core.model_limits import ensure_model_limits
-from forge_agent.core.redaction import redact_text
-from forge_agent.sandbox.base import SandboxBackend
+from forge_agent.core.redaction import format_redaction_notice, redact_secrets, redact_text
+from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.builtin import build_default_registry
 from forge_agent.tools.registry import Tool, ToolContext, ToolExecutionResult, ToolRegistry
@@ -217,8 +218,17 @@ def collect_workspace_git_diff(workspace_root: Path, *, max_chars: int = 80_000)
     for rel in [ln.strip() for ln in untracked_raw.splitlines() if ln.strip()][:12]:
         if rel.startswith(".forge/") or rel.endswith((".db", ".sqlite", ".pyc", ".png", ".jpg", ".zip")):
             continue
-        fp = ws / rel
-        if fp.is_file() and fp.stat().st_size <= 32_000:
+        try:
+            fp = resolve_safe_path(ws, rel)
+        except (PermissionError, OSError):
+            continue
+        if fp.is_symlink() or matches_denied_secret_path(rel, resolved_path=fp):
+            continue
+        try:
+            is_file = fp.is_file()
+        except OSError:
+            continue
+        if is_file and fp.stat().st_size <= 32_000:
             try:
                 body = fp.read_text(encoding="utf-8", errors="replace")
             except OSError:
@@ -354,6 +364,11 @@ class ReviewerSubagent:
         self.tool_output_max_chars = tool_output_max_chars
         self.store = store
         self.tools = self._build_readonly_tools()
+        self._policy = SecurityPolicyHook(
+            require_approval_for_edits=False,
+            read_only_tools=set(self.tools.read_only_names()),
+            plan_only=True,
+        )
 
     @staticmethod
     def _build_readonly_tools() -> ToolRegistry:
@@ -533,12 +548,22 @@ class ReviewerSubagent:
             )
             for tc in resp.tool_calls:
                 tool = self.tools.get(tc.name)
-                if tool is None:
+                raw_args = tc.arguments if isinstance(tc.arguments, dict) else {}
+                if "_parse_error" in raw_args:
+                    out = f"Error: malformed tool arguments JSON for {tc.name}: {str(raw_args.get('_parse_error'))[:200]}"
+                elif tool is None:
                     out = f"Error: read-only reviewer does not have tool '{tc.name}'."
                 else:
                     try:
-                        res = await tool.handler(tc.arguments, child_ctx)
-                        out, _ = ctx_mgr.truncate_or_spill(res.output, ws, tc.id)
+                        decision = self._policy.evaluate(tc.name, raw_args)
+                        if decision.action != HookAction.ALLOW:
+                            out = f"Denied by security policy: {decision.reason}"
+                        else:
+                            res = await tool.handler(raw_args, child_ctx)
+                            clean_text, red_count = redact_secrets(str(res.output or ""))
+                            if red_count:
+                                clean_text += format_redaction_notice(red_count)
+                            out, _ = ctx_mgr.truncate_or_spill(clean_text, ws, tc.id)
                     except Exception as exc:
                         out = f"Error running {tc.name}: {exc}"
                 messages.append(
@@ -626,6 +651,8 @@ def build_reviewer_subagent_tool(
             hoff = store.get_worker_handoff(handoff_id)
             if hoff is None:
                 return ToolExecutionResult(f"Error: handoff '{handoff_id}' not found.", is_error=True)
+            if ctx.session_id and str(hoff.get("session_id") or "") != str(ctx.session_id):
+                return ToolExecutionResult("Error: handoff does not belong to the current session.", is_error=True)
             diff_text = str(hoff.get("patch_text") or "")
             if not focus_paths:
                 focus_paths = list(hoff.get("changed_paths") or [])

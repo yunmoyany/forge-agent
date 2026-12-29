@@ -273,15 +273,31 @@ async def apply_restore(root: Path, before: str, after: str | None, preview_id: 
             raise ValueError("所选文件有后续改动或缺少版本依据，已保留当前内容")
         # Construct the expected result in the shadow index, then restore its
         # original state before the final comparison and working-tree update.
+        target_entries = await _entries(ws, before)
+        to_restore = [p for p in selected if p in target_entries]
+        to_delete = [p for p in selected if p not in target_entries]
         try:
-            await _git(ws, "restore", "--staged", f"--source={before}", "--", *selected)
+            if to_restore:
+                await _git(ws, "restore", "--staged", f"--source={before}", "--", *to_restore)
+            if to_delete:
+                await _git(ws, "rm", "--cached", "--ignore-unmatch", "--", *to_delete)
             projected = (await _git(ws, "write-tree")).strip()
         finally:
             await _git(ws, "read-tree", preview_id)
         if await _capture(ws) != preview_id:
             raise ValueError("工作区已变化，请重新预览")
         undo = save_undo(preview_id, projected)
-        await _git(ws, "restore", "--worktree", f"--source={before}", "--", *selected)
+        from forge_agent.sandbox.base import resolve_safe_path
+
+        try:
+            if to_restore:
+                await _git(ws, "restore", "--worktree", f"--source={before}", "--", *to_restore)
+            for rel in to_delete:
+                fp = resolve_safe_path(ws, rel)
+                if fp.exists() and not fp.is_dir():
+                    fp.unlink()
+        except Exception as exc:
+            raise ValueError(f"工作区回滚未完成，已生成撤销快照 {undo['id']} 可恢复: {exc}") from exc
         if await _capture(ws) != projected:
             raise ValueError("恢复期间文件发生变化，请检查差异和撤销快照")
         return {"paths": selected, "undo_id": undo["id"], "remaining": len(allowed - set(selected))}
@@ -298,6 +314,8 @@ async def restore_workspace_snapshot(workspace_root: Path, target_tree_sha: str,
         plan = await preview_restore(workspace_root, target_tree_sha, expected_tree)
         if any(f["protected"] for f in plan["files"]):
             raise ValueError("工作区包含后续改动")
+        if not plan["files"]:
+            return True, f"Workspace already matches shadow snapshot {target_tree_sha[:10]}."
         await apply_restore(workspace_root, target_tree_sha, expected_tree, expected_tree,
                             [f["path"] for f in plan["files"]], lambda old, _: {"id": old})
         return True, f"Workspace restored to shadow snapshot {target_tree_sha[:10]}."

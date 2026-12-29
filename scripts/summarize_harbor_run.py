@@ -239,9 +239,9 @@ def summarize(job_dir: Path, tasks_dir: Path) -> dict[str, Any]:
                 "estimated_cost_usd": (f_summary or {}).get("estimated_cost_usd"),
                 "tool_calls": tool_calls,
                 "failure_class": failure_class,
-                "failed_tests": failed_tests[:12],
-                "error": (f_summary or {}).get("error"),
-                "final_answer": ((f_summary or {}).get("final_answer") or "")[:500],
+                "failed_tests": [_scrub_text(t) for t in failed_tests[:12]],
+                "error": _scrub_text((f_summary or {}).get("error")) or None,
+                "final_answer": _scrub_text((f_summary or {}).get("final_answer") or "")[:500],
             }
         )
 
@@ -311,7 +311,7 @@ def summarize(job_dir: Path, tasks_dir: Path) -> dict[str, Any]:
     model_name = detected_model or fallback_model or "unknown"
     summary = {
         "job_dir": str(job_dir),
-        "model": model_name,
+        "model": _scrub_text(model_name),
         "harness_profile": detected_profile or "minimal",
         "n_total": n_total,
         "n_passed": n_passed,
@@ -452,6 +452,18 @@ def compare_summaries(
     strict_denominator: bool = True,
 ) -> dict[str, Any]:
     """Build a paired ablation comparison between two Harbor run summary JSON objects."""
+    base_list = [
+        str(o["task"])
+        for o in (baseline.get("outcomes") or [])
+        if isinstance(o, dict) and o.get("task")
+    ]
+    head_list = [
+        str(o["task"])
+        for o in (harness.get("outcomes") or [])
+        if isinstance(o, dict) and o.get("task")
+    ]
+    base_has_dups = len(base_list) != len(set(base_list))
+    head_has_dups = len(head_list) != len(set(head_list))
     base_outcomes = {
         str(o["task"]): o
         for o in (baseline.get("outcomes") or [])
@@ -467,13 +479,14 @@ def compare_summaries(
     only_in_baseline = sorted(base_tasks - head_tasks)
     only_in_harness = sorted(head_tasks - base_tasks)
     common_tasks = sorted(base_tasks & head_tasks)
-    denominator_match = bool(base_tasks) and (base_tasks == head_tasks)
+    denominator_match = bool(base_tasks) and (base_tasks == head_tasks) and not base_has_dups and not head_has_dups
 
     if strict_denominator and not denominator_match:
+        dup_note = f", duplicate_trials=(baseline={base_has_dups}, harness={head_has_dups})"
         raise ValueError(
             "Ablation denominator mismatch: "
-            f"baseline={len(base_tasks)} tasks, harness={len(head_tasks)} tasks, "
-            f"only_in_baseline={only_in_baseline[:8]}, only_in_harness={only_in_harness[:8]}."
+            f"baseline={len(base_list)} trials/{len(base_tasks)} tasks, harness={len(head_list)} trials/{len(head_tasks)} tasks, "
+            f"only_in_baseline={only_in_baseline[:8]}, only_in_harness={only_in_harness[:8]}{dup_note}."
         )
 
     fixed: list[str] = []
@@ -558,8 +571,8 @@ def compare_summaries(
     return {
         "n_tasks": n_common,
         "denominator_match": denominator_match,
-        "only_in_baseline": only_in_baseline,
-        "only_in_harness": only_in_harness,
+        "only_in_baseline": [_scrub_text(t) for t in only_in_baseline],
+        "only_in_harness": [_scrub_text(t) for t in only_in_harness],
         "baseline_model": _scrub_text(baseline.get("model") or "unknown"),
         "harness_model": _scrub_text(harness.get("model") or "unknown"),
         "baseline_profile": _scrub_text(baseline.get("harness_profile") or "baseline_react"),
@@ -571,8 +584,8 @@ def compare_summaries(
         "pass_rate_delta": round(head_rate - base_rate, 4),
         "pass_rate_delta_pp": round((head_rate - base_rate) * 100.0, 2),
         "net_gain_tasks": len(fixed) - len(regressed),
-        "fixed": fixed,
-        "regressed": regressed,
+        "fixed": [_scrub_text(t) for t in fixed],
+        "regressed": [_scrub_text(t) for t in regressed],
         "both_pass": both_pass,
         "both_fail": both_fail,
         "baseline_kv_cache_hit_rate": b_agg["kv_cache_hit_rate"],

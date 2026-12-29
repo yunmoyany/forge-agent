@@ -539,8 +539,31 @@ def inspect_session_recovery(
         apr = approvals_by_tc_id.get(tc_id)
         tr = traces_by_tc_id.get(tc_id)
 
+        tr_status = str((tr or {}).get("status") or "").strip().lower()
+        out_text_stripped = str(tool_msg.get("content") or "").lstrip() if tool_msg is not None else ""
+        skip_cp_match = bool(
+            (
+                tool_msg is not None
+                and (
+                    tr_status in {"error", "denied", "rejected", "parse_error", "invalid_arguments"}
+                    or out_text_stripped.startswith(
+                        (
+                            "Error:",
+                            "Denied by security policy:",
+                            "Rejected by user:",
+                            "Invalid arguments for ",
+                        )
+                    )
+                )
+            )
+            or (
+                tool_msg is None
+                and tr_status in {"error", "denied", "rejected", "parse_error", "invalid_arguments"}
+            )
+        )
+
         matched_cp: dict[str, Any] | None = None
-        if tc_name in _FILE_WRITE_TOOLS:
+        if tc_name in _FILE_WRITE_TOOLS and not skip_cp_match:
             candidate_targets = (
                 _extract_apply_patch_paths(tc_args)
                 if tc_name == "apply_patch"
@@ -552,11 +575,10 @@ def inspect_session_recovery(
                         if cand_cp["id"] not in used_checkpoint_ids:
                             matched_cp = cand_cp
                             break
-                    if matched_cp is None:
-                        matched_cp = checkpoints_by_path[cand_target][-1]
-                    if not target:
-                        target = cand_target
-                    break
+                    if matched_cp is not None:
+                        if not target:
+                            target = cand_target
+                        break
 
         if tool_msg is not None:
             out_text = str(tool_msg.get("content") or "")
@@ -591,6 +613,16 @@ def inspect_session_recovery(
                         "exit_code": exit_code,
                         "summary": f"已完成命令/测试执行 run_bash({target}) -> {code_str}"
                         + (f"（{first_line}）" if first_line else ""),
+                    }
+                )
+            elif tc_name in _FILE_WRITE_TOOLS and skip_cp_match:
+                uncertain_actions.append(
+                    {
+                        "kind": "failed_write",
+                        "tool_call_id": tc_id,
+                        "tool": tc_name,
+                        "target": target,
+                        "summary": f"文件写入未成功或被拦截 {tc_name}" + (f"({target})" if target else ""),
                     }
                 )
             else:

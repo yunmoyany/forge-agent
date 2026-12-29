@@ -271,7 +271,7 @@ def merge_limits(primary: ModelLimits | None, secondary: ModelLimits | None) -> 
         else (secondary.max_input_tokens if inherit_max_in else None)
     )
     if (
-        primary.source == "error_calibrated"
+        primary.source in {"user_override", "error_calibrated"}
         and primary.max_input_tokens is not None
         and merged_ctx is not None
         and merged_ctx < primary.max_input_tokens
@@ -1035,11 +1035,13 @@ class ModelLimitsRegistry:
             if _prune_layer(self._calibrated):
                 changed = True
 
-            # If even fallback context is smaller than observed prompt_tokens, record observed floor!
+            # If even known probed/fallback context is smaller than observed prompt_tokens, record observed floor!
             from forge_agent.core.llm import infer_model_context_window_fallback
 
             fb_win = infer_model_context_window_fallback(model, base_url=base_url)
-            if prompt_tokens > 0 and prompt_tokens > fb_win:
+            probed_now = self._lookup_layer(self._probed, url_key, model_key, ttl_sec=_POSITIVE_CACHE_TTL_SEC)
+            known_floor = max(fb_win, (probed_now.effective_input_limit() or 0) if probed_now else 0)
+            if prompt_tokens > 0 and prompt_tokens > known_floor:
                 existing_cal = self._calibrated.get(key)
                 if existing_cal is None or (existing_cal.effective_input_limit() or 0) < prompt_tokens:
                     floor_lim = ModelLimits(
@@ -1479,11 +1481,16 @@ async def ensure_model_limits(
 
     if clean_url and clean_model and clean_url.lower().startswith(("http://", "https://")):
         if force_refresh or not reg.has_fresh_probe_or_override(clean_model, base_url=clean_url):
-            task: asyncio.Task[ModelLimits | None] | None = None
-            created_here = False
+            loop = asyncio.get_running_loop()
+            task: asyncio.Task[ModelLimits | None]
             with reg._lock:
                 existing = reg._inflight.get(key)
-                if existing is not None and not existing.done() and not force_refresh:
+                if (
+                    existing is not None
+                    and not existing.done()
+                    and not force_refresh
+                    and existing.get_loop() is loop
+                ):
                     task = existing
                 else:
                     task = asyncio.create_task(
@@ -1496,16 +1503,27 @@ async def ensure_model_limits(
                         )
                     )
                     reg._inflight[key] = task
-                    created_here = True
+
+                    def _cleanup_inflight(done_task: asyncio.Task[ModelLimits | None]) -> None:
+                        with reg._lock:
+                            if reg._inflight.get(key) is done_task:
+                                reg._inflight.pop(key, None)
+                        if not done_task.cancelled():
+                            try:
+                                done_task.exception()
+                            except Exception:
+                                pass
+
+                    task.add_done_callback(_cleanup_inflight)
             try:
-                await task
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cur = asyncio.current_task()
+                cancelling = getattr(cur, "cancelling", None)
+                if not task.cancelled() or (callable(cancelling) and cancelling() > 0):
+                    raise
             except Exception:
                 pass
-            finally:
-                if created_here:
-                    with reg._lock:
-                        if reg._inflight.get(key) is task:
-                            reg._inflight.pop(key, None)
 
     return resolve_model_limits(clean_model, base_url=clean_url, fallback_window_fn=fallback_window_fn)
 

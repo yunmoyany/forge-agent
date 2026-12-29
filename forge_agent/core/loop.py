@@ -564,6 +564,10 @@ class AgentHarness:
                     )
                     if cl:
                         run_initial_checklist_text = cl
+                        self.context.anchor_turn_attachment(
+                            user_msg_seq,
+                            f"[Active Task Checklist]\n{cl}",
+                        )
             step_budget_nudged = False
             wrap_up_step = (
                 self.max_steps - max(2, int(self.max_steps * 0.15))
@@ -666,12 +670,21 @@ class AgentHarness:
                             except (OSError, PermissionError):
                                 pass
                     if new_tail_blocks:
-                        self.store.append_message(
-                            session_id=session_id,
-                            role="user",
-                            content="[Scoped Rules Activated]\n\n" + "\n\n".join(new_tail_blocks),
-                            name="scoped_rules",
-                        )
+                        rules_block = "[Scoped Rules Activated]\n\n" + "\n\n".join(new_tail_blocks)
+                        tail_msgs = self.store.get_messages(session_id, include_compacted=False)
+                        if (
+                            tail_msgs
+                            and tail_msgs[-1].get("role") == "user"
+                            and tail_msgs[-1].get("seq") is not None
+                        ):
+                            self.context.anchor_turn_attachment(int(tail_msgs[-1]["seq"]), rules_block)
+                        else:
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="user",
+                                content=rules_block,
+                                name="scoped_rules",
+                            )
                 stored_msgs = self.store.get_messages(session_id, include_compacted=False)
                 effective_rule_res = combine_frozen_prefix_with_tail(frozen_prefix_rules, live_tail_rules)
                 llm_messages = self.context.to_openai_messages(
@@ -1158,7 +1171,12 @@ class AgentHarness:
                                 acceptance = "failed"
                                 return await finish("verification_failed", feedback)
                             stop_gate_retries += 1
-                            self.store.append_message(session_id=session_id, role="user", content=feedback)
+                            self.store.append_message(
+                                session_id=session_id,
+                                role="user",
+                                content=feedback,
+                                name="stop_gate",
+                            )
                             partial = ""
                             continue
                     tasks = self.store.get_todos(session_id)
@@ -1423,6 +1441,8 @@ class AgentHarness:
                             pending_readonly_wave.clear()
                             if exceeded := await check_budget():
                                 return exceeded
+                            if stuck_halt_reason.get("message"):
+                                break
                         raw_snippet = redact_text(str(tc.arguments.get("_parse_error", ""))[:300]) if malformed else ""
                         error_status = "parse_error" if malformed else "invalid_arguments"
                         parse_msg = (
@@ -1501,6 +1521,8 @@ class AgentHarness:
                         pending_readonly_wave.clear()
                         if exceeded := await check_budget():
                             return exceeded
+                        if stuck_halt_reason.get("message"):
+                            break
 
                     await emit(
                         EventType.TOOL_CALL_REQUESTED,
@@ -1835,6 +1857,8 @@ class AgentHarness:
 
                     if dup_guarded_result is not None:
                         await _record_tool_execution(tc, dup_guarded_result, 0, parallel_batch_size=1)
+                        if stuck_halt_reason.get("message"):
+                            break
                         continue
 
                     # Execute sequential / mutating tool (with pre-edit checkpoint & Shadow Git snapshot capture!)
@@ -1975,13 +1999,20 @@ class AgentHarness:
                     await _record_tool_execution(tc, exec_res, t_ms, parallel_batch_size=1)
                     if exceeded := await check_budget():
                         return exceeded
+                    if stuck_halt_reason.get("message"):
+                        break
 
                 # Flush any trailing read-only wave
                 if pending_readonly_wave:
                     await _flush_readonly_wave(pending_readonly_wave)
                     pending_readonly_wave.clear()
 
-                if not stuck_halt_reason.get("message"):
+                if exceeded := await check_budget():
+                    return exceeded
+                if stuck_halt_reason.get("message"):
+                    return await finish("stuck", f"Stopped (Stuck Guard): {stuck_halt_reason['message']}")
+
+                if step < self.max_steps:
                     trigger_reflexion = bool(
                         self.enable_failure_reflexion
                         and (
@@ -2033,11 +2064,6 @@ class AgentHarness:
                                 content="\n\n".join(pending_stuck_nudges),
                                 name="stuck_guard",
                             )
-
-                if exceeded := await check_budget():
-                    return exceeded
-                if stuck_halt_reason.get("message"):
-                    return await finish("stuck", f"Stopped (Stuck Guard): {stuck_halt_reason['message']}")
 
                 # One-shot step-budget wrap-up nudge (append-only after tool results so KV-Cache static
                 # prefix stays intact and consecutive `[user, user]` messages are never emitted).

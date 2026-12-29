@@ -415,6 +415,14 @@ class RuntimeLLMConfig:
         }
 
     def update_full_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        # Pre-validate all URLs before mutating any in-memory settings attributes.
+        for url_key in ("base_url", "fallback_base_url", "otlp_endpoint"):
+            if isinstance(updates.get(url_key), str):
+                cand_url = updates[url_key].strip()
+                if cand_url:
+                    ok_url, url_err = validate_provider_url(cand_url)
+                    if not ok_url:
+                        raise ValueError(url_err)
         s = self._settings
         if updates.get("provider") == "openai":
             self.provider = "openai"
@@ -659,6 +667,24 @@ class RuntimeLLMConfig:
         fb = (fallback_model or "").strip()
         return fb or self.effective_default_model()
 
+    def _resolve_role_provider_id(self, override: str, provider_id: str | None) -> str | None:
+        matched_prov = self.providers.find_provider_for_model(override, include_secret=False)
+        eff_pid = str(matched_prov["id"]) if matched_prov else provider_id
+        if provider_id and eff_pid != provider_id:
+            try:
+                explicit_prov = self.providers.get_provider(provider_id, include_secret=False)
+            except Exception:
+                explicit_prov = None
+            if explicit_prov and explicit_prov.get("enabled") and explicit_prov.get("isReady"):
+                serves_override = (
+                    explicit_prov.get("defaultModel") == override
+                    or override in (explicit_prov.get("models") or [])
+                )
+                matched_ready = bool(matched_prov and matched_prov.get("isReady"))
+                if serves_override or not matched_ready:
+                    return provider_id
+        return eff_pid
+
     def build_role_client(
         self,
         role: str,
@@ -675,8 +701,7 @@ class RuntimeLLMConfig:
         """
         override = self.role_model_override(role)
         if override:
-            matched_prov = self.providers.find_provider_for_model(override, include_secret=False)
-            eff_pid = str(matched_prov["id"]) if matched_prov else provider_id
+            eff_pid = self._resolve_role_provider_id(override, provider_id)
             return self.build_client(provider=provider, model=override, provider_id=eff_pid)
         return self.build_client(provider=provider, model=fallback_model, provider_id=provider_id)
 
@@ -694,6 +719,24 @@ class RuntimeLLMConfig:
         share the primary client instance to avoid redundant HTTP connection pools.
         """
         created: list[LLMClient] = []
+        # Pre-resolve and validate credentials for every role BEFORE instantiating any client pool,
+        # so credential resolution errors never leave partially created unreturned clients.
+        role_plans: dict[str, tuple[tuple[str, str, str, str], str, str | None] | None] = {}
+        for role in ("explorer", "reviewer", "worker", "compactor"):
+            override = self.role_model_override(role)
+            if not override:
+                role_plans[role] = None
+                continue
+            eff_pid = self._resolve_role_provider_id(override, provider_id)
+            rc = self.resolve_credentials(provider_id=eff_pid, model=override)
+            rkey = (
+                str(rc.get("base_url") or "").strip().rstrip("/"),
+                str(rc.get("completions_path") or "").strip(),
+                str(rc.get("api_key") or ""),
+                str(rc.get("model") or override).strip(),
+            )
+            role_plans[role] = (rkey, override, eff_pid)
+
         primary = main_llm
         if primary is None:
             primary = self.build_client(
@@ -711,23 +754,19 @@ class RuntimeLLMConfig:
         )
         main_key = (
             str(main_url).strip().rstrip("/"),
+            str(main_creds.get("completions_path") or "").strip(),
+            str(main_creds.get("api_key") or ""),
             (getattr(primary, "model", "") or main_creds["model"]).strip(),
         )
-        pool: dict[tuple[str, str], LLMClient] = {main_key: primary}
+        pool: dict[tuple[str, str, str, str], LLMClient] = {main_key: primary}
         by_role: dict[str, LLMClient] = {"main": primary}
 
         for role in ("explorer", "reviewer", "worker", "compactor"):
-            override = self.role_model_override(role)
-            if not override:
+            plan = role_plans[role]
+            if plan is None:
                 by_role[role] = primary
                 continue
-            matched_prov = self.providers.find_provider_for_model(override, include_secret=False)
-            eff_pid = str(matched_prov["id"]) if matched_prov else provider_id
-            role_creds = self.resolve_credentials(provider_id=eff_pid, model=override)
-            role_key = (
-                role_creds["base_url"].strip().rstrip("/"),
-                role_creds["model"].strip(),
-            )
+            role_key, override, eff_pid = plan
             if role_key in pool:
                 by_role[role] = pool[role_key]
             else:

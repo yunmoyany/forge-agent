@@ -330,12 +330,18 @@ async def test_live_v59_03_batch_adopt_blocks_overlapping_handoffs_409(
             tasks=[
                 ParallelWorkerTask(
                     id="tax_worker",
-                    task="Edit shared.py so add_tax(amount) returns amount * 110 // 100.",
+                    task=(
+                        "Edit shared.py so add_tax(amount) returns amount * 110 // 100. Do not run shell/pytest "
+                        "commands; stop immediately and report after editing shared.py."
+                    ),
                     focus_paths=["shared.py"],
                 ),
                 ParallelWorkerTask(
                     id="discount_worker",
-                    task="Edit shared.py so apply_discount(amount) returns amount * 90 // 100.",
+                    task=(
+                        "Edit shared.py so apply_discount(amount) returns amount * 90 // 100. Do not run shell/pytest "
+                        "commands; stop immediately and report after editing shared.py."
+                    ),
                     focus_paths=["shared.py"],
                 ),
             ],

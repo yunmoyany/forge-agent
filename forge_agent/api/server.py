@@ -2126,68 +2126,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if spec is None:
             raise HTTPException(status_code=404, detail=f"Recipe '{req.recipe}' not found.")
         try:
-            llm = llm_config.build_client(
+            recipe_role_clients, owned_recipe_clients = llm_config.build_role_clients(
                 provider="openai",
                 provider_id=req.provider_id,
-                model=req.model,
+                fallback_model=req.model,
             )
+            llm = recipe_role_clients["main"]
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         # Deduct RPM/TPM only after recipe & provider validation succeeds so 400/404 never drains quotas
         allowed, retry_after, reason = rate_limiter.check_and_consume_request(tenant_id=x_tenant_id)
         if not allowed:
-            closer = getattr(llm, "aclose", None)
-            if callable(closer):
-                await closer()
+            await close_llm_clients(owned_recipe_clients)
             raise HTTPException(
                 status_code=429,
                 detail=reason,
                 headers={"Retry-After": str(max(1, int(retry_after)))},
             )
 
-        sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
-        sb = create_sandbox(
-            mode=sandbox_mode,
-            workspace_root=str(ws),
-            docker_image=cfg.forge_docker_image,
-        )
         recipe_task_id = f"recipe_{uuid.uuid4().hex[:10]}"
-        task = asyncio.create_task(
-            run_recipe(
-                spec,
-                params=req.params,
-                cfg=cfg,
-                llm=llm,
-                sandbox=sb,
-                store=store,
-                auto_approve=req.auto_approve,
-            )
-        )
-        active_run_tasks[recipe_task_id] = task
+        task: asyncio.Task[Any] | None = None
         tokens_recorded = False
         try:
+            sandbox_mode = req.sandbox_mode or cfg.forge_sandbox_mode
+            sb = create_sandbox(
+                mode=sandbox_mode,
+                workspace_root=str(ws),
+                docker_image=cfg.forge_docker_image,
+            )
+            task = asyncio.create_task(
+                run_recipe(
+                    spec,
+                    params=req.params,
+                    cfg=cfg,
+                    llm=llm,
+                    explorer_llm=recipe_role_clients.get("explorer"),
+                    reviewer_llm=recipe_role_clients.get("reviewer"),
+                    worker_llm=recipe_role_clients.get("worker"),
+                    compactor_llm=recipe_role_clients.get("compactor"),
+                    sandbox=sb,
+                    store=store,
+                    auto_approve=req.auto_approve,
+                )
+            )
+            active_run_tasks[recipe_task_id] = task
             result = await task
             rate_limiter.record_token_usage(x_tenant_id, result.total_tokens)
             tokens_recorded = True
             return {"result": result.to_dict()}
         except asyncio.CancelledError:
-            if not task.done():
+            if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
-            if not task.done():
+            if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             if not tokens_recorded:
                 rate_limiter.record_token_usage(x_tenant_id, 0)
             active_run_tasks.pop(recipe_task_id, None)
-            closer = getattr(llm, "aclose", None)
-            if callable(closer):
-                await closer()
+            await close_llm_clients(owned_recipe_clients)
 
     @app.post("/api/commands")
     async def save_slash_command(req: SaveSlashCommandRequest) -> dict[str, Any]:
@@ -2404,16 +2406,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     detail=reason or "Rate limit exceeded",
                     headers={"Retry-After": str(int(retry_after or 1))},
                 )
+            tokens_recorded = False
             try:
+                before_max_trace_id = max(
+                    (int(t.get("id") or 0) for t in store.get_traces(session_id)),
+                    default=0,
+                )
                 extractor = EpisodicMemoryExtractor(extract_llm)
                 saved = await extractor.extract_from_session(
                     store,
                     session_id,
                     Path(session["workspace"]),
                 )
-                rate_limiter.record_token_usage(x_tenant_id, 0)
+                extracted_tokens = int(getattr(extractor, "last_total_tokens", 0) or 0)
+                if extracted_tokens <= 0:
+                    extracted_tokens = sum(
+                        int(t.get("prompt_tokens") or 0) + int(t.get("completion_tokens") or 0)
+                        for t in store.get_traces(session_id)
+                        if int(t.get("id") or 0) > before_max_trace_id
+                        and t.get("kind") == "llm"
+                        and (t.get("metadata") or {}).get("purpose") == "episodic_memory_extract"
+                    )
+                rate_limiter.record_token_usage(x_tenant_id, extracted_tokens)
+                tokens_recorded = True
                 return {"memories": saved, "extracted": len(saved)}
             finally:
+                if not tokens_recorded:
+                    rate_limiter.record_token_usage(x_tenant_id, 0)
                 closer = getattr(extract_llm, "aclose", None)
                 if callable(closer):
                     await closer()
@@ -2659,6 +2678,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         async with _session_exclusive(session_id, "该会话正在执行其他操作，请等待完成后再手动压缩上下文。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
             if _active_run_for_session(session_id):
                 raise HTTPException(
                     status_code=409,
@@ -2944,6 +2966,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session, handoff = _handoff_context(session_id, handoff_id)
         try:
             return await preview_worker_handoff(Path(session["workspace"]), handoff)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -2986,7 +3010,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "overlapping_paths": exc.overlapping_paths,
                     },
                 )
-            except (ValueError, PermissionError, OSError) as exc:
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             enriched = [
                 await enrich_handoff_current_acceptance(ws, h)
@@ -3030,7 +3056,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
-            except (ValueError, PermissionError, OSError) as exc:
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
             return {
@@ -3065,7 +3093,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 result = await undo_worker_handoff(store=store, main_workspace=ws, handoff_id=handoff_id)
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
-            except (ValueError, PermissionError, OSError) as exc:
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
             return {
@@ -3099,6 +3129,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
             except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             result["handoff"] = await enrich_handoff_current_acceptance(ws, result["handoff"])
@@ -3284,6 +3316,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     store=store,
                     review_max_steps=body.review_max_steps,
                     worker_max_steps=body.worker_max_steps,
+                    permission_store=permission_store,
+                    permission_mode=cfg.forge_permission_mode,
+                    deny_data_dirs=(cfg.resolved_db_path().parent,),
                 )
                 report = await pipeline.run(
                     workspace_root=ws,
@@ -3306,34 +3341,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def rollback_session_checkpoint(
         session_id: str, checkpoint_id: str
     ) -> dict[str, Any]:
-        session = store.get_session(session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
-        cp = store.get_checkpoint(checkpoint_id)
-        if not cp or cp["session_id"] != session_id:
-            raise HTTPException(status_code=404, detail="Checkpoint not found")
-        try:
-            res = rollback_checkpoint(store, Path(session["workspace"]), checkpoint_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        return res
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发回滚检查点。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            if _active_run_for_session(session_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话有任务正在运行，请等待完成或取消后再回滚检查点。",
+                )
+            cp = store.get_checkpoint(checkpoint_id)
+            if not cp or cp["session_id"] != session_id:
+                raise HTTPException(status_code=404, detail="Checkpoint not found")
+            try:
+                res = rollback_checkpoint(store, Path(session["workspace"]), checkpoint_id)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return res
 
     @app.post("/api/sessions/{session_id}/runs/{run_id}/rollback")
     async def rollback_session_run(session_id: str, run_id: str) -> dict[str, Any]:
-        session = store.get_session(session_id)
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
-        try:
-            rolled = rollback_run_checkpoints(
-                store, Path(session["workspace"]), session_id=session_id, run_id=run_id
-            )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"run_id": run_id, "rolled_back_count": len(rolled), "results": rolled}
+        async with _session_exclusive(session_id, "该会话正在执行其他操作，无法并发回滚运行改动。"):
+            session = store.get_session(session_id)
+            if not session:
+                raise HTTPException(status_code=404, detail="Session not found")
+            if _active_run_for_session(session_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail="该会话有任务正在运行，请等待完成或取消后再回滚运行改动。",
+                )
+            try:
+                rolled = rollback_run_checkpoints(
+                    store, Path(session["workspace"]), session_id=session_id, run_id=run_id
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return {"run_id": run_id, "rolled_back_count": len(rolled), "results": rolled}
 
     @app.post("/api/sessions/{session_id}/rewind")
     async def rewind_session(session_id: str, req: RewindSessionRequest) -> dict[str, Any]:
@@ -3355,7 +3402,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             and (req.up_to_seq == 0 or (cutoff and cp["created_at"] >= cutoff))]
                 try:
                     rolled_files = rollback_batch(store, Path(session["workspace"]), selected)
-                except (ValueError, PermissionError) as exc:
+                except PermissionError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
+                except (ValueError, OSError) as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
             info = store.rewind_session(session_id, up_to_seq=req.up_to_seq)
             return {**info, "rolled_back_files": rolled_files}
@@ -3514,6 +3563,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         quota_consumed = False
         try:
             async with _session_exclusive(session_id, "该会话正在执行其他操作，请等待完成后再启动新任务。"):
+                session = store.get_session(session_id)
+                if not session:
+                    raise HTTPException(status_code=404, detail="Session not found")
                 if _active_run_for_session(session_id):
                     raise HTTPException(status_code=409, detail="该会话已有任务在运行")
 
@@ -3956,10 +4008,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     eval_id=eval_id,
                 )
                 total_eval_tokens = 0
-                if isinstance(eval_res, dict):
-                    for s_item in (eval_res.get("summary") or {}).values():
-                        if isinstance(s_item, dict):
-                            total_eval_tokens += int(s_item.get("total_tokens") or 0)
+                aggregates = getattr(eval_res, "aggregates", None)
+                if aggregates is not None:
+                    total_eval_tokens = sum(
+                        int(
+                            (a.get("total_tokens") if isinstance(a, dict) else getattr(a, "total_tokens", 0))
+                            or 0
+                        )
+                        for a in (aggregates or ())
+                    )
+                elif isinstance(eval_res, dict):
+                    if isinstance(eval_res.get("aggregates"), list):
+                        total_eval_tokens = sum(
+                            int(a.get("total_tokens") or 0)
+                            for a in eval_res["aggregates"]
+                            if isinstance(a, dict)
+                        )
+                    else:
+                        for s_item in (eval_res.get("summary") or {}).values():
+                            if isinstance(s_item, dict):
+                                total_eval_tokens += int(s_item.get("total_tokens") or 0)
                 rate_limiter.record_token_usage(x_tenant_id, total_eval_tokens)
                 eval_tokens_settled = True
             except asyncio.CancelledError:
