@@ -618,7 +618,7 @@ class SessionStore:
         with self._connect(immediate=True) as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO approval_requests(
+                INSERT INTO approval_requests(
                     id, session_id, run_id, step, tool_call_id, tool_name,
                     arguments_json, reason, risk_level, status, comment, created_at, resolved_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, NULL)
@@ -650,7 +650,7 @@ class SessionStore:
                 """
                 UPDATE approval_requests
                 SET status = ?, comment = ?, resolved_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'pending'
                 """,
                 (status, comment, now, approval_id),
             )

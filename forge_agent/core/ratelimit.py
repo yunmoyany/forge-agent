@@ -62,6 +62,9 @@ class TenantRateLimiter:
         self._rpm_buckets: dict[str, _Bucket] = {}
         self._tpm_buckets: dict[str, _Bucket] = {}
         self._reserved_tpm: dict[str, deque[float]] = {}
+        # Overflow tenants settle TPM against overflow bucket via their own per-tenant FIFO reservation queues.
+        self._overflow_tenants: dict[str, None] = {}
+        self._overflow_reserved_by_tenant: dict[str, deque[float]] = {}
         now = time.monotonic()
         # Shared overflow bucket prevents tenant-ID spray from evicting actively throttled tenants
         self._overflow_rpm = _Bucket(
@@ -131,7 +134,19 @@ class TenantRateLimiter:
         if tid in self._rpm_buckets:
             return self._rpm_buckets[tid], self._tpm_buckets[tid], self._reserved_tpm[tid], tid
         if not self._try_evict_unconstrained(now):
-            return self._overflow_rpm, self._overflow_tpm, self._overflow_reserved, tid
+            # Track overflow tenant with its OWN reservation queue so post-run settlement never mixes FIFO.
+            self._overflow_tenants.pop(tid, None)
+            self._overflow_tenants[tid] = None
+            max_tracked = max(64, self.max_tenants * 4)
+            while len(self._overflow_tenants) > max_tracked:
+                oldest_tid, _ = next(iter(self._overflow_tenants.items()))
+                self._overflow_tenants.pop(oldest_tid, None)
+                self._overflow_reserved_by_tenant.pop(oldest_tid, None)
+            rq = self._overflow_reserved_by_tenant.get(tid)
+            if rq is None:
+                rq = deque(maxlen=64)
+                self._overflow_reserved_by_tenant[tid] = rq
+            return self._overflow_rpm, self._overflow_tpm, rq, tid
         self._rpm_buckets[tid] = _Bucket(
             capacity=float(self.rpm_limit),
             refill_per_sec=self.rpm_limit / 60.0,
@@ -174,9 +189,22 @@ class TenantRateLimiter:
         return True, 0.0, "ok"
 
     def record_token_usage(self, tenant_id: str, tokens: int) -> None:
+        """Settle a prior TPM reservation WITHOUT creating new buckets or evicting active tenants."""
         now = time.monotonic()
-        _, tpm, reserved_q, _ = self._get_buckets(tenant_id, now)
+        tid = normalize_tenant_id(tenant_id)
+        if tid in self._rpm_buckets:
+            tpm = self._tpm_buckets[tid]
+            reserved_q = self._reserved_tpm[tid]
+        elif tid in self._overflow_reserved_by_tenant:
+            tpm = self._overflow_tpm
+            reserved_q = self._overflow_reserved_by_tenant[tid]
+        else:
+            # No outstanding reservation (never created or already settled) — never fabricate a bucket.
+            return
         reserved = reserved_q.popleft() if reserved_q else 0.0
+        if tid in self._overflow_reserved_by_tenant and not reserved_q:
+            self._overflow_reserved_by_tenant.pop(tid, None)
+            self._overflow_tenants.pop(tid, None)
         actual = float(max(0, int(tokens)))
         delta = actual - reserved
         if delta > 0:

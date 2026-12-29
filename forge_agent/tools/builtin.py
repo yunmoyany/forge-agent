@@ -1911,13 +1911,16 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     staged = bool(args.get("staged", False))
     max_count = _opt_int(args, "max_count", 25, lo=1, hi=200)
 
-    cmd: list[str] = ["git", "-C", str(ctx.workspace_root)]
+    # `--no-pager` prevents external pager execution; `--no-optional-locks` keeps this read-only tool
+    # from taking/writing `.git/index.lock`; `--no-ext-diff`/`--no-textconv` prevent repo-configured
+    # external diff/textconv commands from executing arbitrary scripts in Plan/read-only mode.
+    cmd: list[str] = ["git", "--no-pager", "--no-optional-locks", "-c", "pager.diff=false", "-C", str(ctx.workspace_root)]
     if action == "status":
         cmd.extend(["status", "--short", "--branch"])
         if safe_rel:
             cmd.extend(["--", safe_rel])
     elif action == "diff":
-        cmd.append("diff")
+        cmd.extend(["diff", "--no-ext-diff", "--no-textconv"])
         if staged:
             cmd.append("--cached")
         if ref:
@@ -1932,7 +1935,7 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
             cmd.extend(["--", safe_rel])
     elif action == "show":
         show_patch = bool(args.get("patch", False))
-        cmd.extend(["show", "--patch" if show_patch else "--stat", ref or "HEAD"])
+        cmd.extend(["show", "--no-ext-diff", "--no-textconv", "--patch" if show_patch else "--stat", ref or "HEAD"])
         if safe_rel:
             cmd.extend(["--", safe_rel])
     elif action == "branch":

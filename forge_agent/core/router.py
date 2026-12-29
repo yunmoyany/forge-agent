@@ -270,6 +270,10 @@ class ModelRouterClient:
                         call_kwargs["prompt_cache_key"] = prompt_cache_key
                     resp = await client.complete(**call_kwargs)
                     self._record_success(idx)
+                    serving_model = str(getattr(resp, "model", "") or getattr(client, "model", "") or "")
+                    if serving_model:
+                        # Keep `model` consistent with `raw_base_url`/`_api_key` after failover.
+                        self.model = serving_model
                     client_ep = str(getattr(client, "raw_base_url", "") or getattr(client, "base_url", "") or "")
                     if not getattr(resp, "endpoint", "") and client_ep:
                         resp.endpoint = client_ep

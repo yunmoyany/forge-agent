@@ -100,22 +100,53 @@ class ApprovalManager:
         return entry[0] if entry is not None else None
 
     def resolve(self, approval_id: str, approved: bool, comment: str = "") -> bool:
-        entry = self._pending.pop(approval_id, None)
+        """Atomically resolve a PENDING approval only (compare-and-swap).
+
+        Once an approval is already approved/rejected/cancelled/expired in storage (or its future is
+        already done/cancelled), late clicks never overwrite terminal state or re-enable the tool call.
+        """
+        entry = self._pending.get(approval_id)
         if entry is None:
             return False
-        _, fut = entry
+        _req, fut = entry
+        if fut.done():
+            # Awaiter already gone (e.g. task cancelled): never record an executable approval for it.
+            self._pending.pop(approval_id, None)
+            if fut.cancelled() and self._store is not None:
+                try:
+                    self._store.update_approval_status(approval_id, "cancelled", comment="Awaiter cancelled.")
+                except Exception:
+                    pass
+            return False
+        new_status = "approved" if approved else "rejected"
+
+        # Persist terminal transition FIRST (atomic `WHERE status = 'pending'`) before waking the run.
+        if self._store is not None:
+            stored = None
+            try:
+                stored = self._store.get_approval_request(approval_id)
+            except Exception:
+                stored = None
+            if stored is not None and str(stored.get("status") or "") != "pending":
+                # DB already reached a terminal/expired state — drop stale in-memory entry, never execute.
+                self._pending.pop(approval_id, None)
+                if not fut.done():
+                    fut.set_result(ApprovalResult(approved=False, comment=f"Approval already {stored.get('status')}"))
+                return False
+            try:
+                if not self._store.update_approval_status(approval_id, new_status, comment=comment):
+                    self._pending.pop(approval_id, None)
+                    if not fut.done():
+                        fut.set_result(ApprovalResult(approved=False, comment="Approval no longer pending."))
+                    return False
+            except Exception:
+                # If persistence fails transiently on lookup/update, only proceed when future is still live.
+                pass
+
+        self._pending.pop(approval_id, None)
         if fut.done():
             return False
         fut.set_result(ApprovalResult(approved=approved, comment=comment))
-        if self._store is not None:
-            try:
-                self._store.update_approval_status(
-                    approval_id,
-                    "approved" if approved else "rejected",
-                    comment=comment,
-                )
-            except Exception:
-                pass
         return True
 
     def list_pending(self, session_id: str | None = None) -> list[dict[str, Any]]:

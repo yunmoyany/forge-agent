@@ -1396,95 +1396,113 @@ class OpenAICompatibleClient:
         if stream is None:
             raise RuntimeError("LLM completion stream was not initialized.")
 
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        structured_reasoning_seen = False
-        think_state = "init"  # "init" | "inside" | "done"
-        think_buf = ""
-        tc_acc: dict[int, dict[str, str]] = {}
-        next_slot = 0
-        index_to_slot: dict[int, int] = {}
-        prompt_tokens = 0
-        completion_tokens = 0
-        cached_tokens = 0
-        cache_reported = False
-        finish_reason = "stop"
-        response_model = ""
+        try:
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            structured_reasoning_seen = False
+            think_state = "init"  # "init" | "inside" | "done"
+            think_buf = ""
+            tc_acc: dict[int, dict[str, str]] = {}
+            next_slot = 0
+            index_to_slot: dict[int, int] = {}
+            prompt_tokens = 0
+            completion_tokens = 0
+            cached_tokens = 0
+            cache_reported = False
+            finish_reason = "stop"
+            response_model = ""
 
-        async def _emit_content(text: str) -> None:
-            if not text:
-                return
-            content_parts.append(text)
-            if on_delta is not None:
-                await on_delta(text)
+            async def _emit_content(text: str) -> None:
+                if not text:
+                    return
+                content_parts.append(text)
+                if on_delta is not None:
+                    await on_delta(text)
 
-        async def _emit_reasoning(text: str) -> None:
-            if not text:
-                return
-            reasoning_parts.append(text)
-            if on_reasoning_delta is not None:
-                await on_reasoning_delta(text)
+            async def _emit_reasoning(text: str) -> None:
+                if not text:
+                    return
+                reasoning_parts.append(text)
+                if on_reasoning_delta is not None:
+                    await on_reasoning_delta(text)
 
-        async for chunk in stream:
-            chunk_model = getattr(chunk, "model", None)
-            if chunk_model:
-                response_model = str(chunk_model)
-            usage = getattr(chunk, "usage", None)
-            if usage is not None:
-                prompt, output, hits, reported = parse_cache_usage(usage)
-                if prompt:
-                    if reported or prompt != prompt_tokens:
-                        cached_tokens, cache_reported = hits, reported
-                    prompt_tokens = prompt
-                completion_tokens = output or completion_tokens
+            async for chunk in stream:
+                chunk_model = getattr(chunk, "model", None)
+                if chunk_model:
+                    response_model = str(chunk_model)
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    prompt, output, hits, reported = parse_cache_usage(usage)
+                    if prompt:
+                        if reported or prompt != prompt_tokens:
+                            cached_tokens, cache_reported = hits, reported
+                        prompt_tokens = prompt
+                    completion_tokens = output or completion_tokens
 
-            if not chunk.choices:
-                continue
-            choice = chunk.choices[0]
-            if choice.finish_reason:
-                finish_reason = choice.finish_reason
-            delta = choice.delta
+                if not chunk.choices:
+                    continue
+                choice = chunk.choices[0]
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+                delta = choice.delta
 
-            # Extract reasoning/thinking deltas across DeepSeek-R1 (`reasoning_content`),
-            # QwQ/OpenRouter (`reasoning`), and Anthropic/Ollama/vLLM proxies (`thinking`).
-            r_delta = (
-                getattr(delta, "reasoning_content", None)
-                or getattr(delta, "reasoning", None)
-                or getattr(delta, "thinking", None)
-            )
-            if not r_delta and hasattr(delta, "model_extra") and isinstance(delta.model_extra, dict):
+                # Extract reasoning/thinking deltas across DeepSeek-R1 (`reasoning_content`),
+                # QwQ/OpenRouter (`reasoning`), and Anthropic/Ollama/vLLM proxies (`thinking`).
                 r_delta = (
-                    delta.model_extra.get("reasoning_content")
-                    or delta.model_extra.get("reasoning")
-                    or delta.model_extra.get("thinking")
+                    getattr(delta, "reasoning_content", None)
+                    or getattr(delta, "reasoning", None)
+                    or getattr(delta, "thinking", None)
                 )
-            if isinstance(r_delta, dict):
-                r_delta = r_delta.get("text") or r_delta.get("thinking") or r_delta.get("content") or ""
-            if r_delta:
-                structured_reasoning_seen = True
-                if think_state == "init" and think_buf:
-                    await _emit_content(think_buf)
-                    think_buf = ""
-                think_state = "done"
-                await _emit_reasoning(str(r_delta))
+                if not r_delta and hasattr(delta, "model_extra") and isinstance(delta.model_extra, dict):
+                    r_delta = (
+                        delta.model_extra.get("reasoning_content")
+                        or delta.model_extra.get("reasoning")
+                        or delta.model_extra.get("thinking")
+                    )
+                if isinstance(r_delta, dict):
+                    r_delta = r_delta.get("text") or r_delta.get("thinking") or r_delta.get("content") or ""
+                if r_delta:
+                    structured_reasoning_seen = True
+                    if think_state == "init" and think_buf:
+                        await _emit_content(think_buf)
+                        think_buf = ""
+                    think_state = "done"
+                    await _emit_reasoning(str(r_delta))
 
-            if delta.content:
-                if think_state == "done":
-                    await _emit_content(delta.content)
-                elif think_state == "init":
-                    think_buf += delta.content
-                    stripped = think_buf.lstrip()
-                    if not stripped:
-                        if len(think_buf) > 16:
+                if delta.content:
+                    if think_state == "done":
+                        await _emit_content(delta.content)
+                    elif think_state == "init":
+                        think_buf += delta.content
+                        stripped = think_buf.lstrip()
+                        if not stripped:
+                            if len(think_buf) > 16:
+                                await _emit_content(think_buf)
+                                think_buf = ""
+                                think_state = "done"
+                        elif "<think>".startswith(stripped) and len(stripped) < len("<think>"):
+                            pass
+                        elif stripped.startswith("<think>"):
+                            think_state = "inside"
+                            after_open = stripped[len("<think>") :]
+                            think_buf = after_open
+                            close_idx = think_buf.find("</think>")
+                            if close_idx != -1:
+                                thought_piece = think_buf[:close_idx]
+                                rest = think_buf[close_idx + len("</think>") :].lstrip("\r\n")
+                                think_buf = ""
+                                think_state = "done"
+                                await _emit_reasoning(thought_piece)
+                                await _emit_content(rest)
+                            elif len(think_buf) > 7:
+                                await _emit_reasoning(think_buf[:-7])
+                                think_buf = think_buf[-7:]
+                        else:
                             await _emit_content(think_buf)
                             think_buf = ""
                             think_state = "done"
-                    elif "<think>".startswith(stripped) and len(stripped) < len("<think>"):
-                        pass
-                    elif stripped.startswith("<think>"):
-                        think_state = "inside"
-                        after_open = stripped[len("<think>") :]
-                        think_buf = after_open
+                    else:  # think_state == "inside"
+                        think_buf += delta.content
                         close_idx = think_buf.find("</think>")
                         if close_idx != -1:
                             thought_piece = think_buf[:close_idx]
@@ -1496,133 +1514,127 @@ class OpenAICompatibleClient:
                         elif len(think_buf) > 7:
                             await _emit_reasoning(think_buf[:-7])
                             think_buf = think_buf[-7:]
-                    else:
-                        await _emit_content(think_buf)
-                        think_buf = ""
-                        think_state = "done"
-                else:  # think_state == "inside"
-                    think_buf += delta.content
-                    close_idx = think_buf.find("</think>")
-                    if close_idx != -1:
-                        thought_piece = think_buf[:close_idx]
-                        rest = think_buf[close_idx + len("</think>") :].lstrip("\r\n")
-                        think_buf = ""
-                        think_state = "done"
-                        await _emit_reasoning(thought_piece)
-                        await _emit_content(rest)
-                    elif len(think_buf) > 7:
-                        await _emit_reasoning(think_buf[:-7])
-                        think_buf = think_buf[-7:]
 
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    tc_index = getattr(tc, "index", None)
-                    tc_id = getattr(tc, "id", None) or ""
-                    if tc_index is not None:
-                        slot = index_to_slot.get(tc_index)
-                        if slot is None:
-                            slot = next_slot
-                            next_slot += 1
-                            index_to_slot[tc_index] = slot
-                        elif tc_id and tc_acc[slot]["id"] and tc_id != tc_acc[slot]["id"]:
-                            slot = next_slot
-                            next_slot += 1
-                            index_to_slot[tc_index] = slot
-                    else:
-                        if not tc_acc or (tc_id and tc_id != tc_acc[next_slot - 1]["id"]):
-                            slot = next_slot
-                            next_slot += 1
+                if delta.tool_calls:
+                    for tc in delta.tool_calls:
+                        tc_index = getattr(tc, "index", None)
+                        tc_id = getattr(tc, "id", None) or ""
+                        if tc_index is not None:
+                            slot = index_to_slot.get(tc_index)
+                            if slot is None:
+                                slot = next_slot
+                                next_slot += 1
+                                index_to_slot[tc_index] = slot
+                            elif tc_id and tc_acc[slot]["id"] and tc_id != tc_acc[slot]["id"]:
+                                slot = next_slot
+                                next_slot += 1
+                                index_to_slot[tc_index] = slot
                         else:
-                            slot = next_slot - 1
-                    entry = tc_acc.setdefault(
-                        slot, {"id": "", "name": "", "arguments": ""}
-                    )
-                    if tc_id:
-                        entry["id"] = tc_id
-                    if tc.function and tc.function.name:
-                        entry["name"] += tc.function.name
-                    if tc.function and tc.function.arguments:
-                        entry["arguments"] += tc.function.arguments
+                            if not tc_acc or (tc_id and tc_id != tc_acc[next_slot - 1]["id"]):
+                                slot = next_slot
+                                next_slot += 1
+                            else:
+                                slot = next_slot - 1
+                        entry = tc_acc.setdefault(
+                            slot, {"id": "", "name": "", "arguments": ""}
+                        )
+                        if tc_id:
+                            entry["id"] = tc_id
+                        if tc.function and tc.function.name:
+                            entry["name"] += tc.function.name
+                        if tc.function and tc.function.arguments:
+                            entry["arguments"] += tc.function.arguments
 
-        if think_buf:
-            if think_state == "inside":
-                await _emit_reasoning(think_buf)
-            else:
-                await _emit_content(think_buf)
+            if think_buf:
+                if think_state == "inside":
+                    await _emit_reasoning(think_buf)
+                else:
+                    await _emit_content(think_buf)
 
-        content = "".join(content_parts)
-        reasoning_content = "".join(reasoning_parts)
+            content = "".join(content_parts)
+            reasoning_content = "".join(reasoning_parts)
 
-        # D2: Dynamically learn structured reasoning capability when observed live
-        if structured_reasoning_seen and reasoning_content and self._wire_reasoning_override is None:
-            self._wire_reasoning_override = True
-            get_model_limits_registry().record_runtime_capability(
-                limits_base_url,
-                self.model,
-                supports_reasoning=True,
-            )
-
-        parsed_calls: list[ToolCall] = []
-        for idx in sorted(tc_acc.keys()):
-            entry = tc_acc[idx]
-            raw_args = entry["arguments"] or "{}"
-            native_dict_ok = False
-            try:
-                native_parsed = json.loads(raw_args)
-                if isinstance(native_parsed, dict):
-                    native_dict_ok = True
-                    args_dict: dict[str, Any] = native_parsed
-                    ok = True
-            except json.JSONDecodeError:
-                pass
-            if not native_dict_ok:
-                args_dict, ok = repair_tool_arguments_json(raw_args)
-
-            if native_dict_ok:
-                wire_raw_args = raw_args
-            elif ok:
-                wire_raw_args = json.dumps(args_dict, ensure_ascii=False)
-            else:
-                wire_raw_args = "{}"
-
-            parsed_calls.append(
-                ToolCall(
-                    id=entry["id"] or f"call_{uuid.uuid4().hex[:8]}",
-                    name=entry["name"],
-                    arguments=args_dict,
-                    raw_arguments=wire_raw_args,
+            # D2: Dynamically learn structured reasoning capability when observed live
+            if structured_reasoning_seen and reasoning_content and self._wire_reasoning_override is None:
+                self._wire_reasoning_override = True
+                get_model_limits_registry().record_runtime_capability(
+                    limits_base_url,
+                    self.model,
+                    supports_reasoning=True,
                 )
-            )
 
-        latency_ms = int((time.perf_counter() - start) * 1000)
-        # Self-heal stale probed/calibrated limits using server-reported usage (before client rough estimates)
-        if prompt_tokens > 0 or completion_tokens > 0:
-            observe_limits_from_usage(
-                limits_base_url,
-                self.model,
+            parsed_calls: list[ToolCall] = []
+            for idx in sorted(tc_acc.keys()):
+                entry = tc_acc[idx]
+                raw_args = entry["arguments"] or "{}"
+                native_dict_ok = False
+                try:
+                    native_parsed = json.loads(raw_args)
+                    if isinstance(native_parsed, dict):
+                        native_dict_ok = True
+                        args_dict: dict[str, Any] = native_parsed
+                        ok = True
+                except json.JSONDecodeError:
+                    pass
+                if not native_dict_ok:
+                    args_dict, ok = repair_tool_arguments_json(raw_args)
+
+                if native_dict_ok:
+                    wire_raw_args = raw_args
+                elif ok:
+                    wire_raw_args = json.dumps(args_dict, ensure_ascii=False)
+                else:
+                    wire_raw_args = "{}"
+
+                parsed_calls.append(
+                    ToolCall(
+                        id=entry["id"] or f"call_{uuid.uuid4().hex[:8]}",
+                        name=entry["name"],
+                        arguments=args_dict,
+                        raw_arguments=wire_raw_args,
+                    )
+                )
+
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            # Self-heal stale probed/calibrated limits using server-reported usage (before client rough estimates)
+            if prompt_tokens > 0 or completion_tokens > 0:
+                observe_limits_from_usage(
+                    limits_base_url,
+                    self.model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )
+            if prompt_tokens == 0:
+                prompt_tokens = _rough_messages_tokens(messages)
+                if tools:
+                    prompt_tokens += _rough_tokens(json.dumps(tools, ensure_ascii=False))
+            if completion_tokens == 0:
+                completion_tokens = _rough_tokens(
+                    reasoning_content + content + json.dumps(tc_acc, ensure_ascii=False)
+                )
+
+            return LLMResponse(
+                content=content,
+                tool_calls=parsed_calls,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                cached_tokens=cached_tokens,
+                cache_reported=cache_reported,
+                latency_ms=latency_ms,
+                model=self.model,
+                finish_reason=finish_reason,
+                reasoning_content=reasoning_content,
+                response_model=response_model,
+                endpoint=self.base_url,
             )
-        if prompt_tokens == 0:
-            prompt_tokens = _rough_messages_tokens(messages)
-            if tools:
-                prompt_tokens += _rough_tokens(json.dumps(tools, ensure_ascii=False))
-        if completion_tokens == 0:
-            completion_tokens = _rough_tokens(
-                reasoning_content + content + json.dumps(tc_acc, ensure_ascii=False)
-            )
-
-        return LLMResponse(
-            content=content,
-            tool_calls=parsed_calls,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cached_tokens=cached_tokens,
-            cache_reported=cache_reported,
-            latency_ms=latency_ms,
-            model=self.model,
-            finish_reason=finish_reason,
-            reasoning_content=reasoning_content,
-            response_model=response_model,
-            endpoint=self.base_url,
-        )
+        finally:
+            # Close SSE stream on cancellation or callback error so HTTP connections are released cleanly.
+            closer = getattr(stream, "close", None)
+            if callable(closer):
+                try:
+                    res = closer()
+                    import inspect as _inspect
+                    if _inspect.isawaitable(res):
+                        await res
+                except BaseException:
+                    pass

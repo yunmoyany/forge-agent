@@ -138,6 +138,19 @@
 
 **验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_sandbox_and_web_fetch.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **114 题**，110 → 114）。本地 Windows 环境实测 **3 passed, 1 skipped**（Docker 用例因本机 Docker 守护进程未启动按条件跳过，20.41s），同时前序 `test_live_api_v61_audit_hardening.py` 4 题本地真 API 回归 **4 passed in 94.77s**；腾讯云 `tx4c4g` Linux 真实 Docker 守护进程环境下以 `suite="live"`、`target="tests/test_live_api_v61_sandbox_and_web_fetch.py"` 完整实跑本文件 4 题（Docker 题 0 跳过，含外部同名容器保护、CapEff=0、`--network=none` 隔离、超时清理与容器内 LLM `run_bash`），运行 ID **`tr_20261229_103214_55428c`**，commit `32a134d8`，结果 **`4 passed in 46.96s`**（`exit_code=0`）。真实云端题库由 **110 → 114 题**。
 
+## 第 6 路专项深查：Git 工具参数/外部命令注入、HITL 审批状态机、模型流式/路由与限流结算（114 → 118 题真 API）
+
+**背景**　在前 5 路（主循环/上下文、Harbor/测试服、多代理/编排、快照/规则/诊断、沙箱/`web_fetch`/MCP）之外，对尚未地毯式审计的交叉面做专项深查：Git/补丁工具外部命令与参数注入、HITL 审批持久化状态机、OpenAI 兼容流式连接释放与 `ModelRouterClient` 故障切换一致性、多租户限流器结算与 FastAPI 配额/审批端点。全程仅用真实云端 API（阿里云 `deepseek-v4.1-flash-1214`）验收。
+
+**核心缺陷（前两项已在本机临时仓库中实证复现）与修复**
+1. **P1 `git_inspect` 只读工具外部命令 RCE（已复现）**：`forge_agent/tools/builtin.py` 的 `_git_inspect` 执行 `git diff` / `git show --patch` 时未传 `--no-ext-diff --no-textconv`，`.git/config` 的 `diff.external` / `textconv` 配置的任意外部脚本会在 Plan 只读模式、零审批情况下被直接执行（实测 marker 文件被外部脚本写入）。修复后强制加 `--no-ext-diff --no-textconv`，同时加 `--no-pager`（阻止外部 pager 执行）和 `--no-optional-locks`（只读工具不再写 `.git/index.lock`）；原有 `ref` 前导 `-` 与秘钥路径拦截保持不变。
+2. **P1 HITL 已失效审批可被迟到的 `resolve` 覆盖为 `approved` 并执行（已复现）**：原 `ApprovalManager.resolve` 先把内存 Future 设为通过、再写库，且 `store.update_approval_status` 的 SQL 只有 `WHERE id = ?` 没有 `status='pending'` 条件，已 `expired` 的审批被迟到点击直接改回 `approved`（实测返回 True、Future 得到 approved=True、DB 变 approved）。修复：`update_approval_status` 改为原子 CAS（`WHERE id = ? AND status = 'pending'`）；`record_approval_request` 改用普通 `INSERT` 避免 `OR REPLACE` 覆盖已有状态行；`resolve` 在写库前检查 `fut.done()`/`cancelled()`、先读库确认仍为 `pending` 再执行 CAS，CAS 失败或 DB 已终态时清理 `_pending` 并将原 Future 以 `approved=False` 唤醒（保证工具不会执行），不写库时同步拒绝已完成的 Future；`loop.py` 的 `finally` 增加 `self.approvals.cancel_for_run(run_id)` 兜底，确保 `run()` 以任意路径退出后都不会残留内存或数据库中的 `pending` 审批。
+3. **P2 `llm.py` 流式连接取消时未显式关闭**：流消费块原先没有 `try/finally`，调用方取消任务、`wait_for` 超时或 `on_delta` 回调抛错时 `stream` 不会被关闭，底层 SSE/httpx 连接泄漏。现用 `try...finally` 包裹流消费与返回段，`finally` 中 `await stream.close()` 释放响应连接回连接池。
+4. **P2 `ModelRouterClient` 故障切换后 `model` 与端点/密钥不一致**：切到备用客户端成功时只更新了 `raw_base_url` 和 `_api_key` 却保留主模型的 `self.model`。现在成功响应时用服务模型的名称同步 `self.model`，与 `raw_base_url`/`_api_key` 保持一致。
+5. **P2 `TenantRateLimiter.record_token_usage` 事后结算制造幽灵桶并错配溢出预留**：事后记账原来调用 `_get_buckets` 会新建或驱逐桶；当租户在溢出桶（`_overflow_tpm`）中预留 TPM 后，事后结算却拿到新建的常规桶导致溢出预留无人结算、新桶被误扣款。现事后记账只做只读查找（无预留直接返回，绝不建桶/驱逐桶），并为每个溢出租户维护独立 FIFO 预留队列，精确扣回/退回对应的 `_overflow_tpm`。
+
+**验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_gateway_hitl_git_tenant.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **118 题**，114 → 118）。本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4 passed in 18.30s**（覆盖真实外部 diff/textconv 脚本注入拦截 + Plan 模式 LLM Diff 分析、真实 HTTP 审批 REST 暂停/恢复 + 重复点击/过期点击 409/CAS 拒绝 + 崩溃零残留、真实流取消触发 `stream.close()` + 连接池恢复请求 + 真实模型 404/400 触发 Router Failover 一致性、溢出桶结算与 FastAPI `X-Tenant-Id` 规范化配额下真实 LLM 运行）；既有 v0.57 + v0.58 共 8 题本地真 API 回归 **8 passed in 125.90s**（8/8 全绿）。腾讯云 `tx4c4g` 复验运行编号见补充记录。
+
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（含全局工程铁律、SQLite 聚合查询、REST 契约、原生 SVG 观测台、Harbor 消融对照、无头 CI/PR 机器人、1.0 准出标准与可直接复制给其他 AI 模型执行的启动提示词）。

@@ -2164,4 +2164,9 @@ class AgentHarness:
                 estimated_cost_usd=total_cost_usd,
             )
         finally:
+            # Safety net: a finished run must never leave actionable HITL approvals in memory or in SQLite.
+            try:
+                self.approvals.cancel_for_run(run_id)
+            except Exception:
+                pass
             await get_process_manager().cleanup_run(run_id)
