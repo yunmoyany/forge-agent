@@ -648,11 +648,15 @@ async def test_cancelled_error_propagates_and_recovers_usage(monkeypatch: pytest
             async def aclose(self) -> None:
                 return None
 
+        def _fake_build_role_clients(self: Any, **kwargs: Any) -> tuple[dict[str, Any], list[Any]]:
+            inst = _FakeLLM()
+            return {"main": inst}, [inst]
+
         monkeypatch.setattr(bridge_mod, "assemble_harness", _fake_assemble_harness)
         monkeypatch.setattr(
             bridge_mod.RuntimeLLMConfig,
-            "build_client",
-            lambda self, **kwargs: _FakeLLM(),
+            "build_role_clients",
+            _fake_build_role_clients,
         )
 
         ctx = SimpleNamespace(
