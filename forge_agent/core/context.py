@@ -1101,7 +1101,13 @@ class ContextManager:
         return ""
 
     @staticmethod
-    def _task_snapshot(store: SessionStore, session_id: str, older: list[dict[str, Any]]) -> str:
+    def _task_snapshot(
+        store: SessionStore,
+        session_id: str,
+        older: list[dict[str, Any]],
+        *,
+        max_total_chars: int = 2400,
+    ) -> str:
         # Exclude context_compaction rows whose late-inserted MAX(seq)+1 exceeds retained active user turns!
         non_summary_seqs = [
             int(m["seq"])
@@ -1114,11 +1120,34 @@ class ContextManager:
         requests = store.archived_requests(session_id, max(non_summary_seqs))
         if not requests:
             return ""
-        lines = ["Archived requests (historical excerpts, later corrections take precedence):"]
-        for row in requests:
-            text = row["head"] + (" … " + row["tail"] if row["tail"] else "")
-            lines.append(f'#{row["seq"]} {text.strip()}')
-        return "\n".join(lines)
+
+        def _compact_excerpt(row: dict[str, Any], head_cap: int, tail_cap: int) -> str:
+            h = " ".join(str(row.get("head") or "").split())
+            t = " ".join(str(row.get("tail") or "").split())
+            if t:
+                h_trim = h[:head_cap].rstrip()
+                t_trim = t[-tail_cap:].lstrip()
+                return f"{h_trim} … {t_trim}"
+            if len(h) <= head_cap + tail_cap:
+                return h
+            return f"{h[:head_cap].rstrip()} … {h[-tail_cap:].lstrip()}"
+
+        header = "Archived requests (historical excerpts, later corrections take precedence):"
+        # Always preserve the initial request (#1) and as many recent archived requests as fit within `max_total_chars`.
+        first_row = requests[0]
+        first_line = f'#{first_row["seq"]} {_compact_excerpt(first_row, 420, 220)}'
+        budget = max(400, max_total_chars - len(header) - len(first_line) - 2)
+        tail_lines: list[str] = []
+        used = 0
+        for row in reversed(requests[1:]):
+            ln = f'#{row["seq"]} {_compact_excerpt(row, 240, 140)}'
+            add = len(ln) + 1
+            if used + add > budget:
+                break
+            tail_lines.append(ln)
+            used += add
+        tail_lines.reverse()
+        return "\n".join([header, first_line, *tail_lines])
 
     @staticmethod
     def _format_tool_calls_brief(tool_calls: list[dict[str, Any]]) -> str:

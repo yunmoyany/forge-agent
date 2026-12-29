@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import time
 import uuid
@@ -11,7 +12,18 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 from urllib.parse import urlparse
 
-from openai import AsyncOpenAI, BadRequestError, DefaultAsyncHttpxClient, Timeout
+import httpx
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    BadRequestError,
+    DefaultAsyncHttpxClient,
+    InternalServerError,
+    RateLimitError,
+    Timeout,
+)
 
 
 @dataclass(slots=True)
@@ -194,8 +206,16 @@ def estimate_llm_cost_usd(
         return 0.0
     uncached_prompt = max(0, prompt_tokens - cached_tokens)
     # (input_per_1M, cache_hit_per_1M, output_per_1M)
+    low_url = (base_url or "").lower()
     if "deepseek" in m and ("reasoner" in m or "r1" in m):
         in_rate, cache_rate, out_rate = 0.55, 0.14, 2.19
+    elif (
+        "deepseek-v4" in m
+        and "flash" in m
+        and any(h in low_url for h in ("qianwen", "dashscope", "aliyun"))
+    ):
+        # Alibaba Cloud Qianwen platform published deepseek-v4.1-flash idle rate (~¥1 / ¥0.02 / ¥4 per 1M)
+        in_rate, cache_rate, out_rate = 0.14, 0.0028, 0.56
     elif "deepseek" in m:
         in_rate, cache_rate, out_rate = 0.27, 0.07, 1.10
     elif "claude" in m and "haiku" in m:
@@ -672,42 +692,59 @@ _OVERFLOW_ERROR_CODES = frozenset({
 
 def is_context_overflow_error(exc: BaseException) -> bool:
     """Detect provider context-window / maximum-token overflow errors across cloud and local APIs."""
-    status_code = getattr(exc, "status_code", None)
-    if status_code is None:
-        resp = getattr(exc, "response", None)
-        status_code = getattr(resp, "status_code", None) if resp is not None else None
-    if status_code == 429:
-        return False
-    if status_code == 413:
-        return True
+    # Walk exception cause chain (e.g. ModelRouterClient wrapping BadRequestError in RuntimeError)
+    seen: set[int] = set()
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(chain) < 4:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
 
-    texts: list[str] = [str(exc).lower()]
+    for item in chain:
+        status_code = getattr(item, "status_code", None)
+        if status_code is None:
+            resp = getattr(item, "response", None)
+            status_code = getattr(resp, "status_code", None) if resp is not None else None
+        if status_code == 429:
+            return False
+        if status_code == 413:
+            return True
+
+    texts: list[str] = []
     codes: list[str] = []
-    for attr in ("code", "type"):
-        val = getattr(exc, attr, None)
-        if val is not None and val != "":
-            codes.append(str(val).lower())
+    for item in chain:
+        texts.append(str(item).lower())
+        for attr in ("code", "type"):
+            val = getattr(item, attr, None)
+            if val is not None and val != "":
+                codes.append(str(val).lower())
 
-    body = getattr(exc, "body", None)
-    if isinstance(body, str) and body:
-        texts.append(body.lower())
-    elif isinstance(body, dict):
-        err = body.get("error") if isinstance(body.get("error"), dict) else body
-        for k in ("code", "type"):
-            v = err.get(k)
-            if v is not None and v != "":
-                codes.append(str(v).lower())
-        for k in ("message", "detail", "error_msg"):
-            v = err.get(k)
-            if v:
-                texts.append(str(v).lower())
-        meta = err.get("metadata")
-        if isinstance(meta, dict):
-            raw = meta.get("raw")
-            if isinstance(raw, str) and raw:
-                texts.append(raw.lower())
-            elif isinstance(raw, dict):
-                texts.append(json.dumps(raw, ensure_ascii=False).lower())
+        body = getattr(item, "body", None)
+        if isinstance(body, str) and body:
+            texts.append(body.lower())
+        elif isinstance(body, dict):
+            err = body.get("error") if isinstance(body.get("error"), dict) else body
+            for k in ("code", "type"):
+                v = err.get(k)
+                if v is not None and v != "":
+                    codes.append(str(v).lower())
+            for k in ("message", "detail", "error_msg"):
+                v = err.get(k)
+                if v:
+                    texts.append(str(v).lower())
+            meta = err.get("metadata")
+            if isinstance(meta, dict):
+                raw = meta.get("raw")
+                if isinstance(raw, str) and raw:
+                    texts.append(raw.lower())
+                elif isinstance(raw, dict):
+                    texts.append(json.dumps(raw, ensure_ascii=False).lower())
+        resp = getattr(item, "response", None)
+        if resp is not None:
+            rtxt = getattr(resp, "text", None)
+            if isinstance(rtxt, str) and rtxt:
+                texts.append(rtxt[:2000].lower())
                 raw_err = raw.get("error") if isinstance(raw.get("error"), dict) else raw
                 for k in ("code", "type"):
                     v = raw_err.get(k)
@@ -937,6 +974,8 @@ class OpenAICompatibleClient:
         temperature: float = 0.1,
         completions_path: str | None = None,
         max_tokens: int | None = None,
+        max_transient_retries: int = 2,
+        transient_backoff_sec: float = 0.8,
     ) -> None:
         from forge_agent.core.providers import (
             DEFAULT_COMPLETIONS_PATH,
@@ -978,7 +1017,10 @@ class OpenAICompatibleClient:
         self._disable_stream_options: bool = False
         self._disable_temperature: bool = False
         self._disable_anthropic_cache: bool = False
+        self._disable_prompt_cache_key: bool = False
         self._use_max_completion_tokens: bool = is_reasoning_only_temp_model(clean_model)
+        self.max_transient_retries: int = max(0, int(max_transient_retries))
+        self.transient_backoff_sec: float = max(0.0, float(transient_backoff_sec))
 
         stream_timeout = Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
         http_client = None
@@ -999,6 +1041,22 @@ class OpenAICompatibleClient:
             http_client=http_client,
             max_retries=0,
         )
+
+    def _compute_transient_delay(self, exc: BaseException, attempt: int) -> float:
+        """Compute bounded jittered backoff delay (respecting Retry-After header up to 15s)."""
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_ra = headers.get("retry-after") or headers.get("Retry-After")
+            if raw_ra is not None:
+                try:
+                    return max(0.0, min(15.0, float(str(raw_ra).strip())))
+                except ValueError:
+                    pass
+        if self.transient_backoff_sec <= 0:
+            return 0.0
+        base = self.transient_backoff_sec * (2**attempt)
+        return min(15.0, base * random.uniform(0.75, 1.25))
 
     async def aclose(self) -> None:
         """Close the underlying AsyncOpenAI / httpx connection pool cleanly."""
@@ -1101,7 +1159,7 @@ class OpenAICompatibleClient:
             kwargs[out_param] = resolved_max_tokens
 
         clean_cache_key = (prompt_cache_key or "").strip() if isinstance(prompt_cache_key, str) else ""
-        if clean_cache_key and _is_direct_openai_url(self.base_url):
+        if clean_cache_key and not self._disable_prompt_cache_key and _is_direct_openai_url(self.base_url):
             kwargs["extra_body"] = {"prompt_cache_key": clean_cache_key}
 
         if tools:
@@ -1111,7 +1169,9 @@ class OpenAICompatibleClient:
             kwargs["tool_choice"] = "auto"
 
         stream: Any = None
-        for _attempt in range(4):
+        param_retries = 0
+        transient_retries = 0
+        while True:
             try:
                 stream = await self._client.chat.completions.create(**kwargs)
                 break
@@ -1126,8 +1186,9 @@ class OpenAICompatibleClient:
                 # surface immediately so AgentHarness can run emergency compaction or strip images cleanly.
                 if is_context_overflow_error(exc) or is_vision_unsupported_error(exc):
                     raise
-                if _attempt >= 3:
+                if param_retries >= 3:
                     raise
+                param_retries += 1
                 # Some OpenAI-compatible gateways reject stream_options, temperature (o-series/R1/GPT-5),
                 # reasoning_content, prompt_cache_key, max_tokens/max_completion_tokens, or structured cache_control
                 # — and strict gateways often report only one unsupported parameter per 400 response.
@@ -1212,6 +1273,7 @@ class OpenAICompatibleClient:
                     extra = dict(kwargs["extra_body"])
                     if "prompt_cache_key" in extra:
                         extra.pop("prompt_cache_key", None)
+                        self._disable_prompt_cache_key = True
                         if extra:
                             kwargs["extra_body"] = extra
                         else:
@@ -1263,6 +1325,27 @@ class OpenAICompatibleClient:
 
                 if not retried_change:
                     raise
+            except (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError, httpx.RemoteProtocolError) as exc:
+                if transient_retries >= self.max_transient_retries:
+                    raise
+                delay = self._compute_transient_delay(exc, transient_retries)
+                transient_retries += 1
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            except APIStatusError as exc:
+                calibrate_limits_from_error(exc, model=self.model, base_url=limits_base_url)
+                try:
+                    setattr(exc, "_forge_calibrated", True)
+                except Exception:
+                    pass
+                status = getattr(exc, "status_code", None)
+                if status in {429, 500, 502, 503, 504} and transient_retries < self.max_transient_retries:
+                    delay = self._compute_transient_delay(exc, transient_retries)
+                    transient_retries += 1
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                raise
             except Exception as exc:
                 calibrate_limits_from_error(exc, model=self.model, base_url=limits_base_url)
                 try:
@@ -1270,7 +1353,8 @@ class OpenAICompatibleClient:
                 except Exception:
                     pass
                 raise
-        assert stream is not None
+        if stream is None:
+            raise RuntimeError("LLM completion stream was not initialized.")
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []

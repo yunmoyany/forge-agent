@@ -25,8 +25,23 @@ _SCRUBBED_ENV_KEYS = frozenset(
     {
         "FORGE_ENCRYPTION_KEY",
         "FORGE_API_TOKEN",
+        "FORGE_AUTH_TOKEN",
+        "FORGE_RUNNER_TOKEN",
         "OPENAI_API_KEY",
         "FORGE_FALLBACK_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "MOONSHOT_API_KEY",
+        "ZHIPU_API_KEY",
+        "ARK_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "GROQ_API_KEY",
+        "TOGETHER_API_KEY",
+        "FIREWORKS_API_KEY",
     }
 )
 

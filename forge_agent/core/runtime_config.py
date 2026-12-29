@@ -548,6 +548,7 @@ class RuntimeLLMConfig:
             temperature=self.temperature,
             completions_path=creds["completions_path"],
             max_tokens=self._settings.forge_max_output_tokens,
+            max_transient_retries=0,
         )
         fallbacks: list[LLMClient] = []
         if self.fallback_base_url and self.fallback_model:
@@ -571,9 +572,17 @@ class RuntimeLLMConfig:
                         temperature=self.temperature,
                         completions_path=fb_completions_path,
                         max_tokens=self._settings.forge_max_output_tokens,
+                        max_transient_retries=0,
                     )
                 )
-        return ModelRouterClient(primary=primary, fallbacks=fallbacks, max_retries_per_provider=1)
+        retries = 1 if fallbacks else 2
+        backoff = 0.4 if fallbacks else 0.8
+        return ModelRouterClient(
+            primary=primary,
+            fallbacks=fallbacks,
+            max_retries_per_provider=retries,
+            base_backoff_sec=backoff,
+        )
 
     async def test_connection(
         self,

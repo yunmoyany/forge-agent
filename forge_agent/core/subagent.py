@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
 import time
 import uuid
@@ -738,12 +739,17 @@ class ExplorerSubagent:
         prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
         last_prompt_tokens: int | None = None
 
+        complete_sig = inspect.signature(self.llm.complete)
+
         async def _complete_with_overflow_recovery(
             msgs: list[dict[str, Any]],
             tools: list[dict[str, Any]],
         ) -> LLMResponse:
+            call_kwargs: dict[str, Any] = {"messages": msgs, "tools": tools}
+            if "prompt_cache_key" in complete_sig.parameters:
+                call_kwargs["prompt_cache_key"] = f"forge:exp:{sub_id}"
             try:
-                return await self.llm.complete(messages=msgs, tools=tools)
+                return await self.llm.complete(**call_kwargs)
             except Exception as exc:
                 err_ep = (
                     _opt_str(self.llm, "last_error_base_url")
@@ -782,7 +788,7 @@ class ExplorerSubagent:
                 )
                 if not reduced:
                     raise
-                return await self.llm.complete(messages=msgs, tools=tools)
+                return await self.llm.complete(**call_kwargs)
 
         child_tool_ctx = ToolContext(
             workspace_root=workspace_root,
@@ -1498,12 +1504,17 @@ class WorkerSubagent:
             prune_state: dict[str, Any] = {"pruned_until": 3, "pruned_delta": 0}
             last_prompt_tokens: int | None = None
 
+            complete_sig = inspect.signature(self.llm.complete)
+
             async def _complete_with_overflow_recovery(
                 msgs: list[dict[str, Any]],
                 tools: list[dict[str, Any]],
             ) -> LLMResponse:
+                call_kwargs: dict[str, Any] = {"messages": msgs, "tools": tools}
+                if "prompt_cache_key" in complete_sig.parameters:
+                    call_kwargs["prompt_cache_key"] = f"forge:wrk:{sub_id}"
                 try:
-                    return await self.llm.complete(messages=msgs, tools=tools)
+                    return await self.llm.complete(**call_kwargs)
                 except Exception as exc:
                     err_ep = (
                         _opt_str(self.llm, "last_error_base_url")
@@ -1544,7 +1555,7 @@ class WorkerSubagent:
                     )
                     if not reduced:
                         raise
-                    return await self.llm.complete(messages=msgs, tools=tools)
+                    return await self.llm.complete(**call_kwargs)
 
             child_ctx = ToolContext(
                 workspace_root=workspace_root,

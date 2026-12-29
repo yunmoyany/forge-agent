@@ -680,18 +680,26 @@ _ERR_MAX_OUTPUT_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def _flatten_error_text(exc: BaseException) -> str:
-    parts: list[str] = [str(exc)]
-    body = getattr(exc, "body", None)
-    if body is not None:
-        try:
-            parts.append(json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else str(body))
-        except Exception:
-            parts.append(str(body))
-    resp = getattr(exc, "response", None)
-    if resp is not None:
-        txt = getattr(resp, "text", None)
-        if isinstance(txt, str) and txt:
-            parts.append(txt[:2000])
+    parts: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 4:
+        seen.add(id(cur))
+        depth += 1
+        parts.append(str(cur))
+        body = getattr(cur, "body", None)
+        if body is not None:
+            try:
+                parts.append(json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else str(body))
+            except Exception:
+                parts.append(str(body))
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            txt = getattr(resp, "text", None)
+            if isinstance(txt, str) and txt:
+                parts.append(txt[:2000])
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
     return "\n".join(parts)
 
 

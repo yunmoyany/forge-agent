@@ -594,17 +594,18 @@ class AgentHarness:
                 complete_sig = inspect.signature(self.llm.complete)
 
                 async def _invoke_llm(msgs_payload: list[dict[str, Any]]) -> Any:
+                    call_kwargs: dict[str, Any] = {
+                        "messages": msgs_payload,
+                        "tools": tool_schemas,
+                        "on_delta": on_delta,
+                    }
                     if "on_reasoning_delta" in complete_sig.parameters:
-                        return await self.llm.complete(
-                            messages=msgs_payload,
-                            tools=tool_schemas,
-                            on_delta=on_delta,
-                            on_reasoning_delta=on_reasoning_delta,
-                            **({"on_stream_reset": on_stream_reset} if "on_stream_reset" in complete_sig.parameters else {}),
-                        )
-                    return await self.llm.complete(
-                        messages=msgs_payload, tools=tool_schemas, on_delta=on_delta
-                    )
+                        call_kwargs["on_reasoning_delta"] = on_reasoning_delta
+                    if "on_stream_reset" in complete_sig.parameters:
+                        call_kwargs["on_stream_reset"] = on_stream_reset
+                    if "prompt_cache_key" in complete_sig.parameters:
+                        call_kwargs["prompt_cache_key"] = f"forge:{session_id}"
+                    return await self.llm.complete(**call_kwargs)
 
                 try:
                     llm_resp = await _invoke_llm(llm_messages)
@@ -801,7 +802,8 @@ class AgentHarness:
                             except Exception as retry_exc:
                                 if stage_idx == 1 or not is_context_overflow_error(retry_exc):
                                     raise
-                    assert llm_resp is not None
+                    if llm_resp is None:
+                        raise RuntimeError("LLM completion failed to recover after context overflow compaction.")
                 step_tokens = llm_resp.prompt_tokens + llm_resp.completion_tokens
                 total_tokens += step_tokens
                 total_prompt_tokens += llm_resp.prompt_tokens

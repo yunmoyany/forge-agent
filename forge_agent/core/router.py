@@ -340,7 +340,8 @@ class ModelRouterClient:
                             )
                         await asyncio.sleep(delay)
 
-        assert last_exc is not None
+        if last_exc is None:
+            raise RuntimeError(f"All {len(self.clients)} LLM providers failed without an error detail.")
         raise RuntimeError(
             f"All {len(self.clients)} LLM providers failed. Last error: {type(last_exc).__name__}: {last_exc}"
         ) from last_exc
