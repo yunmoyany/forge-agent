@@ -43,6 +43,25 @@ def _truncate_head_tail(raw: str, max_chars: int) -> str:
     return raw[:head_len].rstrip() + _MIDDLE_TRUNC_MARKER + raw[-tail_len:].lstrip()
 
 
+def _read_text_bounded(path: Path, max_chars: int) -> str:
+    """Read a regular file with a hard byte budget (head+tail for oversized files) to avoid unbounded RAM use."""
+    try:
+        size = path.stat().st_size
+        budget = max(65_536, max(1, max_chars) * 8)
+        with path.open("rb") as fh:
+            if size <= budget:
+                data = fh.read(budget + 1)
+            else:
+                half = budget // 2
+                head = fh.read(half)
+                fh.seek(max(0, size - half))
+                tail = fh.read(half)
+                data = head + b"\n" + tail
+        return data.decode("utf-8", errors="replace")
+    except (OSError, ValueError):
+        return ""
+
+
 def load_layered_memory(
     workspace_root: Path,
     *,
@@ -53,27 +72,37 @@ def load_layered_memory(
     """Load global user memory (`~/.forge/FORGE.md`) + project memory (`FORGE.md`/`AGENTS.md`).
 
     Frozen once per session by ContextManager so KV-Cache prefixes remain byte-identical.
+    Project memory symlinks resolving OUTSIDE the workspace (or onto secret files such as `.env`) are skipped
+    so they cannot silently inject external secrets into the static system prompt without tool hooks.
     """
+    from forge_agent.core.hooks import matches_denied_secret_path
+
     sections: list[str] = []
 
     g_path = resolve_global_memory_path(global_memory_path)
     if g_path.is_file():
-        try:
-            g_raw = g_path.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            g_raw = ""
+        g_raw = _read_text_bounded(g_path, max_global_chars).strip()
         if g_raw:
             clipped = _truncate_head_tail(g_raw, max_global_chars)
             sections.append(f"[Global User Memory (~/.forge/FORGE.md)]\n{clipped}")
 
     if workspace_root.exists():
+        try:
+            ws_resolved = workspace_root.resolve()
+        except (OSError, RuntimeError):
+            ws_resolved = workspace_root.absolute()
         for fname in ("FORGE.md", "AGENTS.md"):
             candidate = workspace_root / fname
             if candidate.is_file():
                 try:
-                    raw = candidate.read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
+                    resolved = candidate.resolve()
+                    resolved.relative_to(ws_resolved)
+                except (OSError, ValueError, RuntimeError):
+                    # Symlink escapes workspace root — never inject its target into the system prompt.
                     continue
+                if matches_denied_secret_path(str(candidate), resolved_path=resolved):
+                    continue
+                raw = _read_text_bounded(resolved, max_project_chars).strip()
                 if not raw:
                     continue
                 clipped = _truncate_head_tail(raw, max_project_chars)

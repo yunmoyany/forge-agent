@@ -19,6 +19,7 @@ import shlex
 import sys
 import time
 import tomllib
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -232,7 +233,10 @@ class PostHookStore:
             raise ValueError("Hook command cannot be empty.")
         ev_kind = event if event in {"PostToolUse", "Stop"} else "PostToolUse"
         hooks = self.load()
-        hook_id = f"hook_{int(time.time() * 1000) % 1000000}"
+        existing_ids = {h.id for h in hooks}
+        hook_id = f"hook_{uuid.uuid4().hex[:8]}"
+        while hook_id in existing_ids:
+            hook_id = f"hook_{uuid.uuid4().hex[:8]}"
         hooks.append(
             CustomPostHook(
                 id=hook_id,

@@ -151,6 +151,17 @@
 
 **验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_gateway_hitl_git_tenant.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **118 题**，114 → 118）。本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4 passed in 18.30s**（覆盖真实外部 diff/textconv 脚本注入拦截 + Plan 模式 LLM Diff 分析、真实 HTTP 审批 REST 暂停/恢复 + 重复点击/过期点击 409/CAS 拒绝 + 崩溃零残留、真实流取消触发 `stream.close()` + 连接池恢复请求 + 真实模型 404/400 触发 Router Failover 一致性、溢出桶结算与 FastAPI `X-Tenant-Id` 规范化配额下真实 LLM 运行）；既有 v0.57 + v0.58 共 8 题本地真 API 回归 **8 passed in 125.90s**（8/8 全绿）。腾讯云 `tx4c4g` 以 `suite="live"`、`target="tests/test_live_api_v61_gateway_hitl_git_tenant.py"` 复验，commit `1fce64cd`，运行 ID **`tr_20261229_104739_07ed81`**，结果 **`4 passed in 19.45s`**（`exit_code=0`）。真实云端题库由 **114 → 118 题**。
 
+## 第 7 路专项深查：云凭据 Shell 绕过、项目记忆软链逃逸与 Post-Hook ID 冲突（118 → 122 题真 API）
+
+**背景**　针对权限策略引擎与规则优先级、`load_skill` 资源与记忆文件边界、自定义 Post-Hook 引擎、HTML 回放/证据报告导出与密钥加密存储进行专项深查。`load_skill` 资源目录软链、`PostHookStore` 的 `{path}` 引号替换、`replay_html.py`/`evidence.py` HTML 转义与 `SecretCipher` 密钥文件 `0o600`/`O_EXCL` 经实测确认已有防护有效，未做破坏性改动。全程仅用真实云端 API（阿里云 `deepseek-v4.1-flash-1214`）验收。
+
+**确认的缺陷与修复**
+1. **P1 云凭据路径 Shell `cat` 全模式免审批放行**：`SecurityPolicyHook` 的 `DENY_PATH_PATTERNS` 未包含云/镜像仓库凭据文件，而 `cat` 属于 `SAFE_BASH_PREFIXES`（仅检查 glob 和 `.forge`），实测 `cat ~/.aws/credentials`、`cat ~/.docker/config.json` 在 `default`、`auto`、`turbo` 乃至 Plan 只读模式下全部返回 `ALLOW`（零审批直接读入模型上下文）。现已将 `.aws/credentials` 与 `.docker/config.json` 加入 `DENY_PATH_PATTERNS`：Shell `cat` 与 `read_file`/`write_file` 等文件工具（共用 `matches_denied_secret_path`）在所有权限模式下统一 `DENY`。
+2. **P1 项目记忆 `FORGE.md` 软链逃逸注入静态系统提示词 + 无上限整文件读取（Linux 实证复现）**：Track 4 修复了规则预览 `rule_provenance.py` 的软链拦截，但真正拼入 `messages[0]` 的 `memory.py:load_layered_memory` 仍直接 `candidate.read_text()`——在 Linux 上实测指向工作区外秘密文件的 `FORGE.md` 软链内容原样进入 `load_layered_memory`（预览显示拦截、运行时却注入），且超大文件会先一次性读入全部内存。现修复：项目 `FORGE.md`/`AGENTS.md` 必须 `resolve()` 后落在 `workspace_root` 内，且解析后目标不能命中秘钥文件规则（拦截指向工作区内 `.env` 的软链）；全局与项目记忆统一通过 `_read_text_bounded` 按字节预算读取（超限只读头尾各半块保留最新尾部规则，绝不整文件无上限读入）。
+3. **P2 自定义 Post-Hook ID 时间戳取模冲突**：`PostHookStore.add_hook` 用 `int(time.time()*1000) % 1000000` 生成 ID（约 16.7 分钟循环、同毫秒并发必撞），导致 `remove_hook`/`toggle_hook` 误删或误切同 ID 的另一条钩子。改为带现有 ID 冲突重试的 `uuid4` 短随机 ID。
+
+**验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_hooks_memory_export_crypto.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **122 题**，118 → 122）。本地阿里云 `deepseek-v4.1-flash-1214` 干净单批次实测 **4 passed in 24.86s**（覆盖全模式云凭据拒绝与 Turbo 模式真实 LLM 外泄尝试拦截、记忆边界/大文件尾部保留与真实 LLM 静态提示词指令正反向验证、Post-Hook 40 并发式连建唯一 ID/引号安全/真实 LLM `write_file` 触发 `{path}` 钩子端到端、HTML 回放与报告 XSS 转义+PEM 脱敏、AES-256-GCM 密钥落盘权限与真实 LLM 脚本解密只输出 SHA-256 摘要且明文零入模型上下文）；腾讯云 `tx4c4g` Linux 含真实软链分支的复验编号见补充记录。
+
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（含全局工程铁律、SQLite 聚合查询、REST 契约、原生 SVG 观测台、Harbor 消融对照、无头 CI/PR 机器人、1.0 准出标准与可直接复制给其他 AI 模型执行的启动提示词）。

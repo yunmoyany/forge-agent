@@ -324,6 +324,8 @@ class SecurityPolicyHook:
             re.IGNORECASE,
         ),
         re.compile(r"(^|[\\/])\.(?:npmrc|netrc|pypirc)$", re.IGNORECASE),
+        re.compile(r"(^|[\\/])\.aws[\\/]credentials(?:\.|$)", re.IGNORECASE),
+        re.compile(r"(^|[\\/])\.docker[\\/]config\.json(?:\.|$)", re.IGNORECASE),
     ]
 
     # Safe read-only / verification commands that do not require human interruption
