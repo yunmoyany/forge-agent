@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
 
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.tools.web_fetch import validate_public_url
@@ -22,6 +23,10 @@ _MCP_POLICY_RANK: dict[str, int] = {
     "require_approval": 3,
     "deny": 4,
 }
+
+_BROWSER_INSPECT_ACTIONS = frozenset(
+    {"open", "click", "fill", "snapshot", "console", "network", "screenshot", "close"}
+)
 
 _GIT_SHORT_VALUE_FLAGS = frozenset({"-G", "-S", "-L", "-n", "-C", "-O", "-X"})
 _GIT_LONG_VALUE_FLAGS = frozenset(
@@ -594,6 +599,99 @@ class SecurityPolicyHook:
             )
         return None
 
+    def _evaluate_browser_inspect(self, arguments: dict[str, Any] | None) -> HookDecision:
+        """Dedicated policy classifier for `browser_inspect` (local-only SSRF-hardened browser)."""
+        args: dict[str, Any] = arguments if isinstance(arguments, dict) else {}
+        raw_action = str(args.get("action") or "").strip()
+        action = raw_action.lower()
+        if action not in _BROWSER_INSPECT_ACTIONS:
+            return HookDecision(
+                action=HookAction.DENY,
+                reason=(
+                    f"browser_inspect requires a valid action in "
+                    f"{sorted(_BROWSER_INSPECT_ACTIONS)}; got '{raw_action}'."
+                ),
+                risk_level="high",
+            )
+
+        # SSRF hard gate: validate any provided URL BEFORE user rules so a saved allow rule
+        # can never whitelist a non-local / credentialed / non-HTTP target.
+        url = str(args.get("url") or "").strip()
+        if url:
+            try:
+                # Reject raw C0 control chars / DEL (including tab/newline smuggling) and
+                # explicit port 0 before origin parsing.
+                raw_url = str(args.get("url") or "")
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+                    raise ValueError("control characters are not allowed in URL")
+                if urlsplit(url).port == 0:
+                    raise ValueError("explicit port 0 is not allowed")
+                # Lazy import: web_check imports SecurityPolicyHook at module import time.
+                from forge_agent.core.web_check import _origin
+
+                _origin(url)
+            except (ValueError, TypeError):
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=(
+                        "SSRF blocked: browser_inspect only allows http(s)://localhost / "
+                        "127.0.0.1 / [::1] without credentials."
+                    ),
+                    risk_level="high",
+                )
+        elif action == "open":
+            return HookDecision(
+                action=HookAction.DENY,
+                reason=(
+                    "browser_inspect 'open' requires a local http(s)://localhost / 127.0.0.1 / "
+                    "[::1] URL (fail closed)."
+                ),
+                risk_level="high",
+            )
+
+        user_rule = self._check_user_permission_rules("browser_inspect", args)
+        if user_rule is not None and user_rule.action == HookAction.DENY:
+            return user_rule
+
+        if action in {"click", "fill"}:
+            if self.plan_only:
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=(
+                        f"Plan Mode is active (read-only): browser_inspect '{action}' "
+                        "browser interaction disabled."
+                    ),
+                    risk_level="medium",
+                )
+            if user_rule is not None:
+                return user_rule
+            if self.permission_mode in {"auto", "turbo"}:
+                return HookDecision(
+                    action=HookAction.ALLOW,
+                    reason=(
+                        f"browser_inspect '{action}' auto-approved in "
+                        f"'{self.permission_mode}' permission mode."
+                    ),
+                    risk_level="medium",
+                )
+            return HookDecision(
+                action=HookAction.REQUIRE_APPROVAL,
+                reason=(
+                    f"browser_inspect '{action}' interacts with a local page and requires approval."
+                ),
+                risk_level="medium",
+            )
+
+        # open / snapshot / console / network / screenshot / close: local-only read-only inspection
+        # or lifecycle cleanup. Allowed in Plan Mode as well (unless a user deny rule applies).
+        if user_rule is not None:
+            return user_rule
+        return HookDecision(
+            action=HookAction.ALLOW,
+            reason="Local-only read-only browser inspection (SSRF-hardened).",
+            risk_level="low",
+        )
+
     def evaluate(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision:
         # 0. Mode-level explicit tool allow/deny restrictions
         if tool_name in self.denied_tools:
@@ -608,6 +706,11 @@ class SecurityPolicyHook:
                 reason=f"Tool '{tool_name}' is not in the active mode's allowed tools list.",
                 risk_level="medium",
             )
+
+        # 0b. Local-only browser inspection: explicit classification BEFORE generic read-only /
+        #     mutation branches so click/fill can never be auto-allowed by read_only_tools.
+        if tool_name == "browser_inspect":
+            return self._evaluate_browser_inspect(arguments)
 
         # 1. Check secret file access across file & inspection tools (including multi-file apply_patch & git_inspect refs)
         if tool_name in {

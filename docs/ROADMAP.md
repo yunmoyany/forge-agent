@@ -1,6 +1,6 @@
 # ForgeAgent 开发路线与任务清单
 
-**状态：v0.52–v0.64 工程主线与 35+ 隐性缺陷加固波次全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、[v0.58.0 · 037f35e](https://github.com/yunmoyany/forge-agent/commit/037f35e)、Harbor/TB30 修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890)、`v0.59.0`、[v0.60.0 · ec85430](https://github.com/yunmoyany/forge-agent/commit/ec85430)、`v0.61.0` + 8 路全栈安全加固、`v0.62.0` + 35+ 隐性缺陷加固 `c4311d3`、`v0.63.0` + 5 处 P1/2 处 P2 审查修复 `4173c7a`、`v0.64.0`）。下一阶段 `v0.65.0 → v0.69.0` 跨模型可直接执行级详细规格书见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md)（`v1.0.0` 正式发布准出规格见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#4-v100--正式版发布双端打包终验与公开基准白皮书)）。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
+**状态：v0.52–v0.65 工程主线与 35+ 隐性缺陷加固波次全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、[v0.58.0 · 037f35e](https://github.com/yunmoyany/forge-agent/commit/037f35e)、Harbor/TB30 修复 [0428890](https://github.com/yunmoyany/forge-agent/commit/0428890)、`v0.59.0`、[v0.60.0 · ec85430](https://github.com/yunmoyany/forge-agent/commit/ec85430)、`v0.61.0` + 8 路全栈安全加固、`v0.62.0` + 35+ 隐性缺陷加固 `c4311d3`、`v0.63.0` + 5 处 P1/2 处 P2 审查修复 `4173c7a`、`v0.64.0`、`v0.65.0`）。下一阶段 `v0.66.0 → v0.69.0` 跨模型可直接执行级详细规格书见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md)（`v1.0.0` 正式发布准出规格见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#4-v100--正式版发布双端打包终验与公开基准白皮书)）。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
 
 > **验收口径（2026-12-29 起严格执行）**：后续里程碑**只走真实云端 API（`@pytest.mark.live`）与第三方外部权威基准检验**，不运行离线回归、不引用离线通过率；每次版本更新对应的外部真题选型与 4C4G 执行规范详见 [EXTERNAL_BENCHMARK_PLAYBOOK.md](EXTERNAL_BENCHMARK_PLAYBOOK.md)。早期误建的离线测试 `test_v57_episodic_memory.py` 已删除，相关摘要中的离线计数表述已清理。
 
@@ -23,7 +23,7 @@
 | v0.62 | P2（已完成） | 如何无缝嵌入 GitHub Actions CI 门禁并加固 MCP 容错？ | `forge ci review/autofix` 无头门禁、PR 审查模板、MCP 熔断器/遥测/分服务策略与 130 题真 API 题库（[test_live_api_v62_headless_ci_and_mcp.py](../tests/test_live_api_v62_headless_ci_and_mcp.py)） |
 | v0.63 | P1（已完成） | 如何突破 AST/正则局限，拥有真多语言类型签名、精准跳转与重命名预览？ | 异步真 LSP JSON-RPC 2.0 引擎（`forge_agent/lsp/`）与 `code_symbols`/`lsp_diagnostics` 升级，134 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#1-v0630--真-lsp-协议客户端与多语言语义引擎130--134-题真-api)） |
 | v0.64 | P1（已完成） | 如何在大仓库里兼顾概念语义召回与调用图核心度排序？ | SQLite 增量 AST 分块索引 + FTS5 BM25 + PageRank 符号图谱 + `codebase_search`，138 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#2-v0640--混合代码库索引与-pagerank-符号图谱134--138-题真-api)） |
-| v0.65 | P1（已规划） | 如何让 Agent 调试前端时主动看 Console/Network 报错并截图自查？ | 本地同源受限 `browser_inspect` 交互式多模态浏览器调试工具，142 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#3-v0650--交互式前端浏览器自查与多模态调试工具138--142-题真-api)） |
+| v0.65 | P1（已完成） | 如何让 Agent 调试前端时主动看 Console/Network 报错并截图自查？ | 本地同源受限 `browser_inspect` 交互式多模态浏览器调试工具，142 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#3-v0650--交互式前端浏览器自查与多模态调试工具138--142-题真-api)） |
 | v0.66 | P2（已规划） | 如何把 Skills/Modes/Commands/Recipes/MCP/Hooks 一键打包分发与安全审计？ | `forge-plugin.json` 插件包规范、`forge plugin` CLI、安全门禁与插件中心，146 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#4-v0660--统一插件包体系与安全审计门禁plugin-bundles142--146-题真-api)） |
 | v0.67 | P2（已规划） | 如何支持无人值守 Cron 巡检与预算硬熔断？ | SQLite 持久化定时调度器（`forge_agent/core/scheduler.py`）+ `forge schedule` + Web 面板，150 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#5-v0670--持久化定时自治调度器与后台作业引擎scheduler146--150-题真-api)） |
 | v0.68 | P1（已规划） | 如何满足团队云端部署的合规审计、鉴权与远程接入？ | 防篡改哈希链 `audit_log`、Bearer 鉴权、租户日预算熔断与 `forge --remote`，154 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#6-v0680--企业级哈希链审计日志bearer-鉴权与远程守护模式150--154-题真-api)） |
@@ -228,7 +228,18 @@
 
 **验收结果**（仅本地真阿里云 API 证据，模型 `deepseek-v4.1-flash-1214`）　新增 `tests/test_live_api_v64_hybrid_code_index.py` 全 4 题整文件 **4 passed in 44.17s**（增量索引/PageRank/秘钥零入库 + 真 LLM 工具调用；中英文 RRF/向量通道 + 真 Explorer 子代理；repo_map PageRank 排序 + 真 LLM 跨文件修复并通过 pytest；REST 契约/403 守卫/权限规则 + 真 LLM 问答）；既有 `v63` + `v58` live 回归 **8 passed in 158.83s**。`pytest --collect-only -q -m live` 题库由 **134 → 138 题**（总收集 506）。本次仍仅在分支开发与本地真 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验。
 
-## 下一阶段规划（v0.65.0 → v0.69.0 → v1.0.0）
+## v0.65.0 · 交互式前端浏览器自查与多模态调试工具（138 → 142 题真 API）
+
+**交付内容**　新增 `forge_agent/core/browser_session.py` 受限异步交互式浏览器会话管理器与统一工具 `browser_inspect`，并接入权限钩子、会话生命周期与真实云端验收：
+
+- **本地同源浏览器会话**：基于可选 `playwright.async_api` 按会话懒启动复用，缺依赖时优雅降级并返回安装指引；URL 硬白名单仅允许 `http(s)://localhost`、`127.0.0.1`、`[::1]`，拒绝内嵌 `user:pass@` 与反斜杠，`page.route("**/*", ...)` 拒绝所有非同源导航与子资源请求（阻断公网、内网与云元数据 SSRF），不携带宿主 Cookie；强制 headless 与 `--disable-dev-shm-usage`，使用脱敏子进程环境及进程组/Job Object 清理，全局最多 2 个上下文，空闲 180 秒自动回收。
+- **8 动作 `browser_inspect`**：统一以 `action` 路由 `open | click | fill | snapshot | console | network | screenshot | close`；`open` 自动采集 Console（error/warn/log 环形缓冲上限 200 条）与 Network（仅 status ≥ 400 或失败请求，上限 100 条）；`click`/`fill` 返回动作后新增错误与失败请求摘要；`snapshot` 输出 ≤ 8,000 字符可见交互摘要；`console`/`network` 剥离 `Authorization`/`Cookie` 请求头；所有外部输出经 `redact_secrets()` 脱敏并记录 `secrets_redacted`。
+- **截图、权限与 KV-Cache**：`screenshot` 仅保存至 `<workspace>/.forge/browser_shots/<run_id>_<ts>.png`，单会话最多 10 张，返回相对路径、宽高与 SHA-256；非本地 URL 在 Hook 与执行层均硬拒绝，`click`/`fill` 在 Plan 模式 `DENY`、Default 模式 `REQUIRE_APPROVAL`，其余动作遵循只读/审批策略并支持用户 `permission_store`；`browser_inspect` 纳入会话级工具注册表冻结，会话结束或取消时 `finally` 关闭浏览器上下文，API `lifespan` 关闭时 `await browser_manager.close_all()`，KV-Cache 静态前缀 0 击穿。
+- **版本一致性**：`pyproject.toml`、`forge_agent/__init__.py`、`desktop/package.json`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`uv.lock` 同步为 `0.65.0`。
+
+**验收结果**（仅本地真阿里云 API 证据，模型 `deepseek-v4.1-flash-1214`）　新增 `tests/test_live_api_v65_interactive_browser_debug.py` 4 题（138 → 142 题真 API），覆盖 SSRF/权限矩阵、真实前端 Console/Network 排错修复、输出脱敏与请求头剥离、生命周期清理与 KV-Cache 冻结：整文件 **4 passed in 86.92s**；最终合并 live 回归（v65/v64/v63）**12 passed in 132.85s**，v58 **4 passed in 47.37s**（1 条测试线程 GBK 解码 warning，不影响通过），v62 **4 passed in 64.35s**，累计 **20 passed / 244.57s**；`pytest --collect-only -q -m live` 题库由 **138 → 142 题**（收集 **142/510**）。本次仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验。
+
+## 下一阶段规划（v0.66.0 → v0.69.0 → v1.0.0）
 
 已整理为跨模型可直接执行的详细工程规格书：[docs/PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md)（精确到文件改动白名单、SQLite DDL、函数/类签名、安全与 KV-Cache 约束、防踩坑清单、每版 4 题阿里云真 API 验收用例与复制即用的单版本启动提示词）；`v1.0.0` 正式发布准出规格见 [docs/PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#4-v100--正式版发布双端打包终验与公开基准白皮书)。
 
@@ -240,7 +251,7 @@
 - [x] **v0.62.0　无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理**（126 → 130 题，加 35+ 隐性缺陷加固 `c4311d3`）
 - [x] **v0.63.0　真 LSP 协议客户端与多语言语义引擎**（130 → 134 题真 API）
 - [x] **v0.64.0　混合代码库索引与 PageRank 符号图谱**（134 → 138 题真 API）
-- [ ] **v0.65.0　交互式前端浏览器自查与多模态调试工具**（138 → 142 题真 API）
+- [x] **v0.65.0　交互式前端浏览器自查与多模态调试工具**（138 → 142 题真 API）
 - [ ] **v0.66.0　统一插件包体系与安全审计门禁（Plugin Bundles）**（142 → 146 题真 API）
 - [ ] **v0.67.0　持久化定时自治调度器与后台作业引擎（Scheduler）**（146 → 150 题真 API）
 - [ ] **v0.68.0　企业级哈希链审计日志、Bearer 鉴权与远程守护模式**（150 → 154 题真 API）

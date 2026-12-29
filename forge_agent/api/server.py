@@ -773,6 +773,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for ech in list(eval_channels.values()):
                 ech.close()
             await telemetry.aclose()
+            try:
+                from forge_agent.core.browser_session import get_browser_manager
+
+                await asyncio.wait_for(get_browser_manager().close_all(), timeout=15.0)
+            except BaseException:
+                pass
             await get_process_manager().kill_all()
             await docker_pool.close_all()
             await mcp_manager.close_all()

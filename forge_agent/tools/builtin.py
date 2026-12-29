@@ -22,7 +22,7 @@ from forge_agent.core.diagnostics import run_diagnostics, run_fast_file_diagnost
 from forge_agent.core.code_index import WorkspaceCodeIndex
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import redact_secrets, redact_text
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.rules import match_posix_glob
 from forge_agent.core.symbols import (
@@ -246,6 +246,24 @@ def _opt_int(
     if hi is not None and val > hi:
         val = hi
     return val
+
+
+def _opt_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    """Safely parse an optional boolean argument, tolerating JSON null, numbers, and string booleans."""
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "y", "on"}:
+            return True
+        if norm in {"0", "false", "no", "n", "off", ""}:
+            return False
+    return default
 
 
 async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -2573,6 +2591,172 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     )
 
 
+_BROWSER_ACTIONS: tuple[str, ...] = (
+    "open",
+    "click",
+    "fill",
+    "snapshot",
+    "console",
+    "network",
+    "screenshot",
+    "close",
+)
+_BROWSER_MAX_OUTPUT_CHARS = 8000
+_BROWSER_INSTALL_HINT = (
+    "Install Playwright with `pip install playwright` and then "
+    "`python -m playwright install chromium`."
+)
+
+
+def _browser_failure_metadata(action: str, backend: str) -> dict[str, Any]:
+    return {
+        "action": action,
+        "ok": False,
+        "backend": backend,
+        "secrets_redacted": 0,
+        "blocked_requests": 0,
+    }
+
+
+async def _browser_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    """Route the 8 local-only browser actions to the shared BrowserSessionManager."""
+    raw_action = str(args.get("action") or "").strip().lower()
+    safe_raw_action = redact_text(raw_action)[:64]
+    if raw_action not in _BROWSER_ACTIONS:
+        return ToolExecutionResult(
+            output=(
+                f"Error: 'action' must be one of {', '.join(_BROWSER_ACTIONS)} "
+                f"(got '{safe_raw_action or '(empty)'}')."
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(safe_raw_action, "invalid_arguments"),
+        )
+    action = raw_action
+
+    url = str(args.get("url") or "").strip()
+    selector = str(args.get("selector") or "").strip()
+    raw_text = args.get("text")
+    text = "" if raw_text is None else str(raw_text)
+    timeout_ms = _opt_int(args, "timeout_ms", 5000, lo=250, hi=30000)
+    full_page = _opt_bool(args, "full_page", False)
+
+    if action == "open" and not url:
+        return ToolExecutionResult(
+            output=(
+                "Error: action='open' requires a non-empty local 'url' "
+                "(e.g. 'http://127.0.0.1:8000/' or 'http://localhost:3000/')."
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "invalid_arguments"),
+        )
+    if action in {"click", "fill"} and not selector:
+        return ToolExecutionResult(
+            output=f"Error: action='{action}' requires a non-empty CSS 'selector'.",
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "invalid_arguments"),
+        )
+
+    # Lazy import keeps builtin tooling importable even when the optional browser module is absent.
+    try:
+        from forge_agent.core.browser_session import (
+            BrowserPolicyError,
+            BrowserUnavailableError,
+            get_browser_manager,
+        )
+    except ImportError as exc:
+        return ToolExecutionResult(
+            output=(
+                f"Error: browser automation is unavailable ({redact_text(str(exc))[:200]}). "
+                f"{_BROWSER_INSTALL_HINT}"
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_unavailable"),
+        )
+
+    session_key = f"{ctx.session_id}:{ctx.run_id}"
+    try:
+        result = await get_browser_manager().execute(
+            session_key,
+            action,
+            workspace_root=ctx.workspace_root,
+            url=url,
+            selector=selector,
+            text=text,
+            timeout_ms=timeout_ms,
+            full_page=full_page,
+        )
+    except asyncio.CancelledError:
+        raise
+    except BrowserPolicyError as exc:
+        return ToolExecutionResult(
+            output=f"Error: {redact_text(str(exc))}",
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_policy_denied"),
+        )
+    except BrowserUnavailableError as exc:
+        return ToolExecutionResult(
+            output=(
+                f"Error: browser automation is unavailable: {redact_text(str(exc))}. "
+                f"{_BROWSER_INSTALL_HINT}"
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_unavailable"),
+        )
+    except Exception as exc:
+        return ToolExecutionResult(
+            output=(
+                f"Error: browser_inspect action='{action}' failed: "
+                f"{redact_text(f'{type(exc).__name__}: {exc}')[:500]}"
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_error"),
+        )
+
+    if not isinstance(result, dict):
+        result = {
+            "ok": False,
+            "error": f"unexpected browser result type: {type(result).__name__}",
+        }
+    ok = bool(result.get("ok", False))
+    try:
+        secrets_redacted = max(0, int(result.get("secrets_redacted") or 0))
+    except (TypeError, ValueError):
+        secrets_redacted = 0
+    blocked_requests = result.get("blocked_requests", 0)
+    if blocked_requests is None:
+        blocked_requests = 0
+
+    try:
+        rendered = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        rendered = json.dumps(
+            {"ok": ok, "error": "browser result could not be serialized"},
+            ensure_ascii=False,
+            indent=2,
+        )
+    # Defense in depth: the session layer redacts too; redact_text is idempotent, so only
+    # any residual credential patterns (if a session ever misses one) increase the count.
+    rendered, residual_redacted = redact_secrets(rendered)
+    total_redacted = secrets_redacted + int(residual_redacted)
+    if len(rendered) > _BROWSER_MAX_OUTPUT_CHARS:
+        notice = f"\n... [truncated at {_BROWSER_MAX_OUTPUT_CHARS} chars]"
+        rendered = rendered[: _BROWSER_MAX_OUTPUT_CHARS - len(notice)] + notice
+
+    raw_backend = result.get("backend")
+    backend = str(raw_backend) if raw_backend else ("playwright" if ok else "browser_error")
+    return ToolExecutionResult(
+        output=rendered,
+        is_error=not ok,
+        metadata={
+            "action": action,
+            "ok": ok,
+            "backend": backend,
+            "secrets_redacted": total_redacted,
+            "blocked_requests": blocked_requests,
+        },
+    )
+
+
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -3002,6 +3186,58 @@ def build_default_registry() -> ToolRegistry:
             },
             handler=_git_inspect,
             read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="browser_inspect",
+            description=(
+                "Interactive local-only browser self-check for frontend debugging (headless Playwright). "
+                "Only http(s) URLs on localhost / 127.0.0.1 / [::1] are allowed; external hosts, cloud "
+                "metadata and file:// URLs are denied, and cross-origin subresources are blocked. "
+                "Actions: 'open' navigates to a local URL and starts capturing console errors/warnings/logs "
+                "and failed network requests (status>=400); 'snapshot' returns a compact redacted summary of "
+                "visible interactive elements; 'click' clicks a CSS selector; 'fill' types 'text' into a CSS "
+                "selector; 'console' returns captured console entries; 'network' returns failed requests with "
+                "sensitive headers scrubbed; 'screenshot' saves a PNG under .forge/browser_shots and returns "
+                "path, dimensions and SHA-256; 'close' closes the session browser context."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "click", "fill", "snapshot", "console", "network", "screenshot", "close"],
+                        "description": "Browser action to perform.",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Local http(s) URL for action='open' (default '').",
+                    },
+                    "selector": {
+                        "type": "string",
+                        "description": "CSS selector for action='click' or 'fill' (default '').",
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Text to type into 'selector' for action='fill' (may be empty; default '').",
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Per-action timeout in milliseconds (250..30000, default 5000).",
+                        "minimum": 250,
+                        "maximum": 30000,
+                        "default": 5000,
+                    },
+                    "full_page": {
+                        "type": "boolean",
+                        "description": "For action='screenshot', capture the full scrollable page (default false).",
+                    },
+                },
+                "required": ["action"],
+            },
+            handler=_browser_inspect,
+            read_only=False,
         )
     )
     registry.register(build_web_fetch_tool())

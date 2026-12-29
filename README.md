@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.64.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.65.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,15 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.65.0 交互式前端浏览器自查与多模态调试工具
+
+新增按会话懒启动复用的受限异步浏览器引擎（`forge_agent/core/browser_session.py`）与统一工具 `browser_inspect`，让 Agent 在调试本地前端时能够交互操作页面、读取 Console/Network 报错并结合截图完成多模态自查，真实云端 `@pytest.mark.live` 题库由 **138 → 142 题**：
+
+- **localhost-only 浏览器会话**：基于可选依赖 `playwright.async_api`，缺少 Playwright 时优雅降级并返回清晰安装指引；URL 硬白名单仅允许 `http(s)://localhost`、`127.0.0.1`、`[::1]`，拒绝内嵌 `user:pass@` 与反斜杠，且通过 `page.route("**/*", ...)` 拦截所有非同源导航与子资源请求，阻止公网/内网/云元数据 SSRF 与重定向跳出同源，不携带宿主 Cookie。强制 headless 与 `--disable-dev-shm-usage`，使用脱敏子进程环境及进程树/Job Object 清理，全局最多 2 个上下文、单会话空闲 180 秒自动回收。
+- **单工具 8 动作 `browser_inspect`**：统一以 `action` 路由 `open | click | fill | snapshot | console | network | screenshot | close`；`open` 自动采集 Console（error/warn/log，环形缓冲上限 200 条）与 Network（仅 status ≥ 400 或请求失败，上限 100 条）；`click`/`fill` 返回动作后新增错误与失败请求摘要；`snapshot` 输出 ≤ 8,000 字符的可见交互元素摘要；`console`/`network` 自动剥离 `Authorization`/`Cookie` 请求头；所有外部内容统一经 `redact_secrets()` 脱敏并记录 `secrets_redacted`。
+- **截图自查与安全门控**：`screenshot` 仅写入 `<workspace>/.forge/browser_shots/<run_id>_<ts>.png`，单会话最多 10 张，返回相对路径、宽高与 SHA-256；`SecurityPolicyHook` 对非本地 URL 一律 `DENY`，`click`/`fill` 在 Plan 模式 `DENY`、Default 模式 `REQUIRE_APPROVAL`，其余动作遵循只读/审批策略并支持用户 `permission_store` 规则；`browser_inspect` 纳入会话级工具注册表冻结，KV-Cache 静态前缀 0 击穿。
+- **生命周期清理与验收**：会话结束或取消时在 `finally` 中关闭关联浏览器上下文与子进程，应用 `lifespan` 关闭时执行 `await browser_manager.close_all()`；新增 `tests/test_live_api_v65_interactive_browser_debug.py` 4 道真实阿里云 API 验收题（SSRF/权限矩阵、前端 Console/Network 排错修复、输出脱敏与请求头剥离、生命周期清理与 KV-Cache 冻结）。本地真阿里云 API 验收结果：新增用例整文件 **4 passed in 86.92s**；最终回归（v65/v64/v63）**12 passed in 132.85s**、v58 **4 passed in 47.37s**、v62 **4 passed in 64.35s**（累计 **20 passed / 244.57s**）；`pytest --collect-only -q -m live` 题库 **138 → 142 题（收集 142/510）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
 
 ## v0.64.0 混合代码库索引与 PageRank 符号图谱
 

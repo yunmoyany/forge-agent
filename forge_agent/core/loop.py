@@ -2244,4 +2244,19 @@ class AgentHarness:
                 self.approvals.cancel_for_run(run_id)
             except Exception:
                 pass
-            await get_process_manager().cleanup_run(run_id)
+            # Close interactive browser contexts owned by this run (`session_id:run_id` matches ToolContext).
+            # Bound teardown with a timeout and swallow cleanup failures/cancellation so the run outcome
+            # (normal completion, error, timeout, or cancellation) is never masked by browser cleanup.
+            try:
+                from forge_agent.core.browser_session import get_browser_manager
+
+                await asyncio.wait_for(
+                    get_browser_manager().close(f"{session_id}:{run_id}"),
+                    timeout=10.0,
+                )
+            except BaseException:
+                pass
+            try:
+                await get_process_manager().cleanup_run(run_id)
+            except BaseException:
+                pass
