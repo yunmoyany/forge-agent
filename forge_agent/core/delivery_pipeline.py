@@ -9,6 +9,7 @@ remediation (`WorkerSubagent`):
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -252,6 +253,7 @@ class ReviewSelfHealPipeline:
             permission_mode=self.permission_mode,
             permission_store=self.permission_store,
             deny_data_dirs=self.deny_data_dirs,
+            is_windows=bool(active_sandbox.mode == "local" and sys.platform == "win32"),
         )
 
         def _record_worker_usage(rec: dict[str, Any]) -> None:
@@ -366,6 +368,8 @@ class ReviewSelfHealPipeline:
                 sandbox=active_sandbox,
                 max_steps=self.worker_max_steps,
                 store=self.store,
+                permission_store=self.permission_store,
+                deny_data_dirs=self.deny_data_dirs,
             )
             parent_ctx = ToolContext(
                 workspace_root=ws,

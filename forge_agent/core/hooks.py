@@ -667,20 +667,29 @@ class SecurityPolicyHook:
 
             def _git_clause_lacks_safe_diff_flags(c: str) -> bool:
                 """Repo `.git/config` / `.gitattributes` diff.external and textconv execute by default on
-                patch-emitting porcelain; require explicit --no-ext-diff --no-textconv for auto-allow."""
-                low = c.lower().strip()
-                if not low.startswith("git "):
+                patch-emitting porcelain; require explicit --no-ext-diff --no-textconv before `--`."""
+                raw_toks = c.strip().split()
+                if len(raw_toks) < 2 or raw_toks[0].lower() != "git":
                     return False
-                if low.startswith(("git diff", "git show")):
-                    return "--no-ext-diff" not in low or "--no-textconv" not in low
-                if low.startswith("git log"):
-                    toks = low.split()
+                subcmd = raw_toks[1].lower()
+                # Only tokens before `--` (pathspec delimiter) are parsed as options by git.
+                arg_toks = raw_toks[2:]
+                if "--" in arg_toks:
+                    arg_toks = arg_toks[: arg_toks.index("--")]
+                low_flags = {t.lower() for t in arg_toks}
+                has_safe = "--no-ext-diff" in low_flags and "--no-textconv" in low_flags
+                if subcmd in {"diff", "show"}:
+                    return not has_safe
+                if subcmd == "log":
                     wants_patch = any(
-                        t in {"-p", "-u", "--patch", "--patch-with-raw", "--patch-with-stat"}
-                        for t in toks
+                        t.lower() in {"--patch", "--patch-with-raw", "--patch-with-stat", "--cc"}
+                        or t.lower().startswith(("--patch=", "--unified="))
+                        or t in {"-p", "-u", "-U", "-L", "-c"}
+                        or t.startswith(("-p", "-u", "-U", "-L"))
+                        for t in arg_toks
                     )
                     if wants_patch:
-                        return "--no-ext-diff" not in toks or "--no-textconv" not in toks
+                        return not has_safe
                 return False
 
             def _is_safe_clause(c: str) -> bool:

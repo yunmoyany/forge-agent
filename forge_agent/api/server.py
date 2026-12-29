@@ -3216,6 +3216,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 sandbox=sandbox,
                 max_steps=max_steps,
                 store=store,
+                permission_store=permission_store,
+                deny_data_dirs=(cfg.resolved_db_path().parent,),
             )
             report = await reviewer.review(
                 diff_text=diff_text,

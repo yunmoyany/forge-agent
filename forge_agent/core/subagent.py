@@ -579,6 +579,9 @@ class ExplorerSubagent:
         doom_loop_threshold: int = 3,
         compact_threshold_tokens: int | None = None,
         compact_threshold_ratio: float = 0.60,
+        permission_store: Any = None,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+        allow_container_secrets: bool = False,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
@@ -586,6 +589,9 @@ class ExplorerSubagent:
         self.max_token_budget = max_token_budget
         self.doom_loop_threshold = max(2, int(doom_loop_threshold))
         self.compact_threshold_ratio = float(compact_threshold_ratio or 0.60)
+        self.permission_store = permission_store
+        self.deny_data_dirs = tuple(Path(p) for p in (deny_data_dirs or ()))
+        self.allow_container_secrets = bool(allow_container_secrets)
         self.tools = build_readonly_explorer_registry()
         self.hooks = HookEngine(
             [
@@ -593,7 +599,10 @@ class ExplorerSubagent:
                     require_approval_for_edits=True,
                     read_only_tools=self.tools.read_only_names(),
                     plan_only=True,
+                    permission_store=self.permission_store,
+                    deny_data_dirs=self.deny_data_dirs or None,
                     is_windows=bool(sandbox.mode == "local" and sys.platform == "win32"),
+                    allow_container_secrets=self.allow_container_secrets,
                 )
             ]
         )
@@ -1126,6 +1135,9 @@ def build_explorer_subagent_tool(
     doom_loop_threshold: int = 3,
     compact_threshold_tokens: int | None = None,
     compact_threshold_ratio: float = 0.60,
+    permission_store: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    allow_container_secrets: bool = False,
 ) -> Tool:
     """Expose `delegate_explore` as a read-only tool in the parent AgentHarness."""
 
@@ -1138,6 +1150,9 @@ def build_explorer_subagent_tool(
         doom_loop_threshold=doom_loop_threshold,
         compact_threshold_tokens=compact_threshold_tokens,
         compact_threshold_ratio=compact_threshold_ratio,
+        permission_store=permission_store,
+        deny_data_dirs=deny_data_dirs,
+        allow_container_secrets=allow_container_secrets,
     )
 
     async def _delegate_explore(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:

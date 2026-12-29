@@ -723,6 +723,7 @@ async def handle_repl_command(
     compactor_llm: LLMClient | None = None,
     base_url: str = "",
     api_key: str = "",
+    permission_store: PermissionRuleStore | None = None,
 ) -> tuple[bool, str]:
     """Handle built-in `forge chat` REPL slash commands. Returns (should_exit, output_text)."""
     effective_base_url = (
@@ -845,11 +846,20 @@ async def handle_repl_command(
         from forge_agent.core.reviewer import ReviewerSubagent
         from forge_agent.sandbox.local import LocalSandbox
 
+        eff_perm_store = permission_store
+        deny_dirs: tuple[Path, ...] | None = None
+        if getattr(store, "db_path", None) is not None:
+            db_parent = Path(store.db_path).parent
+            deny_dirs = (db_parent,)
+            if eff_perm_store is None:
+                eff_perm_store = PermissionRuleStore(db_parent / "permissions.json")
         reviewer = ReviewerSubagent(
             llm=active_reviewer_llm,
             sandbox=LocalSandbox(state.workspace),
             max_steps=6,
             store=store,
+            permission_store=eff_perm_store,
+            deny_data_dirs=deny_dirs,
         )
         rep = await reviewer.review(
             instructions=arg,
@@ -1092,6 +1102,7 @@ async def _chat_repl_async(
                     compactor_llm=role_clients.get("compactor"),
                     base_url=llm_base_url,
                     api_key=llm_api_key,
+                    permission_store=perm_store,
                 )
                 if msg:
                     console.print(msg)

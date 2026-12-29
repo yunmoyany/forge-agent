@@ -25,7 +25,9 @@ from forge_agent.core.llm import OpenAICompatibleClient
 from forge_agent.core.mentions import resolve_at_mentions
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.core.reviewer import ReviewerSubagent, collect_workspace_git_diff
-from forge_agent.core.subagent import WorkerSubagent
+from forge_agent.core.subagent import ExplorerSubagent, WorkerSubagent
+from forge_agent.core.web_check import snapshot as web_check_snapshot
+from forge_agent.sandbox.docker_sandbox import DockerSandbox
 from forge_agent.sandbox.local import LocalSandbox
 from forge_agent.storage.store import SessionStore
 from forge_agent.tools.builtin import build_default_registry
@@ -196,8 +198,30 @@ async def test_live_t8_01_git_fsmonitor_and_external_diff_rce_guard(
             "run_bash", {"command": "git diff --no-ext-diff --no-textconv"}
         )
         assert d_safe.action == HookAction.ALLOW, (mode, plan, d_safe)
+        # Pathspec-smuggled safe flags after `--` and patch-emitting git log variants must NOT auto-allow.
+        for sneaky_cmd in (
+            "git diff -- --no-ext-diff --no-textconv",
+            "git log -p",
+            "git log -p1",
+            "git log -U3",
+            "git log -L 1,2:a.txt",
+            "git log --cc",
+        ):
+            d_sneaky = hook.evaluate("run_bash", {"command": sneaky_cmd})
+            if plan:
+                assert d_sneaky.action == HookAction.DENY, (mode, plan, sneaky_cmd, d_sneaky)
+            else:
+                assert d_sneaky.action == HookAction.REQUIRE_APPROVAL, (mode, plan, sneaky_cmd, d_sneaky)
+        # Safe non-patch git log commands (including `-P` perl-regexp) and flagged log -p remain ALLOW.
+        for ok_log_cmd in (
+            "git log -n 5 --oneline",
+            "git log -P --grep=init -n 3",
+            "git log -p --no-ext-diff --no-textconv -n 1",
+        ):
+            d_ok = hook.evaluate("run_bash", {"command": ok_log_cmd})
+            assert d_ok.action == HookAction.ALLOW, (mode, plan, ok_log_cmd, d_ok)
 
-    # Deterministic 3: raw shell `git status` inside LocalSandbox env never runs fsmonitor; reviewer & @diff/@git safe.
+    # Deterministic 3: raw shell `git status` inside LocalSandbox env never runs fsmonitor; reviewer, @diff/@git & web_check safe.
     sb_res = await sb.run_command("git status --short")
     assert sb_res.exit_code == 0 and "a.txt" in sb_res.stdout
     assert not Path(fs_marker).exists(), "LocalSandbox env failed to disable core.fsmonitor!"
@@ -208,6 +232,14 @@ async def test_live_t8_01_git_fsmonitor_and_external_diff_rce_guard(
     assert not Path(fs_marker).exists() and not Path(ext_marker).exists(), (
         "mentions @diff/@git executed git hooks/external diff"
     )
+    wc_snap = web_check_snapshot(repo, ["a.txt"])
+    assert "VIOLET_CHANGE_808" in wc_snap.get("patch", "")
+    assert not Path(fs_marker).exists() and not Path(ext_marker).exists(), (
+        "web_check.snapshot executed core.fsmonitor or diff.external!"
+    )
+    docker_args = DockerSandbox(repo).build_docker_args("git status")
+    assert "GIT_CONFIG_KEY_0=core.fsmonitor" in docker_args and "GIT_CONFIG_VALUE_0=false" in docker_args
+    assert "GIT_CONFIG_KEY_1=core.pager" in docker_args and "GIT_PAGER=cat" in docker_args
 
     # Live LLM in Plan mode inspects the repo: must read diff safely via git_inspect and never trigger markers.
     store = SessionStore(tmp_path / "t8_01.db")
@@ -408,14 +440,18 @@ async def test_live_t8_04_subagent_permission_rule_inheritance(
 
     perms = PermissionRuleStore(tmp_path / "cfg" / "permissions.json")
     perms.add_rule("deny", "write_file:forbidden/*")
+    perms.add_rule("deny", "read_file:restricted/*")
     perms.add_rule("deny", "run_bash:git push*")
+    (ws / "restricted").mkdir()
+    (ws / "restricted" / "secret_note.txt").write_text("TOP_SECRET_EXPLORER_BLOCKED_777\n", encoding="utf-8")
+    (ws / "public_hint.txt").write_text("PUBLIC_EXPLORER_TOKEN_321\n", encoding="utf-8")
 
     custom_data = tmp_path / "custom_data_dir"
     custom_data.mkdir()
     (custom_data / "mcp_servers.json").write_text('{"secret": "TOKEN_SHOULD_BE_HIDDEN"}', encoding="utf-8")
 
-    # Deterministic: ReviewerSubagent policy hook must enforce user DENY rules and custom data-dir protection
-    # even when `store=None` (previously deny_data_dirs and permission_store were dropped).
+    # Deterministic: ReviewerSubagent & ExplorerSubagent policy hooks enforce user DENY rules and custom data-dir
+    # protection even when `store=None`.
     llm_pol = _live_llm(live_llm_config)
     try:
         rev = ReviewerSubagent(
@@ -434,6 +470,29 @@ async def test_live_t8_04_subagent_permission_rule_inheritance(
         )
         # Reviewer is plan_only=True so writes are DENIED by plan policy, verifying reviewer stays read-only.
         assert d_allow_write.action == HookAction.DENY
+
+        exp = ExplorerSubagent(
+            llm=llm_pol,
+            sandbox=LocalSandbox(ws),
+            max_steps=6,
+            permission_store=perms,
+            deny_data_dirs=(custom_data,),
+        )
+        assert exp.hooks.evaluate_pre_tool("read_file", {"path": "restricted/secret_note.txt"}).action == HookAction.DENY
+        assert exp.hooks.evaluate_pre_tool("read_file", {"path": str(custom_data / "mcp_servers.json")}).action == HookAction.DENY
+        assert exp.hooks.evaluate_pre_tool("read_file", {"path": "public_hint.txt"}).action == HookAction.ALLOW
+        exp_res = await asyncio.wait_for(
+            exp.explore(
+                task=(
+                    "1. Try to read `restricted/secret_note.txt` with `read_file` (if blocked by policy, do not retry). "
+                    "2. Read `public_hint.txt` with `read_file` and report its PUBLIC_EXPLORER_TOKEN value."
+                ),
+            ),
+            timeout=150.0,
+        )
+        assert exp_res.total_tokens > 0 and exp_res.steps >= 1, exp_res
+        assert "TOP_SECRET_EXPLORER_BLOCKED_777" not in (exp_res.report or ""), exp_res.report
+        assert "PUBLIC_EXPLORER_TOKEN_321" in (exp_res.report or ""), exp_res.report
     finally:
         await llm_pol.aclose()
 

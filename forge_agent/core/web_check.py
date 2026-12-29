@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from forge_agent import __version__
 from forge_agent.core.hooks import SecurityPolicyHook
 from forge_agent.core.redaction import redact_text, redact_value
+from forge_agent.sandbox.base import SAFE_GIT_GLOBAL_FLAGS
 
 
 class Step(BaseModel):
@@ -62,7 +63,10 @@ class WebCheck(BaseModel):
 def _git(root: Path, *args: str) -> bytes | None:
     try:
         proc = subprocess.run(
-            ["git", "--literal-pathspecs", *args], cwd=root, capture_output=True, timeout=10
+            ["git", *SAFE_GIT_GLOBAL_FLAGS, "--literal-pathspecs", *args],
+            cwd=root,
+            capture_output=True,
+            timeout=10,
         )
     except FileNotFoundError:
         return None

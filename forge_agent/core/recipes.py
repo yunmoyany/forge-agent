@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -462,11 +463,14 @@ async def run_recipe(
                 break
 
             vcmd = render_recipe_template(step_spec.verify_cmd, resolved_params)
-            perm_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
+            data_dir = cfg.resolved_db_path().parent
+            perm_store = PermissionRuleStore(data_dir / "permissions.json")
             verify_policy = SecurityPolicyHook(
                 require_approval_for_edits=not auto_approve,
                 permission_mode="turbo" if auto_approve else "default",
                 permission_store=perm_store,
+                deny_data_dirs=(data_dir,),
+                is_windows=bool(sandbox.mode == "local" and sys.platform == "win32"),
             )
             vdecision = verify_policy.evaluate("run_bash", {"command": vcmd})
             if vdecision.action == HookAction.DENY or (

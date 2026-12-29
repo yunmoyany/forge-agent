@@ -185,6 +185,9 @@ def assemble_harness(
                 doom_loop_threshold=effective_doom_threshold,
                 compact_threshold_tokens=subagent_compact_threshold,
                 compact_threshold_ratio=cfg.forge_compact_threshold_ratio,
+                permission_store=subagent_perm_store,
+                deny_data_dirs=(data_dir,),
+                allow_container_secrets=allow_container_secrets,
             )
         )
         registry.register(
