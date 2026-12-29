@@ -17,6 +17,29 @@ from forge_agent.sandbox.base import resolve_safe_path
 _MODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 
+def _plugin_component_paths(
+    kind: str, extra_plugin_dirs: list[Path] | list[str] | None = None
+) -> list[Path]:
+    """Resolve enabled plugin component paths (lazy import; missing plugin module => [])."""
+    try:
+        from forge_agent.core.plugins import plugin_component_paths
+    except ImportError:
+        return []
+    try:
+        raw_paths = plugin_component_paths(kind, extra_plugin_dirs=extra_plugin_dirs)
+    except Exception:
+        return []
+    out: list[Path] = []
+    for raw in raw_paths or []:
+        try:
+            path = Path(raw)
+        except TypeError:
+            continue
+        if path not in out:
+            out.append(path)
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class AgentMode:
     id: str
@@ -27,7 +50,7 @@ class AgentMode:
     denied_tools: tuple[str, ...] = ()
     allowed_tools: tuple[str, ...] = ()  # empty => allow all non-denied tools
     default_permission_mode: str | None = None
-    source: str = "builtin"  # builtin | workspace
+    source: str = "builtin"  # builtin | plugin | workspace
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,11 +119,17 @@ BUILTIN_MODES: dict[str, AgentMode] = {
 
 
 class ModeRegistry:
-    """Loads built-in modes merged with optional workspace `.forge/modes.json` custom modes."""
+    """Loads built-in -> enabled plugin modes -> workspace `.forge/modes.json` custom modes."""
 
-    def __init__(self, workspace_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        workspace_root: Path | None = None,
+        *,
+        extra_plugin_dirs: list[Path] | list[str] | None = None,
+    ) -> None:
         self.workspace_root = workspace_root.resolve() if workspace_root is not None else None
         self.modes_path = (self.workspace_root / ".forge" / "modes.json") if self.workspace_root else None
+        self.extra_plugin_dirs = extra_plugin_dirs
 
     def _safe_modes_path(self) -> Path | None:
         if self.workspace_root is None or self.modes_path is None:
@@ -131,6 +160,11 @@ class ModeRegistry:
             if strict:
                 raise ValueError("Existing modes.json must contain a 'modes' list.")
             return {}
+        return self._parse_mode_entries(entries, source="workspace")
+
+    @staticmethod
+    def _parse_mode_entries(entries: list[Any], *, source: str) -> dict[str, AgentMode]:
+        """Parse mode dicts; untrusted sources may never override builtins or escalate permission mode."""
         out: dict[str, AgentMode] = {}
         for item in entries:
             if not isinstance(item, dict):
@@ -163,13 +197,36 @@ class ModeRegistry:
                 denied_tools=denied_tools,
                 allowed_tools=allowed_tools,
                 default_permission_mode=perm,
-                source="workspace",
+                source=source,
             )
         return out
 
-    def list_modes(self) -> list[AgentMode]:
+    def _load_plugin_modes(self) -> dict[str, AgentMode]:
+        out: dict[str, AgentMode] = {}
+        for modes_path in _plugin_component_paths("modes", self.extra_plugin_dirs):
+            try:
+                if modes_path.is_dir():
+                    # Tolerate manifests that declare the component as a directory.
+                    modes_path = modes_path / "modes.json"
+                if not modes_path.is_file():
+                    continue
+                raw = json.loads(modes_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                continue
+            entries = raw.get("modes") if isinstance(raw, dict) else raw
+            if not isinstance(entries, list):
+                continue
+            out.update(self._parse_mode_entries(entries, source="plugin"))
+        return out
+
+    def _merged_modes(self) -> dict[str, AgentMode]:
         merged = dict(BUILTIN_MODES)
+        merged.update(self._load_plugin_modes())
         merged.update(self._load_workspace_modes())
+        return merged
+
+    def list_modes(self) -> list[AgentMode]:
+        merged = self._merged_modes()
         order = {"code": 0, "plan": 1, "debug": 2, "ask": 3}
         return sorted(merged.values(), key=lambda m: (order.get(m.id, 10), m.id))
 
@@ -177,8 +234,7 @@ class ModeRegistry:
         raw_key = (mode_id or "").strip().lower()
         if not raw_key or raw_key == "code":
             return BUILTIN_MODES["code"]
-        merged = dict(BUILTIN_MODES)
-        merged.update(self._load_workspace_modes())
+        merged = self._merged_modes()
         # Fail closed to read-only `plan` if a requested custom mode is missing or modes.json is corrupted
         return merged.get(raw_key, BUILTIN_MODES["plan"])
 

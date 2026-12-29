@@ -364,11 +364,41 @@ class SecurityPolicyHook:
 
     # Catastrophic shell commands that are always rejected outright
     DENY_COMMAND_PATTERNS = [
-        re.compile(r"\brm\s+(-[rf]+\s+)?/(?:\s|$)", re.IGNORECASE),
+        # Destructive rm against root / root-glob / home: `rm -rf /; ...`, `rm -rf /*`,
+        # `rm -rf ~`, `rm -rf ~/`, `rm -rf $HOME`, `rm -r -f /`, quoted targets, etc.
+        # Safe targets such as `rm -rf /tmp/foo` or `rm -rf ~/project` are NOT matched.
+        re.compile(
+            r"\brm\b"
+            r"(?:\s+(?:-[A-Za-z-]+|--))*"
+            r"\s+(?:[^\s;|&()]+\s+)*"
+            r"[\"']?"
+            r"(?:/\*|/|~/?|\$(?:HOME|\{HOME\}))"
+            r"(?=[\s;&|)'\"`<>]|$)",
+            re.IGNORECASE,
+        ),
         re.compile(r"\bmkfs\b|\bdd\s+if=|\bshutdown\b|\breboot\b", re.IGNORECASE),
         re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\};:", re.IGNORECASE),
         re.compile(r"\bRemove-Item\b.*\b-Recurse\b.*\bC:\\", re.IGNORECASE),
         re.compile(r"\b(?:curl|wget)\b.*\|\s*(?:sh|bash|zsh|pwsh|powershell)\b", re.IGNORECASE),
+        # Downloader/network binary wrapped in `command` / `env` (incl. env flags and VAR=val).
+        re.compile(
+            r"\b(?:command(?:\s+(?:-p|--))*|env(?:\s+(?:-[A-Za-z-]+|[A-Za-z_][A-Za-z0-9_]*=\S*))*)\s+"
+            r"(?:curl|wget|nc|ncat|netcat)\b",
+            re.IGNORECASE,
+        ),
+        # Shell interpreter invoked with `-c`-style flag whose command string contains a downloader.
+        re.compile(
+            r"\b(?:bash|sh|zsh|dash|ksh)\b\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c[A-Za-z]*\b"
+            r"(?=[\s\S]*\b(?:curl|wget|nc|ncat|netcat)\b)",
+            re.IGNORECASE,
+        ),
+        # Downloader chained via `;`, `&&`, `||` or newline into a shell interpreter (incl. `/bin/sh`).
+        re.compile(
+            r"\b(?:curl|wget)\b[\s\S]*?(?:;|&&|\|\||\r?\n)\s*"
+            r"(?:(?:sudo|env)\s+)?(?:[^\s;|&]*[\\/])?"
+            r"(?:sh|bash|zsh|dash|ksh|pwsh|powershell)\b",
+            re.IGNORECASE,
+        ),
     ]
 
     # Sensitive secret & control file patterns blocked from reading/writing

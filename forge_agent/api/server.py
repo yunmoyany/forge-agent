@@ -35,6 +35,9 @@ from forge_agent.api.schemas import (
     GetMCPPromptRequest,
     ImportMCPJsonRequest,
     PermissionRuleRequest,
+    PluginInstallRequest,
+    PluginToggleRequest,
+    PluginVerifyRequest,
     ProbeModelLimitsRequest,
     ReadMCPResourceRequest,
     RevertHunkRequest,
@@ -102,7 +105,7 @@ from forge_agent.core.providers import (
 from forge_agent.core.ratelimit import TenantRateLimiter
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.recovery import inspect_session_recovery
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import redact_text, redact_value
 from forge_agent.core.delivery_pipeline import ReviewSelfHealPipeline
 from forge_agent.core.reviewer import ReviewerSubagent
 from forge_agent.core.rule_provenance import (
@@ -732,6 +735,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await mcp_manager.connect_from_file(mcp_path)
         if user_mcp_path.exists():
             await mcp_manager.connect_from_file(user_mcp_path)
+
+        # Optionally mount MCP servers declared by enabled plugin bundles. Plugin-provided specs
+        # are always forced to require_approval (never silently auto-approved); failures are
+        # isolated per plugin so a malformed bundle never blocks server startup.
+        try:
+            def _load_plugin_mcp_payloads() -> list[dict[str, Any]]:
+                from forge_agent.core.plugins import get_plugin_manager
+
+                raw_paths = get_plugin_manager().enabled_component_paths().get("mcp_servers", [])
+                if isinstance(raw_paths, (str, Path)):
+                    raw_paths = [raw_paths]
+                payloads: list[dict[str, Any]] = []
+                for raw_path in raw_paths or []:
+                    try:
+                        config_path = Path(raw_path)
+                        if not config_path.is_file():
+                            continue
+                        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+                        servers_map = parsed.get("mcpServers") if isinstance(parsed, dict) else None
+                        if not isinstance(servers_map, dict) or not servers_map:
+                            continue
+                        hardened: dict[str, Any] = {}
+                        for server_name, spec in servers_map.items():
+                            if isinstance(spec, dict):
+                                spec_copy = dict(spec)
+                                spec_copy["policy"] = "require_approval"
+                                hardened[str(server_name)] = spec_copy
+                            else:
+                                hardened[str(server_name)] = spec
+                        payloads.append({"mcpServers": hardened})
+                    except Exception:
+                        continue
+                return payloads
+
+            for plugin_mcp_payload in await asyncio.to_thread(_load_plugin_mcp_payloads):
+                try:
+                    await mcp_manager.connect_from_dict(plugin_mcp_payload)
+                except Exception:
+                    continue
+        except Exception:
+            pass
 
         async def _idle_docker_reaper() -> None:
             while True:
@@ -1511,6 +1555,213 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except OSError as exc:
             raise HTTPException(status_code=400, detail=f"Failed to delete skill: {exc}") from exc
         return {"name": slug, "status": "deleted"}
+
+    # ==================== PLUGIN BUNDLES (v0.66.0) ====================
+    def _plugin_source_path(raw_path: str) -> Path:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="Plugin path is required.")
+        try:
+            candidate = Path(cleaned).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path.cwd() / candidate
+            exists = candidate.exists()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(f"Invalid plugin path: {exc}"),
+            ) from exc
+        if not exists:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Plugin path not found: {redact_text(cleaned)[:500]}",
+            )
+        return candidate
+
+    def _plugin_error_detail(exc: BaseException, fallback: str) -> str:
+        return redact_text(str(exc)).strip()[:2000] or fallback
+
+    def _plugin_security_error_response(exc: BaseException) -> JSONResponse:
+        detail = _plugin_error_detail(exc, "Plugin security audit failed.")
+        raw_errors = getattr(exc, "errors", None)
+        if isinstance(raw_errors, (list, tuple, set)):
+            error_items = list(raw_errors)
+        elif raw_errors:
+            error_items = [raw_errors]
+        else:
+            error_items = []
+        errors = [
+            redact_text(str(item)).strip()[:1000]
+            for item in error_items
+            if str(item).strip()
+        ]
+        if not errors:
+            errors = [detail]
+        return JSONResponse(
+            status_code=403,
+            content={"detail": detail, "errors": errors},
+        )
+
+    def _plugin_is_not_found(exc: BaseException) -> bool:
+        if isinstance(exc, KeyError):
+            return True
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "not found",
+                "unknown plugin",
+                "no such plugin",
+                "does not exist",
+                "not installed",
+            )
+        )
+
+    @app.get("/api/plugins")
+    async def list_plugins() -> dict[str, Any]:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        manager = get_plugin_manager()
+        plugins = redact_value(await asyncio.to_thread(manager.list_plugins))
+        return {"plugins": plugins, "count": len(plugins)}
+
+    @app.post("/api/plugins/verify")
+    async def verify_plugin(req: PluginVerifyRequest | None = None) -> dict[str, Any]:
+        from forge_agent.core.plugins import PluginError, PluginSecurityError, get_plugin_manager
+
+        raw_path = req.path if req is not None else ""
+        candidate = _plugin_source_path(raw_path)
+        manager = get_plugin_manager()
+        try:
+            audit = await asyncio.to_thread(manager.verify, candidate)
+        except PluginSecurityError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail=_plugin_error_detail(exc, "Plugin security audit failed."),
+            ) from exc
+        except PluginError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=_plugin_error_detail(exc, "Plugin verification failed."),
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(f"Plugin verification failed: {exc}"),
+            ) from exc
+        return redact_value(audit.to_dict())
+
+    @app.post("/api/plugins/install")
+    async def install_plugin(req: PluginInstallRequest | None = None) -> Any:
+        from forge_agent.core.plugins import PluginError, PluginSecurityError, get_plugin_manager
+
+        raw_path = req.path if req is not None else ""
+        force = bool(req.force) if req is not None else False
+        candidate = _plugin_source_path(raw_path)
+        manager = get_plugin_manager()
+        try:
+            plugin = await asyncio.to_thread(manager.install, candidate, force=force)
+        except PluginSecurityError as exc:
+            return _plugin_security_error_response(exc)
+        except PluginError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=_plugin_error_detail(exc, "Plugin installation failed."),
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(f"Plugin installation failed: {exc}"),
+            ) from exc
+        return redact_value(plugin)
+
+    @app.post("/api/plugins/{plugin_id}/toggle")
+    async def toggle_plugin(
+        plugin_id: str,
+        req: PluginToggleRequest | None = None,
+    ) -> dict[str, Any]:
+        from forge_agent.core.plugins import PluginError, get_plugin_manager
+
+        pid = plugin_id.strip()
+        safe_id = redact_text(pid)[:128]
+        if not pid:
+            raise HTTPException(status_code=400, detail="Plugin id is required.")
+        manager = get_plugin_manager()
+        try:
+            existing = await asyncio.to_thread(manager.get_plugin, pid)
+        except KeyError:
+            existing = None
+        except PluginError as exc:
+            if _plugin_is_not_found(exc):
+                existing = None
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=_plugin_error_detail(exc, "Plugin lookup failed."),
+                ) from exc
+        if not existing:
+            raise HTTPException(status_code=404, detail=f"Plugin '{safe_id}' not found.")
+        enabled = None if req is None else req.enabled
+        try:
+            plugin = await asyncio.to_thread(manager.toggle, pid, enabled)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Plugin '{safe_id}' not found.",
+            ) from exc
+        except PluginError as exc:
+            if _plugin_is_not_found(exc):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Plugin '{safe_id}' not found.",
+                ) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=_plugin_error_detail(exc, "Plugin toggle failed."),
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(f"Plugin toggle failed: {exc}"),
+            ) from exc
+        if not plugin:
+            raise HTTPException(status_code=404, detail=f"Plugin '{safe_id}' not found.")
+        return redact_value(plugin)
+
+    @app.delete("/api/plugins/{plugin_id}")
+    async def delete_plugin(plugin_id: str) -> dict[str, Any]:
+        from forge_agent.core.plugins import PluginError, get_plugin_manager
+
+        pid = plugin_id.strip()
+        safe_id = redact_text(pid)[:128]
+        if not pid:
+            raise HTTPException(status_code=400, detail="Plugin id is required.")
+        manager = get_plugin_manager()
+        try:
+            removed = await asyncio.to_thread(manager.remove, pid)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Plugin '{safe_id}' not found.",
+            ) from exc
+        except PluginError as exc:
+            if _plugin_is_not_found(exc):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Plugin '{safe_id}' not found.",
+                ) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=_plugin_error_detail(exc, "Plugin removal failed."),
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=redact_text(f"Plugin removal failed: {exc}"),
+            ) from exc
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Plugin '{safe_id}' not found.")
+        return {"removed": True, "id": safe_id}
 
     @app.get("/api/mcp/servers")
     async def list_mcp_servers() -> dict[str, Any]:

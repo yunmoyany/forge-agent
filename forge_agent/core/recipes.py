@@ -33,6 +33,29 @@ _PARAM_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
 _RECIPE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 
 
+def _plugin_component_paths(
+    kind: str, extra_plugin_dirs: list[Path] | list[str] | None = None
+) -> list[Path]:
+    """Resolve enabled plugin component paths (lazy import; missing plugin module => [])."""
+    try:
+        from forge_agent.core.plugins import plugin_component_paths
+    except ImportError:
+        return []
+    try:
+        raw_paths = plugin_component_paths(kind, extra_plugin_dirs=extra_plugin_dirs)
+    except Exception:
+        return []
+    out: list[Path] = []
+    for raw in raw_paths or []:
+        try:
+            path = Path(raw)
+        except TypeError:
+            continue
+        if path not in out:
+            out.append(path)
+    return out
+
+
 @dataclass(slots=True)
 class RecipeParameter:
     name: str
@@ -82,7 +105,7 @@ class RecipeSpec:
     steps: list[RecipeStep]
     parameters: list[RecipeParameter] = field(default_factory=list)
     mode: str = "code"
-    source: str = "workspace"  # builtin | workspace | file
+    source: str = "workspace"  # builtin | plugin | workspace | file
     path: str = ""
 
     def resolve_params(self, supplied: dict[str, str] | None = None) -> dict[str, str]:
@@ -339,14 +362,57 @@ BUILTIN_RECIPES: tuple[RecipeSpec, ...] = (
 
 
 class RecipeRegistry:
-    """Discovers built-in + workspace `.forge/recipes/*.yaml` parameterized workflow recipes."""
+    """Discovers built-in -> enabled plugin recipes -> workspace `.forge/recipes/*.yaml`."""
 
-    def __init__(self, workspace_root: Path) -> None:
+    def __init__(
+        self,
+        workspace_root: Path,
+        *,
+        extra_plugin_dirs: list[Path] | list[str] | None = None,
+    ) -> None:
         self.workspace_root = workspace_root.resolve()
         self.recipes_dir = self.workspace_root / ".forge" / "recipes"
+        self.extra_plugin_dirs = extra_plugin_dirs
+
+    def _plugin_recipe_files(self) -> list[Path]:
+        files: list[Path] = []
+        for component in _plugin_component_paths("recipes", self.extra_plugin_dirs):
+            try:
+                if component.is_file():
+                    if component.suffix.lower() not in {".yaml", ".yml"}:
+                        continue
+                    candidates = [component]
+                    base_dir = component.parent
+                elif component.is_dir():
+                    candidates = sorted(
+                        [p for p in component.glob("*.yaml") if p.is_file()]
+                        + [p for p in component.glob("*.yml") if p.is_file()]
+                    )
+                    base_dir = component
+                else:
+                    continue
+            except OSError:
+                continue
+            for fp in candidates:
+                try:
+                    safe_fp = resolve_safe_path(base_dir, fp.name)
+                    if safe_fp.is_file():
+                        files.append(safe_fp)
+                except (OSError, PermissionError):
+                    continue
+        return files
 
     def list_recipes(self) -> list[RecipeSpec]:
         merged: dict[str, RecipeSpec] = {r.name: r for r in BUILTIN_RECIPES}
+        for safe_fp in self._plugin_recipe_files():
+            try:
+                raw = safe_fp.read_text(encoding="utf-8", errors="replace")
+                spec = parse_recipe_yaml(
+                    raw, default_name=safe_fp.stem, source="plugin", path=str(safe_fp)
+                )
+                merged[spec.name] = spec
+            except (OSError, PermissionError, ValueError, TypeError, yaml.YAMLError):
+                continue
         if self.recipes_dir.is_dir():
             for fp in sorted(list(self.recipes_dir.glob("*.yaml")) + list(self.recipes_dir.glob("*.yml"))):
                 try:
@@ -358,7 +424,8 @@ class RecipeRegistry:
                     merged[spec.name] = spec
                 except (OSError, PermissionError, ValueError, TypeError, yaml.YAMLError):
                     continue
-        return sorted(merged.values(), key=lambda r: (0 if r.source == "workspace" else 1, r.name))
+        order = {"workspace": 0, "plugin": 1}
+        return sorted(merged.values(), key=lambda r: (order.get(r.source, 2), r.name))
 
     def get(self, name_or_path: str, *, allow_arbitrary_path: bool = False) -> RecipeSpec | None:
         raw_ref = (name_or_path or "").strip()

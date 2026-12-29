@@ -125,12 +125,38 @@ class SkillRegistry:
         self,
         search_dirs: list[Path] | None = None,
         disabled_skills: set[str] | None = None,
+        *,
+        extra_plugin_dirs: list[Path] | list[str] | None = None,
     ) -> None:
         self._skills: dict[str, SkillMetadata] = {}
         self._disabled: set[str] = {s.strip().lower() for s in (disabled_skills or set()) if s.strip()}
         self.search_dirs: list[Path] = []
         if search_dirs:
-            for d in search_dirs:
+            ordered = [Path(d) for d in search_dirs]
+            plugin_dirs = _plugin_skill_dirs(extra_plugin_dirs)
+            if plugin_dirs:
+                # Enabled plugin skills sit before the workspace `.forge/skills`
+                # directory (workspace overrides plugin; plugin overrides builtin).
+                plugin_resolved: set[Path] = set()
+                for p in plugin_dirs:
+                    try:
+                        plugin_resolved.add(p.resolve())
+                    except OSError:
+                        plugin_resolved.add(p)
+
+                def _resolved_or_self(path: Path) -> Path:
+                    try:
+                        return path.resolve()
+                    except OSError:
+                        return path
+
+                ordered = [d for d in ordered if _resolved_or_self(d) not in plugin_resolved]
+                ws_idx = next(
+                    (i for i, d in enumerate(ordered) if _is_workspace_skill_dir(d)),
+                    len(ordered),
+                )
+                ordered[ws_idx:ws_idx] = plugin_dirs
+            for d in ordered:
                 self.discover_dir(d)
 
     def discover_dir(self, directory: Path) -> int:
@@ -374,18 +400,56 @@ def install_skill_from_directory(src_dir: Path, dest_root: Path) -> SkillMetadat
     return installed_meta
 
 
+def _plugin_skill_dirs(
+    extra_plugin_dirs: list[Path] | list[str] | None = None,
+) -> list[Path]:
+    """Return enabled plugin skill directories via the optional plugin registry (lazy import)."""
+    try:
+        from forge_agent.core.plugins import plugin_component_paths
+    except ImportError:
+        return []
+    try:
+        raw_paths = plugin_component_paths("skills", extra_plugin_dirs=extra_plugin_dirs)
+    except Exception:
+        return []
+    out: list[Path] = []
+    for raw in raw_paths or []:
+        try:
+            path = Path(raw)
+        except TypeError:
+            continue
+        try:
+            if path.is_file() and path.name == "SKILL.md":
+                # Tolerate a component declared as a direct SKILL.md file path.
+                path = path.parent
+        except OSError:
+            pass
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def _is_workspace_skill_dir(path: Path) -> bool:
+    try:
+        return path.name.lower() == "skills" and path.parent.name.lower() == ".forge"
+    except Exception:
+        return False
+
+
 def default_skill_dirs(
     workspace_root: Path | None = None,
     extra_dirs: list[str] | None = None,
     user_skills_dir: Path | None = None,
+    extra_plugin_dirs: list[Path] | list[str] | None = None,
 ) -> list[Path]:
-    """Return ordered skill discovery directories (built-in -> user-managed -> extra -> workspace-local)."""
+    """Return ordered skill discovery directories (built-in -> user -> extra -> enabled plugins -> workspace-local)."""
     dirs: list[Path] = [get_bundled_skills_dir()]
     if user_skills_dir is not None:
         dirs.append(user_skills_dir)
     for raw in extra_dirs or []:
         if raw.strip():
             dirs.append(Path(raw.strip()))
+    dirs.extend(_plugin_skill_dirs(extra_plugin_dirs))
     if workspace_root is not None:
         dirs.append(workspace_root / ".forge" / "skills")
     return dirs

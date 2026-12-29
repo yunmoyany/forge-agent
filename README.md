@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.65.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.66.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,15 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.66.0 统一插件包体系与安全审计门禁（Plugin Bundles）
+
+新增声明式插件包引擎（`forge_agent/core/plugins.py`：`PluginManifest`、`PluginSecurityAudit`、`PluginManager`、`verify_plugin_directory`），以 `forge-plugin.json` 将 Skills/Modes/Commands/Recipes/Post-Hooks/MCP Servers 打包分发，并接入 CLI、REST、Web UI 与真实云端 `@pytest.mark.live` 题库（**142 → 146 题**）：
+
+- **清单与安全审计门禁**：`PluginManifest` 校验 `schema_version`/`id`/`name`/`version`/`description`/`author` 与 `components`；强制 `id` 匹配 `^[a-z0-9][a-z0-9_-]{0,48}$`；`verify_plugin_directory` 拒绝路径穿越、符号链接、`.env`/`.pem`/`.key`/私钥等敏感文件与 zip-slip 解压逃逸；插件 `post_hooks` 过 `SecurityPolicyHook.DENY_COMMAND_PATTERNS` 与秘钥引用/硬编码密钥扫描，命中高危直接拒装；插件 `mcp_servers` 默认强制覆写 `policy="require_approval"`（除非管理员显式覆盖），杜绝第三方插件静默免审批外部执行。
+- **启停挂载与优先级**：`PluginManager` 支持发现/安装/校验/启停/卸载，启用状态原子落盘 `<data_dir>/plugins.json`（同目录临时文件 + `0o600` + `os.replace()`）；Skills、Modes、Commands、Recipes、Post-Hooks 通过 `extra_plugin_dirs` 自动挂载，严格保持「工作区 > 已启用插件 > 全局内置」优先级，禁用插件后其组件立即摘除。
+- **CLI、REST 与插件中心**：新增 `forge plugin list | install | verify | enable | disable | remove`；新增 `GET /api/plugins`、`POST /api/plugins/install`、`POST /api/plugins/{id}/toggle`、`DELETE /api/plugins/{id}`、`POST /api/plugins/verify`；Web UI 扩展中心新增插件包面板，展示插件版本、组件数、安全审计徽章及启停/卸载操作，零内联 `onclick`、全 `esc` 转义、零外部 CDN。
+- **真 API 验收**：新增 `tests/test_live_api_v66_plugin_bundles.py` 4 道真实阿里云 API 验收题（插件安装/校验与真 LLM 使用 Skill/Command、恶意插件安全拦截与 MCP 策略收紧、插件 Recipe 端到端执行、REST 全生命周期与 Web UI XSS 检查），题库 **142 → 146 题**；本地真阿里云 API 验收结果：v66 整文件 **4 passed in 80.39s**；回归 v65+v64+v63 **12 passed in 130.20s**、v62 **4 passed in 72.78s**、v58 **4 passed in 61.32s**（1 条测试线程 GBK 解码 warning，不影响通过）；累计 **24 passed / 344.69s**；live 收集 **146/514（368 deselected）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
 
 ## v0.65.0 交互式前端浏览器自查与多模态调试工具
 

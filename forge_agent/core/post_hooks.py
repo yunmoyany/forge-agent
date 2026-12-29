@@ -30,6 +30,50 @@ from forge_agent.core.verification import workspace_revision
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 
 
+def _plugin_component_paths(
+    kind: str, extra_plugin_dirs: list[Path] | list[str] | None = None
+) -> list[Path]:
+    """Resolve enabled plugin component paths (lazy import; missing plugin module => [])."""
+    try:
+        from forge_agent.core.plugins import plugin_component_paths
+    except ImportError:
+        return []
+    try:
+        raw_paths = plugin_component_paths(kind, extra_plugin_dirs=extra_plugin_dirs)
+    except Exception:
+        return []
+    out: list[Path] = []
+    for raw in raw_paths or []:
+        try:
+            path = Path(raw)
+        except TypeError:
+            continue
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def _plugin_id_for_hook_path(hook_file: Path) -> str:
+    """Resolve the owning plugin id from the nearest ancestor `forge-plugin.json`."""
+    try:
+        start = hook_file.resolve()
+    except OSError:
+        start = hook_file
+    for parent in start.parents:
+        manifest = parent / "forge-plugin.json"
+        try:
+            if not manifest.is_file():
+                continue
+            raw = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            pid = str(raw.get("id") or "").strip()
+            if pid:
+                return pid
+    return start.parent.name or "plugin"
+
+
 def _clip_hook_output(text: str, max_chars: int = 4000) -> str:
     """Head+tail clipping preserving 1,000 chars head + 2,800 chars tail (pytest tracebacks)."""
     if max_chars <= 0:
@@ -166,16 +210,29 @@ class CustomPostHook:
 
 
 class PostHookStore:
-    """Persists user-configured PostToolUse shell hooks in `.forge/hooks.json`."""
+    """Persists user-configured PostToolUse shell hooks in `.forge/hooks.json`.
 
-    def __init__(self, path: str | Path) -> None:
+    `load()` merges workspace hooks with hooks contributed by enabled plugins
+    (plugin hook ids are prefixed with `plugin:<plugin_id>:` to avoid clashes).
+    All mutating helpers only ever read/write the workspace file.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        extra_plugin_dirs: list[Path] | list[str] | None = None,
+    ) -> None:
         self.path = Path(path)
+        self.extra_plugin_dirs = extra_plugin_dirs
 
-    def load(self) -> list[CustomPostHook]:
-        if not self.path.exists():
+    def _parse_hooks_file(
+        self, path: Path, *, source: str = "workspace", plugin_id: str = ""
+    ) -> list[CustomPostHook]:
+        if not path.exists():
             return []
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return []
         items = raw.get("post_tool_use") if isinstance(raw, dict) else []
@@ -200,9 +257,15 @@ class PostHookStore:
                 timeout_val = 15
             raw_enabled = item.get("enabled", True)
             enabled_val = raw_enabled if isinstance(raw_enabled, bool) else str(raw_enabled).strip().lower() not in {"false", "0", "no"}
+            raw_id = str(item.get("id") or f"hook_{idx}")
+            if source == "plugin":
+                prefix = f"plugin:{plugin_id}:"
+                hook_id = raw_id if raw_id.startswith(prefix) else f"{prefix}{raw_id}"
+            else:
+                hook_id = raw_id
             out.append(
                 CustomPostHook(
-                    id=str(item.get("id") or f"hook_{idx}"),
+                    id=hook_id,
                     name=str(item.get("name") or cmd[:28]).strip(),
                     matcher=str(item.get("matcher") or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit|apply_patch")).strip(),
                     command=cmd,
@@ -213,11 +276,42 @@ class PostHookStore:
             )
         return out
 
+    def _load_workspace_hooks(self) -> list[CustomPostHook]:
+        return self._parse_hooks_file(self.path, source="workspace")
+
+    def _load_plugin_hooks(self) -> list[CustomPostHook]:
+        out: list[CustomPostHook] = []
+        for component in _plugin_component_paths("post_hooks", self.extra_plugin_dirs):
+            try:
+                if component.is_dir():
+                    hook_path = component / "hooks.json"
+                else:
+                    hook_path = component
+                if not hook_path.is_file():
+                    continue
+            except OSError:
+                continue
+            plugin_id = _plugin_id_for_hook_path(hook_path)
+            out.extend(
+                self._parse_hooks_file(hook_path, source="plugin", plugin_id=plugin_id)
+            )
+        return out
+
+    def load(self) -> list[CustomPostHook]:
+        return self._load_workspace_hooks() + self._load_plugin_hooks()
+
+    @staticmethod
+    def _workspace_only(hooks: list[CustomPostHook]) -> list[CustomPostHook]:
+        return [
+            h for h in hooks if not str(getattr(h, "id", "")).startswith("plugin:")
+        ]
+
     def save(self, hooks: list[CustomPostHook]) -> list[CustomPostHook]:
+        workspace_hooks = self._workspace_only(list(hooks))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"post_tool_use": [h.to_dict() for h in hooks]}
+        payload = {"post_tool_use": [h.to_dict() for h in workspace_hooks]}
         self.path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        return hooks
+        return workspace_hooks
 
     def add_hook(
         self,
@@ -232,7 +326,7 @@ class PostHookStore:
         if not cmd:
             raise ValueError("Hook command cannot be empty.")
         ev_kind = event if event in {"PostToolUse", "Stop"} else "PostToolUse"
-        hooks = self.load()
+        hooks = self._load_workspace_hooks()
         existing_ids = {h.id for h in hooks}
         hook_id = f"hook_{uuid.uuid4().hex[:8]}"
         while hook_id in existing_ids:
@@ -251,11 +345,11 @@ class PostHookStore:
         return self.save(hooks)
 
     def remove_hook(self, hook_id: str) -> list[CustomPostHook]:
-        hooks = [h for h in self.load() if h.id != hook_id]
+        hooks = [h for h in self._load_workspace_hooks() if h.id != hook_id]
         return self.save(hooks)
 
     def toggle_hook(self, hook_id: str, enabled: bool) -> list[CustomPostHook]:
-        hooks = self.load()
+        hooks = self._load_workspace_hooks()
         for h in hooks:
             if h.id == hook_id:
                 h.enabled = enabled

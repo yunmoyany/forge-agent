@@ -370,3 +370,16 @@ class ReviewSelfHealRequest(BaseModel):
     verify_cmd: str = Field(default="", max_length=500)
     review_max_steps: int = Field(default=6, ge=2, le=10)
     worker_max_steps: int = Field(default=10, ge=2, le=15)
+
+
+class PluginVerifyRequest(BaseModel):
+    path: str = Field(default="", max_length=4096)
+
+
+class PluginInstallRequest(BaseModel):
+    path: str = Field(default="", max_length=4096)
+    force: bool = False
+
+
+class PluginToggleRequest(BaseModel):
+    enabled: bool | None = None

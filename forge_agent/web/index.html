@@ -14,6 +14,26 @@
     })();
   </script>
   <link rel="stylesheet" href="/assets/workbench.css" />
+  <style>
+    /* v0.66.0 Plugin Bundles panel (local scoped styles, no external assets) */
+    #pluginsPanel { margin-top: 4px; }
+    #pluginsPanel .plugins-sec-head { margin-bottom: 12px; }
+    .plugin-card { cursor: default; align-items: flex-start; }
+    .plugin-card:hover { transform: none; }
+    .plugin-card-top { flex-wrap: wrap; row-gap: 4px; }
+    .plugin-id-line { font-family: var(--mono); font-size: 11px; color: var(--ink-3); word-break: break-all; }
+    .plugin-desc { -webkit-line-clamp: 4; word-break: break-word; }
+    .plugin-meta-line { display: flex; flex-wrap: wrap; gap: 5px 12px; font-size: 11.5px; color: var(--ink-3); }
+    .plugin-audit-line { font-size: 11.5px; line-height: 1.45; word-break: break-word; }
+    .plugin-audit-err { color: var(--rose); }
+    .plugin-audit-warn { color: var(--warm); }
+    .plugin-card-actions { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+    .plugin-card-actions .skill-install-btn { width: 64px; padding: 0 8px; }
+    .plugin-remove-btn { color: var(--rose); border-color: #fecaca; }
+    .plugin-error-box { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px; border: 1px dashed var(--rose); border-radius: 12px; background: var(--bg-surface); color: var(--rose); font-size: 12.5px; word-break: break-word; }
+    .plugin-error-box > div { flex: 1; min-width: 0; }
+    .plugin-loading { grid-column: 1 / -1; }
+  </style>
 </head>
 <body>
   <!-- ==================== LEFT SIDEBAR ==================== -->
@@ -316,6 +336,21 @@
           </div>
           <div class="skills-grid" id="skillsRecommendedGrid"></div>
         </div>
+
+        <section class="plugins-panel" id="pluginsPanel" aria-labelledby="pluginsPanelTitle">
+          <div class="skills-sec-head plugins-sec-head">
+            <div class="skills-sec-title">
+              <span id="pluginsPanelTitle">插件包</span>
+              <span class="skills-sec-count" id="pluginsMeta">加载中…</span>
+            </div>
+            <button type="button" class="icon-btn" id="refreshPluginsBtn" data-action="plugin-refresh" title="刷新插件包列表" aria-label="刷新插件包列表">
+              <svg class="ico" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </div>
+          <div class="skills-grid" id="pluginsGrid" aria-live="polite">
+            <div class="empty-subtle plugin-loading">正在加载插件包…</div>
+          </div>
+        </section>
       </div>
     </section>
 
@@ -1674,7 +1709,7 @@
         if ($('wsBrowseBtn')) $('wsBrowseBtn').style.display = 'inline-flex';
         if ($('cfgWsBrowseBtn')) $('cfgWsBrowseBtn').style.display = 'inline-flex';
       }
-      await Promise.all([refreshProviderPresets(), refreshProviders(), refreshLLMConfig(), refreshCapabilities(), refreshSessions()]);
+      await Promise.all([refreshProviderPresets(), refreshProviders(), refreshLLMConfig(), refreshCapabilities(), refreshPluginsPanel(), refreshSessions()]);
       const firstActive = state.sessions.find(s => !s.is_archived);
       if (firstActive) {
         await selectSession(firstActive.id);
@@ -3816,7 +3851,7 @@
 
     window.openSkillsModal = async (createNew = false, focusName = null) => {
       setActiveView('skills');
-      await refreshSkillsGallery();
+      await Promise.all([refreshSkillsGallery(), refreshPluginsPanel()]);
       if (createNew) {
         startNewSkillForm();
       } else if (focusName) {
@@ -4074,6 +4109,138 @@
         showToast(`已删除自定义技能 "${target}"`, 'ok');
       } catch (e) {
         showToast('删除失败: ' + e.message, 'err');
+      }
+    }
+
+    /* ==================== v0.66.0 UNIFIED PLUGIN BUNDLES PANEL ==================== */
+    let pluginsData = [];
+    let pluginsLoadSeq = 0;
+    const PLUGIN_BUNDLE_ICON_SVG = '<svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>';
+
+    function pluginErrorText(e) {
+      let msg = String((e && e.message) || e || '未知错误').replace(/\s+/g, ' ').trim();
+      msg = msg
+        .replace(/(Bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
+        .replace(/((?:api[_-]?key|token|secret)\s*[=:]\s*)[^\s"',;}]+/gi, '$1[REDACTED]');
+      return msg.length > 240 ? `${msg.slice(0, 240)}…` : msg;
+    }
+
+    function renderPluginsError(e) {
+      const grid = $('pluginsGrid');
+      const meta = $('pluginsMeta');
+      if (meta) meta.textContent = '加载失败';
+      if (grid) {
+        grid.innerHTML = `<div class="plugin-error-box"><div>插件包加载失败：${esc(pluginErrorText(e))}</div><button type="button" class="skill-install-btn" data-action="plugin-refresh">重试</button></div>`;
+      }
+    }
+
+    function renderPluginsPanel() {
+      const grid = $('pluginsGrid');
+      const meta = $('pluginsMeta');
+      if (!grid) return;
+      const list = Array.isArray(pluginsData) ? pluginsData : [];
+      const okCount = list.filter(p => p && typeof p === 'object' && p.audit && p.audit.ok === true).length;
+      if (meta) meta.textContent = `${list.length} 个插件包 · ${okCount} 个审计通过`;
+      if (!list.length) {
+        grid.innerHTML = '<div class="empty-subtle plugin-loading">暂无已安装的插件包。点击右上角刷新，或通过 CLI `forge plugin install &lt;path&gt;` 安装。</div>';
+        return;
+      }
+      grid.innerHTML = list.map(raw => {
+        const p = (raw && typeof raw === 'object') ? raw : {};
+        const id = String(p.id || '');
+        const displayName = String(p.name || id || '未命名插件');
+        const version = String(p.version || '—');
+        const description = String(p.description || '暂无描述');
+        const author = String(p.author || '');
+        const enabled = p.enabled === true;
+        const audit = (p.audit && typeof p.audit === 'object') ? p.audit : {};
+        const auditOk = audit.ok === true;
+        const errors = Array.isArray(audit.errors) ? audit.errors.map(x => String(x)) : [];
+        const warnings = Array.isArray(audit.warnings) ? audit.warnings.map(x => String(x)) : [];
+        const rawCount = Number(p.components_count);
+        const componentsCount = Number.isFinite(rawCount) && rawCount >= 0 ? Math.floor(rawCount) : 0;
+        const errorText = errors.length
+          ? `<div class="plugin-audit-line plugin-audit-err">审计错误：${errors.slice(0, 3).map(x => esc(x)).join('；')}${errors.length > 3 ? ` …(+${errors.length - 3})` : ''}</div>`
+          : '';
+        const warnText = warnings.length
+          ? `<div class="plugin-audit-line plugin-audit-warn">审计告警：${warnings.slice(0, 2).map(x => esc(x)).join('；')}${warnings.length > 2 ? ` …(+${warnings.length - 2})` : ''}</div>`
+          : '';
+        return `
+          <div class="skill-card plugin-card ${enabled ? '' : 'is-disabled'}" data-plugin-id="${esc(id)}">
+            <div class="skill-icon ${auditOk ? 'tone-emerald' : 'tone-amber'}">${PLUGIN_BUNDLE_ICON_SVG}</div>
+            <div class="skill-card-body">
+              <div class="skill-card-top plugin-card-top">
+                <span class="skill-card-name" title="${esc(displayName)}">${esc(displayName)}</span>
+                <span class="skill-src-tag">v${esc(version)}</span>
+                <span class="pill ${enabled ? 'ok' : ''}">${enabled ? '已启用' : '已停用'}</span>
+                <span class="pill ${auditOk ? 'ok' : 'err'}">${auditOk ? '审计通过' : '审计失败'}</span>
+              </div>
+              <div class="plugin-id-line">${esc(id || '未提供 id')}</div>
+              <div class="skill-card-desc plugin-desc">${esc(description)}</div>
+              <div class="plugin-meta-line">
+                <span>包含组件 <strong>${componentsCount}</strong> 个</span>
+                ${author ? `<span>作者 ${esc(author)}</span>` : ''}
+                ${warnings.length ? `<span>告警 ${warnings.length} 条</span>` : ''}
+              </div>
+              ${errorText}${warnText}
+            </div>
+            <div class="plugin-card-actions">
+              <button type="button" class="skill-install-btn" data-action="plugin-toggle" data-arg="${esc(id)}" data-arg2="${enabled ? '0' : '1'}" data-stop="1">${enabled ? '停用' : '启用'}</button>
+              <button type="button" class="skill-install-btn plugin-remove-btn" data-action="plugin-remove" data-arg="${esc(id)}" data-arg2="${esc(displayName)}" data-stop="1">卸载</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function refreshPluginsPanel(showSuccessToast = false) {
+      const seq = ++pluginsLoadSeq;
+      const grid = $('pluginsGrid');
+      if (grid && !pluginsData.length) {
+        grid.innerHTML = '<div class="empty-subtle plugin-loading">正在加载插件包…</div>';
+      }
+      try {
+        const data = await api('/api/plugins');
+        if (seq !== pluginsLoadSeq) return;
+        pluginsData = (data && Array.isArray(data.plugins)) ? data.plugins : [];
+        renderPluginsPanel();
+        if (showSuccessToast) showToast('已刷新插件包列表', 'ok');
+      } catch (e) {
+        if (seq !== pluginsLoadSeq) return;
+        pluginsData = [];
+        renderPluginsError(e);
+        if (showSuccessToast) showToast('刷新插件包失败: ' + pluginErrorText(e), 'err');
+      }
+    }
+
+    async function togglePluginBundle(id, enabled) {
+      const pluginId = String(id || '');
+      if (!pluginId) return;
+      try {
+        await api(`/api/plugins/${encodeURIComponent(pluginId)}/toggle`, {
+          method: 'POST',
+          body: JSON.stringify({ enabled: Boolean(enabled) }),
+        });
+        showToast(enabled ? '已启用插件包' : '已停用插件包', 'ok');
+      } catch (e) {
+        showToast('切换插件状态失败: ' + pluginErrorText(e), 'err');
+      } finally {
+        await refreshPluginsPanel();
+      }
+    }
+
+    async function removePluginBundle(id, displayName) {
+      const pluginId = String(id || '');
+      if (!pluginId) return;
+      const label = String(displayName || pluginId);
+      if (!confirm(`确认卸载插件包「${label}」？`)) return;
+      try {
+        await api(`/api/plugins/${encodeURIComponent(pluginId)}`, { method: 'DELETE' });
+        showToast(`已卸载插件包 ${label}`, 'ok');
+      } catch (e) {
+        showToast('卸载插件包失败: ' + pluginErrorText(e), 'err');
+      } finally {
+        await refreshPluginsPanel();
       }
     }
 
@@ -8070,6 +8237,9 @@
         case 'select-provider-cat': selectProviderCategory(a1); break;
         case 'set-wizard-default-model': setWizardDefaultModel(a1); break;
         case 'remove-wizard-model': removeWizardModel(a1); break;
+        case 'plugin-refresh': refreshPluginsPanel(true); break;
+        case 'plugin-toggle': togglePluginBundle(a1, a2 === '1'); break;
+        case 'plugin-remove': removePluginBundle(a1, a2); break;
         case 'open-skill': openSkillDetailSheet(a1); break;
         case 'preview-rec-skill': previewRecommendedSkill(a1); break;
         case 'install-rec-skill': installRecommendedSkill(a1); break;

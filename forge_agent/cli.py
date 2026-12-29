@@ -56,6 +56,8 @@ app.add_typer(recipe_app, name="recipe")
 app.add_typer(ci_app, name="ci")
 verify_app = typer.Typer(help="Run local browser checks or inspect a JUnit report")
 app.add_typer(verify_app, name="verify")
+plugin_app = typer.Typer(help="Forge plugin bundle management (`forge plugin list|install|verify|enable|disable|remove`)")
+app.add_typer(plugin_app, name="plugin")
 def _configure_windows_console() -> None:
     """Reconfigure Windows stdout/stderr to UTF-8 with replacement so Rich emoji never raise UnicodeEncodeError."""
     if sys.platform != "win32":
@@ -1531,6 +1533,278 @@ def ci_autofix(
         raise typer.Exit(code=CI_EXIT_ERROR) from exc
     if code != 0:
         raise typer.Exit(code=code)
+
+
+def _plugin_error_detail(exc: BaseException) -> str:
+    if isinstance(exc, KeyError):
+        raw = str(exc.args[0]) if exc.args else ""
+    else:
+        raw = str(exc)
+    return redact_text(raw or exc.__class__.__name__)
+
+
+def _plugin_fail(message: str) -> None:
+    typer.echo(f"Error: {redact_text(message)}", err=True)
+    raise typer.Exit(code=1)
+
+
+def _plugin_item_dict(item: Any) -> dict[str, Any]:
+    if isinstance(item, dict):
+        return item
+    to_dict = getattr(item, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    fields = (
+        "id", "name", "version", "description", "author",
+        "enabled", "components_count", "audit", "path",
+    )
+    return {k: getattr(item, k) for k in fields if hasattr(item, k)}
+
+
+def _plugin_audit_status(audit: Any) -> str:
+    if audit is None:
+        return "unknown"
+    if isinstance(audit, bool):
+        return "OK" if audit else "FAILED"
+    if not isinstance(audit, dict):
+        to_dict = getattr(audit, "to_dict", None)
+        if callable(to_dict):
+            try:
+                converted = to_dict()
+                if isinstance(converted, dict):
+                    audit = converted
+            except Exception:
+                pass
+    if isinstance(audit, dict):
+        ok = audit.get("ok")
+        if ok is None:
+            ok = not bool(audit.get("errors"))
+        if not ok:
+            return "FAILED"
+        warnings = audit.get("warnings")
+        warn_count = len(warnings) if isinstance(warnings, (list, tuple)) else int(warnings or 0)
+        return f"OK ({warn_count} warnings)" if warn_count else "OK"
+    ok_attr = getattr(audit, "ok", None)
+    if isinstance(ok_attr, bool):
+        return "OK" if ok_attr else "FAILED"
+    return redact_text(str(audit))
+
+
+def _plugin_components_count(item: dict[str, Any]) -> int:
+    value = item.get("components_count")
+    if isinstance(value, bool):
+        value = None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, dict):
+        try:
+            return sum(int(v) for v in value.values() if isinstance(v, (int, float)))
+        except (TypeError, ValueError):
+            return 0
+    audit = item.get("audit")
+    counts: Any = None
+    if isinstance(audit, dict):
+        counts = audit.get("component_counts")
+    elif audit is not None:
+        counts = getattr(audit, "component_counts", None)
+        if counts is None:
+            to_dict = getattr(audit, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    converted = to_dict()
+                    if isinstance(converted, dict):
+                        counts = converted.get("component_counts")
+                except Exception:
+                    counts = None
+    if isinstance(counts, dict):
+        try:
+            return sum(int(v) for v in counts.values() if isinstance(v, (int, float)))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+@plugin_app.command("list")
+def plugin_list(
+    json_output: bool = typer.Option(False, "--json", help="Output the full plugin list as JSON"),
+) -> None:
+    """List installed Forge plugin bundles with version, enabled state, components and audit status."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        raw_items = get_plugin_manager().list_plugins()
+        items = [_plugin_item_dict(it) for it in (raw_items or [])]
+    except Exception as exc:
+        _plugin_fail(f"Failed to list plugins: {_plugin_error_detail(exc)}")
+        return
+    if json_output:
+        typer.echo(redact_text(json.dumps(items, ensure_ascii=False, indent=2, default=str)))
+        return
+    if not items:
+        typer.echo("No plugins installed.")
+        return
+    from rich.markup import escape
+
+    table = Table(title=f"Forge Plugin Bundles ({len(items)})")
+    table.add_column("ID", style="cyan")
+    table.add_column("Name")
+    table.add_column("Version")
+    table.add_column("Enabled")
+    table.add_column("Components", justify="right")
+    table.add_column("Audit")
+    for item in items:
+        pid = str(item.get("id") or "")
+        name = str(item.get("name") or "")
+        version = str(item.get("version") or "")
+        enabled = bool(item.get("enabled"))
+        comp_count = _plugin_components_count(item)
+        audit_status = _plugin_audit_status(item.get("audit"))
+        table.add_row(
+            escape(pid),
+            escape(name),
+            escape(version),
+            "enabled" if enabled else "disabled",
+            str(comp_count),
+            escape(audit_status),
+        )
+    console.print(table)
+
+
+@plugin_app.command("verify")
+def plugin_verify(
+    path: Path = typer.Argument(..., help="Path to plugin directory or archive"),
+) -> None:
+    """Audit a plugin bundle for manifest validity, path traversal, secrets and malicious hooks."""
+    from forge_agent.core.plugins import PluginSecurityError, get_plugin_manager
+
+    try:
+        audit = get_plugin_manager().verify(path)
+    except PluginSecurityError as exc:
+        errors = [str(e) for e in (getattr(exc, "errors", None) or [])]
+        typer.echo(f"Plugin verification FAILED: {redact_text(str(exc))}")
+        for err in errors:
+            typer.echo(f"  - {redact_text(err)}")
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _plugin_fail(f"Plugin verification failed: {_plugin_error_detail(exc)}")
+        return
+
+    if isinstance(audit, dict):
+        ok = bool(audit.get("ok"))
+        errors = list(audit.get("errors") or [])
+        warnings = list(audit.get("warnings") or [])
+        counts = audit.get("component_counts") or {}
+    else:
+        ok = bool(getattr(audit, "ok", False))
+        errors = list(getattr(audit, "errors", None) or [])
+        warnings = list(getattr(audit, "warnings", None) or [])
+        counts = getattr(audit, "component_counts", None) or {}
+
+    typer.echo(f"Plugin: {redact_text(str(path))}")
+    typer.echo(f"Status: {'OK' if ok else 'FAILED'}")
+    if isinstance(counts, dict) and counts:
+        comp_text = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    else:
+        comp_text = "none"
+    typer.echo(f"Components: {comp_text}")
+    typer.echo(f"Warnings: {len(warnings)}")
+    for warning in warnings:
+        typer.echo(f"  - {redact_text(str(warning))}")
+    typer.echo(f"Errors: {len(errors)}")
+    for error in errors:
+        typer.echo(f"  - {redact_text(str(error))}")
+    if not ok:
+        raise typer.Exit(code=1)
+
+
+@plugin_app.command("install")
+def plugin_install(
+    source: Path = typer.Argument(..., help="Path to plugin directory or archive"),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing plugin with the same id"),
+) -> None:
+    """Install a plugin bundle after the mandatory security audit."""
+    from forge_agent.core.plugins import PluginSecurityError, get_plugin_manager
+
+    try:
+        result = get_plugin_manager().install(source, force=force)
+    except PluginSecurityError as exc:
+        errors = [str(e) for e in (getattr(exc, "errors", None) or [])]
+        typer.echo(f"Plugin install FAILED: {redact_text(str(exc))}", err=True)
+        for err in errors:
+            typer.echo(f"  - {redact_text(err)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _plugin_fail(f"Plugin install failed: {_plugin_error_detail(exc)}")
+        return
+
+    data: dict[str, Any] = result if isinstance(result, dict) else {}
+    nested = data.get("plugin") if isinstance(data.get("plugin"), dict) else {}
+    pid = data.get("id") or nested.get("id") or getattr(result, "id", None) or "unknown"
+    version = data.get("version") or nested.get("version") or getattr(result, "version", None) or "unknown"
+    typer.echo(f"Installed plugin: {redact_text(str(pid))}")
+    typer.echo(f"Version: {redact_text(str(version))}")
+
+
+@plugin_app.command("enable")
+def plugin_enable(plugin_id: str = typer.Argument(..., help="Plugin id")) -> None:
+    """Enable an installed plugin bundle."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        result = get_plugin_manager().enable(plugin_id)
+    except KeyError:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    except Exception as exc:
+        _plugin_fail(f"Failed to enable plugin '{plugin_id}': {_plugin_error_detail(exc)}")
+        return
+    if result is False:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    typer.echo(f"Enabled plugin: {redact_text(plugin_id)}")
+
+
+@plugin_app.command("disable")
+def plugin_disable(plugin_id: str = typer.Argument(..., help="Plugin id")) -> None:
+    """Disable an installed plugin bundle."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        result = get_plugin_manager().disable(plugin_id)
+    except KeyError:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    except Exception as exc:
+        _plugin_fail(f"Failed to disable plugin '{plugin_id}': {_plugin_error_detail(exc)}")
+        return
+    if result is False:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    typer.echo(f"Disabled plugin: {redact_text(plugin_id)}")
+
+
+@plugin_app.command("remove")
+def plugin_remove(plugin_id: str = typer.Argument(..., help="Plugin id")) -> None:
+    """Remove an installed plugin bundle."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        result = get_plugin_manager().remove(plugin_id)
+    except KeyError:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    except Exception as exc:
+        _plugin_fail(f"Failed to remove plugin '{plugin_id}': {_plugin_error_detail(exc)}")
+        return
+    if result is False:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    typer.echo(f"Removed plugin: {redact_text(plugin_id)}")
 
 
 if __name__ == "__main__":
