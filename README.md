@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.69.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.70.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -10,9 +10,18 @@
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
 > 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、深浅色可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
 
-[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.69 Harbor 成对消融报告](docs/EVAL_HARNESS_ABLATION_V69.md) · [v0.69 本地定位对比](docs/EVAL_V69_LOCALIZATION.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
+[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.70 发布就绪报告](docs/V70_RELEASE_READINESS.md) · [v0.69 Harbor 成对消融报告](docs/EVAL_HARNESS_ABLATION_V69.md) · [v0.69 本地定位对比](docs/EVAL_V69_LOCALIZATION.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.70.0 发布前收口与 v1.0.0 就绪门禁
+
+对 v0.63 → v0.69 全部交付做发布前收口：新增零 LLM、零外呼的发布就绪门禁脚本 `scripts/verify_v70_release.py` 与 [V70_RELEASE_READINESS.md](docs/V70_RELEASE_READINESS.md)，6 处版本清单同步为 `0.70.0`。
+
+- **发布就绪门禁**：`python scripts/verify_v70_release.py --expected-version 0.70.0 --check-collect` 实跑 **49 passed / 0 failed**（退出码 0），覆盖版本一致性、关键交付文件、文档卫生、改动/新增文件秘密扫描（`.env` 真实值、`sk-`、`ghp_`、`AKIA`、私钥块、双大括号全部 0 命中）与 live 收集数 `154/522（368 deselected）`。
+- **真 API 回归**：在 v0.69.0 树上复验 v0.68 真 API 套件 **4 passed in 16.46s**（无 429 无重试）；v0.70.0 未新增 pytest 题目，真 API 题库保持 154 题。
+- **v1.0.0 遗留门禁**：154 题 `suite="live"` 单次连续大通关未完成（`tx4c4g` 缺少 `playwright`/`aiohttp` 且与 Harbor 消融资源冲突，见 [EVAL_V69_FULL_LIVE.md](docs/EVAL_V69_FULL_LIVE.md)）；哈希链尾部截断/尾部重算固有观察项、`redaction.py` 自由文本通用 `token=`/`secret=` 观察项、Harbor 样本 `nginx-request-logging` 回归待定位、定位对比样本较小等均已登记于发布就绪报告第 4 节。
+- **分支状态**：未 push、未合并到 `main`、未打 tag、未提交 `.env`。
 
 ## v0.69.0 Harness 成对消融实证、定向定位对比与白皮书预汇编
 
