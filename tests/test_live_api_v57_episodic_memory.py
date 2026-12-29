@@ -1,17 +1,19 @@
 """v0.57 Real Cloud API E2E Tests: Cross-Session Episodic Memory & FTS5 Self-Learning (`pytest -m live`).
 
-Uses 100% real cloud LLM calls against the configured Aliyun Qianwen OpenAI-compatible gateway
-(`deepseek-v4.1-flash-1214` in `.env`) — zero offline mocks:
-1. Session A solves a custom verification-flag bug, `EpisodicMemoryExtractor` distills reusable experience,
-   and FTS5 recall finds it with zero credential leakage.
-2. Pre-seeded cross-session memory is recalled in a brand-new Session B on Turn 1, adopted by the model,
-   and Turn 2 (`cache_reason == 'stable'`) keeps static `system` / `workspace` / `tools` byte-identical.
-3. `memory_recall` works inside Plan read-only mode via a real LLM tool call; secret-bearing memories rejected.
+100% real cloud LLM calls against Aliyun Qianwen (`deepseek-v4.1-flash-1214` in `.env`).
+Every direct `harness.run` passes an inline approval resolver and an `asyncio.wait_for` timeout
+so shell commands requiring HITL confirmation never deadlock an automated cloud test.
+1. Session A solves a verification-flag bug; extractor distills experience; BM25 direction and Chinese
+   natural-language FTS/LIKE retrieval are verified.
+2. Session B runs TWO real `harness.run` user turns: Turn 1 adopts recalled memory and both Turn 1 Step 2
+   and Turn 2 Turn-1-step `cache_reason` stay `stable` with byte-identical static prefixes.
+3. `memory_recall` works inside Plan read-only mode via real LLM tool calls (English + Chinese); secrets rejected.
 4. FastAPI CRUD + `/extract-memories` + CLI REPL `/memories` & `/learn` end-to-end against real cloud APIs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import subprocess
@@ -24,16 +26,33 @@ import pytest
 
 import forge_agent.cli as cli_mod
 from forge_agent.api.server import create_app
-from forge_agent.core.approval import ApprovalManager
-from forge_agent.core.episodic_memory import RECALL_BLOCK_HEADER, EpisodicMemoryExtractor
+from forge_agent.core.approval import ApprovalManager, ApprovalResult
+from forge_agent.core.episodic_memory import (
+    RECALL_BLOCK_HEADER,
+    EpisodicMemoryExtractor,
+    recall_relevant_memories,
+)
 from forge_agent.core.factory import assemble_harness
 from forge_agent.core.hooks import HookAction, SecurityPolicyHook
 from forge_agent.core.llm import OpenAICompatibleClient
 from forge_agent.sandbox.local import LocalSandbox
-from forge_agent.storage.store import SessionStore
+from forge_agent.storage.store import SessionStore, _bm25_relevance_bonus
 from tests.conftest import LiveLLMConfig, make_live_settings
 
 pytestmark = pytest.mark.live
+
+
+async def _auto_approve(_req: dict[str, Any]) -> ApprovalResult:
+    return ApprovalResult(approved=True, comment="v0.57 live e2e auto-approved")
+
+
+async def _run_live_harness(
+    harness: Any, session_id: str, prompt: str, timeout: float = 180.0
+):
+    return await asyncio.wait_for(
+        harness.run(session_id, prompt, inline_approval_resolver=_auto_approve),
+        timeout=timeout,
+    )
 
 
 def _guard_target(live_cfg: LiveLLMConfig) -> None:
@@ -122,8 +141,6 @@ class _RecordingLiveLLM:
         max_tokens: int | None = None,
         prompt_cache_key: str | None = None,
     ) -> Any:
-        if not hasattr(self, "requests"):
-            self.requests = []
         self.requests.append({"messages": copy.deepcopy(messages), "tools": copy.deepcopy(tools)})
         kwargs: dict[str, Any] = {}
         if on_delta is not None:
@@ -138,6 +155,10 @@ class _RecordingLiveLLM:
 
     async def aclose(self) -> None:
         await self._inner.aclose()
+
+
+def _dumps_canon(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False)
 
 
 @pytest.mark.asyncio
@@ -180,11 +201,46 @@ async def test_live_v57_01_extract_memory_from_solved_session_and_fts_recall(
     )
 
     store = SessionStore(tmp_path / "v57_01.db")
+    # BM25 monotonic direction guard: more negative bm25() MUST yield a strictly larger bonus.
+    sample_ranks = [-0.01, -0.5, -1.0, -5.2, -20.0]
+    bonuses = [_bm25_relevance_bonus(r) for r in sample_ranks]
+    assert all(a < b for a, b in zip(bonuses, bonuses[1:])), bonuses
+    assert _bm25_relevance_bonus(-5.2) > _bm25_relevance_bonus(-0.1)
+
+    # Chinese natural-language retrieval: long colloquial query must recall short Chinese title, not decoys.
+    cn_mem = store.upsert_episodic_memory(
+        workspace=repo,
+        title="数据库连接超时",
+        category="pitfall",
+        problem_pattern="MySQL 连接超时 / connection timeout",
+        root_cause="连接池空闲连接被服务端提前回收且未做探活。",
+        solution="开启 pool_pre_ping=True，并把 connect_timeout 设为 5 秒、调整 pool_recycle。",
+        tags=["数据库", "超时"],
+    )
+    store.upsert_episodic_memory(
+        workspace=repo,
+        title="数据库备份策略",
+        category="convention",
+        problem_pattern="数据库定时备份",
+        solution="每天凌晨执行 mysqldump 全量备份并校验归档文件。",
+    )
+    store.upsert_episodic_memory(
+        workspace=repo,
+        title="前端打包体积优化",
+        category="architecture",
+        problem_pattern="bundle 体积过大",
+        solution="拆分 chunk 并开启 Tree Shaking。",
+    )
+    cn_block, cn_ids = recall_relevant_memories(store, repo, "怎么修复数据库连接超时", limit=3)
+    assert cn_block and cn_ids and cn_ids[0] == cn_mem["id"], (cn_block, cn_ids)
+    assert "数据库连接超时" in cn_block
+
     sess = store.create_session(workspace=str(repo), provider="openai", model=live_llm_config.model)
     llm = _live_llm(live_llm_config)
     try:
         harness = _assemble_live(live_llm_config, store, repo, llm, sess["id"])
-        res = await harness.run(
+        res = await _run_live_harness(
+            harness,
             sess["id"],
             "In this repository, the authoritative verification command is: "
             "python verify_orion.py --suite orion-amber-gate . Run that exact command to reproduce the rebate "
@@ -220,6 +276,7 @@ async def test_live_v57_01_extract_memory_from_solved_session_and_fts_recall(
 async def test_live_v57_02_cross_session_recall_guides_session_b_with_zero_prefix_bust(
     tmp_path: Path, live_llm_config: LiveLLMConfig
 ) -> None:
+    """Session B executes TWO real user turns (`harness.run` x 2) with cross-turn prefix & cache stability."""
     _guard_target(live_llm_config)
     repo = tmp_path / "session_b_repo"
     _write_repo(repo, {"README.md": "# Quartz service\nOnly public build notes live in this file.\n"})
@@ -242,35 +299,69 @@ async def test_live_v57_02_cross_session_recall_guides_session_b_with_zero_prefi
         harness = _assemble_live(
             live_llm_config, store, repo, recorder, sess_b["id"], max_steps=8
         )
-        res = await harness.run(
+        # ---- Real Turn 1 (harness.run #1): recall injected on user turn, model adopts memory ----
+        res1 = await _run_live_harness(
+            harness,
             sess_b["id"],
-            "First call read_file to inspect README.md, then answer with the exact quartz deployment verification token.",
+            "First call read_file to inspect README.md (it only has public notes; the operational token lives in "
+            "cross-session workspace experience, not in README). Then report the exact quartz deployment verification "
+            "token recorded in workspace experience.",
+            timeout=150,
         )
-        assert res.status == "completed", res
-        assert token in res.final_answer, res.final_answer
-        assert len(recorder.requests) >= 2, f"Expected >=2 LLM steps, got {len(recorder.requests)}"
+        assert res1.status == "completed", res1
+        assert token in res1.final_answer, res1.final_answer
+        idx_turn2_start = len(recorder.requests)
+        assert idx_turn2_start >= 2, f"Turn 1 should take >=2 LLM steps, got {idx_turn2_start}"
 
-        first, last = recorder.requests[0], recorder.requests[-1]
-        # Static prefix components (system[0], workspace[1], and tool schemas) must be byte-identical.
-        assert json.dumps(first["messages"][0], sort_keys=True, ensure_ascii=False) == json.dumps(
-            last["messages"][0], sort_keys=True, ensure_ascii=False
+        # ---- Real Turn 2 (harness.run #2): fresh user turn in same session, no tool needed ----
+        res2 = await _run_live_harness(
+            harness,
+            sess_b["id"],
+            "No tool calls needed in this turn. Repeat the exact quartz deployment verification token from "
+            "cross-session workspace experience that you just retrieved, and state its source in one sentence.",
+            timeout=150,
         )
-        assert json.dumps(first["messages"][1], sort_keys=True, ensure_ascii=False) == json.dumps(
-            last["messages"][1], sort_keys=True, ensure_ascii=False
-        )
-        assert json.dumps(first["tools"], sort_keys=True) == json.dumps(last["tools"], sort_keys=True)
+        assert res2.status == "completed", res2
+        assert token in res2.final_answer, res2.final_answer
+        assert len(recorder.requests) > idx_turn2_start, "Turn 2 must issue at least one real LLM request"
 
-        user_turn_content = "\n".join(
-            str(m.get("content") or "") for m in first["messages"] if m.get("role") == "user"
+        r1_first = recorder.requests[0]
+        r1_last = recorder.requests[idx_turn2_start - 1]
+        r2_first = recorder.requests[idx_turn2_start]
+        r2_last = recorder.requests[-1]
+
+        # Static prefix (system[0], workspace[1], tool schemas) byte-identical across BOTH turns.
+        for other in (r1_last, r2_first, r2_last):
+            assert _dumps_canon(r1_first["messages"][0]) == _dumps_canon(other["messages"][0])
+            assert _dumps_canon(r1_first["messages"][1]) == _dumps_canon(other["messages"][1])
+            assert _dumps_canon(r1_first["tools"]) == _dumps_canon(other["tools"])
+
+        # Turn 1 user attachment (including recall block) remains byte-identical in Turn 2 context.
+        t1_user_r1 = next(
+            str(m.get("content") or "")
+            for m in r1_first["messages"]
+            if m.get("role") == "user" and RECALL_BLOCK_HEADER in str(m.get("content") or "")
         )
-        assert RECALL_BLOCK_HEADER in user_turn_content
-        assert token in user_turn_content
+        t1_user_r2 = next(
+            str(m.get("content") or "")
+            for m in r2_first["messages"]
+            if m.get("role") == "user" and RECALL_BLOCK_HEADER in str(m.get("content") or "")
+        )
+        assert t1_user_r1 == t1_user_r2
+        assert token in t1_user_r1
 
         traces = store.get_traces(sess_b["id"])
-        llm_traces = [t for t in traces if t["kind"] == "llm"]
-        assert llm_traces[-1]["metadata"]["cache_reason"] == "stable", llm_traces[-1]["metadata"]
+        llm_r1 = [t for t in traces if t["kind"] == "llm" and t["run_id"] == res1.run_id]
+        llm_r2 = [t for t in traces if t["kind"] == "llm" and t["run_id"] == res2.run_id]
+        assert len(llm_r1) >= 2 and len(llm_r2) >= 1
+        assert llm_r1[-1]["metadata"]["cache_reason"] == "stable", llm_r1[-1]["metadata"]
+        # Cross-turn boundary: first LLM request of Turn 2 must also be prefix-stable.
+        assert llm_r2[0]["metadata"]["cache_reason"] == "stable", llm_r2[0]["metadata"]
+
         mem_traces = [t for t in traces if t["kind"] == "memory" and t["name"] == "episodic_recall"]
-        assert mem_traces and mem["id"] in mem_traces[0]["metadata"]["matched_ids"]
+        assert len(mem_traces) == 1, f"Memory must not be re-injected twice on Turn 2: {mem_traces}"
+        assert mem["id"] in mem_traces[0]["metadata"]["matched_ids"]
+        # Auto-recall touched once (single episodic_recall trace above); explicit tool calls may add touches.
         assert store.get_episodic_memory(mem["id"])["hit_count"] >= 1
     finally:
         await recorder.aclose()
@@ -291,6 +382,14 @@ async def test_live_v57_03_memory_recall_tool_in_plan_mode_and_secret_rejection(
         problem_pattern="nebula stale tenant-blue cache",
         solution="Run python scripts/purge_nebula.py --scope tenant-blue --confirm",
         tags=["nebula", "tenant-blue"],
+    )
+    store.upsert_episodic_memory(
+        workspace=repo,
+        title="数据库连接超时",
+        category="pitfall",
+        problem_pattern="MySQL 数据库连接超时 pool exhausted",
+        solution="开启 pool_pre_ping=True 并设置 connect_timeout=5。",
+        tags=["数据库", "连接"],
     )
 
     policy = SecurityPolicyHook(plan_only=True, read_only_tools={"memory_recall"})
@@ -313,17 +412,30 @@ async def test_live_v57_03_memory_recall_tool_in_plan_mode_and_secret_rejection(
             require_approval_for_edits=True,
             max_steps=8,
         )
-        res = await harness.run(
+        res = await _run_live_harness(
+            harness,
             sess["id"],
             "Use the memory_recall tool with query 'nebula stale tenant-blue' to look up the exact cache purge "
             "procedure in project experience, then report the exact command. Do not modify any files.",
+            timeout=120,
         )
         assert res.status == "completed", res
         assert "purge_nebula.py" in res.final_answer and "tenant-blue" in res.final_answer, res.final_answer
+
+        # Real Chinese natural-language memory_recall query in Plan mode via cloud LLM.
+        res_cn = await _run_live_harness(
+            harness,
+            sess["id"],
+            "请先用 memory_recall 工具检索「数据库连接超时」相关的项目经验，然后给出具体解决参数（含 pool_pre_ping）。",
+            timeout=120,
+        )
+        assert res_cn.status == "completed", res_cn
+        assert "pool_pre_ping" in res_cn.final_answer, res_cn.final_answer
+
         tool_traces = [
             t for t in store.get_traces(sess["id"]) if t["kind"] == "tool" and t["name"] == "memory_recall"
         ]
-        assert tool_traces, "Real LLM must invoke memory_recall in Plan mode"
+        assert len(tool_traces) >= 2, "Real LLM must invoke memory_recall for both English and Chinese queries"
         assert (repo / "README.md").read_text(encoding="utf-8") == "# Nebula operations\n"
 
         before = len(store.list_episodic_memories(repo))
@@ -370,7 +482,6 @@ async def test_live_v57_04_fastapi_memories_crud_and_cli_memories_command(
     store: SessionStore = app.state.store
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        # 1) Manual CRUD lifecycle via REST.
         r_create = await client.post(
             "/api/workspace/memories",
             json={
@@ -405,22 +516,22 @@ async def test_live_v57_04_fastapi_memories_crud_and_cli_memories_command(
         assert r_edit.json()["memory"]["id"] == mid
         assert "Updated command" in r_edit.json()["memory"]["solution"]
 
-        # 2) Create a real session that solves a phase-gated script, then extract via FastAPI -> real LLM.
         r_sess = await client.post(
             "/api/sessions",
             json={"workspace": str(repo), "provider": "openai", "model": live_llm_config.model},
         )
         assert r_sess.status_code == 200
         sid = r_sess.json()["session"]["id"]
-        sess_obj = store.get_session(sid)
-        assert sess_obj is not None
+        assert store.get_session(sid) is not None
         llm = _live_llm(live_llm_config)
         try:
             harness = _assemble_live(live_llm_config, store, repo, llm, sid)
-            run_res = await harness.run(
+            run_res = await _run_live_harness(
+                harness,
                 sid,
                 "Run `python run_comet.py` first, see why it fails, then run it with the exact flag `--phase lyra-7` "
                 "so it prints COMET LYRA-7 VERIFIED OK. Report the exact working command briefly.",
+                timeout=150,
             )
             assert run_res.status == "completed", run_res
         finally:
@@ -433,7 +544,6 @@ async def test_live_v57_04_fastapi_memories_crud_and_cli_memories_command(
         assert body["extracted"] == len(body["memories"])
         assert body["extracted"] >= 1, body
 
-        # 3) CLI REPL `/memories` and `/learn` against real LLM.
         state = cli_mod._ReplState(session_id=sid, mode="code", workspace=repo)
         _, list_out = await cli_mod.handle_repl_command(
             "/memories Vega",

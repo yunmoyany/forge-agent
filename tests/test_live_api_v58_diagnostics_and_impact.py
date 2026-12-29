@@ -23,9 +23,11 @@ import pytest
 
 from forge_agent.api.server import create_app
 from forge_agent.core.approval import ApprovalManager, ApprovalResult
+import forge_agent.core.symbols as sym_mod
 from forge_agent.core.diagnostics import (
     DiagnosticItem,
     DiagnosticReport,
+    _build_fast_tsc_args,
     run_fast_file_diagnostics,
 )
 from forge_agent.core.factory import assemble_harness
@@ -220,6 +222,50 @@ async def test_live_v58_01_post_edit_diagnostics_catches_undefined_name_and_self
     )
     assert "[Post-Edit Diagnostics" not in r_off.output
 
+    # Property getter/setter/deleter must NOT be flagged F811; genuine duplicate def IS flagged once.
+    props_src = (
+        "class Box:\n"
+        "    def __init__(self):\n"
+        "        self._w = 1\n"
+        "    @property\n"
+        "    def width(self):\n"
+        "        return self._w\n"
+        "    @width.setter\n"
+        "    def width(self, value):\n"
+        "        self._w = value\n"
+        "    @width.deleter\n"
+        "    def width(self):\n"
+        "        del self._w\n\n"
+        "def dup_fn(x):\n"
+        "    return x\n\n"
+        "def dup_fn(y):\n"
+        "    return y\n"
+    )
+    (probe_root / "props.py").write_text(props_src, encoding="utf-8")
+    props_rep = await run_fast_file_diagnostics(probe_root, "props.py")
+    f811_lines = sorted(d.line for d in props_rep.items if d.code == "F811")
+    expected_dup_line = props_src.splitlines().index("def dup_fn(y):") + 1
+    assert f811_lines == [expected_dup_line], f"Unexpected F811 lines: {f811_lines}"
+
+    # multi_edit & apply_patch broken edits also surface write-time diagnostics.
+    (probe_root / "multi_me.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    (probe_root / "patch_me.py").write_text("value = 1\n", encoding="utf-8")
+    r_multi_bad = await reg.execute(
+        "multi_edit",
+        {"path": "multi_me.py", "edits": [{"old_text": "b = 2", "new_text": "b = missing_from_multi_edit"}]},
+        _tool_ctx(probe_root),
+    )
+    assert not r_multi_bad.is_error and "[Post-Edit Diagnostics:" in r_multi_bad.output
+    r_patch_bad = await reg.execute(
+        "apply_patch",
+        {
+            "patch": "--- a/patch_me.py\n+++ b/patch_me.py\n@@ -1 +1 @@\n-value = 1\n+value = missing_from_apply_patch\n"
+        },
+        _tool_ctx(probe_root),
+    )
+    assert not r_patch_bad.is_error and "[Post-Edit Diagnostics:" in r_patch_bad.output
+    assert "diagnostics" in r_patch_bad.metadata
+
     # B) Real cloud LLM must repair an undefined-name module via edit_file and pass pytest.
     repo = tmp_path / "py_self_heal_repo"
     _write_files(
@@ -310,6 +356,11 @@ async def test_live_v58_02_nodejs_esm_and_json_post_edit_syntax_feedback(
     y_rep = await run_fast_file_diagnostics(probe, "bad_new.yaml")
     assert y_rep.error_count == 1 and y_rep.items[0].line in {2, 3} and y_rep.items[0].code == "YAML_PARSE"
 
+    # tsc command contract: project tsconfig.json is respected (never pass file args that make tsc ignore it).
+    tsc_args = _build_fast_tsc_args("/usr/local/bin/tsc")
+    assert tsc_args[1:] and all(a.startswith("--") or a == "false" for a in tsc_args[1:]), tsc_args
+    assert not any(a.endswith((".ts", ".tsx", ".js")) for a in tsc_args)
+
     # Real LLM session repairing pre-existing broken .mjs + .json and verifying with `node --test`.
     repo = tmp_path / "node_repo"
     _write_files(
@@ -367,55 +418,96 @@ async def test_live_v58_02_nodejs_esm_and_json_post_edit_syntax_feedback(
 async def test_live_v58_03_cross_file_symbol_impact_refactor_chain(
     tmp_path: Path, live_llm_config: LiveLLMConfig
 ) -> None:
-    """LLM uses code_symbols(mode='impact') on a 4-hop chain and updates every caller for a new required param."""
+    """Multi-hop test association, single disk scan, subpath filter, and real LLM required-param refactor."""
     _guard_target(live_llm_config)
     repo = tmp_path / "chain_repo"
     _write_files(
         repo,
         {
-            "core.py": "def compute_base_fee(units):\n    return units * 4\n",
-            "service.py": (
+            "chain_pkg/conftest.py": (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+            ),
+            "chain_pkg/core.py": "def compute_base_fee(units):\n    return units * 4\n",
+            "chain_pkg/service.py": (
                 "from core import compute_base_fee\n\n"
                 "def quote_service(units):\n"
                 "    subtotal = compute_base_fee(units)\n"
                 "    return subtotal + 1\n"
             ),
-            "handler.py": (
+            "chain_pkg/handler.py": (
                 "from service import quote_service\n\n"
                 "def handle_checkout(units):\n"
                 "    return quote_service(units)\n"
             ),
-            "extra.py": (
+            "chain_pkg/extra.py": (
                 "from core import compute_base_fee\n\n"
                 "def bulk_fee(units):\n"
                 "    return compute_base_fee(units) * 2\n"
             ),
-            "test_handler.py": (
-                "from handler import handle_checkout\n"
-                "from extra import bulk_fee\n\n"
+            # test_handler.py ONLY mentions Hop 2 `handle_checkout` (NOT root or any Hop 1 symbol).
+            "chain_pkg/test_handler.py": (
+                "from handler import handle_checkout\n\n"
                 "def test_checkout_chain():\n"
-                "    assert handle_checkout(3) == 13\n"
-                "    assert bulk_fee(2) == 16\n\n"
+                "    assert handle_checkout(3) == 13\n\n"
                 "def test_direct_handler_value():\n"
                 "    assert handle_checkout(1) == 5\n"
+            ),
+            "chain_pkg/test_bulk.py": (
+                "from extra import bulk_fee\n\n"
+                "def test_bulk_value():\n"
+                "    assert bulk_fee(2) == 16\n"
+            ),
+            # External caller outside chain_pkg used to prove `path` / `subpath` is honored.
+            "legacy/legacy_caller.py": (
+                "def legacy_caller(units):\n"
+                "    return compute_base_fee(units)\n"
             ),
         },
     )
 
-    # Verify impact graph & code_symbols modes on the exact 4-layer chain.
+    # Full-graph impact: includes legacy_caller AND both test files (test_handler via Hop 2 token!).
     imp = trace_symbol_impact(repo, "compute_base_fee", depth=2)
     hop1_symbols = {n["symbol"] for n in imp["hops"]["1"]}
     hop2_symbols = {n["symbol"] for n in imp["hops"]["2"]}
-    assert {"quote_service", "bulk_fee"} <= hop1_symbols, imp["hops"]["1"]
+    assert {"quote_service", "bulk_fee", "legacy_caller"} <= hop1_symbols, imp["hops"]["1"]
     assert "handle_checkout" in hop2_symbols, imp["hops"]["2"]
-    assert "test_handler.py" in imp["test_files"], imp["test_files"]
-    caller_hits = find_callers(repo, "compute_base_fee")
-    assert len(caller_hits) >= 2 and all(h.scope for h in caller_hits)
+    assert "chain_pkg/test_handler.py" in imp["test_files"], imp["test_files"]
+    assert "chain_pkg/test_bulk.py" in imp["test_files"], imp["test_files"]
+    assert not (Path(repo / "chain_pkg/test_handler.py").read_text(encoding="utf-8").find("bulk_fee") >= 0)
+
+    # Single workspace traversal for the entire BFS (including 3-hop expansion + test matching).
+    scan_counter = {"count": 0}
+    orig_iter = sym_mod.iter_workspace_files
+
+    def _counting_iter(*args: Any, **kwargs: Any):
+        scan_counter["count"] += 1
+        return orig_iter(*args, **kwargs)
+
+    sym_mod.iter_workspace_files = _counting_iter
+    try:
+        imp_deep = trace_symbol_impact(repo, "compute_base_fee", depth=3, max_nodes=80)
+    finally:
+        sym_mod.iter_workspace_files = orig_iter
+    assert scan_counter["count"] == 1, f"Expected 1 workspace scan, got {scan_counter['count']}"
+    assert len(imp_deep["nodes"]) > len(imp["nodes"]), "Depth=3 must discover deeper test callers"
+
+    # subpath filtering: scoping to chain_pkg excludes legacy/ caller but keeps tests.
+    scoped = trace_symbol_impact(repo, "compute_base_fee", depth=2, subpath="chain_pkg")
+    assert "legacy_caller" not in {n["symbol"] for n in scoped["hops"]["1"]}
+    assert "chain_pkg/test_handler.py" in scoped["test_files"]
 
     reg = build_default_registry()
     ctx = _tool_ctx(repo)
-    t_callers = await reg.execute("code_symbols", {"symbol": "compute_base_fee", "mode": "callers"}, ctx)
-    assert not t_callers.is_error and t_callers.metadata["hit_count"] >= 2
+    t_callers_scoped = await reg.execute(
+        "code_symbols", {"symbol": "compute_base_fee", "mode": "callers", "path": "chain_pkg"}, ctx
+    )
+    assert not t_callers_scoped.is_error and "legacy/legacy_caller.py" not in t_callers_scoped.output
+    t_callers_legacy = await reg.execute(
+        "code_symbols", {"symbol": "compute_base_fee", "mode": "callers", "path": "legacy"}, ctx
+    )
+    assert not t_callers_legacy.is_error and "legacy_caller" in t_callers_legacy.output
     t_imp = await reg.execute("code_symbols", {"symbol": "compute_base_fee", "mode": "impact"}, ctx)
     assert not t_imp.is_error and "Hop 2 callers" in t_imp.output and "test_handler.py" in t_imp.output
     t_legacy = await reg.execute("code_symbols", {"symbol": "compute_base_fee", "action": "definition"}, ctx)
@@ -425,16 +517,17 @@ async def test_live_v58_03_cross_file_symbol_impact_refactor_chain(
     sess = store.create_session(workspace=str(repo), provider="openai", model=live_llm_config.model)
     llm = _live_llm(live_llm_config)
     try:
-        harness = _assemble_live(live_llm_config, store, repo, llm, sess["id"], max_steps=28)
-        res = await _run_live_harness(harness,
+        harness = _assemble_live(live_llm_config, store, repo, llm, sess["id"], max_steps=30)
+        res = await _run_live_harness(
+            harness,
             sess["id"],
-            "Refactor the fee chain. First call code_symbols with symbol='compute_base_fee' and mode='impact' "
-            "to inspect all affected callers and related test files. Then change `compute_base_fee(units)` in core.py "
-            "to `compute_base_fee(units, region)` (region is a REQUIRED second parameter, no default: when region == 'eu' "
-            "return units * 6, otherwise return units * 4). Propagate `region` as a required parameter through "
-            "`quote_service` and `handle_checkout` and update `bulk_fee` and the calls in test_handler.py to pass 'us' "
-            "explicitly so the original numeric assertions still hold. Do not delete any existing assert statement. "
-            "Run `python -m pytest -q` until all tests pass.",
+            "Refactor the fee chain located in `chain_pkg/` (also called by `legacy/legacy_caller.py`). "
+            "First call code_symbols with symbol='compute_base_fee' and mode='impact' to inspect affected callers "
+            "and related tests. Change `compute_base_fee(units)` in chain_pkg/core.py to "
+            "`compute_base_fee(units, region)` (region REQUIRED, no default: 'eu' -> units*6, otherwise units*4). "
+            "Propagate required `region` through `quote_service` and `handle_checkout` and update `bulk_fee`, "
+            "`legacy/legacy_caller.py` and the calls in both test files to pass 'us' explicitly so all original "
+            "numeric assertions still pass. Do not delete existing asserts. Run `python -m pytest -q` until green.",
         )
         assert res.status == "completed", res
         calls = _tool_call_names_and_args(store, sess["id"])
@@ -446,14 +539,13 @@ async def test_live_v58_03_cross_file_symbol_impact_refactor_chain(
         p = _run_pytest(repo)
         assert p.returncode == 0, f"{p.stdout}\n{p.stderr}"
 
-        # Objective AST audit: signature has 2 required args and no caller omits `region`.
-        core_tree = ast.parse((repo / "core.py").read_text(encoding="utf-8"))
+        core_tree = ast.parse((repo / "chain_pkg" / "core.py").read_text(encoding="utf-8"))
         fn_defs = [n for n in ast.walk(core_tree) if isinstance(n, ast.FunctionDef) and n.name == "compute_base_fee"]
         assert fn_defs
         args_obj = fn_defs[0].args
         assert len(args_obj.posonlyargs + args_obj.args) >= 2
         assert not args_obj.defaults, "region must not have a default value"
-        for py_file in repo.glob("*.py"):
+        for py_file in repo.rglob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
@@ -463,7 +555,7 @@ async def test_live_v58_03_cross_file_symbol_impact_refactor_chain(
                 )
                 if cname == "compute_base_fee":
                     has_region = len(node.args) >= 2 or any(kw.arg == "region" for kw in node.keywords)
-                    assert has_region, f"Unupdated caller in {py_file.name}:{node.lineno}"
+                    assert has_region, f"Unupdated caller in {py_file}:{node.lineno}"
     finally:
         await llm.aclose()
 
@@ -527,6 +619,15 @@ async def test_live_v58_04_fastapi_symbol_impact_endpoint_live_workspace(
         assert {"cart.py", "audit.py"} <= hop1_files, imp["hops"]["1"]
         assert "test_sku.py" in imp["test_files"], imp["test_files"]
         assert "normalize_sku" in imp["text"] and isinstance(imp["edges"], list)
+
+        # REST `path` parameter must scope impact results (cart.py only, not audit.py).
+        r_scoped = await client.get(
+            "/api/workspace/symbols/impact",
+            params={"workspace": str(repo), "symbol": "normalize_sku", "depth": 2, "path": "cart.py"},
+        )
+        assert r_scoped.status_code == 200
+        scoped_hop1_files = {n["file"] for n in r_scoped.json()["hops"]["1"]}
+        assert scoped_hop1_files == {"cart.py"}, scoped_hop1_files
 
         r_sess = await client.post(
             "/api/sessions",

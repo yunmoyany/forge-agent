@@ -28,7 +28,7 @@
 
 - **FTS5 经验库与秘钥守卫**：新增 `episodic_memories` 表与 SQLite FTS5 BM25 索引（不可用时自动降级 `LIKE` 检索），按工作区隔离存储 `problem_pattern → root_cause → solution`、置信度与命中次数；同名经验合并去重，写入前强制秘钥正则拒绝与 `redact_text` 脱敏，限制标题 120 / 方案 800 字符。
 - **Turn 锚定自动召回与只读工具**：用户输入长度 ≥ 8 时自动检索未注入过的相关经验，仅通过 `anchor_turn_attachment` 挂到当前用户消息尾部（`messages[0]`、`messages[1]` 与工具 Schema 保持逐字节不变，后续 LLM Step 实测 `cache_reason="stable"`）；内置只读工具 `memory_recall`（Plan 模式放行），并按会话保留工具 Schema 锁定；`use_personal_context=False` 评测隔离模式自动关闭。
-- **LLM 经验提炼与全端接入**：`EpisodicMemoryExtractor` 单次无工具 LLM 调用从压缩摘要、最近消息与验证 Trace 提炼 0～3 条可复用项目经验；提供 `/api/workspace/memories` CRUD、`POST /api/sessions/{id}/extract-memories`、CLI `/memories` `/learn` 与工作台「跨会话项目经验」面板。阿里云 `deepseek-v4.1-flash-1214` 真机实测 **4/4 PASSED**，真实云端题库扩至 **86 题**。
+- **LLM 经验提炼与全端接入**：`EpisodicMemoryExtractor` 单次无工具 LLM 调用从压缩摘要、最近消息与验证 Trace 提炼 0～3 条可复用项目经验；提供 `/api/workspace/memories` CRUD、`POST /api/sessions/{id}/extract-memories`、CLI `/memories` `/learn` 与工作台「跨会话项目经验」面板。阿里云 `deepseek-v4.1-flash-1214` 真机实测 **4/4 PASSED**（含 Session B 两次 `harness.run` 真两轮跨轮零击穿、BM25 负值方向与中文二元检索实测），真实云端题库扩至 **86 题**。
 
 ## v0.55.0 规则透明、故障恢复与桌面端验收
 

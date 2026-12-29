@@ -2051,6 +2051,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         workspace: str = "",
         symbol: str = "",
         depth: int = 2,
+        path: str = "",
     ) -> dict[str, Any]:
         from forge_agent.core.symbols import trace_symbol_impact
 
@@ -2062,7 +2063,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ws = _resolve_workspace_dir(workspace)
         safe_depth = max(1, min(4, int(depth or 2)))
         impact = await asyncio.to_thread(
-            trace_symbol_impact, ws, clean_symbol, depth=safe_depth, max_nodes=80
+            trace_symbol_impact,
+            ws,
+            clean_symbol,
+            depth=safe_depth,
+            max_nodes=80,
+            subpath=path.strip() or ".",
         )
         return {"workspace": str(ws), **impact}
 

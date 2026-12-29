@@ -30,9 +30,41 @@ def _episodic_workspace_key(workspace: str | Path) -> str:
     return Path(workspace).resolve().as_posix().lower()
 
 
+_CJK_STOP_BIGRAMS = frozenset(
+    {"怎么", "怎样", "如何", "请问", "一下", "什么", "可以", "应该", "这个", "那个", "帮我", "给我", "为啥"}
+)
+
+
+def _bm25_relevance_bonus(rank: float | None) -> float:
+    """Monotonic BM25 bonus: SQLite bm25() returns <=0 and MORE NEGATIVE means MORE relevant."""
+    if rank is None:
+        return 0.0
+    try:
+        return math.log1p(max(0.0, -float(rank)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _episodic_cjk_runs(query: str) -> list[str]:
+    return re.findall(r"[\u4e00-\u9fff]{2,}", query or "")
+
+
+def _episodic_cjk_bigrams(query: str) -> list[str]:
+    bigrams: list[str] = []
+    for run in _episodic_cjk_runs(query):
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg not in _CJK_STOP_BIGRAMS and bg not in bigrams:
+                bigrams.append(bg)
+    return bigrams[:32]
+
+
 def _episodic_query_tokens(query: str) -> list[str]:
     tokens = re.findall(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", query.lower())
-    tokens.extend(re.findall(r"[\u4e00-\u9fff]{2,}", query))
+    tokens.extend(_episodic_cjk_bigrams(query))
+    for run in _episodic_cjk_runs(query):
+        if 3 <= len(run) <= 20:
+            tokens.append(run)
     seen: set[str] = set()
     out: list[str] = []
     for tok in tokens:
@@ -41,7 +73,7 @@ def _episodic_query_tokens(query: str) -> list[str]:
             continue
         seen.add(tok)
         out.append(tok)
-        if len(out) >= 16:
+        if len(out) >= 24:
             break
     return out
 
@@ -2097,8 +2129,9 @@ class SessionStore:
                         """,
                         tuple(params),
                     ).fetchall()
-                for pos, fr in enumerate(frows):
-                    fts_rank[str(fr["id"])] = float(fr["rank"] or 0.0) - pos * 0.001
+                for fr in frows:
+                    # Keep raw bm25() value (negative, lower = more relevant); do not use abs() later.
+                    fts_rank[str(fr["id"])] = float(fr["rank"] or 0.0)
             except sqlite3.OperationalError:
                 self._fts5_available = False
                 fts_rank = {}
@@ -2106,16 +2139,21 @@ class SessionStore:
         with self._connect() as conn:
             if cat:
                 rows = conn.execute(
-                    "SELECT * FROM episodic_memories WHERE workspace_key = ? AND category = ? ORDER BY updated_at DESC LIMIT 1000",
+                    "SELECT * FROM episodic_memories WHERE workspace_key = ? AND category = ? ORDER BY updated_at DESC LIMIT 5000",
                     (ws_key, cat),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM episodic_memories WHERE workspace_key = ? ORDER BY updated_at DESC LIMIT 1000",
+                    "SELECT * FROM episodic_memories WHERE workspace_key = ? ORDER BY updated_at DESC LIMIT 5000",
                     (ws_key,),
                 ).fetchall()
 
         q_lower = q_clean.lower()
+        ascii_tokens = [t for t in tokens if re.match(r"^[a-z0-9_]", t)]
+        cjk_bigrams = _episodic_cjk_bigrams(q_clean)
+        cjk_runs = [r for r in _episodic_cjk_runs(q_clean) if len(r) >= 3]
+        min_cjk_matches = 2 if len(cjk_bigrams) >= 5 else 1
+
         scored: list[tuple[float, dict[str, Any]]] = []
         for row in rows:
             item = self._decode_episodic_row(row)
@@ -2126,7 +2164,7 @@ class SessionStore:
             tags_l = " ".join(str(t) for t in item["tags"]).lower()
             paths_l = " ".join(str(p) for p in item["related_paths"]).lower()
             lex = 0.0
-            for tok in tokens:
+            for tok in ascii_tokens:
                 if tok in title_l:
                     lex += 4.0
                 if tok in pat_l:
@@ -2139,6 +2177,33 @@ class SessionStore:
                     lex += 1.0
                 if tok in paths_l:
                     lex += 1.5
+
+            # Chinese n-gram overlap scoring: partial bigrams match shorter titles even when the
+            # contiguous unicode61 FTS token is the entire CJK phrase.
+            matched_cjk = 0
+            for bg in cjk_bigrams:
+                best_w = 0.0
+                if bg in title_l:
+                    best_w = max(best_w, 4.0)
+                if bg in pat_l or bg in tags_l:
+                    best_w = max(best_w, 3.5)
+                if bg in cause_l or bg in sol_l:
+                    best_w = max(best_w, 1.5)
+                if bg in paths_l:
+                    best_w = max(best_w, 1.0)
+                if best_w > 0:
+                    matched_cjk += 1
+                    lex += best_w
+
+            cjk_phrase_hit = False
+            for run in cjk_runs:
+                if run in title_l or run in pat_l:
+                    lex += 12.0
+                    cjk_phrase_hit = True
+                elif run in sol_l or run in cause_l:
+                    lex += 6.0
+                    cjk_phrase_hit = True
+
             full_hit = len(q_lower) >= 2 and (
                 q_lower in title_l
                 or q_lower in pat_l
@@ -2148,10 +2213,13 @@ class SessionStore:
             )
             if full_hit:
                 lex += 5.0
+
             item_id = str(item["id"])
+            if cjk_bigrams and matched_cjk < min_cjk_matches and not (full_hit or cjk_phrase_hit):
+                continue
             if lex <= 0 and item_id not in fts_rank:
                 continue
-            rank_bonus = min(3.0, 1.0 / (1.0 + abs(fts_rank[item_id])) * 3.0) if item_id in fts_rank else 0.0
+            rank_bonus = min(4.0, _bm25_relevance_bonus(fts_rank.get(item_id)))
             quality = float(item["confidence"]) * 0.5 + min(3.0, math.log1p(int(item["hit_count"])) * 0.3)
             score = lex + rank_bonus + quality
             item["score"] = round(score, 4)

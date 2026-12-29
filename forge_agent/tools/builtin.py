@@ -1790,7 +1790,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
 
     if mode == "callers":
         cap = min(200, max_results)
-        callers = find_callers(ctx.workspace_root, symbol, max_results=cap)
+        callers = find_callers(ctx.workspace_root, symbol, max_results=cap, subpath=subpath)
         if not callers:
             return ToolExecutionResult(
                 output=f"No call sites found for symbol '{symbol}' under '{subpath}'.",
@@ -1816,7 +1816,12 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     except (TypeError, ValueError):
         max_nodes = 40
     impact = await asyncio.to_thread(
-        trace_symbol_impact, ctx.workspace_root, symbol, depth=depth, max_nodes=max_nodes
+        trace_symbol_impact,
+        ctx.workspace_root,
+        symbol,
+        depth=depth,
+        max_nodes=max_nodes,
+        subpath=subpath,
     )
     return ToolExecutionResult(
         output=str(impact["text"]),

@@ -1,8 +1,10 @@
-"""AST-backed Code Symbol Navigation Engine (Go to Definition & Find All References).
+"""AST-backed Code Symbol Navigation Engine (Go to Definition, References & Impact Graph).
 
 Zero external dependencies:
-- Uses Python `ast` for exact scope-aware definitions (`class`, `def`, `async def`, methods, constants)
-  and true semantic references (`Name`, `Attribute`, `Import`, `ImportFrom`)—ignoring comments/strings.
+- Uses Python `ast` for exact scope-aware definitions and references, plus `Call` call-site
+  discovery with enclosing function/class `scope`.
+- Builds a single-pass in-memory workspace symbol index for `trace_symbol_impact` so multi-hop
+  BFS and test-file association never rescan disk per node.
 - Supports multi-language fallback (JS/TS/Go/Rust/Java) for polyglot workspaces.
 """
 
@@ -25,7 +27,7 @@ class SymbolHit:
     file: str
     line: int
     col: int
-    kind: str  # class | function | method | variable | import | reference
+    kind: str  # class | function | method | variable | import | reference | call
     name: str
     snippet: str
     scope: str = ""
@@ -198,8 +200,18 @@ def find_symbols(
 
 
 # ---------------------------------------------------------------------------
-# Call-site discovery & cross-file symbol impact graph (v0.58)
+# Single-pass in-memory call index, callers & multi-hop impact graph (v0.58)
 # ---------------------------------------------------------------------------
+
+_POLY_DEF_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+    r"(?:(?:function|class|interface|type|enum|struct|trait|func|fn)\s+([A-Za-z_$][\w$]*)"
+    r"|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=)"
+)
+_POLY_CALL_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
+_POLY_KEYWORDS = frozenset(
+    {"if", "for", "while", "switch", "catch", "with", "return", "function", "def", "fn", "func", "new", "typeof"}
+)
 
 
 def _callee_short_name(func_node: ast.AST) -> str:
@@ -208,48 +220,6 @@ def _callee_short_name(func_node: ast.AST) -> str:
     if isinstance(func_node, ast.Attribute):
         return func_node.attr
     return ""
-
-
-def _py_find_callers(rel: str, src: str, symbol: str) -> list[SymbolHit]:
-    try:
-        tree = ast.parse(src, filename=rel)
-    except SyntaxError:
-        return []
-    lines = src.splitlines()
-    hits: list[SymbolHit] = []
-    seen: set[tuple[int, int]] = set()
-
-    def _walk(node: ast.AST, scope: list[str]) -> None:
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            for child in ast.iter_child_nodes(node):
-                _walk(child, scope + [node.name])
-            return
-        if isinstance(node, ast.Call) and _callee_short_name(node.func) == symbol:
-            key = (node.lineno, node.col_offset)
-            if key not in seen:
-                seen.add(key)
-                target_node = node.func if isinstance(node.func, (ast.Name, ast.Attribute)) else node
-                snip = (
-                    lines[target_node.lineno - 1].strip()
-                    if 0 < target_node.lineno <= len(lines)
-                    else symbol
-                )
-                hits.append(
-                    SymbolHit(
-                        rel,
-                        target_node.lineno,
-                        target_node.col_offset + 1,
-                        "call",
-                        symbol,
-                        snip[:200],
-                        ".".join(scope),
-                    )
-                )
-        for child in ast.iter_child_nodes(node):
-            _walk(child, scope)
-
-    _walk(tree, [])
-    return hits
 
 
 def _infer_polyglot_scope(lines: list[str], line_idx: int) -> str:
@@ -264,64 +234,9 @@ def _infer_polyglot_scope(lines: list[str], line_idx: int) -> str:
         m = sig_re.search(s)
         if m:
             name = next((g for g in m.groups() if g), "")
-            if name and name not in {"if", "for", "while", "switch", "catch", "return"}:
+            if name and name not in _POLY_KEYWORDS:
                 return name
     return ""
-
-
-def _polyglot_find_callers(rel: str, src: str, symbol: str) -> list[SymbolHit]:
-    lines = src.splitlines()
-    pat = re.compile(rf"\b{re.escape(symbol)}\s*\(")
-    hits: list[SymbolHit] = []
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("//", "/*", "*", "#")):
-            continue
-        if _polyglot_find_definitions(rel, line, symbol):
-            continue
-        m = pat.search(line)
-        if m:
-            scope = _infer_polyglot_scope(lines, idx)
-            hits.append(SymbolHit(rel, idx + 1, m.start() + 1, "call", symbol, stripped[:200], scope))
-    return hits
-
-
-def find_callers(
-    workspace_root: Path,
-    symbol: str,
-    *,
-    max_results: int = 60,
-) -> list[SymbolHit]:
-    """Find call sites (`foo(...)` / `obj.foo(...)`) for `symbol` with enclosing `scope`."""
-    target_symbol = (symbol or "").strip()
-    if not target_symbol:
-        return []
-    ws = Path(workspace_root).resolve()
-    limit = max(1, min(500, int(max_results or 60)))
-    hits: list[SymbolHit] = []
-
-    for _rel, fp in iter_workspace_files(ws):
-        ext = fp.suffix.lower()
-        if ext != ".py" and ext not in _POLYGLOT_EXTS:
-            continue
-        try:
-            if fp.stat().st_size > _MAX_SYMBOL_FILE_BYTES:
-                continue
-            src = fp.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if target_symbol not in src:
-            continue
-        rel = fp.resolve().relative_to(ws).as_posix()
-        found = (
-            _py_find_callers(rel, src, target_symbol)
-            if ext == ".py"
-            else _polyglot_find_callers(rel, src, target_symbol)
-        )
-        hits.extend(found)
-
-    hits.sort(key=lambda h: (h.file, h.line, h.col))
-    return hits[:limit]
 
 
 def _is_test_file(rel_posix: str) -> bool:
@@ -333,24 +248,171 @@ def _is_test_file(rel_posix: str) -> bool:
     return bool(re.search(r"\.(?:test|spec)\.(?:js|jsx|mjs|cjs|ts|tsx)$", name))
 
 
+class _SymbolWorkspaceIndex:
+    """Single traversal per query: definitions, call sites and test sources held in memory."""
+
+    def __init__(self, workspace_root: Path, subpath: str = ".") -> None:
+        self.ws = Path(workspace_root).resolve()
+        self.subpath = subpath or "."
+        self.base = resolve_safe_path(self.ws, self.subpath)
+        self.defs_by_name: dict[str, list[SymbolHit]] = {}
+        self.calls_by_name: dict[str, list[SymbolHit]] = {}
+        self.test_sources: list[tuple[str, str]] = []
+        self._load()
+
+    def _record_def(
+        self, rel: str, lines: list[str], name: str, node: ast.AST, kind: str, scope: list[str]
+    ) -> None:
+        lineno = int(getattr(node, "lineno", 1) or 1)
+        col = int(getattr(node, "col_offset", 0) or 0) + 1
+        snip = lines[lineno - 1].strip() if 0 < lineno <= len(lines) else name
+        self.defs_by_name.setdefault(name, []).append(
+            SymbolHit(rel, lineno, col, kind, name, snip[:200], ".".join(scope))
+        )
+
+    def _load(self) -> None:
+        base = self.base
+        files = [base] if base.is_file() else [fp for _, fp in iter_workspace_files(self.ws, base=base)]
+        for fp in files:
+            ext = fp.suffix.lower()
+            if ext != ".py" and ext not in _POLYGLOT_EXTS:
+                continue
+            try:
+                if fp.stat().st_size > _MAX_SYMBOL_FILE_BYTES:
+                    continue
+                src = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rel = fp.resolve().relative_to(self.ws).as_posix()
+            if _is_test_file(rel):
+                self.test_sources.append((rel, src))
+            if ext == ".py":
+                self._index_python(rel, src)
+            else:
+                self._index_polyglot(rel, src)
+        for bucket in (self.defs_by_name, self.calls_by_name):
+            for key in bucket:
+                bucket[key].sort(key=lambda h: (h.file, h.line, h.col))
+        self.test_sources.sort(key=lambda pair: pair[0])
+
+    def _index_python(self, rel: str, src: str) -> None:
+        try:
+            tree = ast.parse(src, filename=rel)
+        except SyntaxError:
+            return
+        lines = src.splitlines()
+        seen_calls: set[tuple[int, int]] = set()
+
+        def _walk(node: ast.AST, scope: list[str]) -> None:
+            if isinstance(node, ast.ClassDef):
+                self._record_def(rel, lines, node.name, node, "class", scope)
+                for child in ast.iter_child_nodes(node):
+                    _walk(child, scope + [node.name])
+                return
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                kind = "method" if scope else "function"
+                self._record_def(rel, lines, node.name, node, kind, scope)
+                for child in ast.iter_child_nodes(node):
+                    _walk(child, scope + [node.name])
+                return
+            if isinstance(node, ast.Call):
+                cname = _callee_short_name(node.func)
+                key = (node.lineno, node.col_offset)
+                if cname and key not in seen_calls:
+                    seen_calls.add(key)
+                    target_node = node.func if isinstance(node.func, (ast.Name, ast.Attribute)) else node
+                    snip = (
+                        lines[target_node.lineno - 1].strip()
+                        if 0 < target_node.lineno <= len(lines)
+                        else cname
+                    )
+                    self.calls_by_name.setdefault(cname, []).append(
+                        SymbolHit(
+                            rel,
+                            target_node.lineno,
+                            target_node.col_offset + 1,
+                            "call",
+                            cname,
+                            snip[:200],
+                            ".".join(scope),
+                        )
+                    )
+            elif isinstance(node, ast.Assign) and not scope:
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        self._record_def(rel, lines, t.id, node, "variable", scope)
+            elif isinstance(node, ast.AnnAssign) and not scope and isinstance(node.target, ast.Name):
+                self._record_def(rel, lines, node.target.id, node, "variable", scope)
+
+            for child in ast.iter_child_nodes(node):
+                _walk(child, scope)
+
+        _walk(tree, [])
+
+    def _index_polyglot(self, rel: str, src: str) -> None:
+        lines = src.splitlines()
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*", "#")):
+                continue
+            dm = _POLY_DEF_RE.search(line)
+            if dm:
+                name = dm.group(1) or dm.group(2)
+                if name:
+                    self.defs_by_name.setdefault(name, []).append(
+                        SymbolHit(rel, idx + 1, dm.start(1 if dm.group(1) else 2) + 1, "definition", name, stripped[:200])
+                    )
+            matches = [
+                m for m in _POLY_CALL_RE.finditer(line)
+                if m.group(1) not in _POLY_KEYWORDS
+                and not re.search(r"(?:function|def|fn|func)\s+$", line[: m.start()])
+            ]
+            if not matches:
+                continue
+            scope = _infer_polyglot_scope(lines, idx)
+            for m in matches:
+                cname = m.group(1)
+                self.calls_by_name.setdefault(cname, []).append(
+                    SymbolHit(rel, idx + 1, m.start() + 1, "call", cname, stripped[:200], scope)
+                )
+
+    def get_callers(self, symbol: str, max_results: int = 120) -> list[SymbolHit]:
+        hits = list(self.calls_by_name.get(symbol, ()))
+        return hits[: max(1, int(max_results or 120))]
+
+
+def find_callers(
+    workspace_root: Path,
+    symbol: str,
+    *,
+    max_results: int = 60,
+    subpath: str = ".",
+) -> list[SymbolHit]:
+    """Find call sites (`foo(...)` / `obj.foo(...)`) for `symbol` with enclosing `scope` and `subpath` filter."""
+    target_symbol = (symbol or "").strip()
+    if not target_symbol:
+        return []
+    index = _SymbolWorkspaceIndex(workspace_root, subpath=subpath)
+    return index.get_callers(target_symbol, max_results=max(1, min(500, int(max_results or 60))))
+
+
 def trace_symbol_impact(
     workspace_root: Path,
     symbol: str,
     *,
     depth: int = 2,
     max_nodes: int = 40,
+    subpath: str = ".",
 ) -> dict[str, Any]:
-    """Trace definition -> Hop 1 callers -> Hop 2 callers -> related test files (BFS)."""
+    """Trace definition -> multi-hop callers -> related tests using ONE workspace index pass."""
     from collections import deque
 
-    ws = Path(workspace_root).resolve()
     root_symbol = (symbol or "").strip()
     safe_depth = max(1, min(4, int(depth or 2)))
     safe_max = max(5, min(200, int(max_nodes or 40)))
+    index = _SymbolWorkspaceIndex(workspace_root, subpath=subpath)
 
-    definitions = (
-        find_symbols(ws, root_symbol, action="definition", max_results=20) if root_symbol else []
-    )
+    definitions = list(index.defs_by_name.get(root_symbol, ()))[:20]
     hops: dict[str, list[dict[str, Any]]] = {str(i): [] for i in range(1, safe_depth + 1)}
     caller_nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
@@ -365,7 +427,7 @@ def trace_symbol_impact(
         hop = hop_done + 1
         if hop > safe_depth or not callee:
             continue
-        callers = find_callers(ws, callee, max_results=120)
+        callers = index.get_callers(callee, max_results=200)
         for hit in callers:
             key = (hit.file, hit.line, hit.scope)
             if key in seen_call_sites:
@@ -407,9 +469,9 @@ def trace_symbol_impact(
         if truncated:
             break
 
-    # Find test files that directly reference the root symbol or its immediate callers.
+    # Associate test files across ALL hops (root symbol + Hop 1 + Hop 2 + ... callers).
     test_tokens = {root_symbol} if root_symbol else set()
-    for n in hops["1"][:20]:
+    for n in caller_nodes[:120]:
         if n.get("symbol"):
             test_tokens.add(str(n["symbol"]))
     compiled_tok = [
@@ -417,23 +479,15 @@ def trace_symbol_impact(
     ]
     test_files: list[str] = []
     test_matches: list[dict[str, Any]] = []
-    for rel, fp in iter_workspace_files(ws):
-        if not _is_test_file(rel):
-            continue
-        try:
-            if fp.stat().st_size > _MAX_SYMBOL_FILE_BYTES:
-                continue
-            src = fp.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+    for rel, src in index.test_sources:
         matched = [pat.pattern for pat in compiled_tok if pat.search(src)]
         if matched:
             test_files.append(rel)
             test_matches.append({"file": rel, "matched_patterns": len(matched)})
-    test_files.sort()
 
+    scope_label = f" | scope={index.subpath}" if index.subpath != "." else ""
     text_lines = [
-        f"[Symbol Impact: {root_symbol} | depth={safe_depth} | callers={len(caller_nodes)} | related_tests={len(test_files)}]"
+        f"[Symbol Impact: {root_symbol}{scope_label} | depth={safe_depth} | callers={len(caller_nodes)} | related_tests={len(test_files)}]"
     ]
     if definitions:
         text_lines.append("Definitions:")
@@ -462,6 +516,7 @@ def trace_symbol_impact(
     return {
         "symbol": root_symbol,
         "depth": safe_depth,
+        "subpath": index.subpath,
         "definitions": [d.to_dict() for d in definitions],
         "hops": hops,
         "nodes": caller_nodes,

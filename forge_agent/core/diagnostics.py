@@ -362,11 +362,15 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
     for stmt in tree.body:
         _check_stmt(stmt, module_bindings)
 
-    def _has_overload_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    def _is_declarative_overload_or_accessor(node: ast.stmt) -> bool:
+        """Recognize @overload plus @property's `.setter` / `.deleter` redeclarations (never F811)."""
+        if isinstance(node, ast.ClassDef):
+            return False
+        special_names = {"overload", "setter", "deleter"}
         for dec in node.decorator_list:
-            if isinstance(dec, ast.Name) and dec.id == "overload":
+            if isinstance(dec, ast.Name) and dec.id in special_names:
                 return True
-            if isinstance(dec, ast.Attribute) and dec.attr == "overload":
+            if isinstance(dec, ast.Attribute) and dec.attr in special_names:
                 return True
         return False
 
@@ -374,9 +378,9 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
         seen_names: dict[str, ast.stmt] = {}
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                is_overload = not isinstance(stmt, ast.ClassDef) and _has_overload_decorator(stmt)
+                is_special = _is_declarative_overload_or_accessor(stmt)
                 prev = seen_names.get(stmt.name)
-                if prev is not None and not is_overload:
+                if prev is not None and not is_special:
                     diagnostics.append(
                         DiagnosticItem(
                             file=rel_path,
@@ -388,7 +392,7 @@ def analyze_python_ast(rel_path: str, source_text: str) -> list[DiagnosticItem]:
                             source="ast",
                         )
                     )
-                if not is_overload:
+                if not is_special:
                     seen_names[stmt.name] = stmt
                 _check_duplicate_defs(stmt.body)
             elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
@@ -768,16 +772,16 @@ async def _run_fast_node_check(
     return [], False
 
 
+def _build_fast_tsc_args(tsc_bin: str) -> list[str]:
+    """Build project-mode `tsc` args (passing file names would make tsc ignore tsconfig.json)."""
+    return [tsc_bin, "--noEmit", "--pretty", "false", "--skipLibCheck"]
+
+
 async def _run_fast_tsc(
     tsc_bin: str, ws: Path, rel_path: str, timeout: float
 ) -> tuple[list[DiagnosticItem], bool]:
     out_s, err_s, _rc, timed_out = await _run_fast_subprocess(
-        [
-            tsc_bin, "--noEmit", "--pretty", "false", "--skipLibCheck",
-            "--target", "ES2020", "--module", "ESNext", rel_path,
-        ],
-        ws,
-        timeout,
+        _build_fast_tsc_args(tsc_bin), ws, timeout
     )
     if timed_out:
         return [], True

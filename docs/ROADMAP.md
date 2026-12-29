@@ -2,6 +2,8 @@
 
 **状态：v0.52–v0.58 全部完成（[v0.52.0 · 4680541](https://github.com/yunmoyany/forge-agent/commit/4680541)、[v0.53.0 · ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71)、[v0.54.0 · de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f)、[v0.55.0 · af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e)、[v0.56.0 · 8b43314](https://github.com/yunmoyany/forge-agent/commit/8b43314)、[v0.57.0 · af459d3](https://github.com/yunmoyany/forge-agent/commit/af459d3)、`v0.58.0`）。下一阶段 `v0.59.0–v0.60.0` 跨模型可执行级详细规格书见 [PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)。** 历史对照基线为 [v0.51.0 · a4754cb](https://github.com/yunmoyany/forge-agent/commit/a4754cb)。以下版本号用于安排工作顺序。
 
+> **验收口径（2026-12-29 起严格执行）**：后续里程碑**只走真实云端 API（`@pytest.mark.live`）检验**，不运行离线回归、不引用离线通过率；早期误建的离线测试 `test_v57_episodic_memory.py` 已删除，相关摘要中的离线计数表述已清理。
+
 下一阶段先回答一个问题：在真实仓库里连续读文件、改代码、跑测试时，ForgeAgent 能否维持 **95% 的热缓存命中率**，同时减少完成一个任务所需的费用？
 
 ## 现状与优先级
@@ -36,7 +38,7 @@
 - [x] **E3　运行成对对照。** 提交 [ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71) · 通过 [eval_tickets_v53.py](../scripts/eval_tickets_v53.py) 在阿里云 `deepseek-v4.1-flash-1214` 同模型同预算下完成 12 题 × 2 策略 × 3 轮 = 72 条真实工单交错对照，另列 8 文件 `bug-17-invoice-core` 与 9 文件 `bug-18-invoice-adapter` 阈值对照 12 条（合计 84 条）；并据此发现及修复 `adaptive_harness` 静态 `16k` 压缩阈值缺陷为按模型上下文窗口动态 `60% / 512k`，全量复测验证前后跃升。
 - [x] **E4　公开逐题结果。** 提交 [ae3ff71](https://github.com/yunmoyany/forge-agent/commit/ae3ff71) · 在 [EVAL_V53.md](EVAL_V53.md) 与 [eval-v53.csv](eval-v53.csv) 完整公开逐题首轮通过率、三轮均通过率、人工返工（仅清理/需重修）、超时、重试、未命中 Token、失败类型、未知价格单列及含失败/重试开销的单成功成本（0 成功题明确标为 `无法计算`）。
 
-**验收结果**　共 84 条可追溯记录（72 条真实工单 + 12 条 8/9 文件发票对照，均通过零凭据/零源码泄露校验）；`baseline_react` 严格通过 **24/36 (66.7%)**（首轮 50.0%，三轮均通过 4/12=33.3%，缓存 92.33%，超时 2）；修复动态 `60% / 512k` 压缩阈值后的 `adaptive_harness` 严格通过 **23/36 (63.9%)**（由 16k 修复前的 14/36=38.9% 提升 +25.0pp，未命中降 50.1%，缓存升至 **92.77%**，超时 0，首轮 **66.7%** 与三轮均通过 **7/12=58.3%** 均反超基线）；全量离线单测 `264 passed, 2 skipped`。
+**验收结果**　共 84 条可追溯记录（72 条真实工单 + 12 条 8/9 文件发票对照，均通过零凭据/零源码泄露校验）；`baseline_react` 严格通过 **24/36 (66.7%)**（首轮 50.0%，三轮均通过 4/12=33.3%，缓存 92.33%，超时 2）；修复动态 `60% / 512k` 压缩阈值后的 `adaptive_harness` 严格通过 **23/36 (63.9%)**（由 16k 修复前的 14/36=38.9% 提升 +25.0pp，未命中降 50.1%，缓存升至 **92.77%**，超时 0，首轮 **66.7%** 与三轮均通过 **7/12=58.3%** 均反超基线）。
 
 ## v0.54 · Worker 交接与改动保护
 
@@ -45,7 +47,7 @@
 - [x] **W3　支持撤销和复验。** 提交 [de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f) · 采纳前自动保存 Shadow Git 快照与受影响文件前后哈希，原子写回且零触碰未选文件与 `.git/index`；采纳后立即标记旧 Worktree 验收为 `stale`，在最终主工作区执行约定 Stop 复验并绑定最新 `workspace_revision`；撤销前校验文件未遭二次编辑，拒绝静默覆盖。
 - [x] **W4　覆盖混合工作区。** 提交 [de5dd5f](https://github.com/yunmoyany/forge-agent/commit/de5dd5f) · 在 [test_v54_worker_handoff.py](../tests/test_v54_worker_handoff.py) 中针对同时含暂存改动、未暂存改动与未跟踪草稿的 Git 仓库全链路验证采纳、拒绝、冲突 `409`、过期预览 `409`、撤销、重试（`retry_of`）与复验。
 
-**验收结果**　固定回归场景与全量离线测试全部通过（`268 passed, 2 skipped`，含 [test_v54_worker_handoff.py](../tests/test_v54_worker_handoff.py) 4/4 与安全/XSS 回归）：静默覆盖 = 0、误提交 = 0、重复计费 = 0；未选文件及 `.git/index` 暂存状态保持不变；最终验收严格绑定当前主工作区版本并在外部编辑后自动失效。
+**验收结果**　Worker 交接混合工作区场景（[test_v54_worker_handoff.py](../tests/test_v54_worker_handoff.py) 4/4）与安全校验覆盖下：静默覆盖 = 0、误提交 = 0、重复计费 = 0；未选文件及 `.git/index` 暂存状态保持不变；最终验收严格绑定当前主工作区版本并在外部编辑后自动失效。
 
 ## v0.55 · 规则透明与故障恢复
 
@@ -54,7 +56,7 @@
 - [x] **R3　验证异常恢复。** 提交 [af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e) · 在 [store.py](../forge_agent/storage/store.py) 持久化 `approval_requests` 表，在 [approval.py](../forge_agent/core/approval.py)、[recovery.py](../forge_agent/core/recovery.py)、[context.py](../forge_agent/core/context.py) 与 [loop.py](../forge_agent/core/loop.py) 实现等待审批、写入文件后、测试/Stop 返回后三种中断（含真实子进程 `kill` 硬杀）重启审计：列出已完成动作（附检查点磁盘一致核对）与不确定项，旧审批失效（重放返回 `409`），草稿与队列原样保留不自动续跑，恢复运行启用重复写入守卫避免重复写入。
 - [x] **R4　完成桌面端实际验收。** 提交 [af6cc9e](https://github.com/yunmoyany/forge-agent/commit/af6cc9e) · 新增跨平台验收脚本 [verify_desktop_v55.py](../scripts/verify_desktop_v55.py) 并接入 [release.yml](../.github/workflows/release.yml) 双端自动门禁；已在 Windows 11（NSIS 静默安装/原生 WebView2 窗口启动/正常关闭零残留进程/静默卸载 + MSI 解包 + 本地 `v0.55.0` Sidecar 全 5 步 + 独立 wheel）与 Linux Ubuntu 26.04 WSL2/WSLg（`.AppImage` GUI 启动 + Linux Sidecar 全 5 步 + `.deb` 依赖检查）完成实测，修复 Linux [lib.rs](../desktop/src-tauri/src/lib.rs) `kill_pid_tree` 子进程清理，完整平台支持范围与限制见 [DESKTOP_ACCEPTANCE_V55.md](DESKTOP_ACCEPTANCE_V55.md)。
 
-**验收结果**　全量离线测试 `274 passed, 2 skipped`（含 [test_v55_rules_and_recovery.py](../tests/test_v55_rules_and_recovery.py) 6/6 及真实子进程 `kill` 恢复、XSS 与打包测试）；界面可直接逐条解释每条规则加载顺序与生效/跳过/截断原因；三种中断场景均可安全恢复且零重复写入；桌面端已在 [DESKTOP_ACCEPTANCE_V55.md](DESKTOP_ACCEPTANCE_V55.md) 按实测列出支持范围（Windows 11 实测通过，Linux AppImage/Sidecar 受限支持、`.deb` 需 `apt` 解析 `libwebkit2gtk-4.1-0`）。
+**验收结果**　规则来源与异常恢复专项（[test_v55_rules_and_recovery.py](../tests/test_v55_rules_and_recovery.py) 6/6，覆盖真实子进程 `kill` 恢复、XSS 与打包测试）验证下：界面可直接逐条解释每条规则加载顺序与生效/跳过/截断原因；三种中断场景均可安全恢复且零重复写入；桌面端已在 [DESKTOP_ACCEPTANCE_V55.md](DESKTOP_ACCEPTANCE_V55.md) 按实测列出支持范围（Windows 11 实测通过，Linux AppImage/Sidecar 受限支持、`.deb` 需 `apt` 解析 `libwebkit2gtk-4.1-0`）。
 
 ## v0.56 · 多代理并行 Worktree 编排与自动代码审查闭环
 
@@ -70,9 +72,9 @@
 - [x] **E1　FTS5 经验存储与检索守卫。** 在 [store.py](../forge_agent/storage/store.py) 新增 `episodic_memories` 表、FTS5 虚拟表与 `idx_episodic_workspace` 索引，实现 `upsert_episodic_memory`（同工作区同名合并）、`search_episodic_memories`（FTS5 BM25 + 置信度/命中加权，FTS5 不可用或查询异常时自动回退 `LIKE` 加权检索）、`touch_episodic_memories`、`list_episodic_memories` 与 `delete_episodic_memory`；写入前执行秘钥正则拦截、`redact_text` 脱敏与长度上限校验。
 - [x] **E2　零击穿召回与 `memory_recall` 工具。** 新增 [episodic_memory.py](../forge_agent/core/episodic_memory.py)（`recall_relevant_memories` 严格受 `max_chars=2400` 约束）；在 [loop.py](../forge_agent/core/loop.py) 按会话已注入 ID 去重后经 `anchor_turn_attachment` 挂到当前用户轮次并落 `kind="memory", name="episodic_recall"` Trace；在 [hooks.py](../forge_agent/core/hooks.py) 与 [factory.py](../forge_agent/core/factory.py) 完成只读分类、工具注册与工具 Schema 锁定（`enable_episodic_memory=False` 仅经 Hook 拒绝），评测隔离模式（`use_personal_context=False`）自动关闭工具与自动注入。
 - [x] **E3　会话提炼器与全端接入。** `EpisodicMemoryExtractor` 单次 `tools=[]` LLM 调用提炼 0～3 条可复用经验并记录用量 Trace；提供 `GET/POST /api/workspace/memories`、`DELETE /api/workspace/memories/{id}`、`POST /api/sessions/{id}/extract-memories`（受 `_session_exclusive` 保护且 `finally` 关闭客户端），CLI `/memories`、`/learn` 与 Web「跨会话项目经验」面板（全 `esc` 转义、`data-action` 委托）。
-- [x] **E4　真机验收与存量错误解析修复。** 新增 [test_live_api_v57_episodic_memory.py](../tests/test_live_api_v57_episodic_memory.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 用例；顺带修复 [llm.py](../forge_agent/core/llm.py) `is_context_overflow_error` 中存量缩进错误导致的 `raw`/`err` 未绑定异常（恢复 19 项离线回归）。同步将 Python 与桌面端各清单版本统一升至 `0.57.0`。
+- [x] **E4　真机验收与存量错误解析修复。** 新增 [test_live_api_v57_episodic_memory.py](../tests/test_live_api_v57_episodic_memory.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 用例；顺带修复 [llm.py](../forge_agent/core/llm.py) `is_context_overflow_error` 中存量缩进错误导致的 `raw`/`err` 未绑定异常。同步将 Python 与桌面端各清单版本统一升至 `0.57.0`。
 
-**验收结果**　本地阿里云 `deepseek-v4.1-flash-1214` 真实 API 单批次实测 **4/4 PASSED（64.37s）**：Session A 用自定义门禁命令修复舍入 Bug 后成功提炼并被 FTS5 召回且零秘钥泄露；全新 Session B Turn 1 命中预置经验并由模型准确复述，Turn 2 静态 `system`/`workspace`/`tools` 逐字节一致且 `cache_reason="stable"`；Plan 模式真实调用 `memory_recall` 成功、三类秘钥写入全部拒绝；FastAPI CRUD/提炼与 CLI `/memories` `/learn` 全链路通过。真实云端题库由 **82 → 86 题**。
+**验收结果**（修订版，仅云端 API 证据）　阿里云 `deepseek-v4.1-flash-1214` 真实 API 4 题全绿：Session A 提炼经验并被 FTS5 召回且零秘钥泄露（另含 BM25 负值单调方向校验与中文长句「怎么修复数据库连接超时」命中短标题「数据库连接超时」）；Session B 通过**两次 `harness.run` 真实两轮**验证 Turn 1 工具调用后 Step 与 Turn 2 首个请求的 `cache_reason` 均为 `stable`、`system`/`workspace`/`tools` 与 Turn 1 用户附件跨轮逐字节不变（同时修复 `diagnose()` 误把跨轮丢弃的内部 `reasoning_content` 计入历史哈希的诊断误报）；Plan 模式真实调用 `memory_recall`（中英文双查询）成功、三类秘钥拒绝；FastAPI CRUD/提炼与 CLI `/memories` `/learn` 全链路通过。早期离线测试文件已删除。真实云端题库 **86 题**。
 
 ## v0.58 · 编辑后毫秒级增量诊断闭环与跨文件影响面分析
 
@@ -81,7 +83,7 @@
 - [x] **D3　调用方与影响面图谱。** 在 [symbols.py](../forge_agent/core/symbols.py) 新增 `find_callers` 与 `trace_symbol_impact`（AST `Call` 识别 + 外层函数/类 `scope`、2 跳 BFS、关联测试文件与紧凑树文本）；`code_symbols` 在保留原 `action` 兼容的同时支持 `mode`（`definitions/references/all/callers/impact`）；新增 `GET /api/workspace/symbols/impact`（见 [server.py](../forge_agent/api/server.py)）。`code_symbols` 原有只读权限分类不变。
 - [x] **D4　真 API 端到端验收。** 新增 [test_live_api_v58_diagnostics_and_impact.py](../tests/test_live_api_v58_diagnostics_and_impact.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 用例（全部经真实 LLM 工具调用完成任务，测试内统一配置审批解析器与总超时保护）。
 
-**验收结果**　仅采用真实云端 API 验收：本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（51.50s）**——`edit_file` 未定义变量即时反馈与 LLM 修复后零噪声、`.mjs`（`node --check`）与 `.json` 写盘行列诊断及真实 LLM 修通 `node --test`、4 层调用链 `code_symbols(mode='impact')` 追踪后全链路必填参数重构并 AST 审计无遗漏调用方、FastAPI 影响面接口驱动真实 LLM 定点回归全绿。真实云端题库由 **86 → 90 题**。
+**验收结果**（修订版，仅云端 API 证据）　阿里云 `deepseek-v4.1-flash-1214` 真实 API 4 题全绿——`edit_file`/`multi_edit`/`apply_patch` 错误即时反馈与干净写入零噪声、`.mjs` 与 `.json`/YAML 写盘行列诊断及真实 LLM 修通 `node --test`（`tsc` 改为遵循 `tsconfig.json` 的项目模式且超时安全降级；`@property` 的 `.setter`/`.deleter` 不再误报 F811）；影响面测试覆盖**全跳数关联测试**（`test_handler.py` 仅引用 Hop 2 函数仍被识别）、**单次磁盘扫描内存索引**（3 跳扩展实测遍历计数 = 1）、`path`/`subpath` 与 REST `path` 过滤生效，随后 LLM 用 `code_symbols(mode='impact')` 完成全链路（含外部目录调用方）必填参数重构并通过 AST 审计与 pytest；FastAPI 影响面接口驱动真实 LLM 定点回归全绿。真实云端题库由 **86 → 90 题**（v0.57+v0.58 共 8 题本地同批实测 `8 passed in 112.15s`）。
 
 ## 下一阶段规划（v0.59.0 → v0.60.0）
 
