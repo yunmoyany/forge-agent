@@ -44,6 +44,30 @@ _SCRUBBED_ENV_KEYS = frozenset(
         "FIREWORKS_API_KEY",
     }
 )
+# Generic secret-bearing suffix/substring rules catch provider, cloud, CI, and host-agent tokens
+# (e.g. AWS_SECRET_ACCESS_KEY, GITHUB_TOKEN, EDITOR_SDK_TOKEN, WORKBUDDY_*_TOKEN) not in the fixed list.
+_SECRET_ENV_SUFFIXES = (
+    "_API_KEY", "_APIKEY", "_AUTH_TOKEN", "_TOKEN", "_SECRET", "_SECRET_KEY",
+    "_PRIVATE_KEY", "_PASSWORD", "_PASSWD", "_CREDENTIALS", "_CREDENTIAL",
+)
+_SECRET_ENV_SUBSTRINGS = ("_API_KEY", "_SECRET", "ACCESS_KEY_SECRET", "PRIVATE_KEY")
+
+
+def _is_secret_env_key(key: str) -> bool:
+    k = key.upper()
+    return (
+        k in _SCRUBBED_ENV_KEYS
+        or k.endswith(_SECRET_ENV_SUFFIXES)
+        or any(part in k for part in _SECRET_ENV_SUBSTRINGS)
+    )
+
+
+def build_scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return host environment with all secret-like variables removed (plus optional explicit overrides)."""
+    env = {k: v for k, v in os.environ.items() if not _is_secret_env_key(k)}
+    if extra:
+        env.update({str(k): str(v) for k, v in extra.items()})
+    return env
 
 
 class _WindowsProcessJob:
@@ -242,7 +266,7 @@ class LocalSandbox:
 
     @staticmethod
     def _build_safe_env() -> dict[str, str]:
-        env = {k: v for k, v in os.environ.items() if k.upper() not in _SCRUBBED_ENV_KEYS}
+        env = build_scrubbed_env()
         # Preserve the venv bin/Scripts dir WITHOUT resolving symlinks: on Linux `uv venv`,
         # `.venv/bin/python` symlinks to a base Python outside the venv that lacks pytest/deps!
         # Skip in frozen sidecar binaries where `sys.executable` is the bundled app binary itself.

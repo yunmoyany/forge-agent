@@ -423,6 +423,10 @@ class RuntimeLLMConfig:
                     ok_url, url_err = validate_provider_url(cand_url)
                     if not ok_url:
                         raise ValueError(url_err)
+        if isinstance(updates.get("docker_image"), str) and updates["docker_image"].strip():
+            from forge_agent.sandbox.docker_sandbox import validate_docker_image_ref
+
+            validate_docker_image_ref(updates["docker_image"])
         s = self._settings
         if updates.get("provider") == "openai":
             self.provider = "openai"

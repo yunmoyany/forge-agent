@@ -15,6 +15,11 @@ from typing import Any, Awaitable, Callable, Literal, Protocol, TypeVar
 import httpx
 
 from forge_agent import __version__
+from forge_agent.sandbox.local import (
+    attach_windows_process_job,
+    build_scrubbed_env,
+    kill_process_tree,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -286,39 +291,53 @@ class StdioMCPClient:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._next_id: int = 1
         self._write_lock = asyncio.Lock()
+        self._win_job: Any = None
 
     async def connect(self) -> dict[str, Any]:
         if not self.config.command:
             raise ValueError(f"MCP stdio server '{self.config.name}' requires 'command'.")
 
-        merged_env = os.environ.copy()
-        merged_env.update(self.config.env)
+        # Never forward host API keys / tokens to third-party MCP server subprocesses; only explicit config.env is added.
+        merged_env = build_scrubbed_env(self.config.env)
 
         resolved_cmd = shutil.which(self.config.command) or self.config.command
-        self._proc = await asyncio.create_subprocess_exec(
-            resolved_cmd,
-            *self.config.args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=self.config.cwd,
-            env=merged_env,
-            limit=10 * 1024 * 1024,  # 10 MB line buffer (avoids 64 KiB LimitOverrunError on large JSON-RPC payloads)
-        )
-        self._reader_task = asyncio.create_task(self._read_loop())
-        self._stderr_task = asyncio.create_task(self._drain_stderr())
+        popen_kwargs: dict[str, Any] = {}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        else:
+            import subprocess as _subprocess
 
-        init_res = await self._request(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "forge-agent", "version": __version__},
-            },
-        )
-        self.server_info = init_res.get("serverInfo") or {}
-        await self._notify("notifications/initialized", {})
-        return init_res
+            popen_kwargs["creationflags"] = getattr(_subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                resolved_cmd,
+                *self.config.args,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=self.config.cwd,
+                env=merged_env,
+                limit=10 * 1024 * 1024,  # 10 MB line buffer (avoids 64 KiB LimitOverrunError on large JSON-RPC payloads)
+                **popen_kwargs,
+            )
+            self._win_job = attach_windows_process_job(self._proc.pid)
+            self._reader_task = asyncio.create_task(self._read_loop())
+            self._stderr_task = asyncio.create_task(self._drain_stderr())
+
+            init_res = await self._request(
+                "initialize",
+                {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "forge-agent", "version": __version__},
+                },
+            )
+            self.server_info = init_res.get("serverInfo") or {}
+            await self._notify("notifications/initialized", {})
+            return init_res
+        except BaseException:
+            await self.close()
+            raise
 
     async def _drain_stderr(self) -> None:
         """Continuously drain stderr into a small ring buffer so noisy MCP servers never deadlock on a full pipe."""
@@ -515,15 +534,24 @@ class StdioMCPClient:
                 except Exception:
                     pass
             if self._proc.returncode is None:
-                try:
-                    self._proc.terminate()
-                    await asyncio.wait_for(self._proc.wait(), timeout=3.0)
-                except Exception:
+                # Give the process group a brief graceful SIGTERM window before killing the entire tree.
+                if os.name != "nt" and self._proc.pid:
+                    import signal as _signal
+
                     try:
-                        self._proc.kill()
-                        await self._proc.wait()
+                        os.killpg(self._proc.pid, _signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        pass
+                    try:
+                        await asyncio.wait_for(self._proc.wait(), timeout=1.5)
                     except Exception:
                         pass
+            # Always run tree cleanup even if top shell already exited (reaps orphaned grandchildren in pgid).
+            try:
+                await kill_process_tree(self._proc, job=self._win_job)
+            except Exception:
+                pass
+            self._win_job = None
             transport = getattr(self._proc, "_transport", None)
             if transport is not None:
                 try:
@@ -544,6 +572,7 @@ class StreamableHttpMCPClient:
         self._client = httpx.AsyncClient(
             timeout=config.timeout,
             transport=transport,
+            trust_env=False,
         )
 
     def _build_headers(self) -> dict[str, str]:
@@ -559,12 +588,12 @@ class StreamableHttpMCPClient:
 
     @staticmethod
     def _parse_sse_events(lines: list[str], expected_id: int) -> dict[str, Any] | None:
-        """Parse single-line and multi-line SSE `data:` frames per WHATWG EventSource spec."""
-        last_obj: dict[str, Any] | None = None
+        """Parse single-line and multi-line SSE `data:` frames; ONLY accept frames for `expected_id`."""
+        last_matched: dict[str, Any] | None = None
         data_buf: list[str] = []
 
         def _flush() -> dict[str, Any] | None:
-            nonlocal last_obj
+            nonlocal last_matched
             if not data_buf:
                 return None
             raw = "\n".join(data_buf).strip()
@@ -575,10 +604,9 @@ class StreamableHttpMCPClient:
                 parsed = json.loads(raw)
             except json.JSONDecodeError:
                 return None
-            if isinstance(parsed, dict):
-                last_obj = parsed
-                if parsed.get("id") == expected_id:
-                    return parsed
+            if isinstance(parsed, dict) and parsed.get("id") == expected_id:
+                last_matched = parsed
+                return parsed
             return None
 
         for line in lines:
@@ -592,7 +620,7 @@ class StreamableHttpMCPClient:
                     val = val[1:]
                 data_buf.append(val)
         hit = _flush()
-        return hit if hit is not None else last_obj
+        return hit if hit is not None else last_matched
 
     async def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.config.url:
@@ -610,55 +638,66 @@ class StreamableHttpMCPClient:
             payload["params"] = params
 
         max_bytes = 4 * 1024 * 1024
-        async with self._client.stream(
-            "POST",
-            self.config.url,
-            json=payload,
-            headers=self._build_headers(),
-        ) as resp:
-            resp.raise_for_status()
-            sid = resp.headers.get("mcp-session-id")
-            if sid:
-                self._session_id = sid
-            ctype = resp.headers.get("content-type", "").lower()
+        total_deadline = max(5.0, min(120.0, float(self.config.timeout or 30.0)))
+        try:
+            async with asyncio.timeout(total_deadline):
+                async with self._client.stream(
+                    "POST",
+                    self.config.url,
+                    json=payload,
+                    headers=self._build_headers(),
+                ) as resp:
+                    resp.raise_for_status()
+                    sid = resp.headers.get("mcp-session-id")
+                    if sid:
+                        self._session_id = sid
+                    ctype = resp.headers.get("content-type", "").lower()
 
-            if "text/event-stream" in ctype:
-                seen_lines: list[str] = []
-                data_buf: list[str] = []
-                total_bytes = 0
-                matched_obj: dict[str, Any] | None = None
-                async for line in resp.aiter_lines():
-                    total_bytes += len(line.encode("utf-8", errors="ignore")) + 1
-                    if total_bytes > max_bytes:
-                        raise RuntimeError("MCP HTTP SSE stream exceeded 4 MB safety limit.")
-                    seen_lines.append(line)
-                    if line == "":
-                        if data_buf:
-                            raw = "\n".join(data_buf).strip()
-                            data_buf.clear()
-                            if raw and raw != "[DONE]":
-                                try:
-                                    parsed = json.loads(raw)
-                                    if isinstance(parsed, dict) and parsed.get("id") == req_id:
-                                        matched_obj = parsed
-                                        break
-                                except json.JSONDecodeError:
-                                    pass
-                    elif line.startswith("data:"):
-                        val = line[5:]
-                        if val.startswith(" "):
-                            val = val[1:]
-                        data_buf.append(val)
-                body = matched_obj or self._parse_sse_events(seen_lines, expected_id=req_id)
-                if body is None:
-                    raise RuntimeError("Empty SSE stream from MCP HTTP server.")
-            else:
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise RuntimeError("MCP HTTP JSON response exceeded 4 MB safety limit.")
-                body = json.loads(bytes(buf).decode("utf-8", errors="replace"))
+                    if "text/event-stream" in ctype:
+                        seen_lines: list[str] = []
+                        data_buf: list[str] = []
+                        total_bytes = 0
+                        matched_obj: dict[str, Any] | None = None
+                        async for line in resp.aiter_lines():
+                            total_bytes += len(line.encode("utf-8", errors="ignore")) + 1
+                            if total_bytes > max_bytes:
+                                raise RuntimeError("MCP HTTP SSE stream exceeded 4 MB safety limit.")
+                            if len(seen_lines) < 20_000:
+                                seen_lines.append(line)
+                            if line == "":
+                                if data_buf:
+                                    raw = "\n".join(data_buf).strip()
+                                    data_buf.clear()
+                                    if raw and raw != "[DONE]":
+                                        try:
+                                            parsed = json.loads(raw)
+                                            if isinstance(parsed, dict) and parsed.get("id") == req_id:
+                                                matched_obj = parsed
+                                                break
+                                        except json.JSONDecodeError:
+                                            pass
+                            elif line.startswith("data:"):
+                                val = line[5:]
+                                if val.startswith(" "):
+                                    val = val[1:]
+                                data_buf.append(val)
+                        body = matched_obj or self._parse_sse_events(seen_lines, expected_id=req_id)
+                        if body is None:
+                            raise RuntimeError("Empty SSE stream or missing matching response id from MCP HTTP server.")
+                    else:
+                        buf = bytearray()
+                        async for chunk in resp.aiter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) > max_bytes:
+                                raise RuntimeError("MCP HTTP JSON response exceeded 4 MB safety limit.")
+                        body = json.loads(bytes(buf).decode("utf-8", errors="replace"))
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"MCP HTTP request '{method}' to '{self.config.name}' timed out after {total_deadline:.0f}s."
+            ) from exc
+
+        if not isinstance(body, dict):
+            raise RuntimeError("MCP HTTP server returned a non-object JSON-RPC response.")
 
         if "error" in body and body["error"] is not None:
             err = body["error"]

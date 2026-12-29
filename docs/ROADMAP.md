@@ -126,6 +126,18 @@
 
 **验收结果**（仅真实云端 API 证据，模型 `deepseek-v4.1-flash-1214`）　新增 [test_live_api_v61_audit_hardening.py](../tests/test_live_api_v61_audit_hardening.py) 4 道真 API 用例（`harness.run` 全部带 `inline_approval_resolver` + `asyncio.wait_for` 180s 超时）：本地单批次实测 **4/4 PASSED（115.34s）**；既有 v0.59（自愈与批量交接）、v0.57（情景记忆）、v0.58（增量诊断与影响面）三套真 API 回归实测 **12/12 PASSED（195.59s）**，v0.61 既有 `v61_01`/`v61_02` 真 API 用例通过（`v61_04` 内含 POSIX Harbor 模拟任务在 Windows 按测试内置条件跳过，放到 Linux `tx4c4g` 实测）。`pytest --collect-only -q -m live` 实测收集 **110 题**（106 → 110）。腾讯云 `tx4c4g`（Linux）同步 commit `d788c92f` 后以 `suite="live"`、`target="tests/test_live_api_v61_audit_hardening.py,tests/test_live_api_v61_reflexion_and_routing.py"`、`timeout_s=1800` 实跑 8 题（含在 Windows 跳过而在 Linux 真实执行 `v61_03`/`v61_04` Harbor `full_harness` 与消融报告云端任务），运行 ID **`tr_20261229_095015_70143c`** 实测 **`8 passed in 108.49s`**（status=`passed`，exit_code=`0`）。
 
+## 第 5 路专项深查：沙箱 Docker、web_fetch 与 MCP 安全加固（110 → 114 题真 API）
+
+**背景**　补齐前序深查审计中因模型配额中断而缺失的第 5 路审计范围（Docker/本地沙箱、`web_fetch` SSRF 与网络边界、MCP 客户端与后台进程管理），全程仅使用真实云端 API（阿里云 `deepseek-v4.1-flash-1214`）验收，不运行任何离线回归。
+
+**核心修复**
+1. **`web_fetch`（`forge_agent/tools/web_fetch.py`）**：强制 `trust_env=False` 忽略宿主环境代理（防止代理代为请求内网/云元数据 IP 绕过 DNS 固定 SSRF 防护）；新增 `total_timeout`（默认 45s，范围 1～180s）整链重定向+下载墙钟总超时，切断慢速滴流挂起；真实流式响应改用 `aiter_raw()` 配合 `zlib.decompressobj().decompress(..., max_length)` 有界解压（消除 gzip/deflate 解压炸弹单块内存放大）；兜底未知 `charset`（`codecs.lookup` 回退 UTF-8）并拒绝内嵌 `user:pass@` 凭据的 URL。
+2. **Docker 沙箱（`forge_agent/sandbox/docker_sandbox.py`）**：修复 `ensure_started()` 失败/超时无条件 `docker rm -f` 同名容器导致误删外部进程容器的缺陷——容器统一打 `forge.agent.sandbox=true` 与 `forge.agent.session` 标签，只有实例自身启动成功并持有归属（或经 `docker inspect` 校验标签）时才清理；`docker run -d` 名称冲突失败绝不删除既有容器。新增镜像引用、内存、CPU、PID 配额格式校验（阻止前导 `-` 参数注入与非法资源值），并在 `update_full_settings` 中提前拒绝非法 `docker_image`；加入 `--init`（回收容器内僵尸进程）与 `--stop-timeout=2`；`DockerSandboxPool` 持有并等待替换容器的后台清理任务，`close_all()` 统一收敛。
+3. **本地/后台沙箱与 Worktree（`local.py`、`process_manager.py`、`worktree.py`）**：新增 `build_scrubbed_env()` 泛化秘钥环境变量清理（覆盖 `_TOKEN`/`_API_KEY`/`_SECRET`/`_PASSWORD` 等后缀与常见云密钥名），修复仅按 21 个固定变量名脱敏导致宿主 `EDITOR_SDK_TOKEN`、`AWS_SECRET_ACCESS_KEY`、代理/插件 Token 泄露给 `run_bash` 子进程的问题；后台进程日志行统一 `redact_text` 脱敏与单条长度上限；`remove_worktree` 拒绝删除 `.forge/worktrees` 管理根目录本身。
+4. **MCP 客户端（`forge_agent/mcp/client.py`）**：stdio MCP 子进程默认使用脱敏后的环境变量（仅显式 `config.env` 叠加），杜绝第三方 MCP 服务读取全部宿主模型密钥；POSIX 建立独立进程组、Windows 接入 Job Object，`close()` 优雅 SIGTERM 后通过 `kill_process_tree` 清理整棵子进程树，`connect()` 失败自动回收子进程；HTTP MCP 客户端设置 `trust_env=False`、响应 JSON-RPC `id` 严格匹配（不返回其他 id 的 SSE 帧）、总读流截止时间与非 dict 响应保护。
+
+**验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_sandbox_and_web_fetch.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **114 题**，110 → 114）。本地 Windows 环境实测 **3 passed, 1 skipped**（Docker 用例因本机 Docker 守护进程未启动按条件跳过，20.41s），同时前序 `test_live_api_v61_audit_hardening.py` 4 题本地真 API 回归 **4 passed in 94.77s**；腾讯云 `tx4c4g` Linux 真实 Docker 守护进程环境下完整实跑本文件 4 题的 `run_id` 与结果见补充记录。
+
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
 已整理为跨模型可直接执行的工程规格书：[docs/PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md)（含全局工程铁律、SQLite 聚合查询、REST 契约、原生 SVG 观测台、Harbor 消融对照、无头 CI/PR 机器人、1.0 准出标准与可直接复制给其他 AI 模型执行的启动提示词）。

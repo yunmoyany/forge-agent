@@ -200,6 +200,8 @@ async def remove_worktree(workspace: Path, worktree_path: str, *, force: bool = 
 
     managed_root = (repo_root / ".forge" / "worktrees").resolve()
     target = Path(worktree_path).resolve()
+    if target == managed_root:
+        raise PermissionError("Cannot remove the managed worktrees root directory itself.")
     try:
         target.relative_to(managed_root)
     except ValueError as exc:

@@ -36,7 +36,9 @@ class ManagedProcess:
     _job: Any = None
 
     def append_line(self, line: str) -> None:
-        self.lines.append(line)
+        from forge_agent.core.redaction import redact_text
+
+        self.lines.append(redact_text(line)[:4000])
         self.total_lines += 1
 
     @property
@@ -47,7 +49,7 @@ class ManagedProcess:
         return {
             "process_id": self.id,
             "pid": self.proc.pid,
-            "command": self.command,
+            "command": self.command[:240],
             "running": self.running,
             "exit_code": self.proc.returncode,
             "uptime_sec": round(time.monotonic() - self.started_at, 1),

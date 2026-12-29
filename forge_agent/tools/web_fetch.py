@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import ipaddress
 import re
 import socket
+import zlib
 from html.parser import HTMLParser
 from typing import Any, Callable
 from urllib.parse import urljoin
@@ -72,7 +74,19 @@ def _parse_public_url(raw: str) -> tuple[httpx.URL | None, str]:
     host = (parsed.host or "").strip().lower().rstrip(".")
     if not host:
         return None, "URL is missing a valid hostname."
+    if parsed.username or parsed.password or _url_has_userinfo(cleaned):
+        return None, "Blocked URL containing embedded credentials (userinfo is not allowed)."
     return parsed, ""
+
+
+def _url_has_userinfo(raw_url: str) -> bool:
+    """Detect `user[:pass]@` before the first `/`, `?`, or `#` even if httpx normalizes it away."""
+    try:
+        without_scheme = raw_url.split("://", 1)[1]
+    except IndexError:
+        return False
+    authority = re.split(r"[/?#]", without_scheme, maxsplit=1)[0]
+    return "@" in authority
 
 
 def _resolve_and_validate_host_ips(host: str, port: int) -> tuple[list[str], str]:
@@ -230,6 +244,82 @@ def html_to_readable_text(html_str: str) -> str:
     return parser.get_text()
 
 
+async def _read_bounded_body(resp: httpx.Response, max_bytes: int) -> tuple[bytes, bool]:
+    """Stream response bytes with a hard cap on DECOMPRESSED output (prevents gzip/deflate bombs).
+
+    Returns `(decoded_bytes, truncated)`. Live streaming responses (`aiter_raw`) never decode more than
+    `max_bytes` in a single zlib call. Preloaded `Response(content=...)` objects are already decoded by httpx.
+    """
+    limit = max(1, int(max_bytes or 1))
+    if resp.is_stream_consumed or hasattr(resp, "_content"):
+        content = bytes(resp.content)
+        return content[:limit], len(content) > limit
+
+    ce = (resp.headers.get("content-encoding") or "").split(",")[0].split(";")[0].strip().lower()
+    out = bytearray()
+    truncated = False
+
+    if ce in {"", "identity"}:
+        async for chunk in resp.aiter_raw():
+            remaining = limit - len(out)
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(chunk) > remaining:
+                out.extend(chunk[:remaining])
+                truncated = True
+                break
+            out.extend(chunk)
+        return bytes(out), truncated
+
+    if ce in {"gzip", "x-gzip", "deflate"}:
+        wbits = 16 + zlib.MAX_WBITS if ce in {"gzip", "x-gzip"} else zlib.MAX_WBITS
+        decomp = zlib.decompressobj(wbits)
+        tried_raw_deflate = False
+        async for raw_chunk in resp.aiter_raw():
+            data = raw_chunk
+            while data and not truncated:
+                remaining = limit - len(out)
+                if remaining <= 0:
+                    truncated = True
+                    break
+                try:
+                    piece = decomp.decompress(data, remaining)
+                except zlib.error:
+                    if ce == "deflate" and not tried_raw_deflate and len(out) == 0:
+                        # Raw DEFLATE without zlib header fallback.
+                        tried_raw_deflate = True
+                        decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                        continue
+                    raise
+                out.extend(piece)
+                unconsumed = decomp.unconsumed_tail
+                data = unconsumed
+                if len(out) >= limit:
+                    truncated = bool(unconsumed or not decomp.eof)
+                    break
+                if not unconsumed:
+                    break
+            if truncated:
+                break
+        if len(out) > limit:
+            del out[limit:]
+        return bytes(out), truncated
+
+    # Other encodings (e.g. brotli): use httpx's incremental decoder, still bounded by output byte cap.
+    async for chunk in resp.aiter_bytes():
+        remaining = limit - len(out)
+        if remaining <= 0:
+            truncated = True
+            break
+        if len(chunk) > remaining:
+            out.extend(chunk[:remaining])
+            truncated = True
+            break
+        out.extend(chunk)
+    return bytes(out), truncated
+
+
 async def fetch_url_safely(
     url: str,
     *,
@@ -238,14 +328,22 @@ async def fetch_url_safely(
     resolve_dns: bool = True,
     transport: httpx.AsyncBaseTransport | None = None,
     redirect_policy_check: Callable[..., tuple[bool, str]] | None = None,
+    total_timeout: float = 45.0,
 ) -> tuple[str, str, str, bool]:
     """Fetch a public URL with DNS-pinned SSRF protection, pre-hop redirect policy validation, and bounded streaming.
 
     Returns `(final_url, content_type, decoded_text, truncated_by_bytes)`.
     Raises `ValueError` on SSRF/policy violation / excessive redirects or `httpx.HTTPError` on network/HTTP failures.
+
+    Environment proxy variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) are deliberately ignored
+    (`trust_env=False`) so a proxy cannot fetch internal/metadata URLs on our behalf and bypass DNS pinning.
+    `total_timeout` bounds the entire redirect chain + body download wall-clock duration (anti slow-drip DoS).
     """
     initial_url = (url or "").strip()
     current_url = initial_url
+    safe_total_timeout = max(1.0, min(180.0, float(total_timeout or 45.0)))
+    max_b = max(1024, int(max_bytes or _MAX_FETCH_BYTES))
+    max_red = max(0, min(10, int(max_redirects)))
     ok, reason = await _validate_public_url_async(current_url, resolve_dns=resolve_dns)
     if not ok:
         raise ValueError(reason)
@@ -259,56 +357,76 @@ async def fetch_url_safely(
         effective_transport = t
 
     client_kwargs: dict[str, Any] = {
-        "timeout": 15.0,
+        "timeout": httpx.Timeout(15.0, connect=10.0),
         "follow_redirects": False,
-        "headers": {"User-Agent": f"ForgeAgent/{__version__} (+https://github.com/yunmoyany/forge-agent)"},
+        "trust_env": False,
+        "headers": {
+            "User-Agent": f"ForgeAgent/{__version__} (+https://github.com/yunmoyany/forge-agent)",
+            "Accept": "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5",
+            "Accept-Encoding": "gzip, deflate",
+        },
     }
     if effective_transport is not None:
         client_kwargs["transport"] = effective_transport
 
-    async with httpx.AsyncClient(**client_kwargs) as client:
-        for hop in range(max_redirects + 1):
-            async with client.stream("GET", current_url) as resp:
-                if resp.status_code in _REDIRECT_STATUSES:
-                    loc = (resp.headers.get("location") or "").strip()
-                    if not loc:
-                        raise ValueError(f"Redirect response ({resp.status_code}) missing Location header.")
-                    if hop >= max_redirects:
-                        raise ValueError(f"Too many redirects (exceeded limit of {max_redirects}).")
-                    next_url = urljoin(current_url, loc)
-                    # CRITICAL: Validate redirect destination BEFORE sending the next HTTP hop!
-                    ok_next, reason_next = await _validate_public_url_async(next_url, resolve_dns=resolve_dns)
-                    if not ok_next:
-                        raise ValueError(f"Redirect blocked before request — {reason_next}")
-                    if redirect_policy_check is not None:
+    try:
+        async with asyncio.timeout(safe_total_timeout):
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                for hop in range(max_red + 1):
+                    async with client.stream("GET", current_url) as resp:
+                        if resp.status_code in _REDIRECT_STATUSES:
+                            loc = (resp.headers.get("location") or "").strip()
+                            if not loc:
+                                raise ValueError(f"Redirect response ({resp.status_code}) missing Location header.")
+                            if hop >= max_red:
+                                raise ValueError(f"Too many redirects (exceeded limit of {max_red}).")
+                            next_url = urljoin(current_url, loc)
+                            # CRITICAL: Validate redirect destination BEFORE sending the next HTTP hop!
+                            ok_next, reason_next = await _validate_public_url_async(next_url, resolve_dns=resolve_dns)
+                            if not ok_next:
+                                raise ValueError(f"Redirect blocked before request — {reason_next}")
+                            if redirect_policy_check is not None:
+                                pol_ok, pol_reason = _call_redirect_policy(redirect_policy_check, initial_url, next_url)
+                                if not pol_ok:
+                                    raise ValueError(f"Redirect blocked by permission policy — {pol_reason}")
+                            current_url = next_url
+                            continue
+
+                        resp.raise_for_status()
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        buf, byte_truncated = await _read_bounded_body(resp, max_b)
+                        encoding = resp.encoding or "utf-8"
                         try:
-                            pol_ok, pol_reason = redirect_policy_check(initial_url, next_url)
-                        except TypeError:
-                            pol_ok, pol_reason = redirect_policy_check(next_url)
-                        if not pol_ok:
-                            raise ValueError(f"Redirect blocked by permission policy — {pol_reason}")
-                    current_url = next_url
-                    continue
+                            codecs.lookup(encoding)
+                        except (LookupError, ValueError):
+                            encoding = "utf-8"
+                        raw_text = bytes(buf).decode(encoding, errors="replace")
+                        return current_url, ctype, raw_text, byte_truncated
+    except TimeoutError as exc:
+        raise httpx.ReadTimeout(
+            f"web_fetch total timeout exceeded after {safe_total_timeout:.0f}s."
+        ) from exc
 
-                resp.raise_for_status()
-                ctype = (resp.headers.get("content-type") or "").lower()
-                buf = bytearray()
-                byte_truncated = False
-                async for chunk in resp.aiter_bytes():
-                    remaining = max_bytes - len(buf)
-                    if remaining <= 0:
-                        byte_truncated = True
-                        break
-                    if len(chunk) > remaining:
-                        buf.extend(chunk[:remaining])
-                        byte_truncated = True
-                        break
-                    buf.extend(chunk)
-                encoding = resp.encoding or "utf-8"
-                raw_text = bytes(buf).decode(encoding, errors="replace")
-                return current_url, ctype, raw_text, byte_truncated
+    raise ValueError(f"Too many redirects (exceeded limit of {max_red}).")
 
-    raise ValueError(f"Too many redirects (exceeded limit of {max_redirects}).")
+
+def _call_redirect_policy(
+    checker: Callable[..., tuple[bool, str]], initial_url: str, next_url: str
+) -> tuple[bool, str]:
+    import inspect
+
+    try:
+        sig = inspect.signature(checker)
+        positional = [
+            p for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        if has_varargs or len(positional) >= 2:
+            return checker(initial_url, next_url)
+    except (TypeError, ValueError):
+        pass
+    return checker(next_url)
 
 
 async def _web_fetch(
