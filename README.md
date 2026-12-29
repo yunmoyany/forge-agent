@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.66.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.67.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -13,6 +13,16 @@
 [开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.67.0 持久化定时自治调度器与后台作业引擎（Scheduler）
+
+新增零外部 Redis/Celery 依赖的 SQLite 持久化定时调度引擎（`forge_agent/core/scheduler.py`），支持无人值守运行 `recipe` / `ci_review` / `prompt` 作业，并接入持久化历史、CLI、REST、Web UI 与真实云端 `@pytest.mark.live` 题库（**146 → 150 题**）：
+
+- **Cron 与调度引擎**：`CronSchedule` 实现标准 5 字段 Cron 解析与下次触发计算（跨天/跨月/步长/周几边界）；`JobScheduler` 提供后台协程调度、单次立即执行与 `JobRunOutcome` 结果模型，并导出 `SchedulerError`、`ScheduleValidationError`、`JobNotFoundError` 异常体系。
+- **SQLite 持久化与安全红线**：`SessionStore` 扩展 `scheduled_jobs` / `job_runs` 表及完整 CRUD（外键级联）；`summary`/`error` 落库前强制 `redact_text()` 脱敏；定时作业 `permission_mode` 仅允许 `strict` / `default` / `auto`（拒绝 `turbo`），`ci_review` 作业强制纯只读。
+- **预算熔断、互斥与恢复**：触发前汇总当日 `job_runs` 费用，达到 `daily_budget_usd` 直接记录 `budget_blocked` 且 **0 次 LLM 调用**；同一 `job_id` 已有 `running` 时记录 `skipped_overlap` 防重入；调度器启动时将遗留 `running` 作业标记为 `failed`（`interrupted_on_restart`），避免重启后永久锁死。
+- **CLI、REST 与定时自动化面板**：新增 `forge schedule add | list | run-now | pause | resume | history | delete`；新增 `/api/schedules` CRUD、`POST /api/schedules/{id}/run-now`、`GET /api/schedules/{id}/runs`；`FORGE_ENABLE_SCHEDULER=true` 时应用 `lifespan` 可选启动调度协程；Web UI 新增「定时自动化」面板展示下次触发时间、最近状态、单次费用与立即触发/暂停操作。
+- **真 API 验收**：新增 `tests/test_live_api_v67_autonomous_scheduler.py` 4 道真实阿里云 API 验收题（Cron 与 `run_now` 只读 `ci_review`、预算熔断/并发互斥/重启回收/拒绝 `turbo`、只读 `prompt` 作业与脱敏、CLI/REST 全生命周期与越界 403），题库 **146 → 150 题**；本地真阿里云 API 验收结果：v67 整文件实现阶段 **4 passed in 49.11s**、最终独立复验 **4 passed in 43.13s**；回归 v66 **4 passed in 72.48s**、v65+v64+v63 **12 passed in 133.70s**、v62 **4 passed in 64.83s**、v58 **4 passed in 52.21s**（1 条测试线程 GBK 解码 warning，不影响通过）；回归累计 **28 passed / 366.35s**；live 收集 **150/518（368 deselected）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
 
 ## v0.66.0 统一插件包体系与安全审计门禁（Plugin Bundles）
 

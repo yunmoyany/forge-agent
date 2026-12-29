@@ -33,6 +33,24 @@
     .plugin-error-box { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px; border: 1px dashed var(--rose); border-radius: 12px; background: var(--bg-surface); color: var(--rose); font-size: 12.5px; word-break: break-word; }
     .plugin-error-box > div { flex: 1; min-width: 0; }
     .plugin-loading { grid-column: 1 / -1; }
+    /* v0.67.0 Scheduled Automation panel (local scoped styles, no external assets) */
+    #schedulerPanel { margin-top: 4px; }
+    #schedulerPanel .plugins-sec-head { margin-bottom: 12px; }
+    .schedule-card { cursor: default; align-items: flex-start; }
+    .schedule-card:hover { transform: none; }
+    .schedule-card-top { flex-wrap: wrap; row-gap: 4px; }
+    .schedule-id-line { font-family: var(--mono); font-size: 11px; color: var(--ink-3); word-break: break-all; }
+    .schedule-meta-line { display: flex; flex-wrap: wrap; gap: 5px 12px; font-size: 11.5px; color: var(--ink-3); word-break: break-word; }
+    .schedule-code { font-family: var(--mono); color: var(--ink-2); word-break: break-all; }
+    .schedule-payload-line { margin-top: 5px; font-size: 11.5px; color: var(--ink-3); word-break: break-word; }
+    .schedule-last-run { margin-top: 7px; padding-top: 7px; border-top: 1px dashed var(--border); display: flex; flex-wrap: wrap; gap: 5px 10px; align-items: center; font-size: 11.5px; color: var(--ink-3); }
+    .schedule-run-line { flex-basis: 100%; line-height: 1.45; word-break: break-word; }
+    .schedule-run-err { color: var(--rose); }
+    .schedule-card-actions { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+    .schedule-card-actions .skill-install-btn { width: 72px; padding: 0 8px; }
+    .schedule-card-actions .skill-install-btn:disabled { opacity: .6; cursor: wait; }
+    .schedule-delete-btn { color: var(--rose); border-color: #fecaca; }
+    .schedule-loading { grid-column: 1 / -1; }
   </style>
 </head>
 <body>
@@ -349,6 +367,21 @@
           </div>
           <div class="skills-grid" id="pluginsGrid" aria-live="polite">
             <div class="empty-subtle plugin-loading">正在加载插件包…</div>
+          </div>
+        </section>
+
+        <section class="scheduler-panel" id="schedulerPanel" aria-labelledby="schedulerPanelTitle">
+          <div class="skills-sec-head plugins-sec-head">
+            <div class="skills-sec-title">
+              <span id="schedulerPanelTitle">定时自动化</span>
+              <span class="skills-sec-count" id="schedulesMeta">加载中…</span>
+            </div>
+            <button type="button" class="icon-btn" id="refreshSchedulesBtn" data-action="schedule-refresh" title="刷新定时作业列表" aria-label="刷新定时作业列表">
+              <svg class="ico" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+          </div>
+          <div class="skills-grid" id="schedulesGrid" aria-live="polite">
+            <div class="empty-subtle schedule-loading">正在加载定时作业…</div>
           </div>
         </section>
       </div>
@@ -1709,7 +1742,7 @@
         if ($('wsBrowseBtn')) $('wsBrowseBtn').style.display = 'inline-flex';
         if ($('cfgWsBrowseBtn')) $('cfgWsBrowseBtn').style.display = 'inline-flex';
       }
-      await Promise.all([refreshProviderPresets(), refreshProviders(), refreshLLMConfig(), refreshCapabilities(), refreshPluginsPanel(), refreshSessions()]);
+      await Promise.all([refreshProviderPresets(), refreshProviders(), refreshLLMConfig(), refreshCapabilities(), refreshPluginsPanel(), refreshSchedulesPanel(), refreshSessions()]);
       const firstActive = state.sessions.find(s => !s.is_archived);
       if (firstActive) {
         await selectSession(firstActive.id);
@@ -3851,7 +3884,7 @@
 
     window.openSkillsModal = async (createNew = false, focusName = null) => {
       setActiveView('skills');
-      await Promise.all([refreshSkillsGallery(), refreshPluginsPanel()]);
+      await Promise.all([refreshSkillsGallery(), refreshPluginsPanel(), refreshSchedulesPanel()]);
       if (createNew) {
         startNewSkillForm();
       } else if (focusName) {
@@ -4241,6 +4274,249 @@
         showToast('卸载插件包失败: ' + pluginErrorText(e), 'err');
       } finally {
         await refreshPluginsPanel();
+      }
+    }
+
+    /* ==================== v0.67.0 SCHEDULED AUTOMATION PANEL ==================== */
+    let schedulesData = [];
+    let schedulesLoadSeq = 0;
+    const scheduleRunningIds = new Set();
+    const scheduleLastRuns = new Map();
+    const SCHEDULE_ICON_SVG = '<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
+    const SCHEDULE_STATUS_META = {
+      running: { label: '执行中', cls: 'warm' },
+      completed: { label: '已完成', cls: 'ok' },
+      failed: { label: '失败', cls: 'err' },
+      budget_blocked: { label: '预算熔断', cls: 'err' },
+      skipped_overlap: { label: '并发跳过', cls: 'warn' },
+    };
+
+    function scheduleStatusInfo(rawStatus) {
+      const status = String(rawStatus ?? '').trim();
+      if (!status) return { label: '尚未运行', cls: '' };
+      if (Object.prototype.hasOwnProperty.call(SCHEDULE_STATUS_META, status)) {
+        return SCHEDULE_STATUS_META[status];
+      }
+      return { label: status, cls: '' };
+    }
+
+    function scheduleClip(value, max = 160) {
+      const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+      return text.length > max ? text.slice(0, max) + '…' : text;
+    }
+
+    function scheduleMoney(value) {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 0 ? '$' + n.toFixed(4) : '—';
+    }
+
+    function scheduleInt(value) {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 0 ? String(Math.floor(n)) : '—';
+    }
+
+    function schedulePayloadText(payload) {
+      if (payload === undefined || payload === null || payload === '') return '';
+      let text = '';
+      if (typeof payload === 'string') {
+        text = payload;
+      } else {
+        try {
+          text = JSON.stringify(payload);
+        } catch (_) {
+          text = String(payload);
+        }
+      }
+      return scheduleClip(text, 220);
+    }
+
+    function scheduleRecentRun(job, id) {
+      const lastRun = job ? job.last_run : null;
+      if (lastRun && typeof lastRun === 'object') return lastRun;
+      const flatCost = job ? (job.last_cost_usd ?? job.last_run_cost_usd) : undefined;
+      const flatTokens = job ? (job.last_total_tokens ?? job.last_run_tokens) : undefined;
+      const flatSummary = job ? (job.last_summary ?? job.last_run_summary) : '';
+      const flatError = job ? (job.last_error ?? job.last_run_error) : '';
+      if (flatCost !== undefined || flatTokens !== undefined || flatSummary || flatError) {
+        return {
+          status: job.last_status,
+          cost_usd: flatCost,
+          total_tokens: flatTokens,
+          summary: flatSummary,
+          error: flatError,
+        };
+      }
+      const cached = scheduleLastRuns.get(id);
+      if (!cached) return null;
+      const jobStatus = job ? String(job.last_status ?? '') : '';
+      if (jobStatus && String(cached.status ?? '') !== jobStatus) return null;
+      return cached;
+    }
+
+    function renderSchedulesError(e) {
+      const grid = $('schedulesGrid');
+      const meta = $('schedulesMeta');
+      if (meta) meta.textContent = '加载失败';
+      if (grid) {
+        grid.innerHTML = `<div class="plugin-error-box"><div>定时自动化加载失败：${esc(pluginErrorText(e))}</div><button type="button" class="skill-install-btn" data-action="schedule-refresh">重试</button></div>`;
+      }
+    }
+
+    function renderSchedulesPanel() {
+      const grid = $('schedulesGrid');
+      const meta = $('schedulesMeta');
+      if (!grid) return;
+      const list = Array.isArray(schedulesData) ? schedulesData : [];
+      const enabledCount = list.filter(job => job && typeof job === 'object' && job.enabled === true).length;
+      if (meta) meta.textContent = `${list.length} 个定时作业 · ${enabledCount} 个运行中`;
+      if (!list.length) {
+        grid.innerHTML = '<div class="empty-subtle schedule-loading">暂无定时作业。可让 Agent 创建定时巡检，或通过 CLI `forge schedule add` 添加。</div>';
+        return;
+      }
+      grid.innerHTML = list.map(raw => {
+        const job = (raw && typeof raw === 'object') ? raw : {};
+        const id = String(job.id ?? '');
+        const displayName = String(job.name || id || '未命名作业');
+        const jobType = String(job.job_type || '—');
+        const cronExpr = String(job.cron_expr || '—');
+        const workspace = scheduleClip(job.workspace || '—', 160);
+        const enabled = job.enabled === true;
+        const maxCost = scheduleMoney(job.max_cost_usd);
+        const dailyBudget = scheduleMoney(job.daily_budget_usd);
+        const permissionMode = String(job.permission_mode || '—');
+        const nextRun = scheduleClip(job.next_run_at || '—', 80);
+        const lastRun = scheduleClip(job.last_run_at || '尚未运行', 80);
+        const statusInfo = scheduleStatusInfo(job.last_status);
+        const payloadText = schedulePayloadText(job.payload);
+        const recent = scheduleRecentRun(job, id);
+        const isRunningNow = scheduleRunningIds.has(id);
+        let recentHtml = '';
+        if (recent) {
+          const rStatusInfo = scheduleStatusInfo(recent.status);
+          const rSummary = scheduleClip(recent.summary || '', 160);
+          const rError = scheduleClip(recent.error || '', 160);
+          const rTokens = scheduleInt(recent.total_tokens);
+          const rCost = scheduleMoney(recent.cost_usd);
+          recentHtml = `<div class="schedule-last-run"><span class="pill ${rStatusInfo.cls}">最近运行 · ${esc(rStatusInfo.label)}</span><span>费用 ${esc(rCost)}</span><span>Token ${esc(rTokens)}</span>${rSummary ? `<div class="schedule-run-line">摘要：${esc(rSummary)}</div>` : ''}${rError ? `<div class="schedule-run-line schedule-run-err">错误：${esc(rError)}</div>` : ''}</div>`;
+        }
+        return `
+          <div class="skill-card schedule-card ${enabled ? '' : 'is-disabled'}" data-schedule-id="${esc(id)}">
+            <div class="skill-icon ${enabled ? 'tone-emerald' : 'tone-warm'}">${SCHEDULE_ICON_SVG}</div>
+            <div class="skill-card-body">
+              <div class="skill-card-top schedule-card-top">
+                <span class="skill-card-name" title="${esc(displayName)}">${esc(displayName)}</span>
+                <span class="skill-src-tag">${esc(jobType)}</span>
+                <span class="pill ${enabled ? 'ok' : ''}">${enabled ? '运行中' : '已暂停'}</span>
+                <span class="pill ${statusInfo.cls}">${esc(statusInfo.label)}</span>
+              </div>
+              <div class="schedule-id-line">${esc(id || '未提供 id')}</div>
+              <div class="schedule-meta-line">
+                <span>Cron <span class="schedule-code">${esc(cronExpr)}</span></span>
+                <span>工作区 ${esc(workspace)}</span>
+              </div>
+              <div class="schedule-meta-line">
+                <span>下次触发 ${esc(nextRun)}</span>
+                <span>上次运行 ${esc(lastRun)}</span>
+                <span>权限 ${esc(permissionMode)}</span>
+              </div>
+              <div class="schedule-meta-line">
+                <span>单次上限 <strong>${esc(maxCost)}</strong></span>
+                <span>日度预算 <strong>${esc(dailyBudget)}</strong></span>
+              </div>
+              ${payloadText ? `<div class="schedule-payload-line">载荷 <span class="schedule-code">${esc(payloadText)}</span></div>` : ''}
+              ${recentHtml}
+            </div>
+            <div class="schedule-card-actions">
+              <button type="button" class="skill-install-btn" data-action="schedule-run-now" data-arg="${esc(id)}" data-stop="1" ${isRunningNow ? 'disabled aria-busy="true"' : ''}>${isRunningNow ? '运行中…' : '立即触发'}</button>
+              <button type="button" class="skill-install-btn" data-action="schedule-toggle" data-arg="${esc(id)}" data-enabled="${enabled ? 'false' : 'true'}" data-stop="1">${enabled ? '暂停' : '恢复'}</button>
+              <button type="button" class="skill-install-btn schedule-delete-btn" data-action="schedule-delete" data-arg="${esc(id)}" data-arg2="${esc(displayName)}" data-stop="1">删除</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function refreshSchedulesPanel(showSuccessToast = false) {
+      const seq = ++schedulesLoadSeq;
+      const grid = $('schedulesGrid');
+      if (grid && !schedulesData.length) {
+        grid.innerHTML = '<div class="empty-subtle schedule-loading">正在加载定时作业…</div>';
+      }
+      try {
+        const data = await api('/api/schedules');
+        if (seq !== schedulesLoadSeq) return;
+        schedulesData = (data && Array.isArray(data.schedules)) ? data.schedules : [];
+        renderSchedulesPanel();
+        if (showSuccessToast) showToast('已刷新定时作业列表', 'ok');
+      } catch (e) {
+        if (seq !== schedulesLoadSeq) return;
+        schedulesData = [];
+        renderSchedulesError(e);
+        if (showSuccessToast) showToast('刷新定时作业失败: ' + pluginErrorText(e), 'err');
+      }
+    }
+
+    async function runScheduleNow(id, btn = null) {
+      const jobId = String(id || '');
+      if (!jobId || scheduleRunningIds.has(jobId)) return;
+      scheduleRunningIds.add(jobId);
+      const trigger = (btn && typeof btn === 'object') ? btn : null;
+      const oldText = trigger ? trigger.textContent : '';
+      if (trigger) {
+        trigger.disabled = true;
+        trigger.textContent = '运行中…';
+        if (typeof trigger.setAttribute === 'function') trigger.setAttribute('aria-busy', 'true');
+      }
+      try {
+        const run = await api(`/api/schedules/${encodeURIComponent(jobId)}/run-now`, { method: 'POST' });
+        const result = (run && typeof run === 'object') ? run : {};
+        scheduleLastRuns.set(jobId, result);
+        const status = scheduleClip(result.status || 'unknown', 40);
+        const tokens = scheduleInt(result.total_tokens);
+        const cost = scheduleMoney(result.cost_usd);
+        const summary = scheduleClip(result.summary || '', 80);
+        const kind = (status === 'failed' || status === 'budget_blocked') ? 'err' : 'ok';
+        showToast(`立即触发完成 · status=${status} · total_tokens=${tokens} · cost_usd=${cost}${summary ? ' · summary=' + summary : ''}`, kind);
+      } catch (e) {
+        showToast('立即触发失败: ' + pluginErrorText(e), 'err');
+      } finally {
+        scheduleRunningIds.delete(jobId);
+        if (trigger) {
+          trigger.disabled = false;
+          trigger.textContent = oldText || '立即触发';
+          if (typeof trigger.removeAttribute === 'function') trigger.removeAttribute('aria-busy');
+        }
+        await refreshSchedulesPanel();
+      }
+    }
+
+    async function toggleScheduleJob(id, enabled) {
+      const jobId = String(id || '');
+      if (!jobId) return;
+      const shouldEnable = enabled === true;
+      try {
+        await api(`/api/schedules/${encodeURIComponent(jobId)}/${shouldEnable ? 'resume' : 'pause'}`, { method: 'POST' });
+        showToast(shouldEnable ? '已恢复定时作业' : '已暂停定时作业', 'ok');
+      } catch (e) {
+        showToast((shouldEnable ? '恢复' : '暂停') + '定时作业失败: ' + pluginErrorText(e), 'err');
+      } finally {
+        await refreshSchedulesPanel();
+      }
+    }
+
+    async function deleteScheduleJob(id, displayName) {
+      const jobId = String(id || '');
+      if (!jobId) return;
+      const label = String(displayName || jobId);
+      if (!confirm(`确认删除定时作业「${label}」？`)) return;
+      try {
+        await api(`/api/schedules/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+        scheduleLastRuns.delete(jobId);
+        showToast(`已删除定时作业 ${label}`, 'ok');
+      } catch (e) {
+        showToast('删除定时作业失败: ' + pluginErrorText(e), 'err');
+      } finally {
+        await refreshSchedulesPanel();
       }
     }
 
@@ -8240,6 +8516,10 @@
         case 'plugin-refresh': refreshPluginsPanel(true); break;
         case 'plugin-toggle': togglePluginBundle(a1, a2 === '1'); break;
         case 'plugin-remove': removePluginBundle(a1, a2); break;
+        case 'schedule-refresh': refreshSchedulesPanel(true); break;
+        case 'schedule-run-now': runScheduleNow(a1, el); break;
+        case 'schedule-toggle': toggleScheduleJob(a1, el.dataset.enabled === 'true'); break;
+        case 'schedule-delete': deleteScheduleJob(a1, a2); break;
         case 'open-skill': openSkillDetailSheet(a1); break;
         case 'preview-rec-skill': previewRecommendedSkill(a1); break;
         case 'install-rec-skill': installRecommendedSkill(a1); break;

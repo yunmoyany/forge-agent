@@ -355,6 +355,41 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_episodic_workspace
                     ON episodic_memories(workspace_key, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    cron_expr TEXT NOT NULL,
+                    job_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    max_cost_usd REAL NOT NULL DEFAULT 0.25,
+                    daily_budget_usd REAL NOT NULL DEFAULT 1.00,
+                    permission_mode TEXT NOT NULL DEFAULT 'auto',
+                    next_run_at TEXT NOT NULL,
+                    last_run_at TEXT DEFAULT NULL,
+                    last_status TEXT DEFAULT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS job_runs (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT DEFAULT NULL,
+                    session_id TEXT DEFAULT NULL,
+                    exit_code INTEGER DEFAULT NULL,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY(job_id) REFERENCES scheduled_jobs(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs(job_id, started_at DESC);
                 """
             )
         with self._connect() as conn:
@@ -2699,3 +2734,350 @@ class SessionStore:
                     else:
                         raise
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Scheduled autonomous jobs & background job runs (v0.67.0)
+    # ------------------------------------------------------------------
+
+    _SCHEDULED_JOB_UPDATE_COLUMNS = frozenset(
+        {
+            "name",
+            "workspace",
+            "cron_expr",
+            "job_type",
+            "payload_json",
+            "enabled",
+            "max_cost_usd",
+            "daily_budget_usd",
+            "permission_mode",
+            "next_run_at",
+            "last_run_at",
+            "last_status",
+            "updated_at",
+        }
+    )
+    _JOB_RUN_UPDATE_COLUMNS = frozenset(
+        {
+            "status",
+            "finished_at",
+            "session_id",
+            "exit_code",
+            "total_tokens",
+            "cost_usd",
+            "summary",
+            "error",
+        }
+    )
+
+    @staticmethod
+    def _redact_job_text(value: Any) -> str:
+        # Lazy import: forge_agent.core.__init__ eagerly imports modules that
+        # import this store, so a module-level core import here would be circular.
+        from forge_agent.core.redaction import redact_text
+
+        if value is None:
+            return ""
+        return redact_text(str(value))
+
+    @staticmethod
+    def _coerce_job_enabled(value: Any) -> int:
+        if isinstance(value, str):
+            return 0 if value.strip().lower() in {"", "0", "false", "no", "off"} else 1
+        return 1 if value else 0
+
+    @staticmethod
+    def _row_to_scheduled_job(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        raw_payload = item.pop("payload_json", "{}")
+        try:
+            payload = json.loads(raw_payload) if raw_payload else {}
+        except (TypeError, ValueError):
+            payload = {}
+        item["payload"] = payload if isinstance(payload, dict) else {}
+        item["enabled"] = bool(item.get("enabled"))
+        max_cost = item.get("max_cost_usd")
+        item["max_cost_usd"] = float(max_cost) if max_cost is not None else 0.0
+        daily_budget = item.get("daily_budget_usd")
+        item["daily_budget_usd"] = float(daily_budget) if daily_budget is not None else 0.0
+        return item
+
+    @staticmethod
+    def _row_to_job_run(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        tokens = item.get("total_tokens")
+        item["total_tokens"] = int(tokens) if tokens is not None else 0
+        cost = item.get("cost_usd")
+        item["cost_usd"] = float(cost) if cost is not None else 0.0
+        exit_code = item.get("exit_code")
+        item["exit_code"] = int(exit_code) if exit_code is not None else None
+        return item
+
+    def create_scheduled_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(job, dict):
+            raise ValueError("job must be a dict")
+        job_id = str(job.get("id") or "").strip()
+        if not job_id:
+            raise ValueError("Scheduled job 'id' is required.")
+        now = _utc_now()
+        raw_payload = job.get("payload_json")
+        if raw_payload is None and "payload" in job:
+            raw_payload = job.get("payload")
+        if raw_payload is None:
+            payload_json = "{}"
+        elif isinstance(raw_payload, str):
+            payload_json = raw_payload
+        else:
+            payload_json = json.dumps(raw_payload, ensure_ascii=False)
+        raw_enabled = job.get("enabled")
+        enabled = self._coerce_job_enabled(True if raw_enabled is None else raw_enabled)
+        raw_max_cost = job.get("max_cost_usd")
+        max_cost = float(raw_max_cost) if raw_max_cost is not None else 0.25
+        raw_daily_budget = job.get("daily_budget_usd")
+        daily_budget = float(raw_daily_budget) if raw_daily_budget is not None else 1.0
+        created_at = str(job.get("created_at") or now)
+        updated_at = str(job.get("updated_at") or now)
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO scheduled_jobs (
+                    id, name, workspace, cron_expr, job_type, payload_json,
+                    enabled, max_cost_usd, daily_budget_usd, permission_mode,
+                    next_run_at, last_run_at, last_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    str(job.get("name") or ""),
+                    str(job.get("workspace") or ""),
+                    str(job.get("cron_expr") or ""),
+                    str(job.get("job_type") or ""),
+                    payload_json,
+                    enabled,
+                    max_cost,
+                    daily_budget,
+                    str(job.get("permission_mode") or "auto"),
+                    str(job.get("next_run_at") or now),
+                    job.get("last_run_at"),
+                    job.get("last_status"),
+                    created_at,
+                    updated_at,
+                ),
+            )
+        created = self.get_scheduled_job(job_id)
+        assert created is not None
+        return created
+
+    def get_scheduled_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_scheduled_job(row) if row else None
+
+    def list_scheduled_jobs(self, *, enabled: bool | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if enabled is None:
+                rows = conn.execute(
+                    "SELECT * FROM scheduled_jobs ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM scheduled_jobs WHERE enabled = ? ORDER BY created_at ASC, id ASC",
+                    (1 if enabled else 0,),
+                ).fetchall()
+        return [self._row_to_scheduled_job(r) for r in rows]
+
+    def update_scheduled_job(self, job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(fields, dict):
+            raise ValueError("fields must be a dict")
+        unknown = sorted(set(fields) - self._SCHEDULED_JOB_UPDATE_COLUMNS)
+        if unknown:
+            raise ValueError(f"Unknown scheduled job field(s): {', '.join(unknown)}")
+        updates: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key == "enabled":
+                updates[key] = self._coerce_job_enabled(value)
+            elif key in {"max_cost_usd", "daily_budget_usd"}:
+                updates[key] = float(value)
+            elif key == "payload_json":
+                if isinstance(value, str):
+                    updates[key] = value
+                else:
+                    updates[key] = json.dumps(value if value is not None else {}, ensure_ascii=False)
+            else:
+                updates[key] = value
+        if not updates.get("updated_at"):
+            updates["updated_at"] = _utc_now()
+        assignments = ", ".join(f"{col} = ?" for col in updates)
+        params = list(updates.values())
+        params.append(job_id)
+        with self._connect(immediate=True) as conn:
+            conn.execute(f"UPDATE scheduled_jobs SET {assignments} WHERE id = ?", params)
+            row = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_scheduled_job(row) if row else None
+
+    def delete_scheduled_job(self, job_id: str) -> bool:
+        with self._connect(immediate=True) as conn:
+            conn.execute("DELETE FROM job_runs WHERE job_id = ?", (job_id,))
+            cur = conn.execute("DELETE FROM scheduled_jobs WHERE id = ?", (job_id,))
+            return cur.rowcount > 0
+
+    def create_job_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(run, dict):
+            raise ValueError("run must be a dict")
+        missing = [
+            key
+            for key in ("id", "job_id", "status", "started_at")
+            if not str(run.get(key) or "").strip()
+        ]
+        if missing:
+            raise ValueError(f"Job run missing required field(s): {', '.join(missing)}")
+        run_id = str(run["id"])
+        raw_exit_code = run.get("exit_code")
+        exit_code = int(raw_exit_code) if raw_exit_code is not None else None
+        raw_tokens = run.get("total_tokens")
+        total_tokens = int(raw_tokens) if raw_tokens is not None else 0
+        raw_cost = run.get("cost_usd")
+        cost_usd = float(raw_cost) if raw_cost is not None else 0.0
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO job_runs (
+                    id, job_id, status, started_at, finished_at, session_id,
+                    exit_code, total_tokens, cost_usd, summary, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    str(run["job_id"]),
+                    str(run["status"]),
+                    str(run["started_at"]),
+                    run.get("finished_at"),
+                    run.get("session_id"),
+                    exit_code,
+                    total_tokens,
+                    cost_usd,
+                    self._redact_job_text(run.get("summary")),
+                    self._redact_job_text(run.get("error")),
+                ),
+            )
+        created = self.get_job_run(run_id)
+        assert created is not None
+        return created
+
+    def update_job_run(self, run_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(fields, dict):
+            raise ValueError("fields must be a dict")
+        unknown = sorted(set(fields) - self._JOB_RUN_UPDATE_COLUMNS)
+        if unknown:
+            raise ValueError(f"Unknown job run field(s): {', '.join(unknown)}")
+        updates: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key in {"summary", "error"}:
+                updates[key] = self._redact_job_text(value)
+            elif key == "exit_code":
+                updates[key] = int(value) if value is not None else None
+            elif key == "total_tokens":
+                updates[key] = int(value) if value is not None else 0
+            elif key == "cost_usd":
+                updates[key] = float(value) if value is not None else 0.0
+            else:
+                updates[key] = value
+        with self._connect(immediate=True) as conn:
+            if updates:
+                assignments = ", ".join(f"{col} = ?" for col in updates)
+                conn.execute(
+                    f"UPDATE job_runs SET {assignments} WHERE id = ?",
+                    (*updates.values(), run_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM job_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._row_to_job_run(row) if row else None
+
+    def get_job_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM job_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._row_to_job_run(row) if row else None
+
+    def list_job_runs(self, job_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or limit is None:
+            limit_value = 20
+        else:
+            try:
+                limit_value = int(limit)
+            except (TypeError, ValueError):
+                limit_value = 20
+        limit_value = max(1, min(500, limit_value))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM job_runs
+                WHERE job_id = ?
+                ORDER BY started_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (job_id, limit_value),
+            ).fetchall()
+        return [self._row_to_job_run(r) for r in rows]
+
+    def has_running_job_run(self, job_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM job_runs WHERE job_id = ? AND status = 'running' LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        return row is not None
+
+    def sum_job_cost_since(self, job_id: str, since_iso: str) -> float:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+                FROM job_runs
+                WHERE job_id = ? AND started_at >= ?
+                """,
+                (job_id, since_iso),
+            ).fetchone()
+        if row is None or row["total"] is None:
+            return 0.0
+        return float(row["total"])
+
+    def mark_orphaned_job_runs_failed(
+        self,
+        *,
+        error: str = "interrupted_on_restart",
+        finished_at: str | None = None,
+    ) -> int:
+        now = _utc_now()
+        clean_error = self._redact_job_text(error)
+        with self._connect(immediate=True) as conn:
+            rows = conn.execute(
+                "SELECT id, job_id FROM job_runs WHERE status = 'running'"
+            ).fetchall()
+            if not rows:
+                return 0
+            job_ids = sorted({str(r["job_id"]) for r in rows})
+            cur = conn.execute(
+                """
+                UPDATE job_runs
+                SET status = 'failed', error = ?, finished_at = COALESCE(?, ?)
+                WHERE status = 'running'
+                """,
+                (clean_error, finished_at, now),
+            )
+            placeholders = ", ".join("?" for _ in job_ids)
+            conn.execute(
+                f"UPDATE scheduled_jobs SET last_status = 'failed', updated_at = ? WHERE id IN ({placeholders})",
+                (now, *job_ids),
+            )
+            updated = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(rows)
+        return int(updated)

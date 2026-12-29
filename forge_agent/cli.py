@@ -10,12 +10,13 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
 import typer
 import uvicorn
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -58,6 +59,8 @@ verify_app = typer.Typer(help="Run local browser checks or inspect a JUnit repor
 app.add_typer(verify_app, name="verify")
 plugin_app = typer.Typer(help="Forge plugin bundle management (`forge plugin list|install|verify|enable|disable|remove`)")
 app.add_typer(plugin_app, name="plugin")
+schedule_app = typer.Typer(help="Persistent cron scheduler (`forge schedule add|list|run-now|pause|resume|history|delete`)")
+app.add_typer(schedule_app, name="schedule")
 def _configure_windows_console() -> None:
     """Reconfigure Windows stdout/stderr to UTF-8 with replacement so Rich emoji never raise UnicodeEncodeError."""
     if sys.platform != "win32":
@@ -1807,6 +1810,325 @@ def plugin_remove(plugin_id: str = typer.Argument(..., help="Plugin id")) -> Non
     typer.echo(f"Removed plugin: {redact_text(plugin_id)}")
 
 
+def _schedule_runtime() -> Any:
+    """Build a fresh JobScheduler bound to the current settings and SQLite store.
+
+    Never starts the background loop and never performs orphan recovery: one-shot CLI
+    invocations only create/read/mutate persisted schedule state.
+    """
+    from forge_agent.core.scheduler import JobScheduler
+
+    cfg = get_settings()
+    store = SessionStore(cfg.resolved_db_path())
+    return JobScheduler(store, settings=cfg)
+
+
+def _schedule_fail(error: BaseException | str) -> NoReturn:
+    if isinstance(error, BaseException):
+        raw = str(error) or error.__class__.__name__
+    else:
+        raw = str(error)
+    typer.echo(f"Error: {redact_text(raw)}", err=True)
+    raise typer.Exit(code=1)
+
+
+def _schedule_redacted(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    text = redact_text(str(value))
+    return text if text else default
+
+
+def _schedule_safe_run(run: Any) -> dict[str, Any]:
+    data = dict(run) if isinstance(run, dict) else {}
+    for key in ("summary", "error"):
+        if data.get(key) is not None:
+            data[key] = redact_text(str(data[key]))
+    return data
+
+
+def _schedule_console() -> Console:
+    """Wide console so piped output keeps ids, cron expressions and summaries on one line."""
+    return Console(width=320, highlight=False)
+
+
+def _schedule_parse_params(items: list[str] | None) -> dict[str, str]:
+    params: dict[str, str] = {}
+    for raw in items or []:
+        text = str(raw)
+        key, sep, value = text.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"Invalid --param {text!r}: expected key=value")
+        params[key.strip()] = value
+    return params
+
+
+def _schedule_job_panel(job: dict[str, Any], *, title: str) -> None:
+    lines = [
+        f"Job ID: {escape(_schedule_redacted(job.get('id'), '-'))}",
+        f"Name: {escape(_schedule_redacted(job.get('name'), '-'))}",
+        f"Type: {escape(_schedule_redacted(job.get('job_type'), '-'))}",
+        f"Cron: {escape(_schedule_redacted(job.get('cron_expr'), '-'))}",
+        f"Enabled: {'yes' if job.get('enabled') else 'no'}",
+        f"Permission mode: {escape(_schedule_redacted(job.get('permission_mode'), '-'))}",
+        (
+            f"Budget: ${escape(_schedule_redacted(job.get('max_cost_usd'), '0'))} per run / "
+            f"${escape(_schedule_redacted(job.get('daily_budget_usd'), '0'))} per day"
+        ),
+        f"Next run: {escape(_schedule_redacted(job.get('next_run_at'), '-'))}",
+        f"Last run: {escape(_schedule_redacted(job.get('last_run_at'), '-'))}",
+        f"Last status: {escape(_schedule_redacted(job.get('last_status'), '-'))}",
+    ]
+    _schedule_console().print(Panel("\n".join(lines), title=title, border_style="cyan", expand=False))
+
+
+@schedule_app.command("add")
+def schedule_add(
+    name: str = typer.Option("", "--name", "-n", help="Job name (defaults to '<type>-job')"),
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace directory for the job"),
+    cron: str = typer.Option(..., "--cron", "-c", help="Standard 5-field cron expression"),
+    job_type: str = typer.Option("prompt", "--type", "-t", help="Job type: recipe | ci_review | prompt"),
+    prompt: str = typer.Option("", "--prompt", help="Prompt text (prompt jobs)"),
+    mode: str = typer.Option("code", "--mode", help="Agent mode for prompt jobs (e.g. plan for read-only patrols)"),
+    recipe: str = typer.Option("", "--recipe", help="Recipe name or YAML path (recipe jobs)"),
+    param: list[str] = typer.Option([], "--param", help="Recipe parameter key=value (repeatable, recipe jobs)"),
+    base: str = typer.Option("", "--base", help="Git base ref to diff against (ci_review jobs)"),
+    fail_on: str = typer.Option("high", "--fail-on", help="Severity gate for ci_review: critical | high | medium | low | none"),
+    max_steps: int = typer.Option(6, "--max-steps", help="Maximum read-only inspection steps (ci_review jobs)"),
+    focus: list[str] = typer.Option([], "--focus", help="Relative file path filter (repeatable, ci_review jobs)"),
+    instructions: str = typer.Option("", "--instructions", help="Extra review guidance (ci_review jobs)"),
+    permission_mode: str = typer.Option("auto", "--permission-mode", help="Permission policy: strict | default | auto"),
+    max_cost: float = typer.Option(0.25, "--max-cost", help="Per-run cost cap in USD"),
+    daily_budget: float = typer.Option(1.0, "--daily-budget", help="Daily cost budget in USD"),
+    enabled: bool = typer.Option(True, "--enabled/--paused", help="Create the job enabled (default) or paused"),
+    json_output: bool = typer.Option(False, "--json", help="Output the created job as JSON"),
+) -> None:
+    """Create a persistent scheduled job (recipe, ci_review or prompt)."""
+    try:
+        normalized_type = (job_type or "").strip().lower()
+        job_name = name.strip() if name and name.strip() else f"{normalized_type}-job"
+        payload: dict[str, Any] = {}
+        if normalized_type == "prompt":
+            payload = {"prompt": prompt, "mode": mode}
+        elif normalized_type == "recipe":
+            payload = {"recipe": recipe, "params": _schedule_parse_params(param)}
+        elif normalized_type == "ci_review":
+            payload = {
+                "base": base,
+                "fail_on": fail_on,
+                "max_steps": max_steps,
+                "focus": list(focus or []),
+                "instructions": instructions,
+            }
+        sched = _schedule_runtime()
+        job = sched.create_job(
+            name=job_name,
+            workspace=workspace,
+            cron_expr=cron,
+            job_type=normalized_type,
+            payload=payload,
+            enabled=enabled,
+            max_cost_usd=max_cost,
+            daily_budget_usd=daily_budget,
+            permission_mode=permission_mode,
+        )
+    except Exception as exc:
+        _schedule_fail(exc)
+    data = job if isinstance(job, dict) else {}
+    if json_output:
+        typer.echo(json.dumps(data, ensure_ascii=False, default=str))
+        return
+    _schedule_job_panel(data, title="Scheduled job created")
+
+
+@schedule_app.command("list")
+def schedule_list(
+    json_output: bool = typer.Option(False, "--json", help="Output the job list as JSON"),
+    enabled_only: bool = typer.Option(False, "--enabled-only", help="Only list enabled jobs"),
+) -> None:
+    """List persistent scheduled jobs with next run, last status and budget."""
+    try:
+        sched = _schedule_runtime()
+        jobs = sched.list_jobs(enabled=True if enabled_only else None)
+    except Exception as exc:
+        _schedule_fail(exc)
+    items = list(jobs or [])
+    if json_output:
+        typer.echo(json.dumps(items, ensure_ascii=False, default=str))
+        return
+    if not items:
+        typer.echo("No scheduled jobs found.")
+        return
+    table = Table(title=f"Scheduled Jobs ({len(items)})")
+    table.add_column("ID", style="cyan")
+    table.add_column("Name")
+    table.add_column("Type")
+    table.add_column("Cron")
+    table.add_column("Enabled")
+    table.add_column("Next run")
+    table.add_column("Last status")
+    table.add_column("Max cost (USD)", justify="right")
+    for job in items:
+        item = job if isinstance(job, dict) else {}
+        table.add_row(
+            escape(_schedule_redacted(item.get("id"), "-")),
+            escape(_schedule_redacted(item.get("name"), "-")),
+            escape(_schedule_redacted(item.get("job_type"), "-")),
+            escape(_schedule_redacted(item.get("cron_expr"), "-")),
+            "yes" if item.get("enabled") else "no",
+            escape(_schedule_redacted(item.get("next_run_at"), "-")),
+            escape(_schedule_redacted(item.get("last_status"), "-")),
+            escape(_schedule_redacted(item.get("max_cost_usd"), "0")),
+        )
+    _schedule_console().print(table)
+
+
+@schedule_app.command("run-now")
+def schedule_run_now(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the run record as JSON"),
+) -> None:
+    """Trigger a scheduled job immediately and print its run result."""
+    try:
+        sched = _schedule_runtime()
+        run = asyncio.run(sched.run_now(job_id))
+    except Exception as exc:
+        _schedule_fail(exc)
+    data = _schedule_safe_run(run)
+    status = str(data.get("status") or "")
+    if json_output:
+        typer.echo(json.dumps(data, ensure_ascii=False, default=str))
+    else:
+        summary = str(data.get("summary") or "")[:300]
+        lines = [
+            f"Run ID: {escape(_schedule_redacted(data.get('id'), '-'))}",
+            f"Job ID: {escape(_schedule_redacted(data.get('job_id') or job_id, '-'))}",
+            f"Status: {escape(status or '-')}",
+            f"Tokens: {escape(_schedule_redacted(data.get('total_tokens'), '0'))}",
+            f"Cost: ${escape(_schedule_redacted(data.get('cost_usd'), '0'))}",
+            f"Exit code: {escape(_schedule_redacted(data.get('exit_code'), '-'))}",
+            f"Summary: {escape(summary) if summary else '-'}",
+        ]
+        error_text = str(data.get("error") or "")
+        if error_text:
+            lines.append(f"Error: {escape(error_text[:300])}")
+        _schedule_console().print(
+            Panel(
+                "\n".join(lines),
+                title="Scheduled run result",
+                border_style="cyan" if status == "completed" else "yellow",
+                expand=False,
+            )
+        )
+    if status != "completed":
+        raise typer.Exit(code=1)
+
+
+@schedule_app.command("pause")
+def schedule_pause(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the updated job as JSON"),
+) -> None:
+    """Pause a scheduled job so it will not be triggered automatically."""
+    try:
+        sched = _schedule_runtime()
+        job = sched.pause_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if not isinstance(job, dict) or not job:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    if json_output:
+        typer.echo(json.dumps(job, ensure_ascii=False, default=str))
+        return
+    _schedule_job_panel(job, title="Job paused")
+
+
+@schedule_app.command("resume")
+def schedule_resume(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the updated job as JSON"),
+) -> None:
+    """Resume a paused scheduled job and recompute its next run time."""
+    try:
+        sched = _schedule_runtime()
+        job = sched.resume_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if not isinstance(job, dict) or not job:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    if json_output:
+        typer.echo(json.dumps(job, ensure_ascii=False, default=str))
+        return
+    _schedule_job_panel(job, title="Job resumed")
+
+
+@schedule_app.command("history")
+def schedule_history(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    limit: int = typer.Option(20, "--limit", help="Maximum number of runs to show"),
+    json_output: bool = typer.Option(False, "--json", help="Output the run history as JSON"),
+) -> None:
+    """Show persisted run history for a scheduled job."""
+    try:
+        sched = _schedule_runtime()
+        job = sched.get_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if job is None:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    try:
+        raw_runs = sched.list_runs(job_id, limit)
+    except Exception as exc:
+        _schedule_fail(exc)
+    runs = [_schedule_safe_run(run) for run in (raw_runs or [])]
+    if json_output:
+        typer.echo(json.dumps(runs, ensure_ascii=False, default=str))
+        return
+    if not runs:
+        typer.echo(f"No runs recorded for job '{redact_text(job_id)}'.")
+        return
+    table = Table(title=f"Run History: {escape(redact_text(job_id))} ({len(runs)})")
+    table.add_column("Run ID", style="cyan")
+    table.add_column("Status")
+    table.add_column("Started")
+    table.add_column("Finished")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Cost (USD)", justify="right")
+    table.add_column("Summary")
+    for run in runs:
+        summary = str(run.get("summary") or "")
+        if len(summary) > 100:
+            summary = summary[:100]
+        table.add_row(
+            escape(_schedule_redacted(run.get("id"), "-")),
+            escape(_schedule_redacted(run.get("status"), "-")),
+            escape(_schedule_redacted(run.get("started_at"), "-")),
+            escape(_schedule_redacted(run.get("finished_at"), "-")),
+            escape(_schedule_redacted(run.get("total_tokens"), "0")),
+            escape(_schedule_redacted(run.get("cost_usd"), "0")),
+            escape(summary) if summary else "-",
+        )
+    _schedule_console().print(table)
+
+
+@schedule_app.command("delete")
+def schedule_delete(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the deletion result as JSON"),
+) -> None:
+    """Delete a scheduled job and its persisted run history."""
+    try:
+        sched = _schedule_runtime()
+        deleted = sched.delete_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if not deleted:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    if json_output:
+        typer.echo(json.dumps({"deleted": True, "id": job_id}, ensure_ascii=False))
+        return
+    typer.echo(f"Deleted job: {redact_text(job_id)}")
+
+
 if __name__ == "__main__":
     app()
-

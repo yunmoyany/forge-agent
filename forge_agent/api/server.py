@@ -6,10 +6,12 @@ import asyncio
 import difflib
 import hmac
 import json
+import os
 import platform
 import re
 import shutil
 import sys
+import tempfile
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
@@ -49,6 +51,8 @@ from forge_agent.api.schemas import (
     SaveSkillRequest,
     SaveSlashCommandRequest,
     SaveWorkspaceMemoryRequest,
+    ScheduleCreateRequest,
+    ScheduleUpdateRequest,
     UpsertEpisodicMemoryRequest,
     StartEvalRequest,
     QueuedPrompt,
@@ -545,6 +549,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     store = SessionStore(cfg.resolved_db_path())
     store.expire_orphaned_approvals(active_run_ids=())
+    from forge_agent.core.scheduler import JobNotFoundError, JobScheduler, SchedulerError
+
+    scheduler = JobScheduler(store=store, settings=cfg)
     approvals = ApprovalManager(store=store)
     mcp_manager = MCPManager()
     docker_pool = DockerSandboxPool()
@@ -777,6 +784,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             pass
 
+        scheduler_started = False
+        if os.environ.get("FORGE_ENABLE_SCHEDULER", "").strip().lower() in {"1", "true", "yes", "on"}:
+            scheduler_started = True
+            try:
+                await scheduler.start()
+            except Exception:
+                pass
+
         async def _idle_docker_reaper() -> None:
             while True:
                 await asyncio.sleep(120)
@@ -789,6 +804,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            if scheduler_started:
+                try:
+                    await asyncio.wait_for(scheduler.stop(), timeout=20.0)
+                except BaseException:
+                    pass
             _do_begin_shutdown()
             reaper_task.cancel()
             try:
@@ -844,6 +864,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.eval_channels = eval_channels
     app.state.active_run_tasks = active_run_tasks
     app.state.active_session_runs = active_session_runs
+    app.state.scheduler = scheduler
 
     _default_safe_hosts = {"127.0.0.1", "localhost", "::1", "test", "testserver"}
     _loopback_hosts = {"127.0.0.1", "localhost", "::1"}
@@ -1762,6 +1783,198 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not removed:
             raise HTTPException(status_code=404, detail=f"Plugin '{safe_id}' not found.")
         return {"removed": True, "id": safe_id}
+
+    # ==================== PERSISTENT SCHEDULER (v0.67.0) ====================
+    def _schedule_error_detail(exc: BaseException, fallback: str = "Schedule operation failed.") -> str:
+        return redact_text(str(exc)).strip()[:2000] or fallback
+
+    def _schedule_is_not_found(exc: BaseException) -> bool:
+        if isinstance(exc, (JobNotFoundError, KeyError)):
+            return True
+        return "not found" in str(exc).lower()
+
+    def _validate_schedule_workspace(raw_ws: str) -> Path:
+        try:
+            ws = _resolve_workspace_dir(raw_ws)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        try:
+            if not ws.exists() or not ws.is_dir():
+                raise HTTPException(status_code=400, detail="Workspace directory does not exist.")
+            roots = {
+                Path.cwd().resolve(),
+                Path(llm_config.default_workspace).resolve(),
+                Path(cfg.resolved_db_path().parent).resolve(),
+                Path(tempfile.gettempdir()).resolve(),
+            }
+            for session in store.list_sessions():
+                raw_session_ws = session.get("workspace") if isinstance(session, dict) else ""
+                if raw_session_ws:
+                    try:
+                        roots.add(Path(str(raw_session_ws)).resolve())
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+            for item in os.environ.get("FORGE_SCHEDULER_ALLOWED_ROOTS", "").split(os.pathsep):
+                cleaned = item.strip()
+                if not cleaned:
+                    continue
+                try:
+                    roots.add(Path(cleaned).resolve())
+                except (OSError, ValueError, RuntimeError):
+                    continue
+            if not any(ws == root or ws.is_relative_to(root) for root in roots):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Workspace is outside the allowed scheduler roots.",
+                )
+        except HTTPException:
+            raise
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        return ws
+
+    @app.get("/api/schedules")
+    async def list_schedules() -> dict[str, Any]:
+        schedules = await asyncio.to_thread(scheduler.list_jobs)
+        return {"schedules": schedules, "count": len(schedules)}
+
+    @app.post("/api/schedules")
+    async def create_schedule(req: ScheduleCreateRequest) -> dict[str, Any]:
+        ws = _validate_schedule_workspace(req.workspace)
+        name = req.name.strip() or f"{req.job_type}-job"
+        try:
+            return await asyncio.to_thread(
+                scheduler.create_job,
+                name,
+                str(ws),
+                req.cron_expr,
+                req.job_type,
+                req.payload,
+                enabled=req.enabled,
+                max_cost_usd=req.max_cost_usd,
+                daily_budget_usd=req.daily_budget_usd,
+                permission_mode=req.permission_mode,
+            )
+        except HTTPException:
+            raise
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
+        except (SchedulerError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+
+    @app.get("/api/schedules/{job_id}")
+    async def get_schedule(job_id: str) -> dict[str, Any]:
+        job = await asyncio.to_thread(scheduler.get_job, job_id)
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Schedule '{redact_text(job_id)[:128]}' not found.",
+            )
+        return job
+
+    @app.patch("/api/schedules/{job_id}")
+    async def update_schedule(job_id: str, req: ScheduleUpdateRequest) -> dict[str, Any]:
+        changes = {
+            key: value
+            for key, value in req.model_dump(exclude_unset=True).items()
+            if value is not None
+        }
+        if not changes:
+            job = await asyncio.to_thread(scheduler.get_job, job_id)
+            if job is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Schedule '{redact_text(job_id)[:128]}' not found.",
+                )
+            return job
+        try:
+            job = await asyncio.to_thread(scheduler.update_job, job_id, **changes)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (SchedulerError, ValueError) as exc:
+            if _schedule_is_not_found(exc):
+                raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+            raise HTTPException(status_code=400, detail=_schedule_error_detail(exc)) from exc
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Schedule '{redact_text(job_id)[:128]}' not found.",
+            )
+        return job
+
+    @app.delete("/api/schedules/{job_id}")
+    async def delete_schedule(job_id: str) -> dict[str, Any]:
+        safe_id = redact_text(job_id)[:128]
+        try:
+            deleted = await asyncio.to_thread(scheduler.delete_job, job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (SchedulerError, ValueError) as exc:
+            if _schedule_is_not_found(exc):
+                raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+            raise HTTPException(status_code=400, detail=_schedule_error_detail(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Schedule '{safe_id}' not found.")
+        return {"deleted": True, "id": safe_id}
+
+    @app.post("/api/schedules/{job_id}/pause")
+    async def pause_schedule(job_id: str) -> dict[str, Any]:
+        try:
+            job = await asyncio.to_thread(scheduler.pause_job, job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (SchedulerError, ValueError) as exc:
+            if _schedule_is_not_found(exc):
+                raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+            raise HTTPException(status_code=400, detail=_schedule_error_detail(exc)) from exc
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Schedule '{redact_text(job_id)[:128]}' not found.")
+        return job
+
+    @app.post("/api/schedules/{job_id}/resume")
+    async def resume_schedule(job_id: str) -> dict[str, Any]:
+        try:
+            job = await asyncio.to_thread(scheduler.resume_job, job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (SchedulerError, ValueError) as exc:
+            if _schedule_is_not_found(exc):
+                raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+            raise HTTPException(status_code=400, detail=_schedule_error_detail(exc)) from exc
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Schedule '{redact_text(job_id)[:128]}' not found.")
+        return job
+
+    @app.post("/api/schedules/{job_id}/run-now")
+    async def run_schedule_now(job_id: str) -> dict[str, Any]:
+        try:
+            run = await scheduler.run_now(job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (SchedulerError, ValueError) as exc:
+            if _schedule_is_not_found(exc):
+                raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+            raise HTTPException(status_code=400, detail=_schedule_error_detail(exc)) from exc
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Schedule '{redact_text(job_id)[:128]}' not found.")
+        return run
+
+    @app.get("/api/schedules/{job_id}/runs")
+    async def list_schedule_runs(job_id: str, limit: int = 20) -> dict[str, Any]:
+        job = await asyncio.to_thread(scheduler.get_job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Schedule '{redact_text(job_id)[:128]}' not found.")
+        safe_limit = max(1, min(200, int(limit)))
+        runs = await asyncio.to_thread(scheduler.list_runs, job_id, safe_limit)
+        return {
+            "job_id": redact_text(job_id)[:128],
+            "runs": runs,
+            "count": len(runs),
+        }
 
     @app.get("/api/mcp/servers")
     async def list_mcp_servers() -> dict[str, Any]:
