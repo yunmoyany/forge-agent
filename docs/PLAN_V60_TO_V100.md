@@ -1,7 +1,7 @@
 # ForgeAgent 下一阶段详细开发与收口计划（v0.60.0 → v1.0.0 · 跨模型可执行工程规格书）
 
 > **当前基线**：`v0.59.0`（已完成 v0.52～v0.59 主线 + Harbor/Terminal-Bench 30 题全隔离 Docker 评测与内核修补；全量真实阿里云 `@pytest.mark.live` 题库已达 **98 题**）。  
-> **前序文档**：[PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)（v0.57–v0.59 已全部落地；本文承接并深化 v0.60，并规划至 **v1.0.0 正式发布**）。  
+> **前序文档**：[PLAN_V57_TO_V60.md](PLAN_V57_TO_V60.md)（v0.57–v0.59 已全部落地；本文承接并深化 v0.60，并规划至 **v1.0.0 正式发布**）；每次版本更新对应的外部权威真题查表见 [EXTERNAL_BENCHMARK_PLAYBOOK.md](EXTERNAL_BENCHMARK_PLAYBOOK.md)。  
 > **编写目标**：精确到**模块路径、SQLite 查询/DDL、函数签名、REST 契约、权限与 KV-Cache 约束、阿里云真 API 验收用例与 Harbor 第三方基准实验方案**，任何 AI 模型或开发者拿到后均可直接按步开发并验收，无需反问上下文。
 
 ---
