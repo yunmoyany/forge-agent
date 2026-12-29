@@ -136,7 +136,7 @@
 3. **本地/后台沙箱与 Worktree（`local.py`、`process_manager.py`、`worktree.py`）**：新增 `build_scrubbed_env()` 泛化秘钥环境变量清理（覆盖 `_TOKEN`/`_API_KEY`/`_SECRET`/`_PASSWORD` 等后缀与常见云密钥名），修复仅按 21 个固定变量名脱敏导致宿主 `EDITOR_SDK_TOKEN`、`AWS_SECRET_ACCESS_KEY`、代理/插件 Token 泄露给 `run_bash` 子进程的问题；后台进程日志行统一 `redact_text` 脱敏与单条长度上限；`remove_worktree` 拒绝删除 `.forge/worktrees` 管理根目录本身。
 4. **MCP 客户端（`forge_agent/mcp/client.py`）**：stdio MCP 子进程默认使用脱敏后的环境变量（仅显式 `config.env` 叠加），杜绝第三方 MCP 服务读取全部宿主模型密钥；POSIX 建立独立进程组、Windows 接入 Job Object，`close()` 优雅 SIGTERM 后通过 `kill_process_tree` 清理整棵子进程树，`connect()` 失败自动回收子进程；HTTP MCP 客户端设置 `trust_env=False`、响应 JSON-RPC `id` 严格匹配（不返回其他 id 的 SSE 帧）、总读流截止时间与非 dict 响应保护。
 
-**验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_sandbox_and_web_fetch.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **114 题**，110 → 114）。本地 Windows 环境实测 **3 passed, 1 skipped**（Docker 用例因本机 Docker 守护进程未启动按条件跳过，20.41s），同时前序 `test_live_api_v61_audit_hardening.py` 4 题本地真 API 回归 **4 passed in 94.77s**；腾讯云 `tx4c4g` Linux 真实 Docker 守护进程环境下完整实跑本文件 4 题的 `run_id` 与结果见补充记录。
+**验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_sandbox_and_web_fetch.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **114 题**，110 → 114）。本地 Windows 环境实测 **3 passed, 1 skipped**（Docker 用例因本机 Docker 守护进程未启动按条件跳过，20.41s），同时前序 `test_live_api_v61_audit_hardening.py` 4 题本地真 API 回归 **4 passed in 94.77s**；腾讯云 `tx4c4g` Linux 真实 Docker 守护进程环境下以 `suite="live"`、`target="tests/test_live_api_v61_sandbox_and_web_fetch.py"` 完整实跑本文件 4 题（Docker 题 0 跳过，含外部同名容器保护、CapEff=0、`--network=none` 隔离、超时清理与容器内 LLM `run_bash`），运行 ID **`tr_20261229_103214_55428c`**，commit `32a134d8`，结果 **`4 passed in 46.96s`**（`exit_code=0`）。真实云端题库由 **110 → 114 题**。
 
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
