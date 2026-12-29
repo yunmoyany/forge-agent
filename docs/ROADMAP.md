@@ -182,7 +182,20 @@
 - [x] **C3　FastAPI 与 Web 工作台 MCP 治理接入。** 在 [schemas.py](../forge_agent/api/schemas.py) 与 [server.py](../forge_agent/api/server.py) 扩展 `POST /api/mcp/servers` 支持 `policy` 与熔断阈值参数，新增 `PATCH /api/mcp/servers/{name}/policy` 与 `POST /api/mcp/servers/{name}/reset-circuit`；在 [index.html](../forge_agent/web/index.html) MCP 插件卡片与详情页展示熔断状态、逐工具平均延迟/失败率、在线策略切换与一键重置熔断（零内联 `onclick`、全 `esc` 转义、零外部 CDN）。
 - [x] **C4　阿里云真 API 端到端验收（总题库 126 → 130 题）。** 新增 [test_live_api_v62_headless_ci_and_mcp.py](../tests/test_live_api_v62_headless_ci_and_mcp.py) 4 道阿里云 `deepseek-v4.1-flash-1214` 真 API 端到端用例（`forge ci review` 阻断含 SQL/命令注入与硬编码秘钥的 PR 分支返回 `exit 2` 且零明文泄露、`forge ci autofix --verify-cmd` 自愈回归并 `pytest` 全绿退出 `0`、故障本地 stdio MCP 3 连超时触发熔断后主 Agent 不卡死自动降级完成任务、四档 MCP 策略矩阵 + HITL 审批 + 凭据脱敏 + REST/UI 校验）；同步将 Python 与桌面端各清单版本统一升至 `0.62.0`。
 
-**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（178.62s）**，`pytest --collect-only -q -m live` 实测收集 **130 题**（126 → 130）。
+**验收结果**（仅云端 API 证据）　本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4/4 PASSED（178.62s）**，`pytest --collect-only -q -m live` 实测收集 **130 题**（126 → 130）。腾讯云 `tx4c4g` 以 `suite="live"`、`target="tests/test_live_api_v62_headless_ci_and_mcp.py"` 在 commit `815d50a1` 实测 **`4 passed in 59.75s`**（`exit_code=0`），运行 ID **`tr_20261229_134716_e792d0`**。
+
+## v0.62 后加固 · 35+ 隐性缺陷专项审计与跨模块修复波次（130 题真 API 题库全链路加固）
+
+**背景**　对 v0.62.0 及此前加固代码开展三路对抗性隐性缺陷审计（CI/CLI/自愈流水线、MCP/权限钩子/沙箱、API/主循环/存储/Web UI），经汇总核实修复 35+ 处隐性缺陷；其中 CI/MCP 熔断/权限钩子部分在本地与腾讯云经真实云端 API 回归收敛。
+
+**主要修复范围**（全部保持既有函数签名向后兼容、新参数均带默认值，不动 `messages[0]`/`messages[1]` 静态前缀与工具 Schema 冻结约束）
+- **CI 门禁与自愈流水线（`ci_gate.py`/`reviewer.py`/`delivery_pipeline.py`/`orchestrator.py`）**：修复 `forge ci autofix` 默认 Markdown 模式读取不存在的 `estimated_cost_usd` 崩溃（改为 `total_cost_usd` 并保留只读兼容属性）；评审输出未解析/截断（`structured_valid=False`/`incomplete_reason`）与 `verdict="request_changes"` 空 findings 时门禁与流水线改 Fail-Closed（`exit 1` 或阻断），杜绝 Fail-Open；流水线和自愈采集基于启动时不可变 `baseline_sha` 的 diff（即使 Worker 自行 `git commit` 也不会把第 2 轮误判为干净工作区假收敛）；Worker 执行异常记录 `worker_error`/`fatal_error` 并跳过 `verify_cmd`，`ci autofix` 以 `CI_EXIT_ERROR` 退出；审查输入剥离已跟踪 `.env`/`.key` 等敏感文件 diff，`handoff_id` 空补丁不再回退误审主工作区无关 diff；并行 Worker 的重叠文件检测合并交接清单中的真实变更路径并归一化 worktree 前缀，分支 slug 长度收敛且唯一。
+- **MCP 熔断/连接治理与配置持久化（`mcp/manager.py`/`mcp/client.py`）**：修复半开状态并发探测穿透、断线/崩溃子进程重置熔断后不重连、服务端 JSON-RPC 请求 `id` 与客户端请求混淆等并发与生命周期缺陷；`save_configs_to_file` 改为原子写入并保留磁盘上 `enabled: false` 禁用项与临时失败服务配置，不再静默丢配置。
+- **权限钩子与内置工具（`hooks.py`/`permissions.py`/`tools/builtin.py`/`sandbox/local.py`）**：修复带引号参数与参数消费型 flag 绕过（如 `git diff -G`、带引号 `--output`/`--ext-diff`）的只读 git 判定；补齐 Codex 格式 `*** Update File:` 用户 DENY 规则匹配；`deny_data_dirs` 相对路径按 `workspace_root` 而非进程 `cwd` 解析；`mcp_read_resource` 省略 `server` 参数时仍按服务器策略与 Plan 规则拦截；`apply_patch` 路径与秘钥边界二次校验。
+- **主循环、存储与测试服/前端（`loop.py`/`storage/store.py`/`scripts/test_runner_server.py`/`web/index.html`）**：非法 JSON 工具参数也纳入 `StuckDetector` 与 `Failure Reflexion` 失败统计；`ToolContext` 透传 `deny_data_dirs`/`allow_container_secrets`；`archived_requests` 过滤 `failure_reflexion`、`step_budget_guard`、`stuck_guard` 等合成提示，保证任务快照只反映真实用户诉求；测试服正确解析带原因说明的 `SKIPPED (...)` 行并修复日志 `/stream` 跨块 UTF-8 截断乱码；Web UI 422 校验错误数组友好渲染（不再显示 `[object Object]`），MCP 权限徽章与策略展示一致。
+- **非交互式自愈默认权限回归收口（`delivery_pipeline.py`）**：针对透传 `permission_mode` 后在会话默认 `default` 模式下导致 `/review-and-fix` 的 Worker 写操作与 `verify_cmd` 被无交互审批卡死的问题，明确 `strict` 模式严格拦截所有未预授权项，`default`/`auto` 下自愈 Worker 以有界 `auto` 规则执行（仍受用户 `permission_store` DENY、`deny_data_dirs` 与秘钥/高危命令规则约束），`verify_cmd` 在 `default` 下仅拦截含重定向/命令替换或高危命令模式的请求，放行常规测试命令。
+
+**验收结果**（仅云端 API 证据，模型 `deepseek-v4.1-flash-1214`）　`pytest --collect-only -q -m live` 收集 **130 题**（题数不变，加固回归断言并入 `test_live_api_v62_headless_ci_and_mcp.py`）。本地干净批次实测：`v62` 全 4 题 + `v59` 自愈与批量合并全 4 题 **8 passed in 187.76s**（`exit_code=0`）；第 6 路（Git/HITL/流式路由/限流）+ 第 7 路（云凭据钩子/记忆/Post-Hook/加密导出）共 8 题 **8 passed in 39.90s**（`exit_code=0`）。腾讯云 `tx4c4g` Linux 同步 commit `a1722351` 后以 `suite="live"` 同时运行 `v62`（4 题）+ `v59`（4 题）+ `Track 5` 沙箱与 `web_fetch`（4 题，含真实 Docker 守护进程隔离用例 0 跳过），结果 **`12 passed in 181.05s`**（`passed=12, failed=0, skipped=0, exit_code=0`），运行 ID **`tr_20261229_150551_de9fd9`**。
 
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
