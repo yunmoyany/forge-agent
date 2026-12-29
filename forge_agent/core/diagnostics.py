@@ -625,13 +625,21 @@ async def _collect_lsp_items(
     *,
     wait_ms: int,
     start_if_needed: bool,
+    lsp_manager: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> tuple[list[DiagnosticItem], bool]:
     """Return `(items, lsp_used)`; never raises — unavailable LSP transparently degrades to existing engines."""
     try:
-        from forge_agent.lsp.manager import get_lsp_manager
+        if lsp_manager is None:
+            from forge_agent.lsp.manager import get_lsp_manager
 
-        raw = await get_lsp_manager().get_file_diagnostics(
-            ws, rel_norm, wait_ms=wait_ms, start_if_needed=start_if_needed
+            lsp_manager = get_lsp_manager()
+        raw = await lsp_manager.get_file_diagnostics(
+            ws,
+            rel_norm,
+            wait_ms=wait_ms,
+            start_if_needed=start_if_needed,
+            deny_data_dirs=deny_data_dirs,
         )
     except Exception:
         return [], False
@@ -645,6 +653,8 @@ async def run_diagnostics(
     *,
     timeout: float = 25.0,
     use_external: bool = True,
+    lsp_manager: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> DiagnosticReport:
     """Run static diagnostics on a specific file or workspace, auto-selecting installed analyzers."""
     t0 = time.perf_counter()
@@ -692,12 +702,17 @@ async def run_diagnostics(
             target_label,
             wait_ms=min(800, max(100, int(timeout * 1000 / 4))),
             start_if_needed=True,
+            lsp_manager=lsp_manager,
+            deny_data_dirs=deny_data_dirs,
         )
     elif target_file is None:
         try:
-            from forge_agent.lsp.manager import get_lsp_manager
+            mgr = lsp_manager
+            if mgr is None:
+                from forge_agent.lsp.manager import get_lsp_manager
 
-            cached = get_lsp_manager().get_cached_workspace_diagnostics(ws)
+                mgr = get_lsp_manager()
+            cached = mgr.get_cached_workspace_diagnostics(ws, deny_data_dirs=deny_data_dirs)
         except Exception:
             cached = {}
         if cached:
@@ -917,6 +932,8 @@ async def run_fast_file_diagnostics(
     rel_path: str,
     *,
     timeout: float = 1.5,
+    lsp_manager: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> DiagnosticReport:
     """Fast (<1.5s external cap) post-edit diagnostics for Python/JS/TS/JSON/YAML files."""
     t0 = time.perf_counter()
@@ -977,6 +994,8 @@ async def run_fast_file_diagnostics(
             rel_norm,
             wait_ms=min(500, max(50, int(safe_timeout * 1000))),
             start_if_needed=False,
+            lsp_manager=lsp_manager,
+            deny_data_dirs=deny_data_dirs,
         )
         if lsp_used:
             providers.append("lsp")

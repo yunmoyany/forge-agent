@@ -172,6 +172,7 @@ class AgentHarness:
         enable_step_budget_guard: bool = True,
         reflexion_threshold: int = 3,
         post_edit_diagnostics: bool = True,
+        lsp_manager: Any = None,
     ) -> None:
         self.llm = llm
         self.compactor_llm = compactor_llm
@@ -194,6 +195,7 @@ class AgentHarness:
         self.enable_step_budget_guard = bool(enable_step_budget_guard)
         self.reflexion_threshold = max(2, int(reflexion_threshold))
         self.post_edit_diagnostics = bool(post_edit_diagnostics)
+        self.lsp_manager = lsp_manager
 
     def _record_trace(
         self,
@@ -1215,10 +1217,11 @@ class AgentHarness:
                     record_usage=record_child_usage,
                     budget_exhausted=budget_exhausted,
                     file_fingerprints=run_file_fingerprints,
-                    post_edit_diagnostics=self.post_edit_diagnostics,
-                    deny_data_dirs=ctx_deny_data_dirs,
-                    allow_container_secrets=ctx_allow_container_secrets,
-                )
+                      post_edit_diagnostics=self.post_edit_diagnostics,
+                      deny_data_dirs=ctx_deny_data_dirs,
+                      allow_container_secrets=ctx_allow_container_secrets,
+                      lsp_manager=self.lsp_manager,
+                  )
                 read_only_set = self.tools.read_only_names()
                 pending_reflexion_reason = ""
 
@@ -1448,10 +1451,11 @@ class AgentHarness:
                             record_usage=record_child_usage,
                             budget_exhausted=budget_exhausted,
                             file_fingerprints=run_file_fingerprints,
-                            post_edit_diagnostics=self.post_edit_diagnostics,
-                            deny_data_dirs=ctx_deny_data_dirs,
-                            allow_container_secrets=ctx_allow_container_secrets,
-                        )
+                              post_edit_diagnostics=self.post_edit_diagnostics,
+                              deny_data_dirs=ctx_deny_data_dirs,
+                              allow_container_secrets=ctx_allow_container_secrets,
+                              lsp_manager=self.lsp_manager,
+                          )
                         res_item = await self.tools.execute(tc_item.name, tc_item.arguments, per_call_ctx)
                         return tc_item, res_item, int((time.perf_counter() - t0) * 1000)
 
@@ -1964,10 +1968,11 @@ class AgentHarness:
                         record_usage=record_child_usage,
                         budget_exhausted=budget_exhausted,
                         file_fingerprints=run_file_fingerprints,
-                        post_edit_diagnostics=self.post_edit_diagnostics,
-                        deny_data_dirs=ctx_deny_data_dirs,
-                        allow_container_secrets=ctx_allow_container_secrets,
-                    )
+                          post_edit_diagnostics=self.post_edit_diagnostics,
+                          deny_data_dirs=ctx_deny_data_dirs,
+                          allow_container_secrets=ctx_allow_container_secrets,
+                          lsp_manager=self.lsp_manager,
+                      )
                     t_start = time.perf_counter()
                     exec_res = await self.tools.execute(tc.name, tc.arguments, seq_ctx)
                     t_ms = int((time.perf_counter() - t_start) * 1000)

@@ -563,10 +563,11 @@ async def lsp_hover(
     column: int,
     *,
     lsp_manager: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> dict[str, Any] | None:
     """Real LSP `textDocument/hover` (1-based line/column at this boundary)."""
     mgr = _resolve_lsp_manager(lsp_manager)
-    return await mgr.get_hover(Path(workspace_root), rel_path, line, column)
+    return await mgr.get_hover(Path(workspace_root), rel_path, line, column, deny_data_dirs=deny_data_dirs)
 
 
 async def lsp_definition(
@@ -576,10 +577,11 @@ async def lsp_definition(
     column: int,
     *,
     lsp_manager: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Real LSP `textDocument/definition`."""
     mgr = _resolve_lsp_manager(lsp_manager)
-    return await mgr.get_definition(Path(workspace_root), rel_path, line, column)
+    return await mgr.get_definition(Path(workspace_root), rel_path, line, column, deny_data_dirs=deny_data_dirs)
 
 
 async def lsp_references(
@@ -589,10 +591,11 @@ async def lsp_references(
     column: int,
     *,
     lsp_manager: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Real LSP `textDocument/references`."""
     mgr = _resolve_lsp_manager(lsp_manager)
-    return await mgr.get_references(Path(workspace_root), rel_path, line, column)
+    return await mgr.get_references(Path(workspace_root), rel_path, line, column, deny_data_dirs=deny_data_dirs)
 
 
 async def lsp_rename_preview(
@@ -603,10 +606,13 @@ async def lsp_rename_preview(
     new_name: str,
     *,
     lsp_manager: Any = None,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
 ) -> dict[str, Any]:
     """Real LSP read-only `prepareRename` + `rename` preview (never writes to disk)."""
     mgr = _resolve_lsp_manager(lsp_manager)
-    return await mgr.preview_rename(Path(workspace_root), rel_path, line, column, new_name)
+    return await mgr.preview_rename(
+        Path(workspace_root), rel_path, line, column, new_name, deny_data_dirs=deny_data_dirs
+    )
 
 
 def identifier_at_position(workspace_root: Path, rel_path: str, line: int, column: int) -> str:

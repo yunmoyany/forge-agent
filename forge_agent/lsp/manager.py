@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
-from forge_agent.core.redaction import redact_secrets
+from forge_agent.core.redaction import redact_secrets, redact_text
 from forge_agent.lsp.client import (
     BUILTIN_LSP_SPECS,
     LSPServerSpec,
@@ -35,11 +35,24 @@ def _ws_key(workspace_root: Path) -> str:
     return os.path.normcase(str(Path(workspace_root).resolve()))
 
 
-def _is_secret_path(rel_path: str, target: Path, ws: Path) -> bool:
+def _is_secret_path(
+    rel_path: str,
+    target: Path,
+    ws: Path,
+    *,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+) -> bool:
     from forge_agent.core.hooks import matches_denied_secret_path
 
     try:
-        return bool(matches_denied_secret_path(rel_path, resolved_path=target, workspace_root=ws))
+        return bool(
+            matches_denied_secret_path(
+                rel_path,
+                resolved_path=target,
+                extra_deny_dirs=tuple(Path(p) for p in (deny_data_dirs or ())) or None,
+                workspace_root=ws,
+            )
+        )
     except Exception:
         return False
 
@@ -93,8 +106,17 @@ class LSPManager:
         self.breaker_cooldown_s = max(1.0, float(breaker_cooldown_s))
         self._slots: dict[tuple[str, str], _ServerSlot] = {}
         self._evict_lock = asyncio.Lock()
+        self._bg_close_tasks: set[asyncio.Task[None]] = set()
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
+
+    def _schedule_close(self, client: StdioLSPClient) -> None:
+        try:
+            task = asyncio.create_task(client.close())
+        except RuntimeError:
+            return
+        self._bg_close_tasks.add(task)
+        task.add_done_callback(self._bg_close_tasks.discard)
 
     # ------------------------------------------------------------------ spec selection
     def _candidates_for_suffix(self, suffix: str) -> list[LSPServerSpec]:
@@ -107,7 +129,13 @@ class LSPManager:
                 return spec
         return None
 
-    def _slot_for_file(self, workspace_root: Path, rel_path: str) -> tuple[_ServerSlot, Path]:
+    def _slot_for_file(
+        self,
+        workspace_root: Path,
+        rel_path: str,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    ) -> tuple[_ServerSlot, Path]:
         ws = Path(workspace_root).resolve()
         clean = (rel_path or "").strip()
         if not clean:
@@ -115,7 +143,7 @@ class LSPManager:
         target = resolve_safe_path(ws, clean)
         if not target.is_relative_to(ws):
             raise PermissionError(f"Path '{clean}' escapes workspace root.")
-        if _is_secret_path(clean, target, ws):
+        if _is_secret_path(clean, target, ws, deny_data_dirs=deny_data_dirs):
             raise PermissionError(f"Blocked access to sensitive secret path '{clean}'.")
         suffix = target.suffix.lower()
         if suffix not in _LSP_SUFFIXES:
@@ -127,10 +155,10 @@ class LSPManager:
         slot = self._slots.get(key)
         if slot is None or slot.spec.command != spec.command:
             if slot is not None and slot.client is not None:
-                # A higher-priority binary became available; drop the old client lazily.
+                # A higher-priority binary became available; drop the old client safely with tracked task.
                 old = slot.client
                 slot.client = None
-                asyncio.create_task(old.close())
+                self._schedule_close(old)
             slot = _ServerSlot(
                 workspace_root=ws,
                 spec=spec,
@@ -154,17 +182,34 @@ class LSPManager:
 
     async def _evict_if_needed(self, exclude: _ServerSlot) -> None:
         async with self._evict_lock:
-            active = [
-                s
-                for s in self._slots.values()
-                if s is not exclude and s.client is not None and s.client.is_alive()
-            ]
-            while len(active) >= self.max_active_servers:
+            while True:
+                active = [
+                    s
+                    for s in self._slots.values()
+                    if s is not exclude and s.client is not None and s.client.is_alive()
+                ]
+                if len(active) < self.max_active_servers:
+                    return
                 active.sort(key=lambda s: s.last_used_at or 0.0)
-                victim = active.pop(0)
-                if victim.lock.locked():
-                    continue
-                await self._close_slot_client(victim)
+                closed_any = False
+                for victim in active:
+                    if victim.lock.locked():
+                        continue
+                    # Non-blocking acquire: awaiting a busy victim's lock while holding `_evict_lock`
+                    # could deadlock if that victim's in-flight request is itself inside `_ensure_client`.
+                    await victim.lock.acquire()
+                    try:
+                        if victim.client is not None and victim.client.is_alive():
+                            await self._close_slot_client(victim)
+                            closed_any = True
+                    finally:
+                        victim.lock.release()
+                    if closed_any:
+                        break
+                if not closed_any:
+                    # All candidates are actively serving requests; allow temporary overflow
+                    # instead of killing an in-flight LSP process.
+                    return
 
     async def _ensure_client(self, slot: _ServerSlot) -> StdioLSPClient:
         if slot.client is not None and slot.client.is_alive():
@@ -200,7 +245,8 @@ class LSPManager:
             slot.breaker.release_probe()
             raise
         except LSPResponseError:
-            # A valid JSON-RPC error response proves the server is alive; do not trip the breaker.
+            # A valid JSON-RPC error response proves the server is alive; close any half-open probe cleanly.
+            slot.breaker.record_success()
             slot.last_used_at = time.monotonic()
             raise
         except Exception as exc:
@@ -236,7 +282,13 @@ class LSPManager:
                         continue
                     if slot.lock.locked():
                         continue
-                    await self._close_slot_client(slot)
+                    async with slot.lock:
+                        if (
+                            slot.client is not None
+                            and slot.client.is_alive()
+                            and (time.monotonic() - slot.last_used_at) >= self.idle_ttl_s
+                        ):
+                            await self._close_slot_client(slot)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -262,7 +314,13 @@ class LSPManager:
         await client.sync_document(target, text)
         return await operation(client)
 
-    def _normalize_location(self, loc: dict[str, Any], ws: Path) -> dict[str, Any] | None:
+    def _normalize_location(
+        self,
+        loc: dict[str, Any],
+        ws: Path,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    ) -> dict[str, Any] | None:
         uri = str(loc.get("uri") or "")
         path = uri_to_path(uri)
         if path is None:
@@ -274,7 +332,7 @@ class LSPManager:
         if not resolved.is_relative_to(ws):
             return None
         rel = resolved.relative_to(ws).as_posix()
-        if _is_secret_path(rel, resolved, ws):
+        if _is_secret_path(rel, resolved, ws, deny_data_dirs=deny_data_dirs):
             return None
         rng = loc.get("range") if isinstance(loc.get("range"), dict) else {}
         start = rng.get("start") if isinstance(rng.get("start"), dict) else {}
@@ -302,19 +360,33 @@ class LSPManager:
             "secrets_redacted": redacted_count,
         }
 
-    def _normalize_locations(self, raw_locations: list[dict[str, Any]], ws: Path) -> list[dict[str, Any]]:
+    def _normalize_locations(
+        self,
+        raw_locations: list[dict[str, Any]],
+        ws: Path,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for raw in raw_locations:
             if isinstance(raw, dict):
-                norm = self._normalize_location(raw, ws)
+                norm = self._normalize_location(raw, ws, deny_data_dirs=deny_data_dirs)
                 if norm is not None:
                     out.append(norm)
         return out
 
     # ------------------------------------------------------------------ public semantic API
-    async def get_hover(self, ws: Path, rel_path: str, line: int, column: int) -> dict[str, Any] | None:
+    async def get_hover(
+        self,
+        ws: Path,
+        rel_path: str,
+        line: int,
+        column: int,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    ) -> dict[str, Any] | None:
         ln, col = self._validate_position(line, column)
-        slot, target = self._slot_for_file(ws, rel_path)
+        slot, target = self._slot_for_file(ws, rel_path, deny_data_dirs=deny_data_dirs)
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
@@ -334,9 +406,17 @@ class LSPManager:
             "secrets_redacted": count,
         }
 
-    async def get_definition(self, ws: Path, rel_path: str, line: int, column: int) -> list[dict[str, Any]]:
+    async def get_definition(
+        self,
+        ws: Path,
+        rel_path: str,
+        line: int,
+        column: int,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    ) -> list[dict[str, Any]]:
         ln, col = self._validate_position(line, column)
-        slot, target = self._slot_for_file(ws, rel_path)
+        slot, target = self._slot_for_file(ws, rel_path, deny_data_dirs=deny_data_dirs)
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
@@ -344,13 +424,20 @@ class LSPManager:
             raw = await self._run_op(
                 slot, lambda c: self._sync_and_run(c, target, lambda cc: cc.definition(target, ln, col))
             )
-        return self._normalize_locations(raw, ws_res)
+        return self._normalize_locations(raw, ws_res, deny_data_dirs=deny_data_dirs)
 
     async def get_references(
-        self, ws: Path, rel_path: str, line: int, column: int, *, include_declaration: bool = True
+        self,
+        ws: Path,
+        rel_path: str,
+        line: int,
+        column: int,
+        *,
+        include_declaration: bool = True,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     ) -> list[dict[str, Any]]:
         ln, col = self._validate_position(line, column)
-        slot, target = self._slot_for_file(ws, rel_path)
+        slot, target = self._slot_for_file(ws, rel_path, deny_data_dirs=deny_data_dirs)
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
@@ -361,16 +448,23 @@ class LSPManager:
                     c, target, lambda cc: cc.references(target, ln, col, include_declaration=include_declaration)
                 ),
             )
-        return self._normalize_locations(raw, ws_res)
+        return self._normalize_locations(raw, ws_res, deny_data_dirs=deny_data_dirs)
 
     async def preview_rename(
-        self, ws: Path, rel_path: str, line: int, column: int, new_name: str
+        self,
+        ws: Path,
+        rel_path: str,
+        line: int,
+        column: int,
+        new_name: str,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     ) -> dict[str, Any]:
         ln, col = self._validate_position(line, column)
         clean_new = str(new_name or "").strip()
         if not _IDENTIFIER_RE.match(clean_new):
             raise ValueError("'new_name' must be a valid identifier (letters/digits/_/$, max 120 chars).")
-        slot, target = self._slot_for_file(ws, rel_path)
+        slot, target = self._slot_for_file(ws, rel_path, deny_data_dirs=deny_data_dirs)
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
@@ -404,7 +498,7 @@ class LSPManager:
                     f"rename_preview rejected: edit target '{path}' is outside workspace root."
                 )
             rel = resolved.relative_to(ws_res).as_posix()
-            if _is_secret_path(rel, resolved, ws_res):
+            if _is_secret_path(rel, resolved, ws_res, deny_data_dirs=deny_data_dirs):
                 raise PermissionError(f"rename_preview rejected: edit target '{rel}' is a sensitive secret path.")
             norm_edits: list[dict[str, Any]] = []
             for edit in edits if isinstance(edits, list) else []:
@@ -413,15 +507,17 @@ class LSPManager:
                 rng = edit.get("range") if isinstance(edit.get("range"), dict) else {}
                 start = rng.get("start") if isinstance(rng.get("start"), dict) else {}
                 end = rng.get("end") if isinstance(rng.get("end"), dict) else {}
+                raw_edit_text = edit.get("newText")
+                edit_text = redact_text(str(raw_edit_text)) if raw_edit_text is not None else clean_new
                 norm_edits.append(
                     {
                         "start_line": int(start.get("line", 0) or 0) + 1,
                         "start_col": int(start.get("character", 0) or 0) + 1,
                         "end_line": int(end.get("line", 0) or 0) + 1,
                         "end_col": int(end.get("character", 0) or 0) + 1,
-                        "new_text": clean_new,
+                        "new_text": edit_text,
                         "range": rng,
-                        "newText": clean_new,
+                        "newText": edit_text,
                     }
                 )
             if not norm_edits:
@@ -441,9 +537,15 @@ class LSPManager:
         }
 
     async def get_file_diagnostics(
-        self, ws: Path, rel_path: str, *, wait_ms: int = 800, start_if_needed: bool = True
+        self,
+        ws: Path,
+        rel_path: str,
+        *,
+        wait_ms: int = 800,
+        start_if_needed: bool = True,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     ) -> list[dict[str, Any]]:
-        slot, target = self._slot_for_file(ws, rel_path)
+        slot, target = self._slot_for_file(ws, rel_path, deny_data_dirs=deny_data_dirs)
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         if not start_if_needed and (slot.client is None or not slot.client.is_alive()):
@@ -473,7 +575,12 @@ class LSPManager:
         async with slot.lock:
             return await self._run_op(slot, _collect)
 
-    def get_cached_workspace_diagnostics(self, ws: Path) -> dict[str, list[dict[str, Any]]]:
+    def get_cached_workspace_diagnostics(
+        self,
+        ws: Path,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
         """Return cached publishDiagnostics for all open documents inside `ws` (no process start)."""
         ws_res = Path(ws).resolve()
         key = _ws_key(ws_res)
@@ -492,15 +599,21 @@ class LSPManager:
                 if not resolved.is_relative_to(ws_res):
                     continue
                 rel = resolved.relative_to(ws_res).as_posix()
-                if _is_secret_path(rel, resolved, ws_res):
+                if _is_secret_path(rel, resolved, ws_res, deny_data_dirs=deny_data_dirs):
                     continue
                 out[rel] = [dict(d) for d in diags]
         return out
 
-    async def notify_file_changed(self, ws: Path, rel_path: str) -> None:
+    async def notify_file_changed(
+        self,
+        ws: Path,
+        rel_path: str,
+        *,
+        deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+    ) -> None:
         """Sync a freshly written file to an already-running LSP server (never spawns a new server)."""
         try:
-            slot, target = self._slot_for_file(ws, rel_path)
+            slot, target = self._slot_for_file(ws, rel_path, deny_data_dirs=deny_data_dirs)
         except (LSPUnavailableError, PermissionError, ValueError, OSError):
             return
         if slot.client is None or not slot.client.is_alive():
@@ -603,7 +716,15 @@ class LSPManager:
             except Exception:
                 pass
         for slot in list(self._slots.values()):
-            await self._close_slot_client(slot)
+            async with slot.lock:
+                await self._close_slot_client(slot)
+        if self._bg_close_tasks:
+            bg = list(self._bg_close_tasks)
+            try:
+                await asyncio.wait_for(asyncio.gather(*bg, return_exceptions=True), timeout=2.0)
+            except Exception:
+                pass
+            self._bg_close_tasks.clear()
         self._slots.clear()
 
 

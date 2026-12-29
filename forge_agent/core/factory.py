@@ -21,7 +21,6 @@ from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
 from forge_agent.core.reviewer import build_reviewer_subagent_tool
 from forge_agent.core.subagent import build_explorer_subagent_tool, build_worker_subagent_tool
 from forge_agent.core.telemetry import OTelSpanExporter
-from forge_agent.lsp.manager import get_lsp_manager, set_lsp_manager
 from forge_agent.mcp.manager import MCPManager
 from forge_agent.sandbox.base import SandboxBackend
 from forge_agent.skills.loader import (
@@ -80,11 +79,8 @@ def assemble_harness(
     Shared single source of truth used by Web Server, CLI (`forge run`/`chat`/`recipe`), and Mini-SWE-Bench EvalRunner.
     """
     workspace_root: Path = sandbox.workspace_root
-    # LSP is optional and lazily started; pin the shared manager so builtin `code_symbols` / diagnostics see it.
-    if lsp_manager is not None:
-        set_lsp_manager(lsp_manager)  # type: ignore[arg-type]
-    else:
-        get_lsp_manager()
+    # LSP is optional and lazily started. A caller-supplied manager is injected per-session via
+    # ToolContext/AgentHarness; never overwrite the process-wide default (multi-session isolation).
     registry = build_default_registry()
     if include_todo_tool:
         registry.register(build_todo_write_tool(store))
@@ -195,6 +191,7 @@ def assemble_harness(
                 permission_store=subagent_perm_store,
                 deny_data_dirs=(data_dir,),
                 allow_container_secrets=allow_container_secrets,
+                lsp_manager=lsp_manager,
             )
         )
         registry.register(
@@ -336,5 +333,6 @@ def assemble_harness(
         enable_failure_reflexion=enable_failure_reflexion,
         enable_step_budget_guard=enable_step_budget_guard,
         post_edit_diagnostics=post_edit_diagnostics,
+        lsp_manager=lsp_manager,
     )
     return harness, skill_registry

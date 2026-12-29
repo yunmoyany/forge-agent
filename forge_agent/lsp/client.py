@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
+from forge_agent import __version__
 from forge_agent.sandbox.local import (
     attach_windows_process_job,
     build_scrubbed_env,
@@ -284,7 +285,7 @@ class StdioLSPClient:
                             "publishDiagnostics": {"relatedInformation": True, "versionSupport": True},
                         },
                     },
-                    "clientInfo": {"name": "forge-agent", "version": "0.63.0"},
+                    "clientInfo": {"name": "forge-agent", "version": __version__},
                 },
                 timeout=max(float(self.spec.timeout or 15.0), 8.0),
             )
@@ -302,6 +303,7 @@ class StdioLSPClient:
         self._closing = True
         self._alive = False
         self._fail_pending(LSPError("LSP client closed"))
+        self._wake_diag_waiters()
         tasks = [t for t in (self._reader_task, self._stderr_task) if t is not None]
         for t in tasks:
             t.cancel()
@@ -393,6 +395,19 @@ class StdioLSPClient:
         finally:
             self._alive = False
             self._fail_pending(LSPError(f"LSP server connection closed ({self._last_error or 'EOF'})"))
+            self._wake_diag_waiters()
+
+    def _wake_diag_waiters(self) -> None:
+        """Resolve every pending `publishDiagnostics` waiter immediately so callers never hang after close/crash."""
+        waiters_map = self._diag_waiters
+        self._diag_waiters = {}
+        for waiters in waiters_map.values():
+            for fut in waiters:
+                if not fut.done():
+                    try:
+                        fut.set_result([])
+                    except Exception:
+                        pass
 
     async def _send_message(self, msg: dict[str, Any]) -> None:
         proc = self._proc
@@ -556,16 +571,25 @@ class StdioLSPClient:
         """Read-only rename preview: calls `prepareRename` + `rename` and never writes to disk."""
         uri = path_to_uri(file_path)
         pos = {"line": max(0, int(line) - 1), "character": max(0, int(character) - 1)}
-        try:
-            prepared = await self._request(
-                "textDocument/prepareRename", {"textDocument": {"uri": uri}, "position": pos}
-            )
-        except LSPResponseError as exc:
-            if exc.code in {-32601, -32600}:
-                raise LSPUnavailableError(f"Server does not support prepareRename: {exc.message}") from exc
-            raise
-        if prepared is None or prepared is False:
-            return {"applicable": False, "changes": {}, "files": []}
+        # Some servers (e.g. pylsp) support `textDocument/rename` but not `prepareRename`; skip prepare
+        # when capabilities advertise no prepareProvider or the server answers MethodNotFound/InvalidRequest.
+        rename_cap = self.capabilities.get("renameProvider")
+        prepare_supported = True
+        if isinstance(rename_cap, dict):
+            prepare_supported = bool(rename_cap.get("prepareProvider"))
+        elif rename_cap is False:
+            prepare_supported = False
+        if prepare_supported:
+            try:
+                prepared = await self._request(
+                    "textDocument/prepareRename", {"textDocument": {"uri": uri}, "position": pos}
+                )
+            except LSPResponseError as exc:
+                if exc.code not in {-32601, -32600}:
+                    raise
+            else:
+                if prepared is None or prepared is False:
+                    return {"applicable": False, "changes": {}, "files": []}
         result = await self._request(
             "textDocument/rename",
             {"textDocument": {"uri": uri}, "position": pos, "newName": new_name},

@@ -332,9 +332,14 @@ async def _append_post_edit_diagnostics(
     # before fast diagnostics merge its cache (never spawns a new server just for a write).
     for rel in rel_paths:
         try:
-            from forge_agent.lsp.manager import get_lsp_manager
+            mgr = getattr(ctx, "lsp_manager", None)
+            if mgr is None:
+                from forge_agent.lsp.manager import get_lsp_manager
 
-            await get_lsp_manager().notify_file_changed(ctx.workspace_root, rel)
+                mgr = get_lsp_manager()
+            await mgr.notify_file_changed(
+                ctx.workspace_root, rel, deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None
+            )
         except Exception:
             pass
     if not getattr(ctx, "post_edit_diagnostics", True):
@@ -343,7 +348,16 @@ async def _append_post_edit_diagnostics(
     if not candidates:
         return result
     reports = await asyncio.gather(
-        *(run_fast_file_diagnostics(ctx.workspace_root, p, timeout=1.5) for p in candidates),
+        *(
+            run_fast_file_diagnostics(
+                ctx.workspace_root,
+                p,
+                timeout=1.5,
+                lsp_manager=getattr(ctx, "lsp_manager", None),
+                deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+            )
+            for p in candidates
+        ),
         return_exceptions=True,
     )
     sections: list[str] = []
@@ -1883,7 +1897,13 @@ async def _lsp_diagnostics(arguments: dict[str, Any], ctx: ToolContext) -> ToolE
     except (TypeError, ValueError):
         timeout_val = 25.0
     timeout = min(60.0, max(5.0, timeout_val)) if timeout_val == timeout_val else 25.0
-    report = await run_diagnostics(ctx.workspace_root, rel_path=rel_path, timeout=timeout)
+    report = await run_diagnostics(
+        ctx.workspace_root,
+        rel_path=rel_path,
+        timeout=timeout,
+        lsp_manager=getattr(ctx, "lsp_manager", None),
+        deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+    )
     return ToolExecutionResult(
         output=report.format_text(),
         is_error=False,
@@ -1993,7 +2013,24 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
 
     if lsp_mode:
-        if subpath in {"", "."} or Path(subpath).is_dir():
+        ws = ctx.workspace_root
+        deny_dirs = getattr(ctx, "deny_data_dirs", ()) or ()
+        try:
+            lsp_target = resolve_safe_path(ws, subpath)
+        except PermissionError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "rejected"},
+            )
+        secret_err = _check_resolved_secret_path(lsp_target, subpath, ctx)
+        if secret_err:
+            return ToolExecutionResult(
+                output=secret_err,
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "rejected"},
+            )
+        if subpath in {"", "."} or lsp_target.is_dir():
             return ToolExecutionResult(
                 output=f"Error: mode='{mode}' requires 'path' to point to a workspace file.",
                 is_error=True,
@@ -2008,13 +2045,16 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
                 output="Error: mode='rename_preview' requires 'new_name'.",
                 is_error=True,
             )
-        from forge_agent.lsp.manager import get_lsp_manager
+        mgr = getattr(ctx, "lsp_manager", None)
+        if mgr is None:
+            from forge_agent.lsp.manager import get_lsp_manager
 
-        mgr = get_lsp_manager()
-        ws = ctx.workspace_root
+            mgr = get_lsp_manager()
         try:
             if lsp_mode == "hover":
-                hover = await lsp_hover(ws, subpath, line, column, lsp_manager=mgr)
+                hover = await lsp_hover(
+                    ws, subpath, line, column, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+                )
                 if hover is None:
                     return ToolExecutionResult(
                         output=f"No hover information at {subpath}:{line}:{column} (backend: lsp).",
@@ -2037,9 +2077,13 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
                 )
             if lsp_mode in {"definition", "references"}:
                 if lsp_mode == "definition":
-                    locs = await lsp_definition(ws, subpath, line, column, lsp_manager=mgr)
+                    locs = await lsp_definition(
+                        ws, subpath, line, column, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+                    )
                 else:
-                    locs = await lsp_references(ws, subpath, line, column, lsp_manager=mgr)
+                    locs = await lsp_references(
+                        ws, subpath, line, column, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+                    )
                 red_total = sum(int(loc.get("secrets_redacted", 0) or 0) for loc in locs)
                 label = "definition" if lsp_mode == "definition" else "reference"
                 header = (
@@ -2052,7 +2096,9 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
                         "hit_count": len(locs), "hits": locs, "secrets_redacted": red_total,
                     },
                 )
-            preview = await lsp_rename_preview(ws, subpath, line, column, new_name, lsp_manager=mgr)
+            preview = await lsp_rename_preview(
+                ws, subpath, line, column, new_name, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+            )
             old_name = symbol or identifier_at_position(ws, subpath, line, column)
             return ToolExecutionResult(
                 output=_format_rename_preview(preview, "lsp", old_name, new_name),

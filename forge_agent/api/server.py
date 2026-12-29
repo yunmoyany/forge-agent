@@ -2145,9 +2145,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         line: int = 1,
         column: int = 1,
     ) -> dict[str, Any]:
+        from forge_agent.lsp.client import LSPError
         from forge_agent.lsp.manager import LSPUnavailableError
 
         ws = _resolve_workspace_dir(workspace)
+        data_dir_tuple = (cfg.resolved_db_path().parent,)
         rel = (path or "").strip()
         if not rel:
             raise HTTPException(status_code=400, detail="Query parameter 'path' is required.")
@@ -2157,7 +2159,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         if not target.is_relative_to(ws):
             raise HTTPException(status_code=403, detail=f"Path '{rel}' escapes workspace root.")
-        if matches_denied_secret_path(rel, resolved_path=target, workspace_root=ws):
+        if matches_denied_secret_path(
+            rel, resolved_path=target, extra_deny_dirs=data_dir_tuple, workspace_root=ws
+        ):
             raise HTTPException(status_code=403, detail=f"Blocked access to sensitive secret path '{rel}'.")
         if not target.is_file():
             raise HTTPException(status_code=404, detail=f"File '{rel}' not found.")
@@ -2165,14 +2169,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="'line' and 'column' must be 1-based positive integers.")
         rel_norm = target.relative_to(ws).as_posix()
         try:
-            hover = await get_lsp_manager().get_hover(ws, rel_norm, line, column)
+            hover = await get_lsp_manager().get_hover(
+                ws, rel_norm, line, column, deny_data_dirs=data_dir_tuple
+            )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=redact_text(str(exc))) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
-        except LSPUnavailableError as exc:
+        except (LSPUnavailableError, LSPError, asyncio.TimeoutError) as exc:
             return {
                 "workspace": str(ws),
                 "path": rel_norm,
