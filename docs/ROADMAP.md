@@ -149,7 +149,7 @@
 4. **P2 `ModelRouterClient` 故障切换后 `model` 与端点/密钥不一致**：切到备用客户端成功时只更新了 `raw_base_url` 和 `_api_key` 却保留主模型的 `self.model`。现在成功响应时用服务模型的名称同步 `self.model`，与 `raw_base_url`/`_api_key` 保持一致。
 5. **P2 `TenantRateLimiter.record_token_usage` 事后结算制造幽灵桶并错配溢出预留**：事后记账原来调用 `_get_buckets` 会新建或驱逐桶；当租户在溢出桶（`_overflow_tpm`）中预留 TPM 后，事后结算却拿到新建的常规桶导致溢出预留无人结算、新桶被误扣款。现事后记账只做只读查找（无预留直接返回，绝不建桶/驱逐桶），并为每个溢出租户维护独立 FIFO 预留队列，精确扣回/退回对应的 `_overflow_tpm`。
 
-**验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_gateway_hitl_git_tenant.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **118 题**，114 → 118）。本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4 passed in 18.30s**（覆盖真实外部 diff/textconv 脚本注入拦截 + Plan 模式 LLM Diff 分析、真实 HTTP 审批 REST 暂停/恢复 + 重复点击/过期点击 409/CAS 拒绝 + 崩溃零残留、真实流取消触发 `stream.close()` + 连接池恢复请求 + 真实模型 404/400 触发 Router Failover 一致性、溢出桶结算与 FastAPI `X-Tenant-Id` 规范化配额下真实 LLM 运行）；既有 v0.57 + v0.58 共 8 题本地真 API 回归 **8 passed in 125.90s**（8/8 全绿）。腾讯云 `tx4c4g` 复验运行编号见补充记录。
+**验收结果**（仅云端 API 证据）　新增 `tests/test_live_api_v61_gateway_hitl_git_tenant.py`（4 道 `@pytest.mark.live`，`pytest --collect-only -q -m live` 实测收集 **118 题**，114 → 118）。本地阿里云 `deepseek-v4.1-flash-1214` 单批次实测 **4 passed in 18.30s**（覆盖真实外部 diff/textconv 脚本注入拦截 + Plan 模式 LLM Diff 分析、真实 HTTP 审批 REST 暂停/恢复 + 重复点击/过期点击 409/CAS 拒绝 + 崩溃零残留、真实流取消触发 `stream.close()` + 连接池恢复请求 + 真实模型 404/400 触发 Router Failover 一致性、溢出桶结算与 FastAPI `X-Tenant-Id` 规范化配额下真实 LLM 运行）；既有 v0.57 + v0.58 共 8 题本地真 API 回归 **8 passed in 125.90s**（8/8 全绿）。腾讯云 `tx4c4g` 以 `suite="live"`、`target="tests/test_live_api_v61_gateway_hitl_git_tenant.py"` 复验，commit `1fce64cd`，运行 ID **`tr_20261229_104739_07ed81`**，结果 **`4 passed in 19.45s`**（`exit_code=0`）。真实云端题库由 **114 → 118 题**。
 
 ## 下一阶段规划（v0.62.0 → v1.0.0）
 
