@@ -612,6 +612,7 @@ async def test_live_v61_04_ablation_report_comparator_live_end_to_end(
     # 1. Execute one real live Harbor task under `full_harness` so real cloud usage feeds into `summarize_harbor_run.py`
     live_ws = tmp_path / "ablation_live_ws"
     live_env = _LocalSubprocessHarborEnv(live_ws)
+    (live_ws / "seed.txt").write_text("v61-ok\n", encoding="utf-8")
     live_logs = tmp_path / "ablation_live_logs"
     agent = ForgeAgentHarborAgent(
         logs_dir=live_logs,
@@ -626,8 +627,9 @@ async def test_live_v61_04_ablation_report_comparator_live_end_to_end(
     )
     await asyncio.wait_for(
         agent.run(
-            "Use `write_file` to create `hello.txt` in the current working directory containing exactly `v61-ok`, "
-            "verify its content once, and reply concisely (no need to use todo_write for this single-file task).",
+            "Read `seed.txt` in the current working directory (do NOT use `/app`), then use `write_file` "
+            "with relative path `hello.txt` in the current working directory to write exactly `v61-ok`, "
+            "verify `hello.txt` in the current working directory, and reply concisely (no need to use todo_write).",
             live_env,
             _HarborRunContext(),
         ),
