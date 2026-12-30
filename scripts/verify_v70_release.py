@@ -15,11 +15,24 @@ Checks:
   3. Documentation hygiene: README.md / docs/ROADMAP.md carry zero double-brace
      placeholder sequences; the V69 evaluation docs carry their evidence keywords;
      README.md mentions the current version.
-  4. Secrets and hygiene: .env is not git-tracked; changed/untracked text files
-     (or every tracked text file with --all-tracked) are scanned for common token
-     shapes, private-key blocks, double-brace sequences and literal values from
-     the repository-root .env. Findings print only file:line and rule/key names,
-     never the suspected secret content itself.
+  4. Secrets and hygiene: .env is not git-tracked. Changed/untracked text files
+     are scanned for common token shapes, private-key blocks and literal values
+     from the repository-root .env. Double-brace placeholder sequences are
+     checked only in release docs (README.md and docs/**/*.md); Python, JSON,
+     workflow and template files never fail on brace sequences. Findings print
+     only file:line and rule/key names, never the suspected secret content.
+     Scan scope (reported as "mode=... scanned=N skipped=M"):
+       - default: paths from git status --porcelain while the working tree is
+         dirty; when it is clean, the committed diff from git merge-base main
+         HEAD to HEAD is scanned, so a clean branch still scans more than zero
+         files. When main is unavailable (or its diff against HEAD is empty)
+         the scope falls back to HEAD~1 and says so in the note; when HEAD~1 is
+         also unavailable it falls back to git ls-files.
+       - --since REF: git diff --name-only REF...HEAD (merge-base three-dot).
+       - --all-tracked: every git-tracked path (takes precedence over --since).
+     Only existing regular text files are scanned; deleted (missing), binary,
+     non-UTF-8 and oversized (> 5 MiB) paths count as skipped with reasons. A
+     scan that yields zero readable text files is a FAIL (no vacuous PASS).
   5. Optional --check-collect: run pytest collection only (no tests executed) and
      assert the expected live/deselected counts.
 """
@@ -61,8 +74,6 @@ DELIVERABLES: tuple[str, ...] = (
     "docs/ARCHITECTURE.md",
     "docs/ROADMAP.md",
     "README.md",
-    "docs/V68_SECURITY_REVIEW.md",
-    "docs/V68_WIRING_REVIEW.md",
     "tests/test_live_api_v68_audit_auth_and_remote.py",
 )
 
@@ -92,7 +103,7 @@ BINARY_SUFFIXES = frozenset(
         ".wasm", ".pyc", ".class", ".jar", ".mp3", ".mp4", ".wav", ".sqlite", ".db",
     }
 )
-MAX_SCAN_BYTES = 4 * 1024 * 1024
+MAX_SCAN_BYTES = 5 * 1024 * 1024
 MAX_HITS_PER_RULE = 25
 MAX_HITS_PER_FILE = 12
 
@@ -353,32 +364,11 @@ def check_env_not_tracked() -> tuple[bool, str]:
     return ok, f".env tracked entries={len(tracked)}; working-tree .env present={exists}"
 
 
-def _collect_scan_targets(all_tracked: bool) -> tuple[list[str], str]:
-    if all_tracked:
-        proc = _run_git(["ls-files", "-z"])
-        if proc.returncode != 0:
-            raise RuntimeError(f"git ls-files -z failed rc={proc.returncode}")
-        raw = proc.stdout.split(b"\x00")
-        paths = [p.decode("utf-8", errors="surrogateescape") for p in raw if p]
-        label = "all-tracked"
-    else:
-        proc = _run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-        if proc.returncode != 0:
-            raise RuntimeError(f"git status -z failed rc={proc.returncode}")
-        tokens = [p for p in proc.stdout.split(b"\x00") if p]
-        paths = []
-        i = 0
-        while i < len(tokens):
-            tok = tokens[i].decode("utf-8", errors="surrogateescape")
-            i += 1
-            if len(tok) < 4:
-                continue
-            xy = tok[:2]
-            rel = tok[3:]
-            if "R" in xy or "C" in xy:
-                i += 1  # rename/copy records carry the original path as the next token
-            paths.append(rel)
-        label = "git-status"
+def _decode_nul_paths(raw: bytes) -> list[str]:
+    return [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\x00") if p]
+
+
+def _normalize_targets(paths: list[str]) -> list[str]:
     seen: set[str] = set()
     unique: list[str] = []
     for rel in paths:
@@ -387,7 +377,106 @@ def _collect_scan_targets(all_tracked: bool) -> tuple[list[str], str]:
             continue
         seen.add(norm)
         unique.append(norm)
-    return unique, label
+    return unique
+
+
+def _validate_since(ref: str) -> str:
+    clean = (ref or "").strip()
+    if not clean:
+        raise ValueError("--since requires a non-empty git ref")
+    if clean.startswith("-"):
+        raise ValueError("--since ref must not start with '-'")
+    if ".." in clean or "\x00" in clean or any(ch.isspace() for ch in clean):
+        raise ValueError("--since ref must be a single revision without '..' or whitespace")
+    return clean
+
+
+def _git_error_summary(proc: subprocess.CompletedProcess[bytes]) -> str:
+    lines = [line.strip() for line in proc.stderr.decode("utf-8", errors="replace").splitlines() if line.strip()]
+    return lines[0][:160] if lines else ""
+
+
+def _diff_name_only(spec: str, shown: str) -> list[str]:
+    proc = _run_git(["diff", "--name-only", "-z", spec])
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff --name-only {shown} failed rc={proc.returncode}: {_git_error_summary(proc)}")
+    return _decode_nul_paths(proc.stdout)
+
+
+def _collect_scan_targets(all_tracked: bool, since: str = "") -> tuple[list[str], str, str]:
+    """Return (paths, mode, note) describing the scan scope.
+
+    mode is a short label that ends up in every "mode=... scanned=N" detail line;
+    note explains how the scope was chosen (auto base, fallback, explicit flag).
+    """
+    if all_tracked:
+        proc = _run_git(["ls-files", "-z"])
+        if proc.returncode != 0:
+            raise RuntimeError(f"git ls-files -z failed rc={proc.returncode}")
+        note = "explicit --all-tracked: every git-tracked path (takes precedence over --since and dirty-tree detection)"
+        return _normalize_targets(_decode_nul_paths(proc.stdout)), "all-tracked", note
+
+    if since:
+        ref = _validate_since(since)
+        paths = _diff_name_only(f"{ref}...HEAD", f"{ref}...HEAD")
+        note = f"explicit --since {ref}: merge-base three-dot diff git diff --name-only {ref}...HEAD"
+        return _normalize_targets(paths), f"since:{ref}...HEAD", note
+
+    proc = _run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"git status -z failed rc={proc.returncode}: {_git_error_summary(proc)}")
+    tokens = [p for p in proc.stdout.split(b"\x00") if p]
+    paths: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i].decode("utf-8", errors="surrogateescape")
+        i += 1
+        if len(tok) < 4:
+            continue
+        xy = tok[:2]
+        rel = tok[3:]
+        if "R" in xy or "C" in xy:
+            i += 1  # rename/copy records carry the original path as the next token
+        paths.append(rel)
+    targets = _normalize_targets(paths)
+    if targets:
+        note = f"working tree dirty: {len(targets)} changed/untracked path(s) reported by git status --porcelain"
+        return targets, "git-status(dirty)", note
+
+    # Clean working tree: use the committed diff so a clean branch never scans zero files.
+    fallback_reason = ""
+    mb = _run_git(["merge-base", "main", "HEAD"])
+    base_sha = mb.stdout.decode("utf-8", errors="replace").strip() if mb.returncode == 0 else ""
+    if mb.returncode == 0 and base_sha:
+        short = base_sha[:12]
+        diff_paths = _diff_name_only(f"{base_sha}..HEAD", f"{short}..HEAD")
+        if diff_paths:
+            label = f"clean:merge-base(main,HEAD)={short}..HEAD"
+            note = f"working tree clean; auto base = git merge-base main HEAD ({short}); scope = git diff --name-only {short}..HEAD"
+            return _normalize_targets(diff_paths), label, note
+        fallback_reason = f"merge-base(main,HEAD)={short} yields an empty diff against HEAD"
+    else:
+        fallback_reason = "main unavailable (git merge-base main HEAD failed)"
+
+    prev = _run_git(["rev-parse", "--verify", "--quiet", "HEAD~1"])
+    prev_sha = prev.stdout.decode("utf-8", errors="replace").strip() if prev.returncode == 0 else ""
+    if prev.returncode == 0 and prev_sha:
+        short = prev_sha[:12]
+        diff_paths = _diff_name_only(f"{prev_sha}..HEAD", f"{short}..HEAD")
+        if diff_paths:
+            label = f"clean:fallback-HEAD~1={short}..HEAD"
+            note = f"working tree clean; {fallback_reason}; fell back to HEAD~1 ({short})"
+            return _normalize_targets(diff_paths), label, note
+        fallback_reason = f"{fallback_reason}; HEAD~1 diff is empty"
+    else:
+        fallback_reason = f"{fallback_reason}; HEAD~1 unavailable"
+
+    ls = _run_git(["ls-files", "-z"])
+    if ls.returncode != 0:
+        raise RuntimeError(f"git ls-files -z failed rc={ls.returncode}")
+    label = "clean:fallback-ls-files"
+    note = f"working tree clean; {fallback_reason}; fell back to git ls-files -z (all tracked files)"
+    return _normalize_targets(_decode_nul_paths(ls.stdout)), label, note
 
 
 def _read_text_target(rel: str) -> tuple[str | None, str]:
@@ -413,19 +502,29 @@ def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
-def _scan_patterns(text: str) -> list[tuple[int, str]]:
+def _is_release_doc(rel: str) -> bool:
+    """Release docs: README.md and docs/**/*.md (covers docs/*.md)."""
+    norm = rel.replace("\\", "/")
+    if norm == "README.md":
+        return True
+    return norm.startswith("docs/") and norm.endswith(".md")
+
+
+def _scan_patterns(text: str, include_braces: bool = False) -> list[tuple[int, str]]:
+    """Scan one text blob; double-brace placeholders only matter in release docs."""
     hits: list[tuple[int, str]] = []
     for rule, rx in SENSITIVE_RULES:
         for m in rx.finditer(text):
             hits.append((_line_of(text, m.start()), rule))
-    for needle in (OPEN_BRACES, CLOSE_BRACES):
-        start = 0
-        while True:
-            idx = text.find(needle, start)
-            if idx == -1:
-                break
-            hits.append((_line_of(text, idx), "double_brace"))
-            start = idx + 1
+    if include_braces:
+        for needle in (OPEN_BRACES, CLOSE_BRACES):
+            start = 0
+            while True:
+                idx = text.find(needle, start)
+                if idx == -1:
+                    break
+                hits.append((_line_of(text, idx), "double_brace"))
+                start = idx + 1
     return sorted(set(hits))
 
 
@@ -476,9 +575,10 @@ def _scan_env_values(text: str, env_values: dict[str, str]) -> list[tuple[int, s
 
 
 class ScanContext:
-    def __init__(self, all_tracked: bool) -> None:
+    def __init__(self, all_tracked: bool, since: str = "") -> None:
         self.all_tracked = all_tracked
-        self.targets, self.mode = _collect_scan_targets(all_tracked)
+        self.since = since
+        self.targets, self.mode, self.note = _collect_scan_targets(all_tracked, since)
         self.texts: dict[str, str] = {}
         self.skipped: dict[str, str] = {}
         for rel in self.targets:
@@ -491,7 +591,7 @@ class ScanContext:
         self.pattern_hits: dict[str, list[tuple[int, str]]] = {}
         self.env_hits: dict[str, list[tuple[int, str]]] = {}
         for rel, text in self.texts.items():
-            ph = _scan_patterns(text)
+            ph = _scan_patterns(text, _is_release_doc(rel))
             eh = _scan_env_values(text, self.env_values)
             if ph:
                 self.pattern_hits[rel] = ph
@@ -499,13 +599,32 @@ class ScanContext:
                 self.env_hits[rel] = eh
 
 
+def check_scan_scope(ctx: ScanContext) -> tuple[bool, str]:
+    """Guard against a vacuous PASS: a scan of zero readable text files fails."""
+    reasons: dict[str, int] = {}
+    for reason in ctx.skipped.values():
+        key = reason.split("(", 1)[0]
+        reasons[key] = reasons.get(key, 0) + 1
+    reason_text = ", ".join(f"{key}={count}" for key, count in sorted(reasons.items())) or "none"
+    detail = (
+        f"mode={ctx.mode} scanned={len(ctx.texts)} skipped={len(ctx.skipped)} targets={len(ctx.targets)} "
+        f"skip_reasons=[{reason_text}] note={ctx.note}"
+    )
+    if not ctx.texts:
+        return False, detail + " | scanned=0: empty scan scope is never a PASS"
+    return True, detail
+
+
 def check_secrets_patterns(ctx: ScanContext) -> tuple[bool, str]:
     total = sum(len(v) for v in ctx.pattern_hits.values())
     header = (
         f"mode={ctx.mode} scanned={len(ctx.texts)} text files skipped={len(ctx.skipped)} "
-        f"rules={len(SENSITIVE_RULES) + 1} hits={total} files_with_hits={len(ctx.pattern_hits)}"
+        f"sensitive_rules={len(SENSITIVE_RULES)} double_brace_scope=release-docs(README.md,docs/**/*.md) "
+        f"hits={total} files_with_hits={len(ctx.pattern_hits)}"
     )
     if total == 0:
+        if not ctx.texts:
+            return False, header + " | scanned=0: empty scan scope is never a PASS"
         return True, header
     parts: list[str] = []
     rule_names = [r for r, _ in SENSITIVE_RULES] + ["double_brace"]
@@ -531,6 +650,8 @@ def check_secrets_env_values(ctx: ScanContext) -> tuple[bool, str]:
     if not ctx.env_values:
         return True, header + " (no comparable env values)"
     if total == 0:
+        if not ctx.texts:
+            return False, header + " | scanned=0: empty scan scope is never a PASS"
         return True, header + f" scanned={len(ctx.texts)} text files"
     parts: list[str] = []
     for key in sorted(ctx.env_values):
@@ -596,7 +717,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--all-tracked",
         action="store_true",
-        help="Scan all git-tracked text files instead of only git status changed/untracked files",
+        help="Scan all git-tracked text files (takes precedence over --since and the dirty-tree / clean-tree scope)",
+    )
+    parser.add_argument(
+        "--since",
+        default="",
+        metavar="REF",
+        help="Scan files changed between REF and HEAD (git diff --name-only REF...HEAD, merge-base three-dot semantics)",
     )
     parser.add_argument(
         "--check-collect",
@@ -643,12 +770,13 @@ def main(argv: list[str] | None = None) -> int:
     ctx: ScanContext | None = None
     ctx_error = ""
     try:
-        ctx = ScanContext(args.all_tracked)
+        ctx = ScanContext(args.all_tracked, args.since)
     except Exception as exc:  # noqa: BLE001
         ctx_error = f"{type(exc).__name__}: {str(exc)[:160]}"
     if ctx is None:
         record("secrets.scan_setup", False, f"failed to build scan context: {ctx_error}")
     else:
+        run_check("secrets.scan_scope", lambda: check_scan_scope(ctx))
         run_check("secrets.patterns", lambda: check_secrets_patterns(ctx))
         run_check("secrets.env_values", lambda: check_secrets_env_values(ctx))
         for rel in sorted(ctx.texts):

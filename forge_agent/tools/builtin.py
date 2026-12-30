@@ -1858,7 +1858,10 @@ async def _codebase_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecut
         prefix = rel_prefix + ("/" if target.is_dir() else "")
 
     def _run() -> tuple[WorkspaceCodeIndex, Any, list[Any]]:
-        idx = WorkspaceCodeIndex(ws_res)
+        idx = WorkspaceCodeIndex(
+            ws_res,
+            deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+        )
         sync = idx.sync_incremental()
         hits = idx.search(query, top_k=top_k, path_prefix=prefix)
         return idx, sync, hits

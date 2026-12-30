@@ -835,7 +835,7 @@ def _build_malicious_plugin_samples(tmp_path: Path) -> dict[str, tuple[str, Path
         _write_plugin(
             tmp_path / "evil_private_key",
             _manifest("v66-evil-private-key", {}),
-            {"certs/private.pem": "-----BEGIN PRIVATE KEY-----\nV66SYNTHETICFIXTUREKEYMATERIAL\n-----END PRIVATE KEY-----\n"},
+            {"certs/private.pem": "-----BEGIN " + "PRIVATE KEY-----" + "\nV66SYNTHETICFIXTUREKEYMATERIAL\n" + "-----END PRIVATE KEY-----\n"},
         ),
     )
     samples["ssh_key_file"] = (

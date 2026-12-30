@@ -403,8 +403,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.52.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.52.0
+docker build -t forge-agent:v0.70.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.70.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
@@ -446,21 +446,25 @@ uv run forge eval run --strategies compact_guided,full_harness --tasks bug-17-in
 forge-agent/
 ├── forge_agent/
 │   ├── core/          # Agent Loop、Context、AST RepoMap、StuckDetector、Crypto (AES-256-GCM)、
-│   │                  # Providers (15 预置 / /models 探测 / 探活)、Router、Hooks、Redaction、ShadowGit、OTel
-│   ├── tools/         # ToolRegistry 与内置工具（read/write/edit/multi_edit/apply_patch/grep/glob/git_inspect/web_fetch/bash）
+│   │                  # Providers、Router、Hooks、Redaction、ShadowGit、OTel、Episodic Memory、
+│   │                  # Diagnostics、CI Gate、Code Index、Browser Session、Plugins、Scheduler、
+│   │                  # Audit、Remote Client
+│   ├── lsp/           # 真 LSP JSON-RPC 2.0 异步客户端（client.py）与多语言服务器生命周期管理（manager.py）
+│   ├── tools/         # ToolRegistry 与内置工具（read/write/edit/multi_edit/apply_patch/grep/glob/repo_map/
+│   │                  # codebase_search/code_symbols/lsp_diagnostics/browser_inspect/git_inspect/web_fetch/bash/process_*）
 │   ├── sandbox/       # LocalSandbox、DockerSandboxPool 与 Git Worktree 隔离
-│   ├── mcp/           # 原生 JSON-RPC 2.0 MCP Client（Stdio & Streamable HTTP）
+│   ├── mcp/           # 原生 JSON-RPC 2.0 MCP Client（Stdio & Streamable HTTP）与多服务器治理
 │   ├── skills/        # SKILL.md L1–L3 渐进式按需加载引擎
-│   ├── eval/          # 18 题跨语言 Mini-SWE-Bench 并发评测与独立判题器
-│   ├── storage/       # SQLite WAL 存储（会话分支、Checkpoints、Shadow Snapshots、Traces）
-│   ├── api/           # FastAPI REST API + Replay-Buffered SSE 服务
+│   ├── eval/          # 跨语言 Mini-SWE-Bench 并发评测与独立判题器
+│   ├── storage/       # SQLite WAL 存储（会话分支、Checkpoints、Shadow Snapshots、Traces、audit_log、scheduler、episodic_memories、usage_ledger）
+│   ├── api/           # FastAPI REST API + Replay-Buffered SSE 服务 + 审计/配额/调度/插件端点
 │   ├── web/           # 零构建深浅色双主题 Web 工作台（index.html）与独立评测台（eval.html）
-│   └── cli.py         # Typer + Rich 命令行工具
+│   └── cli.py         # Typer + Rich 命令行工具（run/chat/serve/recipe/eval/plugin/schedule/audit/ci/...）
 ├── desktop/           # Tauri 2 (Rust) + PyInstaller 跨平台桌面客户端
 ├── skills/            # 内置 SKILL.md 技能库
 ├── examples/          # 示例 Buggy 仓库与零依赖参考 stdio MCP Server
-├── tests/             # 确定性单测、集成测试与 12 项真实 API E2E 套件
-└── docs/              # 架构文档、评测报告与界面高清截图
+├── tests/             # 522 项自动化测试收集，其中 154 项 @pytest.mark.live 真云端 API 验收题
+└── docs/              # 架构文档、评测报告与发布就绪报告
 ```
 
 ## License

@@ -172,7 +172,7 @@ CREATE TABLE IF NOT EXISTS symbol_edges (
   - `def search(self, query: str, *, top_k: int = 8, path_prefix: str = "", query_embedding: list[float] | None = None) -> list[CodeSearchHit]`:
     - **中文 + 英文双语检索友好**：FTS5 查询做安全转义（剥除 `"` 与操作符），对中文短语补充 2-gram 切分回退，FTS5 不可用时自动降级 `LIKE` 加权检索。
     - **RRF（Reciprocal Rank Fusion）融合打分**：
-      $$\text{score}(c) = \frac{1}{60 + r_{\text{bm25}}} + 0.35 \cdot \text{PageRank}_{\text{norm}}(\text{file}) + \mathbb{I}[\text{vec}] \cdot \frac{1}{60 + r_{\text{cos}}}$$
+$$\text{score}(c) = \frac{1}{\left(60 + r_\mathrm{bm25}\right)} + 0.35 \cdot \text{PageRank}_\mathrm{norm}(\text{file}) + \mathbb{I}[\text{vec}] \cdot \frac{1}{\left(60 + r_\mathrm{cos}\right)}$$
     - 返回结果强制 `redact_secrets()` 脱敏，单条 snippet 截断 ≤ 600 字符，总输出 ≤ 8,000 字符。
 - 内置工具 `codebase_search`：
   - 参数：`query: str`（必填）、`path: str = ""`（可选目录前缀过滤）、`top_k: int = 8`（钳制 `1..20`）。

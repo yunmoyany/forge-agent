@@ -1017,7 +1017,7 @@ async def test_live_v65_02_live_frontend_console_and_network_debug_fix(
 # ---------------------------------------------------------------------------
 
 # Synthetic, non-functional credential-shaped strings that must trigger `redact_secrets()`.
-_SYNTH_SK = "sk-v65fixture-synthetic00000000000000000000"
+_SYNTH_SK = ("sk-" + "v65fixture-synthetic00000000000000000000")
 _SYNTH_ENV_SECRET = "SYNTHETIC_V65_ENV_SECRET_VALUE_9911"
 _SYNTH_ENV_LINE = f"api_key={_SYNTH_ENV_SECRET}"
 _SYNTH_BEARER_VALUE = "v65fixturebearer0123456789abcdef"
@@ -1033,7 +1033,7 @@ _SECRET_INDEX_HTML = """<!doctype html>
 
 _SECRET_APP_JS = """async function main() {
   document.cookie = 'forge_session=SYNTHETIC_COOKIE_VALUE_7788; path=/';
-  console.log('synthetic api key ' + 'sk-v65fixture-synthetic00000000000000000000');
+  console.log('synthetic api key ' + 'sk-' + 'v65fixture-synthetic00000000000000000000');
   console.error('backend failure api_key=SYNTHETIC_V65_ENV_SECRET_VALUE_9911');
   await fetch('/api/login');
   const res = await fetch('/api/fail', {

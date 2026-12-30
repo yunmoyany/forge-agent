@@ -13,6 +13,8 @@ import math
 import os
 import re
 import sqlite3
+import stat
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -23,14 +25,47 @@ from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.redaction import redact_secrets
 from forge_agent.paths import get_app_data_dir
 
-_MAX_CHUNK_CONTENT_CHARS = 16_000
-_MAX_CHUNKS_PER_FILE = 500
+_MAX_CHUNK_CONTENT_CHARS = 4_000
+# Leave a little headroom for secret-redaction replacement tags so a window never
+# loses its tail to the hard character cap.
+_CHUNK_WINDOW_CHARS = 3_800
+_CHUNK_WINDOW_OVERLAP_CHARS = 300
+_MAX_CHUNKS_PER_FILE = 4_000
 _WINDOW_LINES = 80
 _WINDOW_STEP = 60
 _PAGERANK_ITERATIONS = 20
 _PAGERANK_DAMPING = 0.85
 _RRF_K = 60.0
-_PAGERANK_WEIGHT = 0.35
+_PAGERANK_WEIGHT = 0.15
+_IMPORT_REF_PREFIX = "import:"
+_MAX_SYMBOL_DOC_FREQ = 3
+
+_GENERIC_SYMBOL_NAMES = frozenset(
+    {
+        "run", "get", "set", "put", "post", "patch", "delete", "resolve", "to_dict",
+        "from_dict", "dict", "json", "load", "loads", "dump", "dumps", "read", "write",
+        "open", "close", "start", "stop", "reset", "clear", "update", "refresh", "save",
+        "create", "build", "make", "init", "__init__", "call", "__call__", "main", "setup",
+        "teardown", "parse", "format", "render", "emit", "send", "recv", "connect",
+        "disconnect", "encode", "decode", "validate", "check", "handle", "process",
+        "execute", "exec", "apply", "register", "unregister", "add", "remove", "append",
+        "extend", "insert", "pop", "push", "find", "search", "match", "filter", "sort",
+        "copy", "clone", "merge", "split", "join", "replace", "strip", "walk", "iter",
+        "list", "count", "exists", "is_empty", "status", "info", "debug", "warn", "error",
+        "success", "fail", "result", "value", "name", "path", "id", "key", "keys",
+        "items", "values", "getattr", "setattr", "hasattr", "repr", "str", "hash", "eq",
+        "ne", "lt", "le", "gt", "ge", "enter", "exit", "aenter", "aexit", "next",
+        "iter_next", "cleanup", "shutdown", "wait", "notify", "notify_all", "acquire",
+        "release", "lock", "unlock", "health", "ping", "version", "summary", "to_json",
+        "to_yaml", "from_json", "as_dict", "as_json", "serialize", "deserialize",
+        "from_str", "to_str", "from_string", "to_string", "new", "default", "factory",
+        "helper", "test", "wrapper", "decorator", "callback", "handler", "listener",
+        "observer", "consumer", "producer", "worker", "server", "client", "session",
+    }
+)
+
+_DB_WRITE_LOCKS: dict[str, threading.RLock] = {}
+_DB_WRITE_LOCKS_GUARD = threading.Lock()
 
 _LANGUAGE_BY_EXT: dict[str, str] = {
     ".py": "python",
@@ -180,7 +215,11 @@ CREATE TRIGGER IF NOT EXISTS code_chunks_ad AFTER DELETE ON code_chunks BEGIN
     VALUES ('delete', old.id, old.rel_path, old.symbol_name, old.signature, old.content);
 END;
 
-CREATE TRIGGER IF NOT EXISTS code_chunks_au AFTER UPDATE ON code_chunks BEGIN
+"""
+
+_FTS_AU_TRIGGER_SQL = """
+CREATE TRIGGER code_chunks_au
+AFTER UPDATE OF rel_path, symbol_name, signature, content ON code_chunks BEGIN
     INSERT INTO code_chunks_fts(code_chunks_fts, rowid, rel_path, symbol_name, signature, content)
     VALUES ('delete', old.id, old.rel_path, old.symbol_name, old.signature, old.content);
     INSERT INTO code_chunks_fts(rowid, rel_path, symbol_name, signature, content)
@@ -271,6 +310,21 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
+def _write_lock_for(db_path: Path) -> threading.RLock:
+    key = os.path.normcase(str(Path(db_path).resolve()))
+    with _DB_WRITE_LOCKS_GUARD:
+        lock = _DB_WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_WRITE_LOCKS[key] = lock
+        return lock
+
+
+def _redact_limited(text: str, cap: int) -> str:
+    cleaned, _ = redact_secrets(text or "")
+    return cleaned[:cap]
+
+
 def _clean_chunk_content(content: str) -> tuple[str, int]:
     cleaned, count = redact_secrets(content)
     if len(cleaned) > _MAX_CHUNK_CONTENT_CHARS:
@@ -286,6 +340,122 @@ def _slice_lines(lines: list[str], start: int, end: int) -> str:
     return "\n".join(lines[start - 1 : end])
 
 
+def _split_text_windows(
+    text: str,
+    *,
+    max_chars: int = _CHUNK_WINDOW_CHARS,
+    overlap_chars: int = _CHUNK_WINDOW_OVERLAP_CHARS,
+) -> list[str]:
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+    max_chars = max(64, int(max_chars))
+    overlap_chars = max(0, min(int(overlap_chars), max_chars // 2))
+    pieces: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        end = min(n, pos + max_chars)
+        if end < n:
+            cut = text.rfind("\n", pos + max_chars // 2, end)
+            if cut > pos:
+                end = cut
+        piece = text[pos:end]
+        if piece.strip():
+            pieces.append(piece)
+        if end >= n:
+            break
+        pos = max(pos + 1, end - overlap_chars)
+    return pieces
+
+
+def _window_slices(
+    lines: list[str],
+    start: int,
+    end: int,
+    *,
+    max_chars: int = _CHUNK_WINDOW_CHARS,
+    overlap_chars: int = _CHUNK_WINDOW_OVERLAP_CHARS,
+) -> list[tuple[int, int, str]]:
+    """Sliding line windows whose rendered text stays within `max_chars`."""
+    total = len(lines)
+    start = max(1, int(start))
+    end = min(total, int(end))
+    if end < start or total == 0:
+        return []
+    out: list[tuple[int, int, str]] = []
+    i = start
+    while i <= end:
+        line = lines[i - 1]
+        if len(line) > max_chars:
+            step = max(1, max_chars - overlap_chars)
+            pos = 0
+            while pos < len(line):
+                piece = line[pos : pos + max_chars]
+                if piece.strip():
+                    out.append((i, i, piece))
+                if pos + max_chars >= len(line):
+                    break
+                pos += step
+            i += 1
+            continue
+        buf: list[str] = []
+        chars = 0
+        j = i
+        while j <= end:
+            ln = lines[j - 1]
+            if len(ln) > max_chars:
+                break
+            add = len(ln) + (1 if buf else 0)
+            if buf and chars + add > max_chars:
+                break
+            buf.append(ln)
+            chars += add
+            j += 1
+        if buf:
+            text = "\n".join(buf)
+            if text.strip():
+                out.append((i, j - 1, text))
+            if j <= end:
+                back = 0
+                acc = 0
+                for k in range(len(buf) - 1, -1, -1):
+                    llen = len(buf[k]) + 1
+                    if acc + llen > overlap_chars:
+                        break
+                    acc += llen
+                    back += 1
+                i = max(i + 1, j - back)
+            else:
+                i = j
+        else:
+            i += 1
+    return out
+
+
+def _make_chunk(
+    *,
+    symbol_name: str,
+    kind: str,
+    start_line: int,
+    end_line: int,
+    signature: str,
+    content: str,
+) -> _Chunk | None:
+    cleaned, _ = _clean_chunk_content(content)
+    if not cleaned.strip():
+        return None
+    return _Chunk(
+        symbol_name=_redact_limited(symbol_name, 120),
+        kind=kind,
+        start_line=int(start_line),
+        end_line=int(end_line),
+        signature=_redact_limited(signature, 300),
+        content=cleaned,
+    )
+
+
 def _python_signature(node: ast.AST, prefix: str = "def") -> str:
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         try:
@@ -298,16 +468,16 @@ def _python_signature(node: ast.AST, prefix: str = "def") -> str:
                 sig += f" -> {ast.unparse(node.returns)}"
             except Exception:
                 pass
-        return sig[:300]
+        return _redact_limited(sig, 300)
     if isinstance(node, ast.ClassDef):
         bases: list[str] = []
         for b in node.bases[:4]:
             try:
                 bases.append(ast.unparse(b))
             except Exception:
-                pass
+                    pass
         suffix = f"({', '.join(bases)})" if bases else ""
-        return f"class {node.name}{suffix}"[:300]
+        return _redact_limited(f"class {node.name}{suffix}", 300)
     return ""
 
 
@@ -316,30 +486,36 @@ def _python_chunks_and_refs(source: str, stem: str) -> tuple[list[_Chunk], set[s
     chunks: list[_Chunk] = []
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError):
         return [], set()
 
     lines = source.splitlines()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            if len(node.id) >= 2:
-                refs.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            if len(node.attr) >= 2:
-                refs.add(node.attr)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                for part in alias.name.split("."):
-                    if len(part) >= 2:
-                        refs.add(part)
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                for part in node.module.split("."):
-                    if len(part) >= 2:
-                        refs.add(part)
-            for alias in node.names:
-                if alias.name != "*" and len(alias.name) >= 2:
-                    refs.add(alias.name)
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                if len(node.id) >= 2:
+                    refs.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                if len(node.attr) >= 2:
+                    refs.add(node.attr)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    for part in alias.name.split("."):
+                        if len(part) >= 2:
+                            refs.add(part)
+                            refs.add(_IMPORT_REF_PREFIX + part)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    for part in node.module.split("."):
+                        if len(part) >= 2:
+                            refs.add(part)
+                            refs.add(_IMPORT_REF_PREFIX + part)
+                for alias in node.names:
+                    if alias.name != "*" and len(alias.name) >= 2:
+                        refs.add(alias.name)
+                        refs.add(_IMPORT_REF_PREFIX + alias.name)
+    except RecursionError:
+        return [], set()
 
     def _start_line(n: ast.AST) -> int:
         lineno = int(getattr(n, "lineno", 1) or 1)
@@ -347,85 +523,154 @@ def _python_chunks_and_refs(source: str, stem: str) -> tuple[list[_Chunk], set[s
             lineno = min(lineno, int(getattr(dec, "lineno", lineno) or lineno))
         return lineno
 
-    first_top_def: int | None = None
+    def _add(chunk: _Chunk | None) -> None:
+        if chunk is not None and len(chunks) < _MAX_CHUNKS_PER_FILE:
+            chunks.append(chunk)
+
+    def _iter_direct_nested(stmts: list[ast.stmt]):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                yield stmt
+            elif isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+                yield from _iter_direct_nested(stmt.body)
+                for handler in stmt.handlers:
+                    yield from _iter_direct_nested(handler.body)
+                yield from _iter_direct_nested(stmt.orelse)
+                yield from _iter_direct_nested(stmt.finalbody)
+            elif isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    yield from _iter_direct_nested(case.body)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.stmt):
+                        yield from _iter_direct_nested([child])
+                    elif isinstance(child, ast.ExceptHandler):
+                        yield from _iter_direct_nested(child.body)
+                    elif isinstance(child, ast.match_case):
+                        yield from _iter_direct_nested(child.body)
+
+    def _visit_function(
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        parent_prefix: str,
+        kind: str,
+    ) -> None:
+        start = _start_line(node)
+        end = int(getattr(node, "end_lineno", start) or start)
+        full_name = f"{parent_prefix}.{node.name}" if parent_prefix else node.name
+        prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+        sig = _python_signature(node, prefix)
+        for ws, we, text in _window_slices(lines, start, end):
+            _add(
+                _make_chunk(
+                    symbol_name=full_name,
+                    kind=kind,
+                    start_line=ws,
+                    end_line=we,
+                    signature=sig,
+                    content=text,
+                )
+            )
+        for child in _iter_direct_nested(list(node.body)):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _visit_function(child, full_name, "nested")
+            elif isinstance(child, ast.ClassDef):
+                _visit_class(child, full_name)
+
+    def _visit_class(node: ast.ClassDef, parent_prefix: str) -> None:
+        start = _start_line(node)
+        end = int(getattr(node, "end_lineno", start) or start)
+        full_name = f"{parent_prefix}.{node.name}" if parent_prefix else node.name
+        selected: dict[int, str] = {}
+
+        def _include(a: int, b: int) -> None:
+            a = max(1, int(a))
+            b = min(len(lines), int(b))
+            for ln in range(a, b + 1):
+                selected[ln] = lines[ln - 1]
+
+        body = list(node.body)
+        first_body_line = int(getattr(body[0], "lineno", start) or start) if body else end
+        # Class declaration, decorators, bases and comments before the first body statement.
+        _include(start, max(start, first_body_line - 1))
+        if body:
+            first = body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(getattr(first, "value", None), ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                _include(int(first.lineno), int(getattr(first, "end_lineno", first.lineno) or first.lineno))
+        # Only class-level attributes are stored on the class chunk; method bodies stay in their own chunks.
+        for item in body:
+            if isinstance(item, (ast.Assign, ast.AnnAssign)):
+                _include(
+                    _start_line(item),
+                    int(getattr(item, "end_lineno", getattr(item, "lineno", start)) or start),
+                )
+        if not selected:
+            _include(start, start)
+        text = "\n".join(selected[k] for k in sorted(selected))
+        sig = _python_signature(node)
+        last_line = max(selected) if selected else end
+        for piece in _split_text_windows(text):
+            _add(
+                _make_chunk(
+                    symbol_name=full_name,
+                    kind="class",
+                    start_line=start,
+                    end_line=last_line,
+                    signature=sig,
+                    content=piece,
+                )
+            )
+        for item in body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _visit_function(item, full_name, "method")
+            elif isinstance(item, ast.ClassDef):
+                _visit_class(item, full_name)
+
+    top_spans: list[tuple[int, int]] = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             start = _start_line(node)
             end = int(getattr(node, "end_lineno", start) or start)
-            if first_top_def is None:
-                first_top_def = start
-            prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-            content, _ = _clean_chunk_content(_slice_lines(lines, start, end))
-            if content.strip():
-                chunks.append(
-                    _Chunk(
-                        symbol_name=node.name[:120],
-                        kind="function",
-                        start_line=start,
-                        end_line=end,
-                        signature=_python_signature(node, prefix),
-                        content=content,
-                    )
-                )
+            top_spans.append((start, end))
+            _visit_function(node, "", "function")
         elif isinstance(node, ast.ClassDef):
             start = _start_line(node)
             end = int(getattr(node, "end_lineno", start) or start)
-            if first_top_def is None:
-                first_top_def = start
-            class_content, _ = _clean_chunk_content(_slice_lines(lines, start, end))
-            if class_content.strip():
-                chunks.append(
-                    _Chunk(
-                        symbol_name=node.name[:120],
-                        kind="class",
-                        start_line=start,
-                        end_line=end,
-                        signature=_python_signature(node),
-                        content=class_content,
-                    )
-                )
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    m_start = _start_line(item)
-                    m_end = int(getattr(item, "end_lineno", m_start) or m_start)
-                    prefix = "async def" if isinstance(item, ast.AsyncFunctionDef) else "def"
-                    m_content, _ = _clean_chunk_content(_slice_lines(lines, m_start, m_end))
-                    if not m_content.strip():
-                        continue
-                    chunks.append(
-                        _Chunk(
-                            symbol_name=f"{node.name}.{item.name}"[:120],
-                            kind="method",
-                            start_line=m_start,
-                            end_line=m_end,
-                            signature=_python_signature(item, prefix),
-                            content=m_content,
-                        )
-                    )
-                    if len(chunks) >= _MAX_CHUNKS_PER_FILE:
-                        break
+            top_spans.append((start, end))
+            _visit_class(node, "")
 
-    if lines:
-        header_end = min(len(lines), 40)
-        if first_top_def is not None and first_top_def > 1:
-            header_end = min(header_end, first_top_def - 1)
-        elif first_top_def == 1:
-            header_end = 0
-        if header_end > 0:
-            header = _slice_lines(lines, 1, header_end)
-            if header.strip():
-                cleaned, _ = _clean_chunk_content(header)
-                chunks.insert(
-                    0,
-                    _Chunk(
-                        symbol_name=stem[:120],
+    # Module-level code (imports, constants, registries, large assignments) in sliding windows.
+    cursor = 1
+    for s, e in sorted(top_spans):
+        if cursor < s:
+            for ws, we, text in _window_slices(lines, cursor, s - 1):
+                _add(
+                    _make_chunk(
+                        symbol_name=stem,
                         kind="module",
-                        start_line=1,
-                        end_line=header_end,
-                        signature=f"module {stem}"[:300],
-                        content=cleaned,
-                    ),
+                        start_line=ws,
+                        end_line=we,
+                        signature=f"module {stem}",
+                        content=text,
+                    )
                 )
+        cursor = max(cursor, e + 1)
+    if cursor <= len(lines):
+        for ws, we, text in _window_slices(lines, cursor, len(lines)):
+            _add(
+                _make_chunk(
+                    symbol_name=stem,
+                    kind="module",
+                    start_line=ws,
+                    end_line=we,
+                    signature=f"module {stem}",
+                    content=text,
+                )
+            )
+    chunks.sort(key=lambda c: (c.start_line, c.end_line, c.symbol_name, c.kind))
     return chunks[:_MAX_CHUNKS_PER_FILE], refs
 
 
@@ -464,6 +709,7 @@ def _regex_chunks_and_refs(source: str, language: str, stem: str) -> tuple[list[
                     name = m_imp.group(1)
                     if len(name) >= 2:
                         refs.add(name)
+                        refs.add(_IMPORT_REF_PREFIX + name)
             if not patterns:
                 continue
             for pat, kind in patterns:
@@ -486,26 +732,33 @@ def _regex_chunks_and_refs(source: str, language: str, stem: str) -> tuple[list[
     for i, (start, name, kind, sig) in enumerate(defs):
         next_start = defs[i + 1][0] if i + 1 < len(defs) else total + 1
         end = min(total, next_start - 1, start + 119)
-        content, _ = _clean_chunk_content(_slice_lines(lines, start, end))
-        if content.strip():
-            chunks.append(_Chunk(name, kind, start, end, sig, content))
+        for ws, we, text in _window_slices(lines, start, end):
+            ch = _make_chunk(
+                symbol_name=name,
+                kind=kind,
+                start_line=ws,
+                end_line=we,
+                signature=sig,
+                content=text,
+            )
+            if ch is not None:
+                chunks.append(ch)
+            if len(chunks) >= _MAX_CHUNKS_PER_FILE:
+                break
         if len(chunks) >= _MAX_CHUNKS_PER_FILE:
             break
 
-    for start in range(1, total + 1, _WINDOW_STEP):
-        end = min(total, start + _WINDOW_LINES - 1)
-        content, _ = _clean_chunk_content(_slice_lines(lines, start, end))
-        if content.strip():
-            chunks.append(
-                _Chunk(
-                    symbol_name=stem[:120] if not defs else "",
-                    kind="block",
-                    start_line=start,
-                    end_line=end,
-                    signature="",
-                    content=content,
-                )
-            )
+    for ws, we, text in _window_slices(lines, 1, total):
+        ch = _make_chunk(
+            symbol_name=stem if not defs else "",
+            kind="block",
+            start_line=ws,
+            end_line=we,
+            signature="",
+            content=text,
+        )
+        if ch is not None:
+            chunks.append(ch)
         if len(chunks) >= _MAX_CHUNKS_PER_FILE:
             break
     return chunks[:_MAX_CHUNKS_PER_FILE], refs
@@ -515,7 +768,10 @@ def _chunk_file(source: str, rel_path: str) -> tuple[list[_Chunk], set[str], str
     stem = Path(rel_path).stem
     language = language_for_path(rel_path) or "text"
     if language == "python":
-        chunks, refs = _python_chunks_and_refs(source, stem)
+        try:
+            chunks, refs = _python_chunks_and_refs(source, stem)
+        except RecursionError:
+            chunks, refs = [], set()
         if chunks:
             return chunks, refs, language
         # Syntax-broken Python still gets regex/sliding-window chunks for searchability.
@@ -568,13 +824,15 @@ def _dedupe(items: Iterable[str], cap: int) -> list[str]:
     return out
 
 
-def _query_tokens(query: str) -> tuple[list[str], list[str]]:
-    """Return `(fts_terms, like_tokens)` tailored for trigram FTS + bilingual LIKE fallback."""
+def _query_analysis(query: str) -> dict[str, Any]:
+    q = (query or "").strip()
+    raw_ascii: list[str] = []
     ascii_tokens: list[str] = []
-    for m in _ASCII_TOKEN_RE.finditer(query or ""):
+    for m in _ASCII_TOKEN_RE.finditer(q):
         raw = m.group(0)
         low = raw.lower()
         if len(low) >= 2 and low not in _ASCII_STOP:
+            raw_ascii.append(low)
             ascii_tokens.append(low)
         for part in raw.split("_"):
             pl = part.lower()
@@ -582,7 +840,7 @@ def _query_tokens(query: str) -> tuple[list[str], list[str]]:
                 ascii_tokens.append(pl)
     cjk_bigrams: list[str] = []
     cjk_trigrams: list[str] = []
-    for run in _CJK_RUN_RE.findall(query or ""):
+    for run in _CJK_RUN_RE.findall(q):
         if len(run) == 1 and run not in _CJK_STOP:
             cjk_bigrams.append(run)
         for i in range(len(run) - 1):
@@ -595,13 +853,95 @@ def _query_tokens(query: str) -> tuple[list[str], list[str]]:
                 cjk_trigrams.append(tg)
 
     fts_terms: list[str] = []
+    ascii_tokens = _dedupe(ascii_tokens, 32)
     for t in ascii_tokens:
         if len(t) >= 3:
             fts_terms.append(t)
     fts_terms.extend(cjk_trigrams)
     fts_terms = _dedupe(fts_terms, 32)
     like_tokens = _dedupe([*ascii_tokens, *cjk_bigrams], 24)
-    return fts_terms, like_tokens
+    raw_ascii = _dedupe(raw_ascii, 24)
+    identifier_tokens = _dedupe(
+        [t for t in raw_ascii if len(t) >= 4 and ("_" in t or len(t) >= 12)], 8
+    )
+    q_low = q.lower()
+    phrase = re.sub(r"\s+", " ", q_low).strip()
+    exact_symbols: list[str] = []
+    stripped = q_low.strip("`'\"")
+    if re.fullmatch(r"[a-z_][a-z0-9_.]*", stripped):
+        exact_symbols.append(stripped)
+    if re.fullmatch(r"[a-z0-9_. ]+", stripped):
+        compact = stripped.replace(" ", "")
+        if compact and compact not in exact_symbols:
+            exact_symbols.append(compact)
+    return {
+        "query": q,
+        "raw_ascii": raw_ascii,
+        "fts_terms": fts_terms,
+        "like_tokens": like_tokens,
+        "identifier_tokens": identifier_tokens,
+        "phrase": phrase,
+        "exact_symbols": exact_symbols,
+    }
+
+
+def _query_tokens(query: str) -> tuple[list[str], list[str]]:
+    """Return `(fts_terms, like_tokens)` tailored for trigram FTS + bilingual LIKE fallback."""
+    analysis = _query_analysis(query)
+    return list(analysis["fts_terms"]), list(analysis["like_tokens"])
+
+
+def _score_like_features(row: dict[str, Any], analysis: dict[str, Any]) -> dict[str, float]:
+    like_tokens: list[str] = list(analysis.get("like_tokens") or [])
+    content_low = str(row.get("content") or "").lower()
+    symbol_low = str(row.get("symbol_name") or "").lower()
+    sig_low = str(row.get("signature") or "").lower()
+    path_low = str(row.get("rel_path") or "").lower()
+    matched = 0
+    score = 0.0
+    for tok in like_tokens:
+        t = tok.lower()
+        c_hits = content_low.count(t)
+        s_hits = symbol_low.count(t)
+        sig_hits = sig_low.count(t)
+        p_hits = path_low.count(t)
+        if c_hits or s_hits or sig_hits or p_hits:
+            matched += 1
+            score += (
+                min(c_hits, 12) * 1.0
+                + min(s_hits, 5) * 6.0
+                + min(sig_hits, 5) * 3.0
+                + min(p_hits, 8) * 2.0
+            )
+    coverage = (matched / len(like_tokens)) if like_tokens else 0.0
+    if matched:
+        score += matched * 0.75 + coverage * 4.0
+    identifiers: list[str] = list(analysis.get("identifier_tokens") or [])
+    raw_matched = 0
+    for tok in identifiers:
+        if tok in content_low or tok in symbol_low or tok in sig_low or tok in path_low:
+            raw_matched += 1
+    raw_exact = (raw_matched / len(identifiers)) if identifiers else 0.0
+    leaf = symbol_low.rsplit(".", 1)[-1]
+    exact_symbols = set(analysis.get("exact_symbols") or [])
+    exact_symbol = 1.0 if exact_symbols and (symbol_low in exact_symbols or leaf in exact_symbols) else 0.0
+    phrase = str(analysis.get("phrase") or "")
+    phrase_hit = 0.0
+    if len(phrase) >= 6 and (
+        phrase in content_low
+        or phrase in symbol_low
+        or phrase in sig_low
+        or phrase in path_low
+    ):
+        phrase_hit = 1.0
+    return {
+        "score": score,
+        "coverage": coverage,
+        "exact_symbol": exact_symbol,
+        "raw_exact": raw_exact,
+        "phrase_hit": phrase_hit,
+        "matched": float(matched),
+    }
 
 
 def _make_snippet(content: str, tokens: list[str], max_chars: int = 600) -> tuple[str, int]:
@@ -628,10 +968,99 @@ def _make_snippet(content: str, tokens: list[str], max_chars: int = 600) -> tupl
     return snippet, count
 
 
+def _top_pagerank_rows(conn: sqlite3.Connection, limit: int = 5) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT rel_path, pagerank FROM indexed_files ORDER BY pagerank DESC, rel_path ASC LIMIT ?",
+        (max(1, int(limit)),),
+    ).fetchall()
+    return [
+        {"path": str(r["rel_path"]), "pagerank": round(float(r["pagerank"] or 0.0), 6)}
+        for r in rows
+    ]
+
+
+def _rebuild_symbol_graph(
+    conn: sqlite3.Connection,
+) -> tuple[dict[tuple[str, str], float], dict[str, float]]:
+    """Rebuild the import/top-level-symbol graph, never bare method-name edges."""
+    conn.execute("DELETE FROM symbol_edges")
+    all_files = [
+        str(r["rel_path"]) for r in conn.execute("SELECT rel_path FROM indexed_files").fetchall()
+    ]
+    raw_defs: dict[str, set[str]] = {}
+    for r in conn.execute(
+        "SELECT rel_path, symbol_name, kind FROM code_chunks WHERE symbol_name != ''"
+    ).fetchall():
+        rel = str(r["rel_path"])
+        name = str(r["symbol_name"])
+        kind = str(r["kind"] or "")
+        if "." in name or kind not in {"function", "class"}:
+            continue
+        low = name.lower()
+        if len(low) < 4 or low.startswith("__") or low in _GENERIC_SYMBOL_NAMES:
+            continue
+        raw_defs.setdefault(name, set()).add(rel)
+    def_map = {
+        name: paths
+        for name, paths in raw_defs.items()
+        if 1 <= len(paths) <= _MAX_SYMBOL_DOC_FREQ
+    }
+    raw_stems: dict[str, set[str]] = {}
+    for rel in all_files:
+        stem = Path(rel).stem
+        low = stem.lower()
+        if len(low) < 3 or low.startswith("__") or low in _GENERIC_SYMBOL_NAMES:
+            continue
+        raw_stems.setdefault(stem, set()).add(rel)
+    stem_map = {
+        stem: paths
+        for stem, paths in raw_stems.items()
+        if 1 <= len(paths) <= _MAX_SYMBOL_DOC_FREQ
+    }
+    edges: dict[tuple[str, str], float] = {}
+    for r in conn.execute(
+        "SELECT rel_path, ref FROM file_refs ORDER BY rel_path, ref"
+    ).fetchall():
+        src = str(r["rel_path"])
+        raw_ref = str(r["ref"])
+        is_import = raw_ref.startswith(_IMPORT_REF_PREFIX)
+        ref = raw_ref[len(_IMPORT_REF_PREFIX) :] if is_import else raw_ref
+        targets: set[str] = set()
+        if is_import:
+            targets.update(stem_map.get(ref, ()))
+            targets.update(def_map.get(ref, ()))
+        else:
+            # Plain identifier references only resolve to unique, non-generic top-level defs.
+            targets.update(def_map.get(ref, ()))
+        if not targets:
+            continue
+        weight_add = 2.0 if is_import else 1.0
+        for dst in targets:
+            if dst != src:
+                edges[(src, dst)] = min(100.0, edges.get((src, dst), 0.0) + weight_add)
+    for (src, dst), weight in sorted(edges.items()):
+        conn.execute(
+            "INSERT INTO symbol_edges(src_path, dst_path, weight) VALUES(?, ?, ?)",
+            (src, dst, float(weight)),
+        )
+    pagerank = _compute_pagerank(all_files, edges)
+    for rel, pr in pagerank.items():
+        conn.execute(
+            "UPDATE indexed_files SET pagerank = ? WHERE rel_path = ?", (float(pr), rel)
+        )
+    return edges, pagerank
+
+
 class WorkspaceCodeIndex:
     """Persistent hybrid code index bound to one workspace root."""
 
-    def __init__(self, workspace_root: Path, *, index_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        workspace_root: Path,
+        *,
+        index_dir: Path | None = None,
+        deny_data_dirs: Iterable[Path] | None = None,
+    ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         if index_dir is None:
             override = os.environ.get("FORGE_INDEX_DIR", "").strip()
@@ -641,6 +1070,13 @@ class WorkspaceCodeIndex:
                 index_dir = get_app_data_dir() / "indexes"
         self.index_dir = Path(index_dir).expanduser().resolve()
         self.index_db_path = self.index_dir / f"{_sha1_workspace(self.workspace_root)}.db"
+        if deny_data_dirs is None:
+            raw_deny: tuple[Any, ...] = ()
+        elif isinstance(deny_data_dirs, (str, os.PathLike)):
+            raw_deny = (deny_data_dirs,)
+        else:
+            raw_deny = tuple(deny_data_dirs)
+        self.deny_data_dirs: tuple[Path, ...] = tuple(Path(p) for p in raw_deny)
 
     # ------------------------------------------------------------------ connection / schema
     def exists(self) -> bool:
@@ -663,27 +1099,50 @@ class WorkspaceCodeIndex:
         self._ensure_schema(conn)
         return conn
 
+    def _connect_readonly(self) -> sqlite3.Connection:
+        # Search/status never issue DDL or mkdir; the database must already exist.
+        uri = self.index_db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
     @staticmethod
     def _ensure_schema(conn: sqlite3.Connection) -> None:
         conn.executescript(_BASE_TABLES_SQL)
         try:
             conn.execute(_FTS_TRIGRAM_SQL.strip())
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if "no such tokenizer" not in str(exc).lower():
+                raise
             conn.execute(_FTS_UNICODE_SQL.strip())
         conn.executescript(_FTS_TRIGGERS_SQL)
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='code_chunks_au'"
+        ).fetchone()
+        trigger_sql = str(row[0] or "") if row is not None else ""
+        if "UPDATE OF rel_path, symbol_name, signature, content" not in trigger_sql:
+            conn.execute("DROP TRIGGER IF EXISTS code_chunks_au")
+            conn.execute(_FTS_AU_TRIGGER_SQL.strip())
 
     def _inside_denied_data_dir(self, resolved: Path) -> bool:
+        denied: list[Path] = [self.index_dir]
         try:
-            if resolved.is_relative_to(self.index_dir):
-                return True
-        except ValueError:
-            pass
-        try:
-            app_data = get_app_data_dir().resolve()
-            if resolved.is_relative_to(app_data):
-                return True
+            denied.append(get_app_data_dir().resolve())
         except (OSError, ValueError):
             pass
+        for d in self.deny_data_dirs:
+            try:
+                denied.append(d.resolve())
+            except (OSError, ValueError):
+                continue
+        for d in denied:
+            try:
+                if resolved.is_relative_to(d):
+                    return True
+            except ValueError:
+                continue
         return False
 
     # ------------------------------------------------------------------ incremental sync
@@ -702,177 +1161,211 @@ class WorkspaceCodeIndex:
         max_files = max(1, int(max_files))
         max_file_bytes = max(1024, int(max_file_bytes))
 
-        conn = self._connect()
-        try:
-            from forge_agent.core.hooks import matches_denied_secret_path
+        with _write_lock_for(self.index_db_path):
+            conn = self._connect()
+            try:
+                from forge_agent.core.hooks import matches_denied_secret_path
 
-            conn.execute("BEGIN IMMEDIATE")
-            existing: dict[str, dict[str, Any]] = {
-                str(r["rel_path"]): dict(r)
-                for r in conn.execute(
-                    "SELECT rel_path, mtime_ns, size_bytes, sha256, language FROM indexed_files"
-                ).fetchall()
-            }
-            candidates: list[tuple[str, Path, str, os.stat_result]] = []
-            scanned = 0
-            for rel, p in iter_workspace_files(ws):
-                scanned += 1
-                stats.scanned_files = scanned
-                try:
-                    resolved = p.resolve()
-                    resolved.relative_to(ws)
-                except (OSError, ValueError):
-                    stats.skipped_secret += 1
-                    continue
-                if matches_denied_secret_path(rel, resolved_path=resolved, workspace_root=ws):
-                    stats.skipped_secret += 1
-                    continue
-                if self._inside_denied_data_dir(resolved):
-                    stats.skipped_secret += 1
-                    continue
-                lang = language_for_path(rel)
-                if lang is None:
-                    stats.skipped_unsupported += 1
-                    continue
-                try:
-                    st = p.stat()
-                except OSError:
-                    stats.skipped_error += 1
-                    continue
-                if st.st_size > max_file_bytes:
-                    stats.skipped_oversize += 1
-                    continue
-                if len(candidates) >= max_files:
-                    stats.truncated = True
-                    break
-                candidates.append((rel, resolved, lang, st))
+                existing: dict[str, dict[str, Any]] = {
+                    str(r["rel_path"]): dict(r)
+                    for r in conn.execute(
+                        "SELECT rel_path, mtime_ns, size_bytes, sha256, language FROM indexed_files"
+                    ).fetchall()
+                }
+                candidates: list[tuple[str, Path, str, os.stat_result]] = []
+                scanned = 0
+                for rel, p in iter_workspace_files(ws):
+                    scanned += 1
+                    stats.scanned_files = scanned
+                    try:
+                        resolved = p.resolve()
+                        resolved.relative_to(ws)
+                    except (OSError, ValueError, RuntimeError):
+                        stats.skipped_secret += 1
+                        continue
+                    if matches_denied_secret_path(
+                        rel,
+                        resolved_path=resolved,
+                        extra_deny_dirs=self.deny_data_dirs,
+                        workspace_root=ws,
+                    ):
+                        stats.skipped_secret += 1
+                        continue
+                    if self._inside_denied_data_dir(resolved):
+                        stats.skipped_secret += 1
+                        continue
+                    lang = language_for_path(rel)
+                    if lang is None:
+                        stats.skipped_unsupported += 1
+                        continue
+                    try:
+                        st = resolved.stat()
+                    except OSError:
+                        stats.skipped_error += 1
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        # FIFO/socket/device files must never be opened: read_bytes() would block.
+                        stats.skipped_unsupported += 1
+                        continue
+                    if st.st_size > max_file_bytes:
+                        stats.skipped_oversize += 1
+                        continue
+                    if len(candidates) >= max_files:
+                        stats.truncated = True
+                        break
+                    candidates.append((rel, resolved, lang, st))
 
-            kept: set[str] = set()
-            for rel, resolved, lang_hint, st in candidates:
-                old = existing.get(rel)
-                if (
-                    old is not None
-                    and int(old["mtime_ns"]) == int(st.st_mtime_ns)
-                    and int(old["size_bytes"]) == int(st.st_size)
-                ):
-                    stats.unchanged_files += 1
-                    kept.add(rel)
-                    continue
-                try:
-                    raw = resolved.read_bytes()
-                except OSError:
-                    stats.skipped_error += 1
-                    continue
-                if b"\x00" in raw[:4096]:
-                    stats.skipped_binary += 1
-                    continue
-                sha = hashlib.sha256(raw).hexdigest()
-                now_iso = datetime.now(timezone.utc).isoformat()
-                if old is not None and str(old["sha256"]) == sha:
-                    conn.execute(
-                        "UPDATE indexed_files SET mtime_ns = ?, size_bytes = ?, updated_at = ? WHERE rel_path = ?",
-                        (int(st.st_mtime_ns), int(st.st_size), now_iso, rel),
-                    )
-                    stats.unchanged_files += 1
-                    kept.add(rel)
-                    continue
-                source = raw.decode("utf-8", errors="replace")
-                chunks, refs, language = _chunk_file(source, rel)
-                conn.execute("DELETE FROM code_chunks WHERE rel_path = ?", (rel,))
-                conn.execute("DELETE FROM file_refs WHERE rel_path = ?", (rel,))
-                conn.execute(
-                    "INSERT INTO indexed_files(rel_path, mtime_ns, size_bytes, sha256, language, pagerank, updated_at) "
-                    "VALUES(?, ?, ?, ?, ?, 0.0, ?) "
-                    "ON CONFLICT(rel_path) DO UPDATE SET mtime_ns=excluded.mtime_ns, "
-                    "size_bytes=excluded.size_bytes, sha256=excluded.sha256, language=excluded.language, "
-                    "updated_at=excluded.updated_at",
-                    (rel, int(st.st_mtime_ns), int(st.st_size), sha, language, now_iso),
-                )
-                for ch in chunks:
-                    conn.execute(
-                        "INSERT INTO code_chunks(rel_path, symbol_name, kind, start_line, end_line, signature, content, embedding_json) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?, '')",
+                kept: set[str] = set()
+                pending_upserts: list[
+                    tuple[str, int, int, str, str, list[_Chunk], set[str], str]
+                ] = []
+                touch_rows: list[tuple[int, int, str, str]] = []
+                for rel, resolved, _lang_hint, st in candidates:
+                    old = existing.get(rel)
+                    if (
+                        old is not None
+                        and int(old["mtime_ns"]) == int(st.st_mtime_ns)
+                        and int(old["size_bytes"]) == int(st.st_size)
+                    ):
+                        stats.unchanged_files += 1
+                        kept.add(rel)
+                        continue
+                    try:
+                        with resolved.open("rb") as fh:
+                            raw = fh.read(max_file_bytes + 1)
+                    except OSError:
+                        stats.skipped_error += 1
+                        continue
+                    if len(raw) > max_file_bytes:
+                        stats.skipped_oversize += 1
+                        continue
+                    if b"\x00" in raw[:4096]:
+                        stats.skipped_binary += 1
+                        continue
+                    sha = hashlib.sha256(raw).hexdigest()
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    if old is not None and str(old["sha256"]) == sha:
+                        touch_rows.append(
+                            (int(st.st_mtime_ns), int(st.st_size), now_iso, rel)
+                        )
+                        stats.unchanged_files += 1
+                        kept.add(rel)
+                        continue
+                    try:
+                        source = raw.decode("utf-8", errors="replace")
+                        chunks, refs, language = _chunk_file(source, rel)
+                    except RecursionError:
+                        stats.skipped_error += 1
+                        continue
+                    pending_upserts.append(
                         (
                             rel,
-                            ch.symbol_name,
-                            ch.kind,
-                            int(ch.start_line),
-                            int(ch.end_line),
-                            ch.signature,
-                            ch.content,
-                        ),
+                            int(st.st_mtime_ns),
+                            int(st.st_size),
+                            sha,
+                            language,
+                            chunks,
+                            refs,
+                            now_iso,
+                        )
                     )
-                    stats.chunks_written += 1
-                for ref in sorted(refs):
-                    conn.execute(
-                        "INSERT OR IGNORE INTO file_refs(rel_path, ref) VALUES(?, ?)", (rel, ref)
+                    stats.reparsed_files += 1
+                    kept.add(rel)
+
+                stale = sorted(set(existing) - kept)
+                if not pending_upserts and not touch_rows and not stale:
+                    stats.indexed_files = len(existing)
+                    stats.edges = int(
+                        conn.execute("SELECT COUNT(*) FROM symbol_edges").fetchone()[0]
                     )
-                stats.reparsed_files += 1
-                kept.add(rel)
+                    stats.pagerank_top = _top_pagerank_rows(conn, 5)
+                    stats.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    return stats
 
-            stale = set(existing) - kept
-            for rel in sorted(stale):
-                conn.execute("DELETE FROM code_chunks WHERE rel_path = ?", (rel,))
-                conn.execute("DELETE FROM file_refs WHERE rel_path = ?", (rel,))
-                conn.execute("DELETE FROM indexed_files WHERE rel_path = ?", (rel,))
-                stats.deleted_files += 1
+                # Only the short SQLite apply phase holds BEGIN IMMEDIATE; scanning,
+                # hashing and AST/regex parsing above happen outside the write transaction.
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for (
+                        rel,
+                        mtime_ns,
+                        size_bytes,
+                        sha,
+                        language,
+                        chunks,
+                        refs,
+                        now_iso,
+                    ) in pending_upserts:
+                        conn.execute("DELETE FROM code_chunks WHERE rel_path = ?", (rel,))
+                        conn.execute("DELETE FROM file_refs WHERE rel_path = ?", (rel,))
+                        conn.execute(
+                            "INSERT INTO indexed_files(rel_path, mtime_ns, size_bytes, sha256, language, pagerank, updated_at) "
+                            "VALUES(?, ?, ?, ?, ?, 0.0, ?) "
+                            "ON CONFLICT(rel_path) DO UPDATE SET mtime_ns=excluded.mtime_ns, "
+                            "size_bytes=excluded.size_bytes, sha256=excluded.sha256, language=excluded.language, "
+                            "updated_at=excluded.updated_at",
+                            (rel, mtime_ns, size_bytes, sha, language, now_iso),
+                        )
+                        for ch in chunks:
+                            conn.execute(
+                                "INSERT INTO code_chunks(rel_path, symbol_name, kind, start_line, end_line, signature, content, embedding_json) "
+                                "VALUES(?, ?, ?, ?, ?, ?, ?, '')",
+                                (
+                                    rel,
+                                    _redact_limited(ch.symbol_name, 120),
+                                    ch.kind,
+                                    int(ch.start_line),
+                                    int(ch.end_line),
+                                    _redact_limited(ch.signature, 300),
+                                    ch.content,
+                                ),
+                            )
+                            stats.chunks_written += 1
+                        for ref in sorted(refs):
+                            conn.execute(
+                                "INSERT OR IGNORE INTO file_refs(rel_path, ref) VALUES(?, ?)",
+                                (rel, ref),
+                            )
+                    for mtime_ns, size_bytes, now_iso, rel in touch_rows:
+                        conn.execute(
+                            "UPDATE indexed_files SET mtime_ns = ?, size_bytes = ?, updated_at = ? WHERE rel_path = ?",
+                            (mtime_ns, size_bytes, now_iso, rel),
+                        )
+                    for rel in stale:
+                        conn.execute("DELETE FROM code_chunks WHERE rel_path = ?", (rel,))
+                        conn.execute("DELETE FROM file_refs WHERE rel_path = ?", (rel,))
+                        conn.execute("DELETE FROM indexed_files WHERE rel_path = ?", (rel,))
+                        stats.deleted_files += 1
 
-            # Rebuild symbol reference graph over all indexed files, then run 20-round PageRank.
-            conn.execute("DELETE FROM symbol_edges")
-            all_files = [
-                str(r["rel_path"]) for r in conn.execute("SELECT rel_path FROM indexed_files").fetchall()
-            ]
-            def_map: dict[str, set[str]] = {}
-            for r in conn.execute(
-                "SELECT rel_path, symbol_name FROM code_chunks WHERE symbol_name != ''"
-            ).fetchall():
-                rel = str(r["rel_path"])
-                name = str(r["symbol_name"])
-                def_map.setdefault(name, set()).add(rel)
-                base = name.split(".")[-1]
-                if base and base != name:
-                    def_map.setdefault(base, set()).add(rel)
-            stem_map: dict[str, str] = {}
-            for rel in all_files:
-                stem_map.setdefault(Path(rel).stem, rel)
-            edges: dict[tuple[str, str], float] = {}
-            for r in conn.execute("SELECT rel_path, ref FROM file_refs").fetchall():
-                src = str(r["rel_path"])
-                ref = str(r["ref"])
-                targets: set[str] = set()
-                if ref in stem_map:
-                    targets.add(stem_map[ref])
-                targets.update(def_map.get(ref, ()))
-                if "." in ref:
-                    leaf = ref.split(".")[-1]
-                    targets.update(def_map.get(leaf, ()))
-                for dst in targets:
-                    if dst != src:
-                        edges[(src, dst)] = min(100.0, edges.get((src, dst), 0.0) + 1.0)
-            for (src, dst), weight in sorted(edges.items()):
-                conn.execute(
-                    "INSERT INTO symbol_edges(src_path, dst_path, weight) VALUES(?, ?, ?)",
-                    (src, dst, float(weight)),
-                )
-            pagerank = _compute_pagerank(all_files, edges)
-            for rel, pr in pagerank.items():
-                conn.execute("UPDATE indexed_files SET pagerank = ? WHERE rel_path = ?", (float(pr), rel))
-            conn.commit()
-
-            stats.indexed_files = len(all_files)
-            stats.edges = len(edges)
-            stats.pagerank_top = [
-                {"path": rel, "pagerank": round(pr, 6)}
-                for rel, pr in sorted(pagerank.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
-            ]
-        except BaseException:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
+                    all_files = [
+                        str(r["rel_path"])
+                        for r in conn.execute("SELECT rel_path FROM indexed_files").fetchall()
+                    ]
+                    if stats.reparsed_files == 0 and stats.deleted_files == 0:
+                        # mtime-only touches leave code, symbol graph and PageRank untouched.
+                        stats.edges = int(
+                            conn.execute("SELECT COUNT(*) FROM symbol_edges").fetchone()[0]
+                        )
+                        stats.pagerank_top = _top_pagerank_rows(conn, 5)
+                    else:
+                        edges, pagerank = _rebuild_symbol_graph(conn)
+                        stats.edges = len(edges)
+                        stats.pagerank_top = [
+                            {"path": rel, "pagerank": round(pr, 6)}
+                            for rel, pr in sorted(
+                                pagerank.items(), key=lambda kv: (-kv[1], kv[0])
+                            )[:5]
+                        ]
+                    conn.commit()
+                except BaseException:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                stats.indexed_files = len(all_files)
+            finally:
+                conn.close()
         stats.elapsed_ms = int((time.perf_counter() - t0) * 1000)
         return stats
 
@@ -881,8 +1374,7 @@ class WorkspaceCodeIndex:
         if not self.exists():
             return {}
         try:
-            conn = sqlite3.connect(str(self.index_db_path), timeout=5.0)
-            conn.row_factory = sqlite3.Row
+            conn = self._connect_readonly()
             try:
                 rows = conn.execute("SELECT rel_path, pagerank FROM indexed_files").fetchall()
                 return {str(r["rel_path"]): float(r["pagerank"] or 0.0) for r in rows}
@@ -908,8 +1400,7 @@ class WorkspaceCodeIndex:
         if not self.exists():
             return base
         try:
-            conn = sqlite3.connect(str(self.index_db_path), timeout=5.0)
-            conn.row_factory = sqlite3.Row
+            conn = self._connect_readonly()
             try:
                 files_count = int(conn.execute("SELECT COUNT(*) FROM indexed_files").fetchone()[0])
                 chunks_count = int(conn.execute("SELECT COUNT(*) FROM code_chunks").fetchone()[0])
@@ -956,41 +1447,47 @@ class WorkspaceCodeIndex:
         """Persist normalized float vectors keyed by `code_chunks.id` (optional RRF vector channel)."""
         if not mapping:
             return 0
-        conn = self._connect()
         updated = 0
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            for chunk_id, vec in mapping.items():
-                norm = _normalize_vector(vec)
-                if not norm:
-                    continue
-                cur = conn.execute(
-                    "UPDATE code_chunks SET embedding_json = ? WHERE id = ?",
-                    (json.dumps(norm, separators=(",", ":")), int(chunk_id)),
-                )
-                if cur.rowcount:
-                    updated += 1
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        with _write_lock_for(self.index_db_path):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for chunk_id, vec in mapping.items():
+                    norm = _normalize_vector(vec)
+                    if not norm:
+                        continue
+                    cur = conn.execute(
+                        "UPDATE code_chunks SET embedding_json = ? WHERE id = ?",
+                        (json.dumps(norm, separators=(",", ":")), int(chunk_id)),
+                    )
+                    if cur.rowcount:
+                        updated += 1
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
         return updated
 
     def chunks_without_embeddings(self, limit: int = 200) -> list[dict[str, Any]]:
         if not self.exists():
             return []
         try:
-            conn = sqlite3.connect(str(self.index_db_path), timeout=5.0)
-            conn.row_factory = sqlite3.Row
+            conn = self._connect_readonly()
             try:
                 rows = conn.execute(
                     "SELECT id, rel_path, symbol_name, kind, start_line, end_line, signature, content "
                     "FROM code_chunks WHERE embedding_json = '' ORDER BY id LIMIT ?",
                     (max(1, min(2000, int(limit))),),
                 ).fetchall()
-                return [dict(r) for r in rows]
+                out: list[dict[str, Any]] = []
+                for r in rows:
+                    d = dict(r)
+                    d["symbol_name"] = _redact_limited(str(d.get("symbol_name") or ""), 120)
+                    d["signature"] = _redact_limited(str(d.get("signature") or ""), 300)
+                    out.append(d)
+                return out
             finally:
                 conn.close()
         except (sqlite3.Error, OSError):
@@ -1015,10 +1512,13 @@ class WorkspaceCodeIndex:
         if not self.exists():
             return []
 
-        fts_terms, like_tokens = _query_tokens(q)
-        conn = self._connect()
+        analysis = _query_analysis(q)
+        fts_terms: list[str] = list(analysis["fts_terms"])
+        like_tokens: list[str] = list(analysis["like_tokens"])
+        conn = self._connect_readonly()
         try:
             rows_by_id: dict[int, dict[str, Any]] = {}
+            features_by_id: dict[int, dict[str, float]] = {}
             fts_rank: dict[int, int] = {}
             like_rank: dict[int, int] = {}
             vec_rank: dict[int, int] = {}
@@ -1030,7 +1530,6 @@ class WorkspaceCodeIndex:
                 prefix_params = [_like_escape(prefix) + "%"]
 
             if fts_terms:
-                match_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in fts_terms)
                 sql = (
                     "SELECT c.id, c.rel_path, c.symbol_name, c.kind, c.start_line, c.end_line, "
                     "c.signature, c.content, f.pagerank, bm25(code_chunks_fts, 1.0, 4.0, 2.0, 1.0) AS bm "
@@ -1039,9 +1538,36 @@ class WorkspaceCodeIndex:
                     "JOIN indexed_files f ON f.rel_path = c.rel_path "
                     "WHERE code_chunks_fts MATCH ?" + prefix_clause + " ORDER BY bm LIMIT ?"
                 )
+                quoted = ['"' + t.replace('"', '""') + '"' for t in fts_terms]
                 try:
-                    rows = conn.execute(sql, [match_expr, *prefix_params, limit]).fetchall()
-                except sqlite3.OperationalError:
+                    if len(quoted) == 1:
+                        rows = conn.execute(sql, [quoted[0], *prefix_params, limit]).fetchall()
+                    else:
+                        rows = conn.execute(
+                            sql, [" AND ".join(quoted), *prefix_params, limit]
+                        ).fetchall()
+                        if len(rows) < limit:
+                            rows_or = conn.execute(
+                                sql, [" OR ".join(quoted), *prefix_params, limit]
+                            ).fetchall()
+                            merged_fts: dict[int, dict[str, Any]] = {}
+                            for r in [*rows, *rows_or]:
+                                d = dict(r)
+                                merged_fts[int(d["id"])] = d
+                            rows = [
+                                merged_fts[cid]
+                                for cid in sorted(
+                                    merged_fts,
+                                    key=lambda c: (
+                                        float(merged_fts[c].get("bm") or 0.0),
+                                        c,
+                                    ),
+                                )
+                            ][:limit]
+                except sqlite3.OperationalError as exc:
+                    # Only a missing FTS tokenizer justifies LIKE-only recall.
+                    if "no such tokenizer" not in str(exc).lower():
+                        raise
                     rows = []
                 for idx, r in enumerate(rows, start=1):
                     d = dict(r)
@@ -1059,41 +1585,38 @@ class WorkspaceCodeIndex:
                         "OR c.signature LIKE ? ESCAPE '\\' OR c.rel_path LIKE ? ESCAPE '\\')"
                     )
                     params.extend([pat, pat, pat, pat])
-                sql = (
+                base_like_sql = (
                     "SELECT c.id, c.rel_path, c.symbol_name, c.kind, c.start_line, c.end_line, "
                     "c.signature, c.content, f.pagerank FROM code_chunks c "
                     "JOIN indexed_files f ON f.rel_path = c.rel_path WHERE ("
-                    + " OR ".join(clauses)
-                    + ")"
-                    + prefix_clause
-                    + " LIMIT 400"
                 )
-                try:
-                    rows = conn.execute(sql, [*params, *prefix_params]).fetchall()
-                except sqlite3.OperationalError:
-                    rows = []
+                # No unpredicated LIMIT: score every candidate, then take a deterministic top-N.
+                rows = conn.execute(
+                    base_like_sql + " AND ".join(clauses) + ")" + prefix_clause,
+                    [*params, *prefix_params],
+                ).fetchall()
+                if len(like_tokens) > 1 and len(rows) < limit:
+                    rows = conn.execute(
+                        base_like_sql + " OR ".join(clauses) + ")" + prefix_clause,
+                        [*params, *prefix_params],
+                    ).fetchall()
                 scored_like: list[tuple[float, float, str, int, dict[str, Any]]] = []
                 for r in rows:
                     d = dict(r)
-                    hay_content = str(d.get("content") or "").lower()
-                    hay_symbol = str(d.get("symbol_name") or "").lower()
-                    hay_sig = str(d.get("signature") or "").lower()
-                    hay_path = str(d.get("rel_path") or "").lower()
-                    score = 0.0
-                    matched = 0
-                    for tok in like_tokens:
-                        t = tok.lower()
-                        c_hits = hay_content.count(t)
-                        s_hits = hay_symbol.count(t)
-                        sig_hits = hay_sig.count(t)
-                        p_hits = hay_path.count(t)
-                        if c_hits or s_hits or sig_hits or p_hits:
-                            matched += 1
-                            score += min(c_hits, 12) * 1.0 + s_hits * 6.0 + sig_hits * 3.0 + p_hits * 2.0
-                    if score <= 0:
+                    cid = int(d["id"])
+                    feat = _score_like_features(d, analysis)
+                    if feat["score"] <= 0:
                         continue
-                    score += matched * 0.75
-                    scored_like.append((score, float(d.get("pagerank") or 0.0), str(d["rel_path"]), int(d["id"]), d))
+                    features_by_id[cid] = feat
+                    scored_like.append(
+                        (
+                            feat["score"],
+                            float(d.get("pagerank") or 0.0),
+                            str(d["rel_path"]),
+                            cid,
+                            d,
+                        )
+                    )
                 scored_like.sort(key=lambda x: (-x[0], -x[1], x[2], x[3]))
                 for idx, (_s, _pr, _rel, cid, d) in enumerate(scored_like[:limit], start=1):
                     rows_by_id.setdefault(cid, d)
@@ -1108,10 +1631,7 @@ class WorkspaceCodeIndex:
                         "JOIN indexed_files f ON f.rel_path = c.rel_path "
                         "WHERE c.embedding_json != ''" + prefix_clause
                     )
-                    try:
-                        rows = conn.execute(sql, prefix_params).fetchall()
-                    except sqlite3.OperationalError:
-                        rows = []
+                    rows = conn.execute(sql, prefix_params).fetchall()
                     sims: list[tuple[float, int, dict[str, Any]]] = []
                     for r in rows:
                         d = dict(r)
@@ -1145,10 +1665,22 @@ class WorkspaceCodeIndex:
                     continue
                 pr = float(d.get("pagerank") or 0.0)
                 pr_norm = (pr / max_pr) if max_pr > 0 else 0.0
+                feat = features_by_id.get(cid)
+                if feat is None:
+                    feat = _score_like_features(d, analysis)
+                    features_by_id[cid] = feat
                 score = 0.0
                 if lex_rank > 0:
-                    score += 1.0 / (_RRF_K + lex_rank)
-                score += _PAGERANK_WEIGHT * pr_norm
+                    base_lex = 1.0 / (_RRF_K + lex_rank)
+                    relevance_mult = (
+                        1.0
+                        + 0.45 * float(feat["coverage"])
+                        + 0.75 * float(feat["exact_symbol"])
+                        + 0.25 * float(feat["phrase_hit"])
+                        + 0.35 * float(feat["raw_exact"])
+                    )
+                    # PageRank is only a gentle <=15% multiplicative gain on lexical evidence.
+                    score += base_lex * relevance_mult * (1.0 + _PAGERANK_WEIGHT * pr_norm)
                 if r_vec > 0:
                     score += 1.0 / (_RRF_K + r_vec)
                 ranked.append((score, pr, str(d["rel_path"]), int(d["start_line"]), d, lex_rank, r_vec))
@@ -1160,11 +1692,11 @@ class WorkspaceCodeIndex:
                 hits.append(
                     CodeSearchHit(
                         rel_path=rel,
-                        symbol_name=str(d.get("symbol_name") or ""),
+                        symbol_name=_redact_limited(str(d.get("symbol_name") or ""), 120),
                         kind=str(d.get("kind") or "block"),
                         start_line=int(d.get("start_line") or 1),
                         end_line=int(d.get("end_line") or start),
-                        signature=str(d.get("signature") or ""),
+                        signature=_redact_limited(str(d.get("signature") or ""), 300),
                         snippet=snippet,
                         score=round(score, 6),
                         pagerank=round(pr, 6),

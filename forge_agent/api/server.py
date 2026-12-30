@@ -3345,7 +3345,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="'max_files' and 'max_file_bytes' must be integers.") from exc
         max_files = max(1, min(10_000, max_files))
         max_file_bytes = max(1024, min(2_000_000, max_file_bytes))
-        idx = WorkspaceCodeIndex(ws)
+        idx = WorkspaceCodeIndex(ws, deny_data_dirs=(cfg.resolved_db_path().parent,))
         try:
             stats = await asyncio.to_thread(
                 idx.sync_incremental, max_files=max_files, max_file_bytes=max_file_bytes
@@ -3368,7 +3368,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/workspace/index/status")
     async def get_workspace_index_status(workspace: str = "") -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
-        idx = WorkspaceCodeIndex(ws)
+        idx = WorkspaceCodeIndex(ws, deny_data_dirs=(cfg.resolved_db_path().parent,))
         status = await asyncio.to_thread(idx.status)
         return {"workspace": str(ws), "db_path": str(idx.index_db_path), **status}
 
@@ -3409,7 +3409,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail=f"Path '{raw_prefix}' not found.")
             rel_prefix = target.relative_to(ws).as_posix()
             prefix = rel_prefix + ("/" if target.is_dir() else "")
-        idx = WorkspaceCodeIndex(ws)
+        idx = WorkspaceCodeIndex(ws, deny_data_dirs=(cfg.resolved_db_path().parent,))
 
         def _run() -> tuple[Any, list[Any]]:
             sync = idx.sync_incremental() if refresh else None

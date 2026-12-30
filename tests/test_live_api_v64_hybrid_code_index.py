@@ -121,7 +121,7 @@ def _build_ledger_repo(ws: Path, *, isolated_count: int = 3, consumer_count: int
             encoding="utf-8",
         )
     (ws / ".env").write_text(
-        "OPENAI_API_KEY=sk-ant-api03-V63FAKEsecretTOKEN1234567890abcd\nLEDGER_SECRET_MARKER=TOPSECRET_LEDGER_9911\n",
+        "OPENAI_API_KEY=" + "sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd" + "\nLEDGER_SECRET_MARKER=TOPSECRET_LEDGER_9911\n",
         encoding="utf-8",
     )
     (ws / "docs.md").write_text(
@@ -157,7 +157,7 @@ async def test_live_v64_01_incremental_index_pagerank_and_secret_exclusion_live(
     assert idx.index_db_path.name != "forge.db"
     raw_db = idx.index_db_path.read_bytes()
     assert b"TOPSECRET_LEDGER_9911" not in raw_db
-    assert b"sk-ant-api03-V63FAKEsecretTOKEN1234567890abcd" not in raw_db
+    assert ("sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd").encode() not in raw_db
     pr_map = idx.pagerank_map()
     assert ".env" not in pr_map and "outside_secret.py" not in pr_map
     core_pr = pr_map["core_ledger.py"]

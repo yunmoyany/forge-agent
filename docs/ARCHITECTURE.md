@@ -114,8 +114,8 @@ flowchart TB
 - **混合代码索引（`forge_agent/core/code_index.py`）**：SQLite 持久索引（`<data_dir>/indexes/<sha1(workspace)[:16]>.db`）保存 AST/正则分块、FTS5 BM25 全文检索、符号引用图与 PageRank 核心度分数；`codebase_search` 在查询前自动增量同步并输出 `file:start-end`、符号、分数、PageRank 与脱敏片段；索引文件仅存放在数据目录，用户仓库保持干净。
 - **`repo_map` 与调用影响面**：`repo_map` 保留查询优先排序并接入 PageRank 权重；`code_symbols` 的 `definitions`/`callers`/`impact` 模式在单次内存索引上完成 2 跳调用图与测试文件关联。
 
-### 2.7 交互式浏览器自查与多模态调试（v0.65）
-- `forge_agent/core/browser_session.py` 提供本地同源受限的 Playwright 会话管理（`BrowserSession` / `BrowserSessionManager`）：仅允许访问 loopback 目标、抓取 Console 与 Network 错误、按需截图并把图像块回传给多模态模型；会话空闲回收、进程树清理、敏感信息脱敏与策略拦截路径均写入审计/追踪。未安装 Playwright 时以明确的降级错误返回，不影响其他工具。
+### 2.7 交互式浏览器自查与调试（v0.65）
+- `forge_agent/core/browser_session.py` 提供本地同源受限的 Playwright 会话管理（`BrowserSession` / `BrowserSessionManager`）：仅允许访问 loopback 目标、抓取 Console 与 Network 错误、按需截图保存至 `.forge/browser_shots/` 并返回相对路径/宽高/SHA-256 元数据；会话空闲回收、进程树清理、敏感信息脱敏与策略拦截路径均写入审计/追踪。未安装 Playwright 时以明确的降级错误返回，不影响其他工具。
 
 ### 2.8 统一插件包体系与安全审计门禁（v0.66）
 - `forge_agent/core/plugins.py` 定义 `forge-plugin.json` 清单规范，可打包 Skills、Modes、Commands、Recipes、MCP 配置与 Hooks；安装前执行静态安全审计门禁（路径穿越、可执行 Hook、敏感文件、远程来源等风险项），支持签名/哈希校验、启停持久化与 CLI `forge plugin`、REST `/api/plugins*` 与 Web 插件中心。
@@ -185,7 +185,7 @@ flowchart TB
 | **v0.62** | ✅ 已完成 | **无头 CI / GitHub PR 自动化机器人与 MCP 熔断治理**：`ci_gate.py` 提供 `forge ci review/autofix` 只读审查门禁与退出码；MCP 分服务策略、熔断与审计；35+ 隐性缺陷加固波次；真 API 题库 126 → 130 题 |
 | **v0.63** | ✅ 已完成 | **真 LSP 协议客户端与多语言语义引擎**：异步 JSON-RPC 2.0 LSP 客户端/管理器、`code_symbols` 语义模式与 `lsp_diagnostics`；真 API 题库 130 → 134 题 |
 | **v0.64** | ✅ 已完成 | **混合代码库索引与 PageRank 符号图谱**：SQLite 持久 AST 分块索引 + FTS5 BM25 + PageRank + `codebase_search`；真 API 题库 134 → 138 题 |
-| **v0.65** | ✅ 已完成 | **交互式前端浏览器自查与多模态调试工具**：`browser_session.py` 本地同源 Playwright 会话、Console/Network 抓取与截图回传；真 API 题库 138 → 142 题 |
+| **v0.65** | ✅ 已完成 | **交互式前端浏览器自查与调试工具**：`browser_session.py` 本地同源 Playwright 会话、Console/Network 抓取与截图落盘元数据；真 API 题库 138 → 142 题 |
 | **v0.66** | ✅ 已完成 | **统一插件包体系与安全审计门禁**：`forge-plugin.json` 规范、`forge_agent/core/plugins.py`、CLI/REST/Web 插件中心与运行时挂载；真 API 题库 142 → 146 题 |
 | **v0.67** | ✅ 已完成 | **持久化定时自治调度器与后台作业引擎**：`scheduler.py` 持久化 cron 作业、预算硬熔断、重叠防护、重启恢复与 CLI/REST/Web 接入；真 API 题库 146 → 150 题 |
 | **v0.68** | ✅ 已完成 | **企业级哈希链审计日志、Bearer 鉴权与远程守护模式**：`audit.py` 哈希链与 JSONL/CSV 导出、`FORGE_API_TOKEN`、租户日费用配额 429、`remote_client.py` SSE 客户端与 `forge run --remote`；真 API 题库 150 → 154 题 |
@@ -205,8 +205,6 @@ forge-agent/
 │   ├── EVAL_V69_LOCALIZATION.md  # 本地 6 题 × 2 臂定位对比报告
 │   ├── EVAL_V69_FULL_LIVE.md     # 154 题单次连续大通关状态与 v1.0.0 门禁
 │   ├── V70_RELEASE_READINESS.md  # v0.70.0 发布就绪报告与遗留门禁清单
-│   ├── V68_SECURITY_REVIEW.md    # v0.68 安全红队验证报告
-│   ├── V68_WIRING_REVIEW.md      # v0.68 独立运行时接线审查报告
 │   ├── EVAL_TERMINAL_BENCH_30.md # Terminal-Bench 30 题干净隔离实测报告
 │   └── INTERVIEW_GUIDE.md        # 简历 STAR + 白板讲解 + 高频技术追问指南
 ├── desktop/                      # Tauri 2 跨平台桌面端壳 (Rust + PyInstaller Sidecar)
@@ -214,7 +212,6 @@ forge-agent/
 │   ├── build_sidecar.py          # PyInstaller Sidecar 打包脚本 (含 cryptography / MCP demo)
 │   ├── summarize_harbor_run.py   # Harbor 严格分母汇总与 --compare-json 成对消融报告
 │   ├── eval_localization_v69.py  # 本地 grep_only vs code_intel 真实 API 定位对比
-│   ├── verify_v68_security.py    # v0.68 安全红队验证脚本
 │   └── verify_v70_release.py     # v0.70.0 发布就绪门禁（版本/交付/卫生/凭据/live 收集）
 ├── skills/                       # 内置 SKILL.md 渐进式技能库 (python-debugging / code-review / test-writing)
 ├── mcp_servers.example.json      # 标准 MCP Server 配置示例

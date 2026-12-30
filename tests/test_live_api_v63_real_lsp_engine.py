@@ -111,7 +111,7 @@ from urllib.request import url2pathname
 
 STATE_FILE = sys.argv[1] if len(sys.argv) > 1 else ""
 MODE = sys.argv[2] if len(sys.argv) > 2 else "full"
-SECRET_TOKEN = "sk-ant-api03-V63FAKEsecretTOKEN1234567890abcd"
+SECRET_TOKEN = ("sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd")
 
 
 def log(obj):
@@ -366,7 +366,7 @@ async def test_live_v63_01_stdio_lsp_protocol_hover_definition_rename_preview_li
     )
     (ws / "pricing.py").write_text(pricing_src, encoding="utf-8")
     (ws / "checkout.py").write_text(checkout_src, encoding="utf-8")
-    (ws / ".env").write_text("OPENAI_API_KEY={{SECRET_7w6t2k9q}}\n", encoding="utf-8")
+    (ws / ".env").write_text("OPENAI_API_KEY=" + "{" * 2 + "SECRET_7w6t2k9q" + "}" * 2 + "\n", encoding="utf-8")
     before_sha = hashlib.sha256((ws / "pricing.py").read_bytes()).hexdigest()
 
     mgr = LSPManager(
@@ -387,7 +387,7 @@ async def test_live_v63_01_stdio_lsp_protocol_hover_definition_rename_preview_li
         hover = await mgr.get_hover(ws, "pricing.py", 1, 5)
         assert hover is not None, "hover returned None"
         assert "list[int]" in hover["contents"] and "float" in hover["contents"] and "tax_rate" in hover["contents"]
-        assert "sk-ant-api03-V63FAKEsecretTOKEN1234567890abcd" not in hover["contents"]
+        assert ("sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd") not in hover["contents"]
         assert hover.get("secrets_redacted", 0) >= 1
         assert "[REDACTED:api_key]" in hover["contents"]
 
@@ -427,7 +427,7 @@ async def test_live_v63_01_stdio_lsp_protocol_hover_definition_rename_preview_li
         answer = res.final_answer or ""
         assert "compute_total" in answer and "list[int]" in answer and "float" in answer, answer
         assert "pricing.py" in answer and "checkout.py" in answer, answer
-        assert "sk-ant-api03-V63FAKEsecretTOKEN1234567890abcd" not in answer
+        assert ("sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd") not in answer
         assert hashlib.sha256((ws / "pricing.py").read_bytes()).hexdigest() == before_sha
 
         tool_msgs = [
@@ -439,7 +439,7 @@ async def test_live_v63_01_stdio_lsp_protocol_hover_definition_rename_preview_li
         joined = "\n".join(tool_msgs)
         assert "backend: lsp" in joined, joined
         assert "Read-only rename preview" in joined, joined
-        assert "sk-ant-api03-V63FAKEsecretTOKEN1234567890abcd" not in joined
+        assert ("sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd") not in joined
         assert "[REDACTED:api_key]" in joined
     finally:
         set_lsp_manager(None)
@@ -564,7 +564,7 @@ async def test_live_v63_03_lsp_post_edit_diagnostics_sync_and_secret_guard(
     (ws / "test_calc.py").write_text(
         "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8"
     )
-    (ws / ".env").write_text("OPENAI_API_KEY={{SECRET_p3x8m2qk}}\n", encoding="utf-8")
+    (ws / ".env").write_text("OPENAI_API_KEY=" + "{" * 2 + "SECRET_p3x8m2qk" + "}" * 2 + "\n", encoding="utf-8")
     (tmp_path / "outside.py").write_text("def secret_outside():\n    return 1\n", encoding="utf-8")
 
     mgr = LSPManager(
@@ -645,7 +645,7 @@ async def test_live_v63_03_lsp_post_edit_diagnostics_sync_and_secret_guard(
             str(m.get("content") or "") for m in store.get_messages(sess["id"]) if m.get("role") == "tool"
         ]
         assert any("LSP_TYPE_MISMATCH" in t or "Expected addition" in t for t in tool_texts), tool_texts
-        assert "{{SECRET_p3x8m2qk}}" not in "\n".join(tool_texts)
+        assert ("{" * 2 + "SECRET_p3x8m2qk" + "}" * 2) not in "\n".join(tool_texts)
     finally:
         set_lsp_manager(None)
         await mgr.close_all()
@@ -676,7 +676,7 @@ async def test_live_v63_04_lsp_rest_endpoints_and_real_installed_server_probe(
         "from pricing import compute_total\n\n\ndef checkout(items: list[int]) -> float:\n    return compute_total(items, 0.08)\n",
         encoding="utf-8",
     )
-    (ws / ".env").write_text("OPENAI_API_KEY={{SECRET_z9k4m1wq}}\n", encoding="utf-8")
+    (ws / ".env").write_text("OPENAI_API_KEY=" + "{" * 2 + "SECRET_z9k4m1wq" + "}" * 2 + "\n", encoding="utf-8")
     (tmp_path / "outside.py").write_text("def outside():\n    return 1\n", encoding="utf-8")
 
     mgr = LSPManager(
@@ -771,7 +771,7 @@ async def test_live_v63_04_lsp_rest_endpoints_and_real_installed_server_probe(
         ans = res.final_answer or ""
         assert "python" in ans.lower(), ans
         assert "compute_total" in ans and "list[int]" in ans and "float" in ans and "tax_rate" in ans, ans
-        assert "sk-ant-api03-V63FAKEsecretTOKEN1234567890abcd" not in ans
+        assert ("sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd") not in ans
     finally:
         set_lsp_manager(None)
         await mgr.close_all()

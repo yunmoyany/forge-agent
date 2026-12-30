@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -109,6 +110,47 @@ def _resolve_ground_truth(workspace: Path, question: dict[str, str]) -> int:
     raise RuntimeError(f"Ground truth needle not found for {question['id']}")
 
 
+def _canonical_path_hit(answer: str, expected_file: str) -> bool:
+    """True only when the answer names the canonical repo-relative path.
+
+    A bare basename such as ``audit.py`` is deliberately not enough: the repository
+    contains same-named modules, so only the full relative path (optionally followed
+    by ``:line`` / ``:line-line``) counts as a path hit. Windows separators in the
+    answer are normalized to ``/``; a longer path that merely ends with the expected
+    one (for example ``tests/forge_agent/core/audit.py``) does not count.
+    """
+    expected = (expected_file or "").strip().replace("\\", "/")
+    if not expected:
+        return False
+    text = (answer or "").replace("\\", "/")
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.\-/])(?:\./)?"
+        + re.escape(expected)
+        + r"(?![A-Za-z0-9_/]|\.[A-Za-z0-9_])"
+    )
+    return bool(pattern.search(text))
+
+
+def _first_turn_tool_outputs(events: list[dict[str, Any]]) -> str:
+    """Join successful step-1 TOOL_RESULT outputs (no arguments, no final answer).
+
+    Only ``payload.output`` of non-error tool results emitted for step 1 is evidence.
+    Tool-call arguments (the request itself), error echoes of rejected requests and the
+    final answer are excluded; with no step-1 tool output the result is an empty string.
+    """
+    outputs: list[str] = []
+    for e in events:
+        if e.get("step") != 1 or e.get("type") != EventType.TOOL_RESULT.value:
+            continue
+        payload = e.get("payload") or {}
+        if payload.get("is_error"):
+            continue
+        output = payload.get("output")
+        if output:
+            outputs.append(str(output))
+    return "\n".join(outputs)
+
+
 def _make_harness(
     *,
     llm: OpenAICompatibleClient,
@@ -183,23 +225,19 @@ async def _run_one(
     )
     elapsed = round(time.perf_counter() - t0, 2)
     answer = str(result.final_answer or "")
-    path_hit = question["file"] in answer or Path(question["file"]).name in answer
+    path_hit = _canonical_path_hit(answer, question["file"])
+    basename_mentioned = Path(question["file"]).name in answer
     symbol_hit = question["symbol"] in answer
     line_hit = str(expected_line) in answer
     tool_calls = [e for e in events if e["type"] == EventType.TOOL_CALL_REQUESTED.value]
-    first_turn_parts: list[str] = []
-    for e in events:
-        if e["step"] > 1:
-            continue
-        if e["type"] == EventType.TOOL_CALL_REQUESTED.value:
-            first_turn_parts.append(json.dumps(e["payload"].get("arguments") or {}, ensure_ascii=False))
-        elif e["type"] == EventType.TOOL_RESULT.value:
-            first_turn_parts.append(str(e["payload"].get("output") or ""))
-    # First-turn localization hit is judged strictly on what the model saw / asked for
-    # inside step 1 (first tool-call arguments and first tool outputs). The final answer
-    # is deliberately excluded so a late discovery cannot masquerade as a first-turn hit.
-    first_turn_haystack = "\n".join(first_turn_parts)
-    first_turn_hit = (question["symbol"] in first_turn_haystack) or (Path(question["file"]).name in first_turn_haystack)
+    # First-turn localization hit is judged strictly on what the model saw back from its
+    # step-1 tools (successful TOOL_RESULT payload.output values only); tool-call arguments,
+    # error echoes and the final answer are excluded.
+    first_turn_evidence = _first_turn_tool_outputs(events)
+    first_turn_hit = bool(first_turn_evidence) and (
+        question["symbol"] in first_turn_evidence
+        or Path(question["file"]).name in first_turn_evidence
+    )
     first_turn_tools = [
         str(e["payload"].get("name") or "")
         for e in events
@@ -211,6 +249,7 @@ async def _run_one(
         "status": result.status,
         "correct": bool(path_hit and symbol_hit),
         "path_hit": bool(path_hit),
+        "basename_mentioned": bool(basename_mentioned),
         "symbol_hit": bool(symbol_hit),
         "line_mentioned": bool(line_hit),
         "first_turn_hit": bool(first_turn_hit),
@@ -227,7 +266,7 @@ async def _run_one(
         "final_answer_excerpt": answer[:500],
         "tools_used": sorted({str(e["payload"].get("name") or "") for e in tool_calls if e["payload"].get("name")}),
         "first_turn_tools": first_turn_tools,
-        "first_turn_evidence_excerpt": first_turn_haystack[:600],
+        "first_turn_evidence_excerpt": first_turn_evidence[:600],
         "run_id": result.run_id,
         "session_id": session["id"],
     }
@@ -293,8 +332,8 @@ def _render_markdown(payload: dict[str, Any]) -> str:
     lines += [
         "",
         "口径说明：",
-        "- **正确** = 最终回答同时包含期望相对路径（或其文件名）与期望符号名；`line_mentioned` 仅记录回答是否提到定义行号，不计入正确率。",
-        "- **首轮定位命中** = 仅统计第 1 步内模型的首个工具调用参数与工具输出（不含最终回答）：其中是否已出现目标符号名或目标文件名。",
+        "- **正确** = 最终回答同时包含期望的规范相对路径（如 `forge_agent/core/audit.py`，可带 `:行号`）与期望符号名；仅出现裸文件名（`basename_mentioned=True`）不计为路径命中，`line_mentioned` 仅记录回答是否提到定义行号，二者均不计入正确率。",
+        "- **首轮定位命中** = 仅检查第 1 步的工具输出（`TOOL_RESULT.payload.output`，不含工具调用参数/请求入参，也不含最终回答；错误回显不计）：其中是否已出现目标符号名或目标文件名；第 1 步没有工具输出则为 False。",
         "- **Prompt Token** 取自 harness `RunResult.prompt_tokens`（真实网关 usage 汇总），包含每步重发的上下文；不估算、不外推。",
         "- 每个 (题目, 工具面) 组合使用独立 session；两臂共享同一工作区副本与同一模型客户端配置。",
         "",
@@ -344,6 +383,13 @@ async def _amain(args: argparse.Namespace) -> int:
         return 2
 
     tmp_root = Path(tempfile.mkdtemp(prefix="forge-v69-loc-"))
+    # Isolate the hybrid code index inside the per-run temp dir. WorkspaceCodeIndex reads
+    # FORGE_INDEX_DIR at construction time; without this override the eval would leave
+    # orphan indexes/<sha1(workspace)>.db files in the real AppData data_dir.
+    index_dir = tmp_root / "indexes"
+    index_dir.mkdir(parents=True, exist_ok=True)
+    previous_index_dir = os.environ.get("FORGE_INDEX_DIR")
+    os.environ["FORGE_INDEX_DIR"] = str(index_dir)
     workspace = tmp_root / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
     shutil.copytree(
@@ -386,6 +432,10 @@ async def _amain(args: argparse.Namespace) -> int:
     finally:
         await llm.aclose()
         shutil.rmtree(tmp_root, ignore_errors=True)
+        if previous_index_dir is None:
+            os.environ.pop("FORGE_INDEX_DIR", None)
+        else:
+            os.environ["FORGE_INDEX_DIR"] = previous_index_dir
     finished = datetime.now(timezone.utc).isoformat()
     payload = {
         "meta": {
