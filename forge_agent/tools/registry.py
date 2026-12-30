@@ -25,6 +25,7 @@ class ToolContext:
     post_edit_diagnostics: bool = True
     deny_data_dirs: tuple[Path, ...] = ()
     allow_container_secrets: bool = False
+    lsp_manager: Any = None
 
 
 @dataclass(slots=True)

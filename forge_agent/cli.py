@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import os
 import platform
 import shutil
 import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
 import typer
 import uvicorn
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -33,6 +36,7 @@ from forge_agent.core.modes import ModeRegistry
 from forge_agent.core.permissions import PermissionRuleStore, derive_permission_rule
 from forge_agent.core.post_hooks import PostHookStore
 from forge_agent.core.redaction import redact_text
+from forge_agent.core.remote_client import RemoteClientError, RemoteForgeClient
 from forge_agent.paths import get_default_workspace
 from forge_agent.core.recipes import RecipeRegistry, run_recipe
 from forge_agent.core.repomap import build_repo_map
@@ -56,6 +60,12 @@ app.add_typer(recipe_app, name="recipe")
 app.add_typer(ci_app, name="ci")
 verify_app = typer.Typer(help="Run local browser checks or inspect a JUnit report")
 app.add_typer(verify_app, name="verify")
+plugin_app = typer.Typer(help="Forge plugin bundle management (`forge plugin list|install|verify|enable|disable|remove`)")
+app.add_typer(plugin_app, name="plugin")
+schedule_app = typer.Typer(help="Persistent cron scheduler (`forge schedule add|list|run-now|pause|resume|history|delete`)")
+app.add_typer(schedule_app, name="schedule")
+audit_app = typer.Typer(help="Tamper-evident hash-chain audit log (`forge audit verify|export`)")
+app.add_typer(audit_app, name="audit")
 def _configure_windows_console() -> None:
     """Reconfigure Windows stdout/stderr to UTF-8 with replacement so Rich emoji never raise UnicodeEncodeError."""
     if sys.platform != "win32":
@@ -156,6 +166,13 @@ def run(
     require_verification: bool = typer.Option(False, "--require-verification", help="Require passing Stop hooks"),
     require_task: list[str] | None = typer.Option(None, "--require-task", help="Required todo ID (repeatable)"),
     bare: bool = typer.Option(False, "--bare", help="Minimal deterministic run (skip MCP configs and subagents)"),
+    remote: str | None = typer.Option(None, "--remote", help="Remote ForgeAgent server URL (or FORGE_REMOTE_URL env)"),
+    token: str = typer.Option("", "--token", help="Bearer token for remote server (or FORGE_API_TOKEN env)", hide_input=False),
+    allow_insecure_http: bool = typer.Option(
+        False,
+        "--allow-insecure-http",
+        help="Explicitly allow plaintext http:// for non-loopback remote servers",
+    ),
 ) -> None:
     """Run an agent session interactively or headlessly (supports stdin piping & JSON/NDJSON output)."""
     piped = ""
@@ -180,6 +197,34 @@ def run(
     if fmt not in {"text", "json", "stream-json"}:
         console.print(f"[red]Unsupported --output-format '{output_format}'. Use text, json, or stream-json.[/red]")
         raise typer.Exit(code=1)
+    remote_url = (remote or os.environ.get("FORGE_REMOTE_URL", "")).strip()
+    if remote_url:
+        remote_token = (token or os.environ.get("FORGE_API_TOKEN", "")).strip()
+        try:
+            exit_code = asyncio.run(
+                _run_remote_async(
+                    remote_url,
+                    remote_token,
+                    effective_prompt,
+                    workspace=workspace,
+                    plan_only=plan,
+                    agent_mode=mode,
+                    require_verification=require_verification,
+                    required_task_ids=require_task or None,
+                    output_format=fmt,
+                    auto_approve=auto_approve,
+                    resume=resume,
+                    provider=provider,
+                    provider_id=provider_id,
+                    model=model,
+                    no_explorer=no_explorer,
+                    allow_insecure_http=allow_insecure_http,
+                )
+            )
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Interrupted by user.[/yellow]")
+            raise typer.Exit(code=130)
+        raise typer.Exit(code=exit_code)
     clean_sandbox = _validate_sandbox_option(sandbox)
 
     try:
@@ -210,6 +255,231 @@ def run(
         raise typer.Exit(code=130)
     if exit_code != 0:
         raise typer.Exit(code=exit_code)
+
+
+async def _connect_enabled_plugin_mcp_servers(
+    mcp_manager: MCPManager,
+) -> dict[str, Any]:
+    """Mount enabled plugin MCP configs with provenance/trust enforced by MCPManager.
+
+    Each plugin is isolated: a malformed config or rejected untrusted stdio server
+    is reported and skipped without aborting the CLI command or other plugins.
+    """
+    result: dict[str, Any] = {"connected": [], "errors": {}}
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        entries = get_plugin_manager().enabled_mcp_server_entries()
+    except Exception as exc:
+        result["errors"]["plugin_manager"] = redact_text(f"{type(exc).__name__}: {exc}")
+        return result
+    for entry in entries or []:
+        plugin_id = str(entry.get("plugin_id") or "")
+        try:
+            config_path = Path(str(entry.get("path") or ""))
+            if not config_path.is_file():
+                continue
+            plugin_root = entry.get("plugin_root")
+            trusted = entry.get("trusted") is True
+            plugin_connector = getattr(mcp_manager, "connect_plugin_from_file", None)
+            if callable(plugin_connector):
+                res = await plugin_connector(
+                    config_path,
+                    plugin_id,
+                    trusted=trusted,
+                    plugin_root=plugin_root,
+                )
+            else:
+                res = await mcp_manager.connect_from_file(
+                    config_path,
+                    plugin_id=plugin_id,
+                    plugin_trusted=trusted,
+                    plugin_root=plugin_root,
+                )
+            result["connected"].extend(res.get("connected") or [])
+            for server_name, err in (res.get("errors") or {}).items():
+                result["errors"][f"{plugin_id}:{server_name}"] = redact_text(str(err))
+        except Exception as exc:
+            label = plugin_id or str(entry.get("path") or "plugin")
+            result["errors"][label] = redact_text(f"{type(exc).__name__}: {exc}")
+    return result
+
+
+def _print_plugin_mcp_summary(plugin_mcp: dict[str, Any], *, quiet: bool = False) -> None:
+    if quiet:
+        return
+    connected = plugin_mcp.get("connected") or []
+    if connected:
+        console.print(f"[green]Connected plugin MCP servers:[/green] {', '.join(connected)}")
+    for name, err in (plugin_mcp.get("errors") or {}).items():
+        console.print(f"[yellow]Plugin MCP '{name}' skipped:[/yellow] {err}")
+
+
+async def _run_remote_async(
+    remote_url: str,
+    token: str,
+    prompt: str,
+    *,
+    workspace: str = "",
+    plan_only: bool = False,
+    agent_mode: str = "code",
+    require_verification: bool = False,
+    required_task_ids: list[str] | None = None,
+    output_format: str = "text",
+    auto_approve: bool = False,
+    resume: str | None = None,
+    provider: str | None = None,
+    provider_id: str | None = None,
+    model: str | None = None,
+    no_explorer: bool = False,
+    allow_insecure_http: bool = False,
+) -> int:
+    """Run a prompt against a remote ForgeAgent daemon and render its SSE stream."""
+    fmt = (output_format or "text").strip().lower()
+    if fmt not in {"text", "json", "stream-json"}:
+        typer.echo(
+            f"Error: Unsupported --output-format '{redact_text(str(output_format))}'. Use text, json, or stream-json.",
+            err=True,
+        )
+        return 1
+
+    def _scrub_text(text: Any) -> str:
+        cleaned = redact_text(str(text or ""))
+        if token:
+            cleaned = cleaned.replace(token, "[REDACTED]")
+        return cleaned
+
+    def _scrub_obj(value: Any) -> Any:
+        if isinstance(value, str):
+            return _scrub_text(value)
+        if isinstance(value, dict):
+            return {
+                (_scrub_text(key) if isinstance(key, str) else key): _scrub_obj(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [_scrub_obj(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(_scrub_obj(item) for item in value)
+        return value
+
+    async def _on_event(event: dict[str, Any]) -> None:
+        ev_type = str(event.get("type") or event.get("_sse_event") or "")
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        if fmt == "stream-json":
+            print(json.dumps(_scrub_obj(event), ensure_ascii=False), flush=True)
+        if ev_type == "approval_required":
+            tool = _scrub_text(payload.get("tool_name") or payload.get("name") or "tool")
+            reason = _scrub_text(payload.get("reason") or "")
+            approval_id = str(
+                payload.get("approval_id")
+                or payload.get("id")
+                or event.get("approval_id")
+                or event.get("id")
+                or ""
+            ).strip()
+            if not approval_id:
+                raise RemoteClientError(
+                    "Remote approval_required event did not include an approval id."
+                )
+            approved = bool(auto_approve)
+            comment = (
+                "Auto-approved by remote CLI (--auto-approve)."
+                if approved
+                else "Rejected by non-interactive remote CLI (pass --auto-approve to permit)."
+            )
+            if fmt == "text":
+                suffix = f": {reason}" if reason else ""
+                print(f"[approval required] {tool}{suffix}", flush=True)
+            try:
+                await client.resolve_approval(
+                    approval_id,
+                    approved=approved,
+                    comment=comment,
+                    remember_rule=False,
+                )
+            except RemoteClientError as exc:
+                if "HTTP 409" not in str(exc):
+                    raise
+            if fmt == "text":
+                decision = "approved" if approved else "rejected"
+                print(f"[approval {decision}] {approval_id} ({tool})", flush=True)
+            return
+        if fmt != "text":
+            return
+        if ev_type == "run_started":
+            print(f"[remote] run started: {_scrub_text(event.get('run_id') or '')}", flush=True)
+        elif ev_type == "step_started":
+            step = event.get("step")
+            if step is None:
+                step = payload.get("step", 0)
+            print(f"[step {_scrub_text(step)}]", flush=True)
+        elif ev_type == "tool_call_requested":
+            name = _scrub_text(payload.get("name") or payload.get("tool_name") or "tool")
+            try:
+                args_text = json.dumps(payload.get("arguments", {}), ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                args_text = str(payload.get("arguments", ""))
+            args_text = _scrub_text(args_text)
+            if len(args_text) > 160:
+                args_text = args_text[:160] + "…"
+            print(f"▶ Tool: {name}({args_text})", flush=True)
+        elif ev_type == "run_completed":
+            answer = str(payload.get("final_answer") or "")
+            if answer:
+                print(_scrub_text(answer), flush=True)
+
+    try:
+        async with RemoteForgeClient(
+            remote_url,
+            token=token,
+            allow_insecure_http=allow_insecure_http,
+        ) as client:
+            result = await client.run(
+                prompt,
+                session_id=resume or None,
+                workspace=workspace or "",
+                provider=provider,
+                provider_id=provider_id,
+                model=model,
+                permission_mode="turbo" if auto_approve else None,
+                require_approval_for_edits=not auto_approve,
+                enable_explorer=not no_explorer,
+                plan_only=plan_only,
+                agent_mode=agent_mode,
+                require_verification=require_verification,
+                required_task_ids=required_task_ids,
+                on_event=_on_event,
+            )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted by user.[/yellow]")
+        return 130
+    except (RemoteClientError, ValueError) as exc:
+        typer.echo(f"Error: {_scrub_text(str(exc) or exc.__class__.__name__)}", err=True)
+        return 1
+    except Exception as exc:
+        typer.echo(f"Error: {_scrub_text(str(exc) or exc.__class__.__name__)}", err=True)
+        return 1
+
+    status = str(result.get("status") or "")
+    if fmt == "json":
+        print(json.dumps(_scrub_obj(result), ensure_ascii=False), flush=True)
+    elif fmt == "text":
+        if status != "completed" and result.get("final_answer"):
+            print(_scrub_text(result["final_answer"]), flush=True)
+        cost = result.get("estimated_cost_usd", 0.0)
+        try:
+            cost_text = f"{float(cost):.4f}"
+        except (TypeError, ValueError):
+            cost_text = _scrub_text(cost)
+        print(
+            f"[remote] status={_scrub_text(status)} run_id={_scrub_text(result.get('run_id') or '')} "
+            f"tokens={result.get('total_tokens', 0)} cost=${cost_text}",
+            flush=True,
+        )
+    return 0 if status == "completed" else 1
 
 
 async def _run_async(
@@ -300,6 +570,9 @@ async def _run_async(
                         console.print(f"[green]Connected MCP servers:[/green] {', '.join(res['connected'])}")
                     for sname, err in res["errors"].items():
                         console.print(f"[yellow]MCP server '{sname}' skipped:[/yellow] {err}")
+        if not bare:
+            plugin_mcp = await _connect_enabled_plugin_mcp_servers(mcp_manager)
+            _print_plugin_mcp_summary(plugin_mcp, quiet=quiet_chrome)
 
         harness, skill_registry = assemble_harness(
             cfg=cfg,
@@ -1109,7 +1382,10 @@ async def _chat_repl_async(
         provider_id=chosen_provider_id,
     )
     llm = role_clients["main"]
+    mcp_manager = MCPManager()
     try:
+        plugin_mcp = await _connect_enabled_plugin_mcp_servers(mcp_manager)
+        _print_plugin_mcp_summary(plugin_mcp)
         while True:
             try:
                 line = console.input(f"\n[bold cyan]forge[/bold cyan]([yellow]{repl_state.mode}[/yellow])> ").strip()
@@ -1182,6 +1458,7 @@ async def _chat_repl_async(
                     agent_mode=repl_state.mode,
                     permission_store=perm_store,
                     session_id=repl_state.session_id,
+                    mcp_manager=mcp_manager,
                 )
 
                 async def _on_event(ev: AgentEvent) -> None:
@@ -1224,6 +1501,7 @@ async def _chat_repl_async(
                 console.print(f"[red]Error:[/red] {redact_text(str(exc))}")
     finally:
         await close_llm_clients(owned_llm_clients)
+        await mcp_manager.close_all()
 
 
 @recipe_app.command("list")
@@ -1279,9 +1557,15 @@ def recipe_run(
             fallback_model=chosen_model,
             provider_id=chosen_provider_id,
         )
+        mcp_manager = MCPManager()
         try:
+            plugin_mcp = await _connect_enabled_plugin_mcp_servers(mcp_manager)
+            _print_plugin_mcp_summary(plugin_mcp)
             llm = recipe_role_clients["main"]
             sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)
+            recipe_kwargs: dict[str, Any] = {}
+            if "mcp_manager" in inspect.signature(run_recipe).parameters:
+                recipe_kwargs["mcp_manager"] = mcp_manager
             res = await run_recipe(
                 spec,
                 params=parsed_params,
@@ -1294,6 +1578,7 @@ def recipe_run(
                 sandbox=sb,
                 store=store,
                 auto_approve=auto_approve,
+                **recipe_kwargs,
             )
             console.print(
                 Panel(
@@ -1305,6 +1590,7 @@ def recipe_run(
             )
             return 0 if res.status == "completed" else 1
         finally:
+            await mcp_manager.close_all()
             await close_llm_clients(owned_recipe_clients)
 
     code = asyncio.run(_exec())
@@ -1391,6 +1677,31 @@ def ci_review(
                 focus_paths=list(focus or []),
                 instructions=instructions,
             )
+            try:
+                from forge_agent.core.audit import record_audit_event
+
+                ci_payload = outcome.payload if isinstance(outcome.payload, dict) else {}
+                ci_review_data = ci_payload.get("review") if isinstance(ci_payload.get("review"), dict) else {}
+                record_audit_event(
+                    store,
+                    event_type="ci_gate_result",
+                    actor="cli",
+                    session_id=str(ci_review_data.get("session_id") or ""),
+                    resource="ci_review",
+                    outcome="ok" if outcome.passed else "denied",
+                    detail={
+                        "exit_code": int(outcome.exit_code),
+                        "passed": bool(outcome.passed),
+                        "fail_on": str(fail_on or "").lower(),
+                        "base": str(base or ""),
+                        "matching_findings_count": int(ci_payload.get("matching_findings_count") or 0),
+                        "total_tokens": int(ci_review_data.get("total_tokens") or 0),
+                        "estimated_cost_usd": float(ci_review_data.get("estimated_cost_usd") or 0.0),
+                        "model": str(ci_review_data.get("model") or ""),
+                    },
+                )
+            except Exception:
+                pass
             if output.strip():
                 out_path = Path(output.strip())
                 out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1533,6 +1844,718 @@ def ci_autofix(
         raise typer.Exit(code=code)
 
 
+def _plugin_error_detail(exc: BaseException) -> str:
+    if isinstance(exc, KeyError):
+        raw = str(exc.args[0]) if exc.args else ""
+    else:
+        raw = str(exc)
+    return redact_text(raw or exc.__class__.__name__)
+
+
+def _plugin_fail(message: str) -> None:
+    typer.echo(f"Error: {redact_text(message)}", err=True)
+    raise typer.Exit(code=1)
+
+
+def _plugin_item_dict(item: Any) -> dict[str, Any]:
+    if isinstance(item, dict):
+        return item
+    to_dict = getattr(item, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    fields = (
+        "id", "name", "version", "description", "author",
+        "enabled", "components_count", "audit", "path",
+    )
+    return {k: getattr(item, k) for k in fields if hasattr(item, k)}
+
+
+def _plugin_audit_status(audit: Any) -> str:
+    if audit is None:
+        return "unknown"
+    if isinstance(audit, bool):
+        return "OK" if audit else "FAILED"
+    if not isinstance(audit, dict):
+        to_dict = getattr(audit, "to_dict", None)
+        if callable(to_dict):
+            try:
+                converted = to_dict()
+                if isinstance(converted, dict):
+                    audit = converted
+            except Exception:
+                pass
+    if isinstance(audit, dict):
+        ok = audit.get("ok")
+        if ok is None:
+            ok = not bool(audit.get("errors"))
+        if not ok:
+            return "FAILED"
+        warnings = audit.get("warnings")
+        warn_count = len(warnings) if isinstance(warnings, (list, tuple)) else int(warnings or 0)
+        return f"OK ({warn_count} warnings)" if warn_count else "OK"
+    ok_attr = getattr(audit, "ok", None)
+    if isinstance(ok_attr, bool):
+        return "OK" if ok_attr else "FAILED"
+    return redact_text(str(audit))
+
+
+def _plugin_components_count(item: dict[str, Any]) -> int:
+    value = item.get("components_count")
+    if isinstance(value, bool):
+        value = None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, dict):
+        try:
+            return sum(int(v) for v in value.values() if isinstance(v, (int, float)))
+        except (TypeError, ValueError):
+            return 0
+    audit = item.get("audit")
+    counts: Any = None
+    if isinstance(audit, dict):
+        counts = audit.get("component_counts")
+    elif audit is not None:
+        counts = getattr(audit, "component_counts", None)
+        if counts is None:
+            to_dict = getattr(audit, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    converted = to_dict()
+                    if isinstance(converted, dict):
+                        counts = converted.get("component_counts")
+                except Exception:
+                    counts = None
+    if isinstance(counts, dict):
+        try:
+            return sum(int(v) for v in counts.values() if isinstance(v, (int, float)))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+@plugin_app.command("list")
+def plugin_list(
+    json_output: bool = typer.Option(False, "--json", help="Output the full plugin list as JSON"),
+) -> None:
+    """List installed Forge plugin bundles with version, enabled state, components and audit status."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        raw_items = get_plugin_manager().list_plugins()
+        items = [_plugin_item_dict(it) for it in (raw_items or [])]
+    except Exception as exc:
+        _plugin_fail(f"Failed to list plugins: {_plugin_error_detail(exc)}")
+        return
+    if json_output:
+        typer.echo(redact_text(json.dumps(items, ensure_ascii=False, indent=2, default=str)))
+        return
+    if not items:
+        typer.echo("No plugins installed.")
+        return
+    from rich.markup import escape
+
+    table = Table(title=f"Forge Plugin Bundles ({len(items)})")
+    table.add_column("ID", style="cyan")
+    table.add_column("Name")
+    table.add_column("Version")
+    table.add_column("Enabled")
+    table.add_column("Components", justify="right")
+    table.add_column("Audit")
+    for item in items:
+        pid = str(item.get("id") or "")
+        name = str(item.get("name") or "")
+        version = str(item.get("version") or "")
+        enabled = bool(item.get("enabled"))
+        comp_count = _plugin_components_count(item)
+        audit_status = _plugin_audit_status(item.get("audit"))
+        table.add_row(
+            escape(pid),
+            escape(name),
+            escape(version),
+            "enabled" if enabled else "disabled",
+            str(comp_count),
+            escape(audit_status),
+        )
+    console.print(table)
+
+
+@plugin_app.command("verify")
+def plugin_verify(
+    path: Path = typer.Argument(..., help="Path to plugin directory or archive"),
+) -> None:
+    """Audit a plugin bundle for manifest validity, path traversal, secrets and malicious hooks."""
+    from forge_agent.core.plugins import PluginSecurityError, get_plugin_manager
+
+    try:
+        audit = get_plugin_manager().verify(path)
+    except PluginSecurityError as exc:
+        errors = [str(e) for e in (getattr(exc, "errors", None) or [])]
+        typer.echo(f"Plugin verification FAILED: {redact_text(str(exc))}")
+        for err in errors:
+            typer.echo(f"  - {redact_text(err)}")
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _plugin_fail(f"Plugin verification failed: {_plugin_error_detail(exc)}")
+        return
+
+    if isinstance(audit, dict):
+        ok = bool(audit.get("ok"))
+        errors = list(audit.get("errors") or [])
+        warnings = list(audit.get("warnings") or [])
+        counts = audit.get("component_counts") or {}
+    else:
+        ok = bool(getattr(audit, "ok", False))
+        errors = list(getattr(audit, "errors", None) or [])
+        warnings = list(getattr(audit, "warnings", None) or [])
+        counts = getattr(audit, "component_counts", None) or {}
+
+    typer.echo(f"Plugin: {redact_text(str(path))}")
+    typer.echo(f"Status: {'OK' if ok else 'FAILED'}")
+    if isinstance(counts, dict) and counts:
+        comp_text = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    else:
+        comp_text = "none"
+    typer.echo(f"Components: {comp_text}")
+    typer.echo(f"Warnings: {len(warnings)}")
+    for warning in warnings:
+        typer.echo(f"  - {redact_text(str(warning))}")
+    typer.echo(f"Errors: {len(errors)}")
+    for error in errors:
+        typer.echo(f"  - {redact_text(str(error))}")
+    if not ok:
+        raise typer.Exit(code=1)
+
+
+@plugin_app.command("install")
+def plugin_install(
+    source: Path = typer.Argument(..., help="Path to plugin directory or archive"),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing plugin with the same id"),
+) -> None:
+    """Install a plugin bundle after the mandatory security audit."""
+    from forge_agent.core.plugins import PluginSecurityError, get_plugin_manager
+
+    try:
+        result = get_plugin_manager().install(source, force=force)
+    except PluginSecurityError as exc:
+        errors = [str(e) for e in (getattr(exc, "errors", None) or [])]
+        typer.echo(f"Plugin install FAILED: {redact_text(str(exc))}", err=True)
+        for err in errors:
+            typer.echo(f"  - {redact_text(err)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        _plugin_fail(f"Plugin install failed: {_plugin_error_detail(exc)}")
+        return
+
+    data: dict[str, Any] = result if isinstance(result, dict) else {}
+    nested = data.get("plugin") if isinstance(data.get("plugin"), dict) else {}
+    pid = data.get("id") or nested.get("id") or getattr(result, "id", None) or "unknown"
+    version = data.get("version") or nested.get("version") or getattr(result, "version", None) or "unknown"
+    typer.echo(f"Installed plugin: {redact_text(str(pid))}")
+    typer.echo(f"Version: {redact_text(str(version))}")
+
+
+@plugin_app.command("enable")
+def plugin_enable(plugin_id: str = typer.Argument(..., help="Plugin id")) -> None:
+    """Enable an installed plugin bundle."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        result = get_plugin_manager().enable(plugin_id)
+    except KeyError:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    except Exception as exc:
+        _plugin_fail(f"Failed to enable plugin '{plugin_id}': {_plugin_error_detail(exc)}")
+        return
+    if result is False:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    typer.echo(f"Enabled plugin: {redact_text(plugin_id)}")
+
+
+@plugin_app.command("disable")
+def plugin_disable(plugin_id: str = typer.Argument(..., help="Plugin id")) -> None:
+    """Disable an installed plugin bundle."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        result = get_plugin_manager().disable(plugin_id)
+    except KeyError:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    except Exception as exc:
+        _plugin_fail(f"Failed to disable plugin '{plugin_id}': {_plugin_error_detail(exc)}")
+        return
+    if result is False:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    typer.echo(f"Disabled plugin: {redact_text(plugin_id)}")
+
+
+@plugin_app.command("remove")
+def plugin_remove(plugin_id: str = typer.Argument(..., help="Plugin id")) -> None:
+    """Remove an installed plugin bundle."""
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        result = get_plugin_manager().remove(plugin_id)
+    except KeyError:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    except Exception as exc:
+        _plugin_fail(f"Failed to remove plugin '{plugin_id}': {_plugin_error_detail(exc)}")
+        return
+    if result is False:
+        _plugin_fail(f"Plugin '{plugin_id}' not found.")
+        return
+    typer.echo(f"Removed plugin: {redact_text(plugin_id)}")
+
+
+def _schedule_runtime() -> Any:
+    """Build a fresh JobScheduler bound to the current settings and SQLite store.
+
+    Never starts the background loop and never performs orphan recovery: one-shot CLI
+    invocations only create/read/mutate persisted schedule state.
+    """
+    from forge_agent.core.scheduler import JobScheduler
+
+    cfg = get_settings()
+    llm_cfg = RuntimeLLMConfig(cfg)
+    store = SessionStore(cfg.resolved_db_path())
+    return JobScheduler(
+        store,
+        settings=cfg,
+        default_workspace=str(
+            llm_cfg.default_workspace or get_default_workspace() or os.getcwd()
+        ),
+    )
+
+
+def _schedule_fail(error: BaseException | str) -> NoReturn:
+    if isinstance(error, BaseException):
+        raw = str(error) or error.__class__.__name__
+    else:
+        raw = str(error)
+    typer.echo(f"Error: {redact_text(raw)}", err=True)
+    raise typer.Exit(code=1)
+
+
+def _schedule_redacted(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    text = redact_text(str(value))
+    return text if text else default
+
+
+def _schedule_safe_run(run: Any) -> dict[str, Any]:
+    data = dict(run) if isinstance(run, dict) else {}
+    for key in ("summary", "error"):
+        if data.get(key) is not None:
+            data[key] = redact_text(str(data[key]))
+    return data
+
+
+def _schedule_console() -> Console:
+    """Wide console so piped output keeps ids, cron expressions and summaries on one line."""
+    return Console(width=320, highlight=False)
+
+
+def _schedule_parse_params(items: list[str] | None) -> dict[str, str]:
+    params: dict[str, str] = {}
+    for raw in items or []:
+        text = str(raw)
+        key, sep, value = text.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"Invalid --param {text!r}: expected key=value")
+        params[key.strip()] = value
+    return params
+
+
+def _schedule_job_panel(job: dict[str, Any], *, title: str) -> None:
+    lines = [
+        f"Job ID: {escape(_schedule_redacted(job.get('id'), '-'))}",
+        f"Name: {escape(_schedule_redacted(job.get('name'), '-'))}",
+        f"Type: {escape(_schedule_redacted(job.get('job_type'), '-'))}",
+        f"Cron: {escape(_schedule_redacted(job.get('cron_expr'), '-'))}",
+        f"Enabled: {'yes' if job.get('enabled') else 'no'}",
+        f"Permission mode: {escape(_schedule_redacted(job.get('permission_mode'), '-'))}",
+        (
+            f"Budget: ${escape(_schedule_redacted(job.get('max_cost_usd'), '0'))} per run / "
+            f"${escape(_schedule_redacted(job.get('daily_budget_usd'), '0'))} per day"
+        ),
+        f"Next run: {escape(_schedule_redacted(job.get('next_run_at'), '-'))}",
+        f"Last run: {escape(_schedule_redacted(job.get('last_run_at'), '-'))}",
+        f"Last status: {escape(_schedule_redacted(job.get('last_status'), '-'))}",
+    ]
+    _schedule_console().print(Panel("\n".join(lines), title=title, border_style="cyan", expand=False))
+
+
+@schedule_app.command("add")
+def schedule_add(
+    name: str = typer.Option("", "--name", "-n", help="Job name (defaults to '<type>-job')"),
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Workspace directory for the job"),
+    cron: str = typer.Option(..., "--cron", "-c", help="Standard 5-field cron expression"),
+    job_type: str = typer.Option("prompt", "--type", "-t", help="Job type: recipe | ci_review | prompt"),
+    prompt: str = typer.Option("", "--prompt", help="Prompt text (prompt jobs)"),
+    mode: str = typer.Option("code", "--mode", help="Agent mode for prompt jobs (e.g. plan for read-only patrols)"),
+    recipe: str = typer.Option("", "--recipe", help="Recipe name or YAML path (recipe jobs)"),
+    param: list[str] = typer.Option([], "--param", help="Recipe parameter key=value (repeatable, recipe jobs)"),
+    base: str = typer.Option("", "--base", help="Git base ref to diff against (ci_review jobs)"),
+    fail_on: str = typer.Option("high", "--fail-on", help="Severity gate for ci_review: critical | high | medium | low | none"),
+    max_steps: int = typer.Option(6, "--max-steps", help="Maximum read-only inspection steps (ci_review jobs)"),
+    focus: list[str] = typer.Option([], "--focus", help="Relative file path filter (repeatable, ci_review jobs)"),
+    instructions: str = typer.Option("", "--instructions", help="Extra review guidance (ci_review jobs)"),
+    permission_mode: str = typer.Option("auto", "--permission-mode", help="Permission policy: strict | default | auto"),
+    max_cost: float = typer.Option(0.25, "--max-cost", help="Per-run cost cap in USD"),
+    daily_budget: float = typer.Option(1.0, "--daily-budget", help="Daily cost budget in USD"),
+    enabled: bool = typer.Option(True, "--enabled/--paused", help="Create the job enabled (default) or paused"),
+    json_output: bool = typer.Option(False, "--json", help="Output the created job as JSON"),
+) -> None:
+    """Create a persistent scheduled job (recipe, ci_review or prompt)."""
+    try:
+        normalized_type = (job_type or "").strip().lower()
+        job_name = name.strip() if name and name.strip() else f"{normalized_type}-job"
+        payload: dict[str, Any] = {}
+        if normalized_type == "prompt":
+            payload = {"prompt": prompt, "mode": mode}
+        elif normalized_type == "recipe":
+            payload = {"recipe": recipe, "params": _schedule_parse_params(param)}
+        elif normalized_type == "ci_review":
+            payload = {
+                "base": base,
+                "fail_on": fail_on,
+                "max_steps": max_steps,
+                "focus": list(focus or []),
+                "instructions": instructions,
+            }
+        sched = _schedule_runtime()
+        job = sched.create_job(
+            name=job_name,
+            workspace=workspace,
+            cron_expr=cron,
+            job_type=normalized_type,
+            payload=payload,
+            enabled=enabled,
+            max_cost_usd=max_cost,
+            daily_budget_usd=daily_budget,
+            permission_mode=permission_mode,
+        )
+    except Exception as exc:
+        _schedule_fail(exc)
+    data = job if isinstance(job, dict) else {}
+    if json_output:
+        typer.echo(json.dumps(data, ensure_ascii=False, default=str))
+        return
+    _schedule_job_panel(data, title="Scheduled job created")
+
+
+@schedule_app.command("list")
+def schedule_list(
+    json_output: bool = typer.Option(False, "--json", help="Output the job list as JSON"),
+    enabled_only: bool = typer.Option(False, "--enabled-only", help="Only list enabled jobs"),
+) -> None:
+    """List persistent scheduled jobs with next run, last status and budget."""
+    try:
+        sched = _schedule_runtime()
+        jobs = sched.list_jobs(enabled=True if enabled_only else None)
+    except Exception as exc:
+        _schedule_fail(exc)
+    items = list(jobs or [])
+    if json_output:
+        typer.echo(json.dumps(items, ensure_ascii=False, default=str))
+        return
+    if not items:
+        typer.echo("No scheduled jobs found.")
+        return
+    table = Table(title=f"Scheduled Jobs ({len(items)})")
+    table.add_column("ID", style="cyan")
+    table.add_column("Name")
+    table.add_column("Type")
+    table.add_column("Cron")
+    table.add_column("Enabled")
+    table.add_column("Next run")
+    table.add_column("Last status")
+    table.add_column("Max cost (USD)", justify="right")
+    for job in items:
+        item = job if isinstance(job, dict) else {}
+        table.add_row(
+            escape(_schedule_redacted(item.get("id"), "-")),
+            escape(_schedule_redacted(item.get("name"), "-")),
+            escape(_schedule_redacted(item.get("job_type"), "-")),
+            escape(_schedule_redacted(item.get("cron_expr"), "-")),
+            "yes" if item.get("enabled") else "no",
+            escape(_schedule_redacted(item.get("next_run_at"), "-")),
+            escape(_schedule_redacted(item.get("last_status"), "-")),
+            escape(_schedule_redacted(item.get("max_cost_usd"), "0")),
+        )
+    _schedule_console().print(table)
+
+
+@schedule_app.command("run-now")
+def schedule_run_now(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the run record as JSON"),
+) -> None:
+    """Trigger a scheduled job immediately and print its run result."""
+    try:
+        sched = _schedule_runtime()
+        run = asyncio.run(sched.run_now(job_id))
+    except Exception as exc:
+        _schedule_fail(exc)
+    data = _schedule_safe_run(run)
+    status = str(data.get("status") or "")
+    if json_output:
+        typer.echo(json.dumps(data, ensure_ascii=False, default=str))
+    else:
+        summary = str(data.get("summary") or "")[:300]
+        lines = [
+            f"Run ID: {escape(_schedule_redacted(data.get('id'), '-'))}",
+            f"Job ID: {escape(_schedule_redacted(data.get('job_id') or job_id, '-'))}",
+            f"Status: {escape(status or '-')}",
+            f"Tokens: {escape(_schedule_redacted(data.get('total_tokens'), '0'))}",
+            f"Cost: ${escape(_schedule_redacted(data.get('cost_usd'), '0'))}",
+            f"Exit code: {escape(_schedule_redacted(data.get('exit_code'), '-'))}",
+            f"Summary: {escape(summary) if summary else '-'}",
+        ]
+        error_text = str(data.get("error") or "")
+        if error_text:
+            lines.append(f"Error: {escape(error_text[:300])}")
+        _schedule_console().print(
+            Panel(
+                "\n".join(lines),
+                title="Scheduled run result",
+                border_style="cyan" if status == "completed" else "yellow",
+                expand=False,
+            )
+        )
+    if status != "completed":
+        raise typer.Exit(code=1)
+
+
+@schedule_app.command("pause")
+def schedule_pause(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the updated job as JSON"),
+) -> None:
+    """Pause a scheduled job so it will not be triggered automatically."""
+    try:
+        sched = _schedule_runtime()
+        job = sched.pause_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if not isinstance(job, dict) or not job:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    if json_output:
+        typer.echo(json.dumps(job, ensure_ascii=False, default=str))
+        return
+    _schedule_job_panel(job, title="Job paused")
+
+
+@schedule_app.command("resume")
+def schedule_resume(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the updated job as JSON"),
+) -> None:
+    """Resume a paused scheduled job and recompute its next run time."""
+    try:
+        sched = _schedule_runtime()
+        job = sched.resume_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if not isinstance(job, dict) or not job:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    if json_output:
+        typer.echo(json.dumps(job, ensure_ascii=False, default=str))
+        return
+    _schedule_job_panel(job, title="Job resumed")
+
+
+@schedule_app.command("history")
+def schedule_history(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    limit: int = typer.Option(20, "--limit", help="Maximum number of runs to show"),
+    json_output: bool = typer.Option(False, "--json", help="Output the run history as JSON"),
+) -> None:
+    """Show persisted run history for a scheduled job."""
+    try:
+        sched = _schedule_runtime()
+        job = sched.get_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if job is None:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    try:
+        raw_runs = sched.list_runs(job_id, limit)
+    except Exception as exc:
+        _schedule_fail(exc)
+    runs = [_schedule_safe_run(run) for run in (raw_runs or [])]
+    if json_output:
+        typer.echo(json.dumps(runs, ensure_ascii=False, default=str))
+        return
+    if not runs:
+        typer.echo(f"No runs recorded for job '{redact_text(job_id)}'.")
+        return
+    table = Table(title=f"Run History: {escape(redact_text(job_id))} ({len(runs)})")
+    table.add_column("Run ID", style="cyan")
+    table.add_column("Status")
+    table.add_column("Started")
+    table.add_column("Finished")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Cost (USD)", justify="right")
+    table.add_column("Summary")
+    for run in runs:
+        summary = str(run.get("summary") or "")
+        if len(summary) > 100:
+            summary = summary[:100]
+        table.add_row(
+            escape(_schedule_redacted(run.get("id"), "-")),
+            escape(_schedule_redacted(run.get("status"), "-")),
+            escape(_schedule_redacted(run.get("started_at"), "-")),
+            escape(_schedule_redacted(run.get("finished_at"), "-")),
+            escape(_schedule_redacted(run.get("total_tokens"), "0")),
+            escape(_schedule_redacted(run.get("cost_usd"), "0")),
+            escape(summary) if summary else "-",
+        )
+    _schedule_console().print(table)
+
+
+@schedule_app.command("delete")
+def schedule_delete(
+    job_id: str = typer.Argument(..., help="Scheduled job id"),
+    json_output: bool = typer.Option(False, "--json", help="Output the deletion result as JSON"),
+) -> None:
+    """Delete a scheduled job and its persisted run history."""
+    try:
+        sched = _schedule_runtime()
+        deleted = sched.delete_job(job_id)
+    except Exception as exc:
+        _schedule_fail(exc)
+    if not deleted:
+        _schedule_fail(f"Job '{job_id}' not found.")
+    if json_output:
+        typer.echo(json.dumps({"deleted": True, "id": job_id}, ensure_ascii=False))
+        return
+    typer.echo(f"Deleted job: {redact_text(job_id)}")
+
+
+def _audit_result_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    to_dict = getattr(raw, "to_dict", None)
+    if callable(to_dict):
+        try:
+            converted = to_dict()
+            if isinstance(converted, dict):
+                return converted
+        except Exception:
+            pass
+    try:
+        from dataclasses import asdict, is_dataclass
+
+        if is_dataclass(raw) and not isinstance(raw, type):
+            return asdict(raw)
+    except Exception:
+        pass
+    if hasattr(raw, "__dict__"):
+        return {k: v for k, v in vars(raw).items() if not k.startswith("_")}
+    return {"valid": bool(raw)}
+
+
+@audit_app.command("verify")
+def audit_verify(
+    json_output: bool = typer.Option(False, "--json", help="Output the verification result as JSON"),
+) -> None:
+    """Verify the SHA-256 hash chain integrity of the local audit log."""
+    try:
+        cfg = get_settings()
+        store = SessionStore(cfg.resolved_db_path())
+        from forge_agent.core.audit import verify_audit_chain
+
+        raw_result = verify_audit_chain(store)
+        result = _audit_result_dict(raw_result)
+    except Exception as exc:
+        typer.echo(f"Error: {redact_text(str(exc) or exc.__class__.__name__)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    valid = bool(result.get("valid"))
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, default=str))
+    else:
+        total = result.get("total", result.get("total_entries", result.get("total_count", 0)))
+        checked = result.get("checked", result.get("checked_entries", total))
+        head_hash = result.get("head_hash", result.get("head", ""))
+        typer.echo(f"valid: {valid}")
+        typer.echo(f"total: {total}")
+        typer.echo(f"checked: {checked}")
+        typer.echo(f"head_hash: {redact_text(str(head_hash))}")
+        if not valid:
+            tampered_seq = result.get("tampered_seq", result.get("tampered_entry_seq"))
+            reason = result.get("reason", result.get("error", ""))
+            typer.echo(f"tampered_seq: {tampered_seq}")
+            typer.echo(f"reason: {redact_text(str(reason))}")
+    if not valid:
+        raise typer.Exit(code=1)
+
+
+@audit_app.command("export")
+def audit_export(
+    fmt: str = typer.Option("jsonl", "--format", "-f", help="Export format: jsonl | csv"),
+    output: str = typer.Option("", "--output", "-o", help="Optional output file path"),
+    event_type: str = typer.Option("", "--event-type", help="Filter by event type"),
+    session_id: str = typer.Option("", "--session-id", help="Filter by session id"),
+    actor: str = typer.Option("", "--actor", help="Filter by actor"),
+    outcome: str = typer.Option("", "--outcome", help="Filter by outcome"),
+    since: str = typer.Option("", "--since", help="Include entries at or after this ISO timestamp"),
+    until: str = typer.Option("", "--until", help="Include entries at or before this ISO timestamp"),
+    limit: int = typer.Option(100000, "--limit", help="Maximum number of entries to export"),
+) -> None:
+    """Export audit log entries as JSONL or CSV with optional filters."""
+    try:
+        clean_fmt = (fmt or "").strip().lower()
+        if clean_fmt not in {"jsonl", "csv"}:
+            raise ValueError(f"Unsupported export format '{fmt}'. Use jsonl or csv.")
+        cfg = get_settings()
+        store = SessionStore(cfg.resolved_db_path())
+        from forge_agent.core.audit import export_audit
+
+        entries = store.list_audit_entries(
+            ascending=True,
+            since=since or None,
+            until=until or None,
+            event_type=event_type or None,
+            session_id=session_id or None,
+            actor=actor or None,
+            outcome=outcome or None,
+            limit=limit,
+        )
+        content = export_audit(entries, clean_fmt)
+        if isinstance(content, bytes):
+            content = content.decode("utf-8")
+        if output:
+            path = Path(output).expanduser()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8", newline="")
+            typer.echo(f"Exported {len(entries)} audit entries to {path}")
+        else:
+            if clean_fmt == "csv":
+                # Avoid typer.echo's Windows newline translation turning the
+                # CSV module's CRLF rows into CR-CR-LF (which adds blank rows).
+                try:
+                    sys.stdout.write(content.replace("\r\n", "\n"))
+                    sys.stdout.flush()
+                except Exception:
+                    typer.echo(content, nl=False)
+            else:
+                typer.echo(content, nl=False)
+    except Exception as exc:
+        typer.echo(f"Error: {redact_text(str(exc) or exc.__class__.__name__)}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
 if __name__ == "__main__":
     app()
-

@@ -623,6 +623,7 @@ class ReviewerSubagent:
         permission_mode: str | None = None,
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
         allow_container_secrets: bool = False,
+        lsp_manager: Any = None,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
@@ -634,6 +635,9 @@ class ReviewerSubagent:
             db_parent = Path(self.store.db_path).parent
             if db_parent not in merged_deny_dirs:
                 merged_deny_dirs.append(db_parent)
+        self.deny_data_dirs = tuple(merged_deny_dirs)
+        self.allow_container_secrets = bool(allow_container_secrets)
+        self.lsp_manager = lsp_manager
         self.tools = self._build_readonly_tools()
         ws = Path(sandbox.workspace_root).resolve()
         self._policy = SecurityPolicyHook(
@@ -762,6 +766,13 @@ class ReviewerSubagent:
             sandbox=self.sandbox,
             session_id=session_id or review_id,
             run_id=run_id or review_id,
+            deny_data_dirs=self.deny_data_dirs,
+            allow_container_secrets=self.allow_container_secrets,
+            lsp_manager=(
+                self.lsp_manager
+                if self.lsp_manager is not None
+                else getattr(parent_ctx, "lsp_manager", None)
+            ),
         )
 
         total_prompt = 0
@@ -967,6 +978,7 @@ def build_reviewer_subagent_tool(
     permission_store: Any = None,
     deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     allow_container_secrets: bool = False,
+    lsp_manager: Any = None,
 ) -> Tool:
     """Expose `review_diff` as a read-only automated code review gate tool."""
     reviewer = ReviewerSubagent(
@@ -978,6 +990,7 @@ def build_reviewer_subagent_tool(
         permission_store=permission_store,
         deny_data_dirs=deny_data_dirs,
         allow_container_secrets=allow_container_secrets,
+        lsp_manager=lsp_manager,
     )
 
     async def _review_diff(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -1000,6 +1013,8 @@ def build_reviewer_subagent_tool(
                 focus_paths = list(hoff.get("changed_paths") or [])
             if not instructions and hoff.get("task_prompt"):
                 instructions = f"Worker task: {hoff['task_prompt']}"
+        if getattr(ctx, "lsp_manager", None) is not None:
+            reviewer.lsp_manager = ctx.lsp_manager
 
         report = await reviewer.review(
             diff_text=diff_text,

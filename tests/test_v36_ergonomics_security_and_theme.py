@@ -430,9 +430,9 @@ async def test_security_guard_host_csrf_and_api_token(tmp_path: Path) -> None:
         r_hdr = await client.get("/api/sessions", headers={"X-Forge-Token": "super-secret-token-v36"})
         assert r_hdr.status_code == 200
 
-        # Query param ?token= -> 200 (needed for EventSource SSE)
+        # Query param ?token= is ignored for regular /api/* (Authorization / X-Forge-Token only)
         r_qs = await client.get("/api/sessions?token=super-secret-token-v36")
-        assert r_qs.status_code == 200
+        assert r_qs.status_code == 401
 
         # Cross-origin POST rejected (CSRF guard)
         r_csrf = await client.post(

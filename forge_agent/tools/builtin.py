@@ -19,12 +19,25 @@ from typing import Any
 from forge_agent.core.events import AgentEvent, EventType
 from forge_agent.core.diagnostics import DiagnosticReport
 from forge_agent.core.diagnostics import run_diagnostics, run_fast_file_diagnostics
+from forge_agent.core.code_index import WorkspaceCodeIndex
 from forge_agent.core.ignore import iter_workspace_files
 from forge_agent.core.memory import append_memory_entry, resolve_global_memory_path
-from forge_agent.core.redaction import redact_text
+from forge_agent.core.redaction import redact_secrets, redact_text
 from forge_agent.core.repomap import build_repo_map
 from forge_agent.core.rules import match_posix_glob
-from forge_agent.core.symbols import find_callers, find_symbols, trace_symbol_impact
+from forge_agent.core.symbols import (
+    ast_fallback_hover,
+    ast_fallback_locations,
+    ast_fallback_rename_preview,
+    find_callers,
+    find_symbols,
+    identifier_at_position,
+    lsp_definition,
+    lsp_hover,
+    lsp_references,
+    lsp_rename_preview,
+    trace_symbol_impact,
+)
 from forge_agent.sandbox.base import resolve_safe_path
 from forge_agent.sandbox.local import build_scrubbed_env
 from forge_agent.tools.process_manager import get_process_manager
@@ -235,6 +248,24 @@ def _opt_int(
     return val
 
 
+def _opt_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    """Safely parse an optional boolean argument, tolerating JSON null, numbers, and string booleans."""
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "y", "on"}:
+            return True
+        if norm in {"0", "false", "no", "n", "off", ""}:
+            return False
+    return default
+
+
 async def _read_file(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     rel_path = str(args.get("path", "")).strip()
     if not rel_path:
@@ -316,13 +347,36 @@ async def _append_post_edit_diagnostics(
     result: ToolExecutionResult,
 ) -> ToolExecutionResult:
     """Attach fast diagnostics only when `error_count > 0`; clean writes keep byte-identical output."""
+    # Push freshly written content to any already-running LSP server so publishDiagnostics is current
+    # before fast diagnostics merge its cache (never spawns a new server just for a write).
+    for rel in rel_paths:
+        try:
+            mgr = getattr(ctx, "lsp_manager", None)
+            if mgr is None:
+                from forge_agent.lsp.manager import get_lsp_manager
+
+                mgr = get_lsp_manager()
+            await mgr.notify_file_changed(
+                ctx.workspace_root, rel, deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None
+            )
+        except Exception:
+            pass
     if not getattr(ctx, "post_edit_diagnostics", True):
         return result
     candidates = [p for p in rel_paths if Path(p).suffix.lower() in _POST_EDIT_SUFFIXES]
     if not candidates:
         return result
     reports = await asyncio.gather(
-        *(run_fast_file_diagnostics(ctx.workspace_root, p, timeout=1.5) for p in candidates),
+        *(
+            run_fast_file_diagnostics(
+                ctx.workspace_root,
+                p,
+                timeout=1.5,
+                lsp_manager=getattr(ctx, "lsp_manager", None),
+                deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+            )
+            for p in candidates
+        ),
         return_exceptions=True,
     )
     sections: list[str] = []
@@ -1749,7 +1803,13 @@ async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
     query = str(args.get("query", "")).strip()
     max_files = _opt_int(args, "max_files", 40, lo=1, hi=120)
     max_chars = _opt_int(args, "max_chars", 8000, lo=400, hi=30_000)
-    res = build_repo_map(ctx.workspace_root, query=query, max_files=max_files, max_chars=max_chars)
+    res = build_repo_map(
+        ctx.workspace_root,
+        query=query,
+        max_files=max_files,
+        max_chars=max_chars,
+        deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+    )
     if not res.text:
         return ToolExecutionResult(
             output="No code symbols indexed in this workspace.",
@@ -1767,6 +1827,127 @@ async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
             "files_shown": res.files_shown,
             "symbols_count": res.symbols_count,
             "truncated": res.truncated,
+        },
+    )
+
+
+async def _codebase_search(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return ToolExecutionResult(output="Error: 'query' is required.", is_error=True)
+    query = query[:1000]
+    top_k = _opt_int(args, "top_k", 8, lo=1, hi=20)
+    raw_path = str(args.get("path") or "").strip()
+    ws = ctx.workspace_root
+    try:
+        target = resolve_safe_path(ws, raw_path or ".")
+    except PermissionError as exc:
+        return ToolExecutionResult(output=f"Error: {redact_text(str(exc))}", is_error=True)
+    if not target.exists():
+        return ToolExecutionResult(
+            output=f"Error: path '{raw_path}' does not exist under the workspace.",
+            is_error=True,
+        )
+    if raw_path and raw_path != ".":
+        secret_err = _check_resolved_secret_path(target, raw_path, ctx)
+        if secret_err:
+            return ToolExecutionResult(output=secret_err, is_error=True)
+    ws_res = ws.resolve()
+    prefix = ""
+    if target != ws_res:
+        try:
+            rel_prefix = target.relative_to(ws_res).as_posix()
+        except ValueError:
+            return ToolExecutionResult(
+                output="Error: search path escapes the workspace root.", is_error=True
+            )
+        prefix = rel_prefix + ("/" if target.is_dir() else "")
+
+    def _run() -> tuple[WorkspaceCodeIndex, Any, list[Any]]:
+        idx = WorkspaceCodeIndex(
+            ws_res,
+            deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+        )
+        sync = idx.sync_incremental()
+        hits = idx.search(query, top_k=top_k, path_prefix=prefix)
+        return idx, sync, hits
+
+    try:
+        idx, sync, hits = await asyncio.to_thread(_run)
+    except Exception as exc:
+        return ToolExecutionResult(
+            output=f"Error: codebase index/search failed: {redact_text(f'{type(exc).__name__}: {exc}')[:300]}",
+            is_error=True,
+        )
+    if not hits:
+        return ToolExecutionResult(
+            output=(
+                f"[Codebase Search] query='{redact_text(query)}' — no matches "
+                f"(indexed_files={sync.indexed_files}, chunks_written={sync.chunks_written}, "
+                f"truncated={sync.truncated}). Try broader keywords or call again after editing."
+            ),
+            metadata={
+                "backend": "fts5+pagerank",
+                "query": query,
+                "path_prefix": prefix,
+                "hit_count": 0,
+                "hits": [],
+                "sync": sync.to_dict(),
+                "index_db": str(idx.index_db_path),
+                "secrets_redacted": 0,
+            },
+        )
+    header = (
+        f"[Codebase Search] query='{redact_text(query)}' hits={len(hits)} "
+        f"(backend: fts5+pagerank) indexed_files={sync.indexed_files} "
+        f"reparsed={sync.reparsed_files} truncated={sync.truncated}"
+    )
+    lines: list[str] = [header]
+    used = len(header)
+    output_truncated = False
+    secrets_redacted = 0
+    max_output = 8000
+    for i, h in enumerate(hits, start=1):
+        sym_label = h.symbol_name or "(block)"
+        head_lines = [
+            f"{i}. {h.rel_path}:{h.start_line}-{h.end_line} [{h.kind}] {sym_label} "
+            f"(score={h.score:.4f}, pagerank={h.pagerank:.4f})"
+        ]
+        if h.signature:
+            head_lines.append(f"   sig: {redact_text(h.signature)[:240]}")
+        snippet = redact_text(h.snippet)
+        snippet_line = "   " + snippet
+        entry = "\n".join([*head_lines, snippet_line])
+        if used + 2 + len(entry) > max_output:
+            remaining = max_output - used - 2 - sum(len(x) + 1 for x in head_lines) - 4
+            if remaining >= 80:
+                snippet_line = "   " + snippet[:remaining] + "…"
+                entry = "\n".join([*head_lines, snippet_line])
+                lines.append(entry)
+                used += len(entry) + 2
+            output_truncated = True
+            break
+        lines.append(entry)
+        used += len(entry) + 2
+        secrets_redacted += int(h.secrets_redacted or 0)
+    if output_truncated:
+        lines.append("... (output truncated at 8000 chars)")
+    output = "\n".join(lines)
+    if len(output) > max_output:
+        output = output[: max_output - 1] + "…"
+    return ToolExecutionResult(
+        output=output,
+        metadata={
+            "backend": "fts5+pagerank",
+            "query": query,
+            "path_prefix": prefix,
+            "top_k": top_k,
+            "hit_count": len(hits),
+            "hits": [h.to_dict() for h in hits],
+            "sync": sync.to_dict(),
+            "index_db": str(idx.index_db_path),
+            "secrets_redacted": secrets_redacted,
+            "output_truncated": output_truncated,
         },
     )
 
@@ -1862,7 +2043,13 @@ async def _lsp_diagnostics(arguments: dict[str, Any], ctx: ToolContext) -> ToolE
     except (TypeError, ValueError):
         timeout_val = 25.0
     timeout = min(60.0, max(5.0, timeout_val)) if timeout_val == timeout_val else 25.0
-    report = await run_diagnostics(ctx.workspace_root, rel_path=rel_path, timeout=timeout)
+    report = await run_diagnostics(
+        ctx.workspace_root,
+        rel_path=rel_path,
+        timeout=timeout,
+        lsp_manager=getattr(ctx, "lsp_manager", None),
+        deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+    )
     return ToolExecutionResult(
         output=report.format_text(),
         is_error=False,
@@ -1897,36 +2084,290 @@ async def _memory_write(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     )
 
 
+def _format_lsp_locations(locs: list[dict[str, Any]], header: str, max_results: int) -> str:
+    lines = [header]
+    for loc in locs[:max_results]:
+        snippet = str(loc.get("snippet") or "").strip()
+        suffix = f"  {snippet}" if snippet else ""
+        lines.append(f"- {loc.get('path')}:{loc.get('line')}:{loc.get('col')}{suffix}")
+    if len(locs) > max_results:
+        lines.append(f"... (truncated at {max_results} locations)")
+    if not locs:
+        lines.append("- (none)")
+    return "\n".join(lines)
+
+
+def _format_rename_preview(
+    preview: dict[str, Any], backend: str, old_name: str, new_name: str, *, approximate: bool = False
+) -> str:
+    approx = ", approximate AST fallback" if approximate else ""
+    lines = [
+        f"Read-only rename preview: {old_name or '<cursor>'} -> {new_name} "
+        f"(backend: {backend}{approx}; files={preview.get('file_count', 0)}, "
+        f"edits={preview.get('edit_count', 0)}; no files modified)"
+    ]
+    if not preview.get("applicable"):
+        lines.append("Rename is not applicable at this position.")
+        return "\n".join(lines)
+    for f in preview.get("files", []):
+        for e in f.get("edits", []):
+            lines.append(
+                f"- {f.get('path')}:{e.get('start_line')}:{e.get('start_col')} -> "
+                f"{e.get('new_text', new_name)}"
+            )
+    return "\n".join(lines)
+
+
 async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
     symbol = str(args.get("symbol") or "").strip()
     raw_action = str(args.get("action") or "definition").strip().lower()
     raw_mode = str(args.get("mode") or "").strip().lower()
     subpath = str(args.get("path") or ".").strip() or "."
     max_results = _opt_int(args, "max_results", 100, lo=1, hi=500)
-    if not symbol:
-        return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
+    line = _opt_int(args, "line", 0, lo=0, hi=10_000_000)
+    column = _opt_int(args, "column", 1, lo=1, hi=1_000_000)
+    new_name = str(args.get("new_name") or "").strip()
+    deny_dirs = getattr(ctx, "deny_data_dirs", ()) or None
 
     if raw_mode:
-        mode = {"definition": "definitions"}.get(raw_mode, raw_mode)
+        # Backward compatibility: mode="definition" without a cursor stays the legacy AST definitions alias.
+        mode = "definitions" if (raw_mode == "definition" and line <= 0) else raw_mode
     else:
         mode = "references" if raw_action in {"reference", "references"} else "definitions"
-    if mode not in {"definitions", "references", "all", "callers", "impact"}:
+    allowed_modes = {
+        "definitions", "references", "all", "callers", "impact",
+        "hover", "definition", "rename_preview",
+    }
+    if mode not in allowed_modes:
         return ToolExecutionResult(
-            output="Error: 'mode' must be 'definitions', 'references', 'all', 'callers', or 'impact'.",
+            output=(
+                "Error: 'mode' must be 'definitions', 'references', 'all', 'callers', 'impact', "
+                "'hover', 'definition', or 'rename_preview'."
+            ),
             is_error=True,
         )
+
+    lsp_mode = ""
+    if mode in {"hover", "definition", "rename_preview"}:
+        lsp_mode = mode
+    elif mode == "references" and line > 0:
+        lsp_mode = "references"
+    legacy_needs_symbol = (
+        mode in {"definitions", "all", "callers", "impact"}
+        or (mode == "references" and not lsp_mode)
+    )
+    if legacy_needs_symbol and not symbol:
+        return ToolExecutionResult(output="Error: 'symbol' name is required.", is_error=True)
+
+    if lsp_mode:
+        ws = ctx.workspace_root
+        try:
+            lsp_target = resolve_safe_path(ws, subpath)
+        except PermissionError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "rejected"},
+            )
+        secret_err = _check_resolved_secret_path(lsp_target, subpath, ctx)
+        if secret_err:
+            return ToolExecutionResult(
+                output=secret_err,
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "rejected"},
+            )
+        if subpath in {"", "."} or lsp_target.is_dir():
+            return ToolExecutionResult(
+                output=f"Error: mode='{mode}' requires 'path' to point to a workspace file.",
+                is_error=True,
+            )
+        if line < 1:
+            return ToolExecutionResult(
+                output=f"Error: mode='{mode}' requires a 1-based 'line' number.",
+                is_error=True,
+            )
+        if lsp_mode == "rename_preview" and not new_name:
+            return ToolExecutionResult(
+                output="Error: mode='rename_preview' requires 'new_name'.",
+                is_error=True,
+            )
+        mgr = getattr(ctx, "lsp_manager", None)
+        if mgr is None:
+            from forge_agent.lsp.manager import get_lsp_manager
+
+            mgr = get_lsp_manager()
+        try:
+            if lsp_mode == "hover":
+                hover = await lsp_hover(
+                    ws, subpath, line, column, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+                )
+                if hover is None:
+                    return ToolExecutionResult(
+                        output=f"No hover information at {subpath}:{line}:{column} (backend: lsp).",
+                        metadata={
+                            "symbol": symbol, "action": "hover", "mode": mode, "backend": "lsp",
+                            "hit_count": 0, "hover": None,
+                        },
+                    )
+                contents = redact_text(str(hover.get("contents") or ""))
+                out = (
+                    f"[Hover] {hover.get('path', subpath)}:{line}:{column} (backend: lsp)\n{contents}"
+                )
+                return ToolExecutionResult(
+                    output=out,
+                    metadata={
+                        "symbol": symbol, "action": "hover", "mode": mode, "backend": "lsp",
+                        "hit_count": 1, "hover": hover,
+                        "secrets_redacted": int(hover.get("secrets_redacted", 0) or 0),
+                    },
+                )
+            if lsp_mode in {"definition", "references"}:
+                if lsp_mode == "definition":
+                    locs = await lsp_definition(
+                        ws, subpath, line, column, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+                    )
+                else:
+                    locs = await lsp_references(
+                        ws, subpath, line, column, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+                    )
+                red_total = sum(int(loc.get("secrets_redacted", 0) or 0) for loc in locs)
+                label = "definition" if lsp_mode == "definition" else "reference"
+                header = (
+                    f"[LSP {label}] {subpath}:{line}:{column} — {len(locs)} location(s) (backend: lsp)"
+                )
+                return ToolExecutionResult(
+                    output=_format_lsp_locations(locs, header, max_results),
+                    metadata={
+                        "symbol": symbol, "action": lsp_mode, "mode": mode, "backend": "lsp",
+                        "hit_count": len(locs), "hits": locs, "secrets_redacted": red_total,
+                    },
+                )
+            preview = await lsp_rename_preview(
+                ws, subpath, line, column, new_name, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
+            )
+            old_name = symbol or identifier_at_position(
+                ws, subpath, line, column, deny_data_dirs=deny_dirs
+            )
+            return ToolExecutionResult(
+                output=_format_rename_preview(preview, "lsp", old_name, new_name),
+                metadata={
+                    "symbol": symbol, "action": "rename_preview", "mode": mode, "backend": "lsp",
+                    "applicable": bool(preview.get("applicable")),
+                    "file_count": int(preview.get("file_count", 0) or 0),
+                    "edit_count": int(preview.get("edit_count", 0) or 0),
+                    "files": preview.get("files", []),
+                    "changes": preview.get("changes", {}),
+                    "new_name": new_name,
+                    "read_only": True,
+                    "preview": preview,
+                },
+            )
+        except PermissionError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "rejected"},
+            )
+        except FileNotFoundError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "lsp"},
+            )
+        except ValueError as exc:
+            return ToolExecutionResult(
+                output=f"Error: {redact_text(str(exc))}",
+                is_error=True,
+                metadata={"symbol": symbol, "mode": mode, "backend": "lsp"},
+            )
+        except Exception as exc:
+            # No binary / circuit open / timeout / protocol error: seamlessly degrade to the AST engine.
+            reason = redact_text(f"{type(exc).__name__}: {exc}")[:220]
+            try:
+                if lsp_mode == "hover":
+                    fb = ast_fallback_hover(
+                        ws, subpath, line, column, symbol=symbol, deny_data_dirs=deny_dirs
+                    )
+                    out = (
+                        f"[Hover fallback] {fb.get('path')}:{line}:{column} "
+                        f"(backend: ast_fallback; LSP unavailable: {reason})\n{fb.get('contents', '')}"
+                    )
+                    return ToolExecutionResult(
+                        output=out,
+                        metadata={
+                            "symbol": symbol, "action": "hover", "mode": mode, "backend": "ast_fallback",
+                            "reason": reason, "hit_count": 1 if fb.get("contents") else 0,
+                            "hover": fb, "secrets_redacted": int(fb.get("secrets_redacted", 0) or 0),
+                        },
+                    )
+                if lsp_mode in {"definition", "references"}:
+                    locs = ast_fallback_locations(
+                        ws, subpath, line, column,
+                        action="references" if lsp_mode == "references" else "definition",
+                        symbol=symbol, max_results=max_results, deny_data_dirs=deny_dirs,
+                    )
+                    red_total = sum(int(loc.get("secrets_redacted", 0) or 0) for loc in locs)
+                    label = "definition" if lsp_mode == "definition" else "reference"
+                    header = (
+                        f"[LSP {label} fallback] {subpath}:{line}:{column} — {len(locs)} location(s) "
+                        f"(backend: ast_fallback; LSP unavailable: {reason})"
+                    )
+                    return ToolExecutionResult(
+                        output=_format_lsp_locations(locs, header, max_results),
+                        metadata={
+                            "symbol": symbol, "action": lsp_mode, "mode": mode, "backend": "ast_fallback",
+                            "reason": reason, "hit_count": len(locs), "hits": locs,
+                            "secrets_redacted": red_total,
+                        },
+                    )
+                preview = ast_fallback_rename_preview(
+                    ws, subpath, line, column, new_name, symbol=symbol, deny_data_dirs=deny_dirs
+                )
+                old_name = symbol or identifier_at_position(
+                    ws, subpath, line, column, deny_data_dirs=deny_dirs
+                )
+                return ToolExecutionResult(
+                    output=_format_rename_preview(preview, "ast_fallback", old_name, new_name, approximate=True),
+                    metadata={
+                        "symbol": symbol, "action": "rename_preview", "mode": mode, "backend": "ast_fallback",
+                        "reason": reason,
+                        "applicable": bool(preview.get("applicable")),
+                        "file_count": int(preview.get("file_count", 0) or 0),
+                        "edit_count": int(preview.get("edit_count", 0) or 0),
+                        "files": preview.get("files", []),
+                        "changes": preview.get("changes", {}),
+                        "new_name": new_name,
+                        "read_only": True,
+                        "approximate": True,
+                        "preview": preview,
+                    },
+                )
+            except Exception as fb_exc:
+                return ToolExecutionResult(
+                    output=f"Error: LSP unavailable ({reason}) and AST fallback failed ({fb_exc}).",
+                    is_error=True,
+                    metadata={"symbol": symbol, "mode": mode, "backend": "ast_fallback"},
+                )
 
     if mode in {"definitions", "references"}:
         action = "definition" if mode == "definitions" else "references"
         raw_hits = find_symbols(
-            ctx.workspace_root, symbol, action=action, subpath=subpath, max_results=max_results + 1
+            ctx.workspace_root,
+            symbol,
+            action=action,
+            subpath=subpath,
+            max_results=max_results + 1,
+            deny_data_dirs=deny_dirs,
         )
         truncated = len(raw_hits) > max_results
         hits = raw_hits[:max_results]
         if not hits:
             return ToolExecutionResult(
                 output=f"No {action} hits found for symbol '{symbol}' under '{subpath}'.",
-                metadata={"symbol": symbol, "action": action, "mode": mode, "hit_count": 0, "truncated": False},
+                metadata={
+                    "symbol": symbol, "action": action, "mode": mode, "hit_count": 0,
+                    "truncated": False, "backend": "ast",
+                },
             )
         header = f"Found {len(hits)}{'+' if truncated else ''} {action} hit(s) for '{symbol}':"
         lines = [header] + [f"- {h.format_line()}" for h in hits]
@@ -1936,20 +2377,34 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
             output="\n".join(lines),
             metadata={
                 "symbol": symbol, "action": action, "mode": mode,
-                "hit_count": len(hits), "truncated": truncated,
+                "hit_count": len(hits), "truncated": truncated, "backend": "ast",
             },
         )
 
     if mode == "all":
-        defs = find_symbols(ctx.workspace_root, symbol, action="definition", subpath=subpath, max_results=max_results)
-        refs = find_symbols(ctx.workspace_root, symbol, action="references", subpath=subpath, max_results=max_results)
+        defs = find_symbols(
+            ctx.workspace_root,
+            symbol,
+            action="definition",
+            subpath=subpath,
+            max_results=max_results,
+            deny_data_dirs=deny_dirs,
+        )
+        refs = find_symbols(
+            ctx.workspace_root,
+            symbol,
+            action="references",
+            subpath=subpath,
+            max_results=max_results,
+            deny_data_dirs=deny_dirs,
+        )
         combined = (defs + refs)[:max_results]
         lines = [f"Symbol summary for '{symbol}' ({len(defs)} definition(s), {len(refs)} reference(s)):"]
         lines.extend(f"- {h.format_line()}" for h in combined)
         return ToolExecutionResult(
             output="\n".join(lines),
             metadata={
-                "symbol": symbol, "action": "all", "mode": "all",
+                "symbol": symbol, "action": "all", "mode": "all", "backend": "ast",
                 "definition_count": len(defs), "reference_count": len(refs),
                 "hit_count": len(combined), "hits": [h.to_dict() for h in combined],
             },
@@ -1957,18 +2412,23 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
 
     if mode == "callers":
         cap = min(200, max_results)
-        callers = find_callers(ctx.workspace_root, symbol, max_results=cap, subpath=subpath)
+        callers = find_callers(
+            ctx.workspace_root, symbol, max_results=cap, subpath=subpath, deny_data_dirs=deny_dirs
+        )
         if not callers:
             return ToolExecutionResult(
                 output=f"No call sites found for symbol '{symbol}' under '{subpath}'.",
-                metadata={"symbol": symbol, "action": "callers", "mode": "callers", "hit_count": 0, "hits": []},
+                metadata={
+                    "symbol": symbol, "action": "callers", "mode": "callers",
+                    "hit_count": 0, "hits": [], "backend": "ast",
+                },
             )
         lines = [f"Found {len(callers)} call site(s) for '{symbol}':"]
         lines.extend(f"- {h.format_line()}" for h in callers)
         return ToolExecutionResult(
             output="\n".join(lines),
             metadata={
-                "symbol": symbol, "action": "callers", "mode": "callers",
+                "symbol": symbol, "action": "callers", "mode": "callers", "backend": "ast",
                 "hit_count": len(callers), "hits": [h.to_dict() for h in callers],
             },
         )
@@ -1983,6 +2443,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         depth=depth,
         max_nodes=max_nodes,
         subpath=subpath,
+        deny_data_dirs=deny_dirs,
     )
     return ToolExecutionResult(
         output=str(impact["text"]),
@@ -1990,6 +2451,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
             "symbol": symbol,
             "action": "impact",
             "mode": "impact",
+            "backend": "ast",
             "depth": impact["depth"],
             "test_files": impact["test_files"],
             "caller_count": len(impact["nodes"]),
@@ -2168,6 +2630,172 @@ async def _git_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionR
     )
 
 
+_BROWSER_ACTIONS: tuple[str, ...] = (
+    "open",
+    "click",
+    "fill",
+    "snapshot",
+    "console",
+    "network",
+    "screenshot",
+    "close",
+)
+_BROWSER_MAX_OUTPUT_CHARS = 8000
+_BROWSER_INSTALL_HINT = (
+    "Install Playwright with `pip install playwright` and then "
+    "`python -m playwright install chromium`."
+)
+
+
+def _browser_failure_metadata(action: str, backend: str) -> dict[str, Any]:
+    return {
+        "action": action,
+        "ok": False,
+        "backend": backend,
+        "secrets_redacted": 0,
+        "blocked_requests": 0,
+    }
+
+
+async def _browser_inspect(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
+    """Route the 8 local-only browser actions to the shared BrowserSessionManager."""
+    raw_action = str(args.get("action") or "").strip().lower()
+    safe_raw_action = redact_text(raw_action)[:64]
+    if raw_action not in _BROWSER_ACTIONS:
+        return ToolExecutionResult(
+            output=(
+                f"Error: 'action' must be one of {', '.join(_BROWSER_ACTIONS)} "
+                f"(got '{safe_raw_action or '(empty)'}')."
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(safe_raw_action, "invalid_arguments"),
+        )
+    action = raw_action
+
+    url = str(args.get("url") or "").strip()
+    selector = str(args.get("selector") or "").strip()
+    raw_text = args.get("text")
+    text = "" if raw_text is None else str(raw_text)
+    timeout_ms = _opt_int(args, "timeout_ms", 5000, lo=250, hi=30000)
+    full_page = _opt_bool(args, "full_page", False)
+
+    if action == "open" and not url:
+        return ToolExecutionResult(
+            output=(
+                "Error: action='open' requires a non-empty local 'url' "
+                "(e.g. 'http://127.0.0.1:8000/' or 'http://localhost:3000/')."
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "invalid_arguments"),
+        )
+    if action in {"click", "fill"} and not selector:
+        return ToolExecutionResult(
+            output=f"Error: action='{action}' requires a non-empty CSS 'selector'.",
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "invalid_arguments"),
+        )
+
+    # Lazy import keeps builtin tooling importable even when the optional browser module is absent.
+    try:
+        from forge_agent.core.browser_session import (
+            BrowserPolicyError,
+            BrowserUnavailableError,
+            get_browser_manager,
+        )
+    except ImportError as exc:
+        return ToolExecutionResult(
+            output=(
+                f"Error: browser automation is unavailable ({redact_text(str(exc))[:200]}). "
+                f"{_BROWSER_INSTALL_HINT}"
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_unavailable"),
+        )
+
+    session_key = f"{ctx.session_id}:{ctx.run_id}"
+    try:
+        result = await get_browser_manager().execute(
+            session_key,
+            action,
+            workspace_root=ctx.workspace_root,
+            url=url,
+            selector=selector,
+            text=text,
+            timeout_ms=timeout_ms,
+            full_page=full_page,
+        )
+    except asyncio.CancelledError:
+        raise
+    except BrowserPolicyError as exc:
+        return ToolExecutionResult(
+            output=f"Error: {redact_text(str(exc))}",
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_policy_denied"),
+        )
+    except BrowserUnavailableError as exc:
+        return ToolExecutionResult(
+            output=(
+                f"Error: browser automation is unavailable: {redact_text(str(exc))}. "
+                f"{_BROWSER_INSTALL_HINT}"
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_unavailable"),
+        )
+    except Exception as exc:
+        return ToolExecutionResult(
+            output=(
+                f"Error: browser_inspect action='{action}' failed: "
+                f"{redact_text(f'{type(exc).__name__}: {exc}')[:500]}"
+            ),
+            is_error=True,
+            metadata=_browser_failure_metadata(action, "browser_error"),
+        )
+
+    if not isinstance(result, dict):
+        result = {
+            "ok": False,
+            "error": f"unexpected browser result type: {type(result).__name__}",
+        }
+    ok = bool(result.get("ok", False))
+    try:
+        secrets_redacted = max(0, int(result.get("secrets_redacted") or 0))
+    except (TypeError, ValueError):
+        secrets_redacted = 0
+    blocked_requests = result.get("blocked_requests", 0)
+    if blocked_requests is None:
+        blocked_requests = 0
+
+    try:
+        rendered = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        rendered = json.dumps(
+            {"ok": ok, "error": "browser result could not be serialized"},
+            ensure_ascii=False,
+            indent=2,
+        )
+    # Defense in depth: the session layer redacts too; redact_text is idempotent, so only
+    # any residual credential patterns (if a session ever misses one) increase the count.
+    rendered, residual_redacted = redact_secrets(rendered)
+    total_redacted = secrets_redacted + int(residual_redacted)
+    if len(rendered) > _BROWSER_MAX_OUTPUT_CHARS:
+        notice = f"\n... [truncated at {_BROWSER_MAX_OUTPUT_CHARS} chars]"
+        rendered = rendered[: _BROWSER_MAX_OUTPUT_CHARS - len(notice)] + notice
+
+    raw_backend = result.get("backend")
+    backend = str(raw_backend) if raw_backend else ("playwright" if ok else "browser_error")
+    return ToolExecutionResult(
+        output=rendered,
+        is_error=not ok,
+        metadata={
+            "action": action,
+            "ok": ok,
+            "backend": backend,
+            "secrets_redacted": total_redacted,
+            "blocked_requests": blocked_requests,
+        },
+    )
+
+
 def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -2289,6 +2917,37 @@ def build_default_registry() -> ToolRegistry:
                 },
             },
             handler=_repo_map,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="codebase_search",
+            description=(
+                "Hybrid codebase search over an incremental SQLite index: AST/regex code chunks + "
+                "FTS5 BM25 keyword recall (English and Chinese) fused with symbol-graph PageRank "
+                "centrality. Automatically re-indexes changed files; secret files are never indexed. "
+                "Returns ranked file:line ranges, symbols, scores, and redacted code snippets."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Natural-language concept question or symbol/keyword query.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional relative directory or file prefix to scope the search.",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "description": "Max ranked code chunks to return (1..20, default 8).",
+                    },
+                },
+                "required": ["query"],
+            },
+            handler=_codebase_search,
             read_only=True,
         )
     )
@@ -2452,9 +3111,13 @@ def build_default_registry() -> ToolRegistry:
         Tool(
             name="code_symbols",
             description=(
-                "AST-backed IDE symbol navigation & impact graph: locate definitions ('definition' or "
-                "mode='definitions'), usages (action='references' or mode='references'), exact call sites "
-                "(mode='callers'), or 2-hop cross-file caller impact + related test files (mode='impact')."
+                "IDE symbol navigation & impact graph (real LSP + AST fallback): locate definitions "
+                "('definition' or mode='definitions'), usages (action='references' or mode='references'), "
+                "exact call sites (mode='callers'), or 2-hop cross-file caller impact + related test files "
+                "(mode='impact'). For file-level semantic queries pass 'path' to a file plus 1-based 'line' "
+                "and 'column': mode='hover' (type signature), mode='definition', mode='references', or "
+                "mode='rename_preview' with 'new_name' (read-only preview, never edits files). Falls back to "
+                "the AST engine when no LSP server is installed or the circuit breaker is open."
             ),
             parameters={
                 "type": "object",
@@ -2466,8 +3129,27 @@ def build_default_registry() -> ToolRegistry:
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["definitions", "references", "all", "callers", "impact"],
-                        "description": "Query mode: 'callers' lists call sites with scope; 'impact' traces multi-hop callers and related tests.",
+                        "enum": [
+                            "definitions", "references", "all", "callers", "impact",
+                            "hover", "definition", "rename_preview",
+                        ],
+                        "description": (
+                            "Query mode: 'callers' lists call sites with scope; 'impact' traces multi-hop callers "
+                            "and related tests; 'hover'/'definition'/'references'/'rename_preview' use the real "
+                            "LSP backend at 'path'+'line'+'column' (AST fallback if unavailable)."
+                        ),
+                    },
+                    "line": {
+                        "type": "integer",
+                        "description": "1-based line number for LSP modes (hover/definition/references/rename_preview).",
+                    },
+                    "column": {
+                        "type": "integer",
+                        "description": "1-based column number for LSP modes (default 1).",
+                    },
+                    "new_name": {
+                        "type": "string",
+                        "description": "New identifier for mode='rename_preview' (read-only preview).",
                     },
                     "depth": {
                         "type": "integer",
@@ -2490,7 +3172,7 @@ def build_default_registry() -> ToolRegistry:
                         "description": "Optional max symbol hits to return (1..500, default 100).",
                     },
                 },
-                "required": ["symbol"],
+                "required": [],
             },
             handler=_code_symbols,
             read_only=True,
@@ -2543,6 +3225,58 @@ def build_default_registry() -> ToolRegistry:
             },
             handler=_git_inspect,
             read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="browser_inspect",
+            description=(
+                "Interactive local-only browser self-check for frontend debugging (headless Playwright). "
+                "Only http(s) URLs on localhost / 127.0.0.1 / [::1] are allowed; external hosts, cloud "
+                "metadata and file:// URLs are denied, and cross-origin subresources are blocked. "
+                "Actions: 'open' navigates to a local URL and starts capturing console errors/warnings/logs "
+                "and failed network requests (status>=400); 'snapshot' returns a compact redacted summary of "
+                "visible interactive elements; 'click' clicks a CSS selector; 'fill' types 'text' into a CSS "
+                "selector; 'console' returns captured console entries; 'network' returns failed requests with "
+                "sensitive headers scrubbed; 'screenshot' saves a PNG under .forge/browser_shots and returns "
+                "path, dimensions and SHA-256; 'close' closes the session browser context."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "click", "fill", "snapshot", "console", "network", "screenshot", "close"],
+                        "description": "Browser action to perform.",
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Local http(s) URL for action='open' (default '').",
+                    },
+                    "selector": {
+                        "type": "string",
+                        "description": "CSS selector for action='click' or 'fill' (default '').",
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Text to type into 'selector' for action='fill' (may be empty; default '').",
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Per-action timeout in milliseconds (250..30000, default 5000).",
+                        "minimum": 250,
+                        "maximum": 30000,
+                        "default": 5000,
+                    },
+                    "full_page": {
+                        "type": "boolean",
+                        "description": "For action='screenshot', capture the full scrollable page (default false).",
+                    },
+                },
+                "required": ["action"],
+            },
+            handler=_browser_inspect,
+            read_only=False,
         )
     )
     registry.register(build_web_fetch_tool())

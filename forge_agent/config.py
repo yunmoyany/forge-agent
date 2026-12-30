@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     forge_tenant_tpm_limit: int = Field(default=2_000_000, ge=1000)
     forge_otlp_endpoint: str = Field(default="")
     forge_api_token: str = Field(default="", repr=False)
+    forge_tenant_daily_cost_usd: float = Field(default=0.0, ge=0.0)
     forge_allowed_hosts: str = Field(default="")
 
     # Persistence

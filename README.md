@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/yunmoyany/forge-agent/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-v0.62.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
+[![Version](https://img.shields.io/badge/version-v0.70.0-18181b.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![Tests](https://img.shields.io/badge/tests-pytest-059669.svg)](tests/)
 [![Desktop](https://img.shields.io/badge/desktop-Tauri%202%20(Win%20%2F%20Linux)-c96442.svg)](https://github.com/yunmoyany/forge-agent/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
@@ -10,9 +10,82 @@
 > **Observable, Sandboxed, HITL-Safe Coding & Debug AI Agent Harness**  
 > 不依赖重型黑盒框架，从零手写的生产级 Python AI Agent 运行底座、多模型供应商管理、深浅色可观测 Web 工作台与跨平台桌面客户端（Tauri 2）。
 
-[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
+[开发路线与任务清单](docs/ROADMAP.md) · [系统架构文档](docs/ARCHITECTURE.md) · [v0.70 发布就绪报告](docs/V70_RELEASE_READINESS.md) · [v0.69 Harbor 成对消融报告](docs/EVAL_HARNESS_ABLATION_V69.md) · [v0.69 本地定位对比](docs/EVAL_V69_LOCALIZATION.md) · [Terminal-Bench 30 题实测 (28/30 = 93.3%)](docs/EVAL_TERMINAL_BENCH_30.md) · [v0.55 桌面端验收记录](docs/DESKTOP_ACCEPTANCE_V55.md) · [v0.53 真实工单评测](docs/EVAL_V53.md) · [v0.52 缓存报告](docs/CACHE_V52.md) · [下载桌面端安装包 (Releases)](https://github.com/yunmoyany/forge-agent/releases) · [桌面端构建说明](desktop/README.md)
 
 ---
+
+## v0.70.0 发布前收口与 v1.0.0 就绪门禁
+
+对 v0.63 → v0.69 全部交付做发布前收口：新增零 LLM、零外呼的发布就绪门禁脚本 `scripts/verify_v70_release.py` 与 [V70_RELEASE_READINESS.md](docs/V70_RELEASE_READINESS.md)，6 处版本清单同步为 `0.70.0`。
+
+- **发布就绪门禁**：`python scripts/verify_v70_release.py --expected-version 0.70.0 --check-collect` 实跑 **103 passed / 0 failed**（退出码 0），覆盖版本一致性、关键交付文件、文档卫生、分支与未提交文件并集秘密扫描（`.env` 真实值、`sk-`、`ghp_`、`AKIA`、私钥块、发布文档双大括号）与本机个人 `Users` 目录路径扫描（全部 0 命中，且 `scanned > 0`）与 live 收集数 `154/522（368 deselected）`。
+- **真 API 回归**：在 v0.69.0 树上复验 v0.68 真 API 套件 **4 passed in 16.46s**（无 429 无重试）；v0.70.0 未新增 pytest 题目，真 API 题库保持 154 题。
+- **v1.0.0 遗留门禁**：154 题 `suite="live"` 单次连续大通关未完成（`tx4c4g` 缺少 `playwright`/`aiohttp` 且与 Harbor 消融资源冲突，见 [EVAL_V69_FULL_LIVE.md](docs/EVAL_V69_FULL_LIVE.md)）；哈希链尾部截断/尾部重算固有观察项、`redaction.py` 自由文本通用 `token=`/`secret=` 观察项、Harbor 样本 `nginx-request-logging` 回归待定位、定位对比样本较小等均已登记于发布就绪报告第 4 节。
+- **分支状态**：未 push、未合并到 `main`、未打 tag、未提交 `.env`。
+
+## v0.69.0 Harness 成对消融实证、定向定位对比与白皮书预汇编
+
+在腾讯云 `tx4c4g` 零宿主挂载隔离 Docker 环境完成 15 题 × 2 档（`baseline_react` vs `full_harness`）Harbor 成对消融，并在本地以真实阿里云 API 完成 6 题 × 2 臂定位对比；同步更新系统架构与路线文档，为 v1.0.0 发布做准备。
+
+- **Harbor 成对消融**（15 题分层抽样，冻结模型 `deepseek-v4.1-flash-1214`，同预算 `max_steps=80`、`max_token_budget=0`、`tool_output_max_chars=16000`，`-n 3 --n-concurrent-agents 2`，零宿主挂载隔离）：`baseline_react` 与 `full_harness` 均为 **13/15（86.7%）**，净增益 0 题；**FIXED 1 题**（`db-wal-recovery`），**REGRESSED 1 题**（`nginx-request-logging`），BOTH_PASS 12 题，BOTH_FAIL 1 题（`extract-elf`）。`full_harness` KV-Cache 命中率 **95.56% vs 94.70%**（+0.86pp），有效 Token **331,021 vs 335,076**（-1.2%），估算总费用 **$0.1250 vs $0.1276**（-2.0%），单成功成本 **$0.009615 vs $0.009815**（-2.0%），平均步数 15.73 vs 15.47，平均耗时 93.61s vs 85.08s；两档 0 异常终止 / 0 Agent 超时 / 0 预算触顶 / 0 缺失 trial。留档汇总与报告零凭据泄露扫描 0 命中。详见 [EVAL_HARNESS_ABLATION_V69.md](docs/EVAL_HARNESS_ABLATION_V69.md) 与 [docs/eval_v69/](docs/eval_v69/) 原始脱敏汇总。
+- **本地定位对比**（6 题 × 2 臂，真实阿里云 API，`temperature=0.0`，`max_steps=6`，同一只读工作区快照）：`grep_only`（`grep_search` + `read_file`）**6/6**；`code_intel`（`codebase_search` + `repo_map` + `code_symbols` + `read_file`）**6/6**（`code_index` 重构与口径收紧后重跑结果，`q5_codebase_search_handler` 已恢复为 3 步正确命中）。新口径下两臂首轮工具输出命中率均 100%（仅检查第 1 步成功工具输出、路径须为规范相对路径）；`grep_only` 平均 3.17 步 / 20,070 Prompt Tokens，`code_intel` 平均 3.17 步 / 21,438 Prompt Tokens（+6.8%，平均工具调用 3.33 vs 3.50 少 4.8%，估算费用 +1.25% 基本持平）。如实披露：`code_intel` 正确率追平并在 `q3`/`q4`/`q5` 更省，但整体 Token 与耗时未占优。详见 [EVAL_V69_LOCALIZATION.md](docs/EVAL_V69_LOCALIZATION.md)。
+- **全量 154 题单次连续大通关**：live 题库收集 **154/522（368 deselected）** 不变；单次连续全量实测**未完成**，具体原因（`tx4c4g` venv 缺少 `playwright`/`aiohttp`、与 Harbor 消融资源冲突、时长与配额风险）与已完成真实证据登记于 [EVAL_V69_FULL_LIVE.md](docs/EVAL_V69_FULL_LIVE.md)，列为 v1.0.0 发布门禁，不计入 v0.69.0 已完成指标。
+- **回归与文档**：v0.68 真 API 回归在 v0.69.0 树上复验 **4 passed in 16.46s**（无 429 无重试）；6 处版本号同步为 `0.69.0`；[ARCHITECTURE.md](docs/ARCHITECTURE.md) 增补 v0.63 → v0.69 架构与实证数字；README 与 ROADMAP 同步。
+
+## v0.68.0 企业级哈希链审计日志、Bearer 鉴权与远程守护模式
+
+新增防篡改哈希链审计账本（`forge_agent/core/audit.py`）、可选 Bearer 鉴权与租户日费用配额、远程 SSE CLI 客户端（`forge_agent/core/remote_client.py`），并接入 SQLite、REST、CLI 与真实云端 `@pytest.mark.live` 题库（**150 → 154 题**）：
+
+- **防篡改审计链**：`record_audit_event` 以 `SHA-256(prev_hash + canonical_json)` 逐条链接写入，`verify_audit_chain` 重算全链并把任何事后篡改精准定位到 `seq`；支持 JSONL / CSV 导出，CSV 对以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前置单引号，防 Excel/Sheets 公式注入；导出与落库前统一脱敏。
+- **SQLite 审计账本**：`SessionStore` 新增 `audit_log` 表，提供低层单事务原子追加（防并发分叉）、按时间/事件类型/会话分页查询与当日费用汇总；`detail_json` 入库前强制 `redact_value()`。
+- **Bearer 鉴权与日费用配额**：`forge_agent/config.py` 新增 `forge_api_token` 与 `forge_tenant_daily_cost_usd`；启用 `FORGE_API_TOKEN` 后除 `/api/health` 最小存活外的全部 `/api/*` 强制 `hmac.compare_digest` Bearer 校验，未配置时保持本机零配置兼容；超出租户日费用配额的新请求返回 HTTP 429，不产生新的 LLM 费用。
+- **REST、审计埋点与 CLI 远程模式**：新增 `GET /api/audit`、`GET /api/audit/verify`、`GET /api/audit/export?format=jsonl|csv`；在 `approval_decided`、`policy_denied`、`file_mutated`、`mcp_policy_changed`、`handoff_adopted`、`ci_gate_result`、`run_completed`、`quota_exceeded` 关键事件写入审计链；新增 `RemoteForgeClient`（SSE 流式事件、SSRF/TLS 校验、Bearer 鉴权、断线清晰报错），CLI 支持 `forge run --remote`（`FORGE_REMOTE_URL` + `FORGE_API_TOKEN`）及 `forge audit verify | export`。
+- **真 API 验收**：新增 `tests/test_live_api_v68_audit_auth_and_remote.py` 4 道真实阿里云 API 验收题（真实会话审计链与篡改 `seq` 定位、Bearer 401/放行与日配额 429、带 Token 的远程 SSE 流式真实 LLM 任务、CSV 公式注入转义与 JSONL/脱敏导出），题库 **150 → 154 题**；本地真阿里云 API 验收结果：v68 整文件实现阶段两轮 **4 passed in 14.28s** / **4 passed in 21.24s**、最终独立复验 **4 passed in 16.99s**（实现阶段首跑逐题：01=4.45s、02=1.32s、03=2.25s、04=10.50s）；回归 v67 **4 passed in 53.50s**、v66 **4 passed in 86.61s**、v65+v64+v63 **12 passed in 136.83s**、v62 **4 passed in 69.14s**、v58 **4 passed in 58.11s**（1 条测试线程 GBK 解码 warning，不影响通过）；回归累计 **32 passed / 421.18s**；live 收集 **154/522（368 deselected）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
+
+## v0.67.0 持久化定时自治调度器与后台作业引擎（Scheduler）
+
+新增零外部 Redis/Celery 依赖的 SQLite 持久化定时调度引擎（`forge_agent/core/scheduler.py`），支持无人值守运行 `recipe` / `ci_review` / `prompt` 作业，并接入持久化历史、CLI、REST、Web UI 与真实云端 `@pytest.mark.live` 题库（**146 → 150 题**）：
+
+- **Cron 与调度引擎**：`CronSchedule` 实现标准 5 字段 Cron 解析与下次触发计算（跨天/跨月/步长/周几边界）；`JobScheduler` 提供后台协程调度、单次立即执行与 `JobRunOutcome` 结果模型，并导出 `SchedulerError`、`ScheduleValidationError`、`JobNotFoundError` 异常体系。
+- **SQLite 持久化与安全红线**：`SessionStore` 扩展 `scheduled_jobs` / `job_runs` 表及完整 CRUD（外键级联）；`summary`/`error` 落库前强制 `redact_text()` 脱敏；定时作业 `permission_mode` 仅允许 `strict` / `default` / `auto`（拒绝 `turbo`），`ci_review` 作业强制纯只读。
+- **预算熔断、互斥与恢复**：触发前汇总当日 `job_runs` 费用，达到 `daily_budget_usd` 直接记录 `budget_blocked` 且 **0 次 LLM 调用**；同一 `job_id` 已有 `running` 时记录 `skipped_overlap` 防重入；调度器启动时将遗留 `running` 作业标记为 `failed`（`interrupted_on_restart`），避免重启后永久锁死。
+- **CLI、REST 与定时自动化面板**：新增 `forge schedule add | list | run-now | pause | resume | history | delete`；新增 `/api/schedules` CRUD、`POST /api/schedules/{id}/run-now`、`GET /api/schedules/{id}/runs`；`FORGE_ENABLE_SCHEDULER=true` 时应用 `lifespan` 可选启动调度协程；Web UI 新增「定时自动化」面板展示下次触发时间、最近状态、单次费用与立即触发/暂停操作。
+- **真 API 验收**：新增 `tests/test_live_api_v67_autonomous_scheduler.py` 4 道真实阿里云 API 验收题（Cron 与 `run_now` 只读 `ci_review`、预算熔断/并发互斥/重启回收/拒绝 `turbo`、只读 `prompt` 作业与脱敏、CLI/REST 全生命周期与越界 403），题库 **146 → 150 题**；本地真阿里云 API 验收结果：v67 整文件实现阶段 **4 passed in 49.11s**、最终独立复验 **4 passed in 43.13s**；回归 v66 **4 passed in 72.48s**、v65+v64+v63 **12 passed in 133.70s**、v62 **4 passed in 64.83s**、v58 **4 passed in 52.21s**（1 条测试线程 GBK 解码 warning，不影响通过）；回归累计 **28 passed / 366.35s**；live 收集 **150/518（368 deselected）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
+
+## v0.66.0 统一插件包体系与安全审计门禁（Plugin Bundles）
+
+新增声明式插件包引擎（`forge_agent/core/plugins.py`：`PluginManifest`、`PluginSecurityAudit`、`PluginManager`、`verify_plugin_directory`），以 `forge-plugin.json` 将 Skills/Modes/Commands/Recipes/Post-Hooks/MCP Servers 打包分发，并接入 CLI、REST、Web UI 与真实云端 `@pytest.mark.live` 题库（**142 → 146 题**）：
+
+- **清单与安全审计门禁**：`PluginManifest` 校验 `schema_version`/`id`/`name`/`version`/`description`/`author` 与 `components`；强制 `id` 匹配 `^[a-z0-9][a-z0-9_-]{0,48}$`；`verify_plugin_directory` 拒绝路径穿越、符号链接、`.env`/`.pem`/`.key`/私钥等敏感文件与 zip-slip 解压逃逸；插件 `post_hooks` 过 `SecurityPolicyHook.DENY_COMMAND_PATTERNS` 与秘钥引用/硬编码密钥扫描，命中高危直接拒装；插件 `mcp_servers` 默认强制覆写 `policy="require_approval"`（除非管理员显式覆盖），杜绝第三方插件静默免审批外部执行。
+- **启停挂载与优先级**：`PluginManager` 支持发现/安装/校验/启停/卸载，启用状态原子落盘 `<data_dir>/plugins.json`（同目录临时文件 + `0o600` + `os.replace()`）；Skills、Modes、Commands、Recipes、Post-Hooks 通过 `extra_plugin_dirs` 自动挂载，严格保持「工作区 > 已启用插件 > 全局内置」优先级，禁用插件后其组件立即摘除。
+- **CLI、REST 与插件中心**：新增 `forge plugin list | install | verify | enable | disable | remove`；新增 `GET /api/plugins`、`POST /api/plugins/install`、`POST /api/plugins/{id}/toggle`、`DELETE /api/plugins/{id}`、`POST /api/plugins/verify`；Web UI 扩展中心新增插件包面板，展示插件版本、组件数、安全审计徽章及启停/卸载操作，零内联 `onclick`、全 `esc` 转义、零外部 CDN。
+- **真 API 验收**：新增 `tests/test_live_api_v66_plugin_bundles.py` 4 道真实阿里云 API 验收题（插件安装/校验与真 LLM 使用 Skill/Command、恶意插件安全拦截与 MCP 策略收紧、插件 Recipe 端到端执行、REST 全生命周期与 Web UI XSS 检查），题库 **142 → 146 题**；本地真阿里云 API 验收结果：v66 整文件 **4 passed in 80.39s**；回归 v65+v64+v63 **12 passed in 130.20s**、v62 **4 passed in 72.78s**、v58 **4 passed in 61.32s**（1 条测试线程 GBK 解码 warning，不影响通过）；累计 **24 passed / 344.69s**；live 收集 **146/514（368 deselected）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
+
+## v0.65.0 交互式前端浏览器自查与多模态调试工具
+
+新增按会话懒启动复用的受限异步浏览器引擎（`forge_agent/core/browser_session.py`）与统一工具 `browser_inspect`，让 Agent 在调试本地前端时能够交互操作页面、读取 Console/Network 报错并结合截图完成多模态自查，真实云端 `@pytest.mark.live` 题库由 **138 → 142 题**：
+
+- **localhost-only 浏览器会话**：基于可选依赖 `playwright.async_api`，缺少 Playwright 时优雅降级并返回清晰安装指引；URL 硬白名单仅允许 `http(s)://localhost`、`127.0.0.1`、`[::1]`，拒绝内嵌 `user:pass@` 与反斜杠，且通过 `page.route("**/*", ...)` 拦截所有非同源导航与子资源请求，阻止公网/内网/云元数据 SSRF 与重定向跳出同源，不携带宿主 Cookie。强制 headless 与 `--disable-dev-shm-usage`，使用脱敏子进程环境及进程树/Job Object 清理，全局最多 2 个上下文、单会话空闲 180 秒自动回收。
+- **单工具 8 动作 `browser_inspect`**：统一以 `action` 路由 `open | click | fill | snapshot | console | network | screenshot | close`；`open` 自动采集 Console（error/warn/log，环形缓冲上限 200 条）与 Network（仅 status ≥ 400 或请求失败，上限 100 条）；`click`/`fill` 返回动作后新增错误与失败请求摘要；`snapshot` 输出 ≤ 8,000 字符的可见交互元素摘要；`console`/`network` 自动剥离 `Authorization`/`Cookie` 请求头；所有外部内容统一经 `redact_secrets()` 脱敏并记录 `secrets_redacted`。
+- **截图自查与安全门控**：`screenshot` 仅写入 `<workspace>/.forge/browser_shots/<session_key>_<ts>.png`（计数按 `session_id:run_id` 持久保存于 `.forge/browser_shots/.counts.json`），单会话最多 10 张，返回相对路径、宽高与 SHA-256；`SecurityPolicyHook` 对非本地 URL 一律 `DENY`，`click`/`fill` 在 Plan 模式 `DENY`、Default 模式 `REQUIRE_APPROVAL`，其余动作遵循只读/审批策略并支持用户 `permission_store` 规则；`browser_inspect` 纳入会话级工具注册表冻结，KV-Cache 静态前缀 0 击穿。
+- **生命周期清理与验收**：会话结束或取消时在 `finally` 中关闭关联浏览器上下文与子进程，应用 `lifespan` 关闭时执行 `await browser_manager.close_all()`；新增 `tests/test_live_api_v65_interactive_browser_debug.py` 4 道真实阿里云 API 验收题（SSRF/权限矩阵、前端 Console/Network 排错修复、输出脱敏与请求头剥离、生命周期清理与 KV-Cache 冻结）。本地真阿里云 API 验收结果：新增用例整文件 **4 passed in 86.92s**；最终回归（v65/v64/v63）**12 passed in 132.85s**、v58 **4 passed in 47.37s**、v62 **4 passed in 64.35s**（累计 **20 passed / 244.57s**）；`pytest --collect-only -q -m live` 题库 **138 → 142 题（收集 142/510）**（仅本地真阿里云 API 验收，未推送、未合并、未做腾讯云 `tx4c4g` 复验）。
+
+## v0.64.0 混合代码库索引与 PageRank 符号图谱
+
+新增零外部向量库依赖的增量代码库混合索引引擎（`forge_agent/core/code_index.py`），把 AST/多语言分块、SQLite FTS5 BM25、符号引用图 PageRank 与可选 Embedding RRF 融合接入只读工具 `codebase_search`、`repo_map`、Explorer 子代理与 REST，真实云端 `@pytest.mark.live` 题库由 **134 → 138 题**：
+
+- **独立 SQLite 索引库**：落盘于 `<data_dir>/indexes/<sha1(workspace)[:16]>.db`（WAL + `busy_timeout=5000`），绝不污染主会话库 `forge.db`；入库前硬拦截 `.env*`/`.pem`/`.key`/`id_rsa*`/`.aws/credentials`/`.docker/config.json`、数据目录控制文件、软链接逃逸与二进制文件；`indexed_files` / `code_chunks` / `symbol_edges` 与外部内容 FTS5 触发器事务同步，单文件变更增量重解析并清理已删除文件。
+- **多语言分块与图谱排序**：Python 用 AST 抽取顶层函数、类与方法精确起止行；JS/TS/Go/Rust/Java/Markdown 按正则定义边界 + 80 行滑窗（步长 60）分块；基于文件 `import` 与符号引用构造有向图，运行 20 轮阻尼系数 0.85 的 PageRank 写入 `indexed_files.pagerank`，`build_repo_map` 在索引存在时按 PageRank 文件中心度排序。
+- **双语 RRF 混合检索**：FTS5 BM25 安全转义查询 + 中文 2/3-gram 切分与 LIKE 加权回退；词法 RRF 基础分 `1/(60+r_lex)` 经精确符号/短语/多词覆盖率加权后乘 `(1 + 0.15·pr_norm)` 有界 PageRank 增益（替代早期线性叠加的 PageRank 加项）并与向量 RRF 通道融合，支持 `update_embeddings` 写入归一化向量与 `query_embedding` 余弦通道；所有 snippet ≤ 600 字符并强制 `redact_secrets()` 脱敏。
+- **工具、权限与接口**：新增只读工具 `codebase_search`（`query`/`path`/`top_k`），自动快速增量同步并输出 `file:start-end`、符号、分数、PageRank 与脱敏片段；加入 `SecurityPolicyHook` 只读集合、用户 DENY 规则与 Explorer 只读工具集；新增 `POST /api/workspace/index/rebuild`、`GET /api/workspace/index/status`、`GET /api/workspace/search/semantic`（越界/秘钥路径 403、缺失 404、空查询 400）。同时修复 v0.63.0 审查发现的 5 处 P1 与 2 处 P2 隐患（半开熔断探测释放、hover 超时降级、驱逐/回收竞态与诊断等待器唤醒、工作区根路径与 `deny_data_dirs` 透传、会话级 LSPManager 注入、`clientInfo.version` 动态版本、`prepareRename` 缺失回退与保留服务端 `newText`）。阿里云 `deepseek-v4.1-flash-1214` 本地真 API 实测 **4/4 PASSED**，v63/v58 既有 live 回归 **8/8 PASSED**。
+
+## v0.63.0 真 LSP 协议客户端与多语言语义引擎
+
+新增零重型依赖的纯 Python 异步 LSP JSON-RPC 2.0 引擎（`forge_agent/lsp/client.py`、`forge_agent/lsp/manager.py`），把真实多语言语义能力接入符号工具、诊断、REST 与 Web 工作台，真实云端 `@pytest.mark.live` 题库由 **130 → 134 题**：
+
+- **标准 `Content-Length` 帧客户端（`StdioLSPClient`）**：严格按 LSP 规范解析头部与 UTF-8 JSON 帧（单帧上限 16 MiB，超限安全丢弃并重启连接）；仅真正 Response 解析 `_pending[id]`，对服务端主动请求（`workspace/configuration` 等）返回合规结果且不劫持客户端请求 id；`publishDiagnostics` 按 URI 缓存并唤醒等待器；`didOpen`/`didChange`/`didSave` 版本同步；`hover` / `definition` / `references` / `prepareRename`+`rename` 只读预览（外部 1-based 行列在边界转 LSP 0-based）；`build_scrubbed_env()` + 进程组/Job Object + `kill_process_tree()` 清理。
+- **多语言管理器（`LSPManager`）**：按 `(workspace, language)` 懒启动复用，复用 `MCPCircuitBreaker`（连续 3 次失败/超时熔断 60s，后续毫秒级降级回 AST）；`max_active_servers=3` LRU 驱逐与 `idle_ttl_s=600` 空闲回收；`definition`/`references` 过滤工作区外与秘钥路径，`rename_preview` 严格拒绝工作区外/秘钥目标；hover 与诊断输出统一 `redact_secrets()` 脱敏并记录 `secrets_redacted`。
+- **工具、诊断与工作台**：`code_symbols` 向后兼容扩展 `mode="hover" | "definition" | "references" | "rename_preview"` 及 `line`/`column`/`new_name` 参数，`metadata["backend"] = "lsp" | "ast_fallback"`；`run_diagnostics` / `run_fast_file_diagnostics` 优先合并 LSP `publishDiagnostics` 缓存并回退原 AST/CLI；四个写盘工具成功后经 `notify_file_changed` 推送新版本；新增 `GET /api/lsp/servers`、`GET /api/workspace/lsp/hover`（越界/秘钥 403、缺失 404、非法行列 400）、`POST /api/lsp/restart`，`/api/doctor` 与 Web UI「环境与安全」展示已探活 LSP 语言状态（零内联 `onclick`、`textContent` 安全渲染）。阿里云 `deepseek-v4.1-flash-1214` 本地真 API 端到端实测 **4/4 PASSED**，既有 v58 诊断/影响面 live 回归 **4/4 PASSED**。
 
 ## v0.62.0 无头 CI / GitHub PR 自动化门禁与 MCP 熔断治理
 
@@ -330,8 +403,8 @@ uv run forge eval rotate --count 4 --strategies adaptive_harness --concurrency 4
 
 ```bash
 # Docker 容器部署
-docker build -t forge-agent:v0.52.0 .
-docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.52.0
+docker build -t forge-agent:v0.70.0 .
+docker run -p 8000:8000 --env-file .env -v forge_data:/data forge-agent:v0.70.0
 ```
 
 桌面客户端（Windows NSIS / MSI 与 Linux AppImage / Deb）打包方式详见 [desktop/README.md](desktop/README.md)。
@@ -373,21 +446,25 @@ uv run forge eval run --strategies compact_guided,full_harness --tasks bug-17-in
 forge-agent/
 ├── forge_agent/
 │   ├── core/          # Agent Loop、Context、AST RepoMap、StuckDetector、Crypto (AES-256-GCM)、
-│   │                  # Providers (15 预置 / /models 探测 / 探活)、Router、Hooks、Redaction、ShadowGit、OTel
-│   ├── tools/         # ToolRegistry 与内置工具（read/write/edit/multi_edit/apply_patch/grep/glob/git_inspect/web_fetch/bash）
+│   │                  # Providers、Router、Hooks、Redaction、ShadowGit、OTel、Episodic Memory、
+│   │                  # Diagnostics、CI Gate、Code Index、Browser Session、Plugins、Scheduler、
+│   │                  # Audit、Remote Client
+│   ├── lsp/           # 真 LSP JSON-RPC 2.0 异步客户端（client.py）与多语言服务器生命周期管理（manager.py）
+│   ├── tools/         # ToolRegistry 与内置工具（read/write/edit/multi_edit/apply_patch/grep/glob/repo_map/
+│   │                  # codebase_search/code_symbols/lsp_diagnostics/browser_inspect/git_inspect/web_fetch/bash/process_*）
 │   ├── sandbox/       # LocalSandbox、DockerSandboxPool 与 Git Worktree 隔离
-│   ├── mcp/           # 原生 JSON-RPC 2.0 MCP Client（Stdio & Streamable HTTP）
+│   ├── mcp/           # 原生 JSON-RPC 2.0 MCP Client（Stdio & Streamable HTTP）与多服务器治理
 │   ├── skills/        # SKILL.md L1–L3 渐进式按需加载引擎
-│   ├── eval/          # 18 题跨语言 Mini-SWE-Bench 并发评测与独立判题器
-│   ├── storage/       # SQLite WAL 存储（会话分支、Checkpoints、Shadow Snapshots、Traces）
-│   ├── api/           # FastAPI REST API + Replay-Buffered SSE 服务
+│   ├── eval/          # 跨语言 Mini-SWE-Bench 并发评测与独立判题器
+│   ├── storage/       # SQLite WAL 存储（会话分支、Checkpoints、Shadow Snapshots、Traces、audit_log、scheduler、episodic_memories、usage_ledger）
+│   ├── api/           # FastAPI REST API + Replay-Buffered SSE 服务 + 审计/配额/调度/插件端点
 │   ├── web/           # 零构建深浅色双主题 Web 工作台（index.html）与独立评测台（eval.html）
-│   └── cli.py         # Typer + Rich 命令行工具
+│   └── cli.py         # Typer + Rich 命令行工具（run/chat/serve/recipe/eval/plugin/schedule/audit/ci/...）
 ├── desktop/           # Tauri 2 (Rust) + PyInstaller 跨平台桌面客户端
 ├── skills/            # 内置 SKILL.md 技能库
 ├── examples/          # 示例 Buggy 仓库与零依赖参考 stdio MCP Server
-├── tests/             # 确定性单测、集成测试与 12 项真实 API E2E 套件
-└── docs/              # 架构文档、评测报告与界面高清截图
+├── tests/             # 522 项自动化测试收集，其中 154 项 @pytest.mark.live 真云端 API 验收题
+└── docs/              # 架构文档、评测报告与发布就绪报告
 ```
 
 ## License

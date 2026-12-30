@@ -370,3 +370,38 @@ class ReviewSelfHealRequest(BaseModel):
     verify_cmd: str = Field(default="", max_length=500)
     review_max_steps: int = Field(default=6, ge=2, le=10)
     worker_max_steps: int = Field(default=10, ge=2, le=15)
+
+
+class PluginVerifyRequest(BaseModel):
+    path: str = Field(default="", max_length=4096)
+
+
+class PluginInstallRequest(BaseModel):
+    path: str = Field(default="", max_length=4096)
+    force: bool = False
+
+
+class PluginToggleRequest(BaseModel):
+    enabled: bool | None = None
+
+
+class ScheduleCreateRequest(BaseModel):
+    name: str = ""
+    workspace: str = ""
+    cron_expr: str
+    job_type: str = "prompt"
+    payload: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    max_cost_usd: float = 0.25
+    daily_budget_usd: float = 1.0
+    permission_mode: str = "auto"
+
+
+class ScheduleUpdateRequest(BaseModel):
+    name: str | None = None
+    cron_expr: str | None = None
+    payload: dict[str, Any] | None = None
+    enabled: bool | None = None
+    max_cost_usd: float | None = None
+    daily_budget_usd: float | None = None
+    permission_mode: str | None = None

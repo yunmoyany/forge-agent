@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
 
 from forge_agent.core.permissions import PermissionRuleStore
 from forge_agent.tools.web_fetch import validate_public_url
@@ -22,6 +23,10 @@ _MCP_POLICY_RANK: dict[str, int] = {
     "require_approval": 3,
     "deny": 4,
 }
+
+_BROWSER_INSPECT_ACTIONS = frozenset(
+    {"open", "click", "fill", "snapshot", "console", "network", "screenshot", "close"}
+)
 
 _GIT_SHORT_VALUE_FLAGS = frozenset({"-G", "-S", "-L", "-n", "-C", "-O", "-X"})
 _GIT_LONG_VALUE_FLAGS = frozenset(
@@ -96,8 +101,30 @@ _DATA_DIR_SENSITIVE_FILENAMES = frozenset(
         "hooks.json",
         "permissions.json",
         "modes.json",
+        "plugins.json",
     }
 )
+
+
+def _is_protected_data_path(r_obj: Path, deny_dirs: tuple[Path, ...]) -> bool:
+    """Return True for sensitive control files or anything under ``<data_dir>/plugins/``."""
+    try:
+        fname = normalize_secret_check_path(r_obj.name).lower()
+    except Exception:
+        fname = ""
+    sensitive_name = fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env")
+    for ddir in deny_dirs or ():
+        try:
+            d_res = ddir.resolve()
+            rel = r_obj.resolve().relative_to(d_res)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if sensitive_name:
+            return True
+        rel_parts = [normalize_secret_check_path(part).lower() for part in rel.parts]
+        if rel_parts and rel_parts[0] == "plugins":
+            return True
+    return False
 
 
 def _path_resolves_in_dirs(
@@ -166,14 +193,8 @@ def matches_denied_secret_path(
         if extra_deny_dirs:
             try:
                 r_obj = resolved_path.resolve()
-                fname = normalize_secret_check_path(r_obj.name).lower()
-                if fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env"):
-                    for ddir in extra_deny_dirs:
-                        try:
-                            r_obj.relative_to(ddir.resolve())
-                            return True
-                        except (OSError, ValueError):
-                            continue
+                if _is_protected_data_path(r_obj, extra_deny_dirs):
+                    return True
             except OSError:
                 pass
     elif extra_deny_dirs and cands:
@@ -189,14 +210,8 @@ def matches_denied_secret_path(
                     r_obj = _resolve_candidate_path(cand, workspace_root)
                 except (OSError, ValueError, RuntimeError):
                     continue
-                fname = normalize_secret_check_path(r_obj.name).lower()
-                if fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env"):
-                    for d_res in resolved_dirs:
-                        try:
-                            r_obj.relative_to(d_res)
-                            return True
-                        except (OSError, ValueError):
-                            continue
+                if _is_protected_data_path(r_obj, tuple(resolved_dirs)):
+                    return True
     for cand in cands:
         for pat in SecurityPolicyHook.DENY_PATH_PATTERNS:
             if pat.search(cand):
@@ -359,11 +374,41 @@ class SecurityPolicyHook:
 
     # Catastrophic shell commands that are always rejected outright
     DENY_COMMAND_PATTERNS = [
-        re.compile(r"\brm\s+(-[rf]+\s+)?/(?:\s|$)", re.IGNORECASE),
+        # Destructive rm against root / root-glob / home: `rm -rf /; ...`, `rm -rf /*`,
+        # `rm -rf ~`, `rm -rf ~/`, `rm -rf $HOME`, `rm -r -f /`, quoted targets, etc.
+        # Safe targets such as `rm -rf /tmp/foo` or `rm -rf ~/project` are NOT matched.
+        re.compile(
+            r"\brm\b"
+            r"(?:\s+(?:-[A-Za-z-]+|--))*"
+            r"\s+(?:[^\s;|&()]+\s+)*"
+            r"[\"']?"
+            r"(?:/\*|/|~/?|\$(?:HOME|\{HOME\}))"
+            r"(?=[\s;&|)'\"`<>]|$)",
+            re.IGNORECASE,
+        ),
         re.compile(r"\bmkfs\b|\bdd\s+if=|\bshutdown\b|\breboot\b", re.IGNORECASE),
         re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\};:", re.IGNORECASE),
         re.compile(r"\bRemove-Item\b.*\b-Recurse\b.*\bC:\\", re.IGNORECASE),
         re.compile(r"\b(?:curl|wget)\b.*\|\s*(?:sh|bash|zsh|pwsh|powershell)\b", re.IGNORECASE),
+        # Downloader/network binary wrapped in `command` / `env` (incl. env flags and VAR=val).
+        re.compile(
+            r"\b(?:command(?:\s+(?:-p|--))*|env(?:\s+(?:-[A-Za-z-]+|[A-Za-z_][A-Za-z0-9_]*=\S*))*)\s+"
+            r"(?:curl|wget|nc|ncat|netcat)\b",
+            re.IGNORECASE,
+        ),
+        # Shell interpreter invoked with `-c`-style flag whose command string contains a downloader.
+        re.compile(
+            r"\b(?:bash|sh|zsh|dash|ksh)\b\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c[A-Za-z]*\b"
+            r"(?=[\s\S]*\b(?:curl|wget|nc|ncat|netcat)\b)",
+            re.IGNORECASE,
+        ),
+        # Downloader chained via `;`, `&&`, `||` or newline into a shell interpreter (incl. `/bin/sh`).
+        re.compile(
+            r"\b(?:curl|wget)\b[\s\S]*?(?:;|&&|\|\||\r?\n)\s*"
+            r"(?:(?:sudo|env)\s+)?(?:[^\s;|&]*[\\/])?"
+            r"(?:sh|bash|zsh|dash|ksh|pwsh|powershell)\b",
+            re.IGNORECASE,
+        ),
     ]
 
     # Sensitive secret & control file patterns blocked from reading/writing
@@ -372,7 +417,8 @@ class SecurityPolicyHook:
         re.compile(r"(^|[\\/])id_(?:rsa|ed25519|ecdsa|dsa)(\.|$)|\.pem$|\.key$", re.IGNORECASE),
         re.compile(
             r"(^|[\\/])\.forge[\\/](?:\.secret\.key|llm_config\.json|mcp_servers\.json|"
-            r"hooks\.json|permissions\.json|modes\.json|forge\.db(?:-(?:wal|shm))?)$",
+            r"hooks\.json|permissions\.json|modes\.json|forge\.db(?:-(?:wal|shm))?|"
+            r"plugins\.json|plugins(?:[\\/].*)?)$",
             re.IGNORECASE,
         ),
         re.compile(r"(^|[\\/])\.(?:npmrc|netrc|pypirc)$", re.IGNORECASE),
@@ -594,6 +640,99 @@ class SecurityPolicyHook:
             )
         return None
 
+    def _evaluate_browser_inspect(self, arguments: dict[str, Any] | None) -> HookDecision:
+        """Dedicated policy classifier for `browser_inspect` (local-only SSRF-hardened browser)."""
+        args: dict[str, Any] = arguments if isinstance(arguments, dict) else {}
+        raw_action = str(args.get("action") or "").strip()
+        action = raw_action.lower()
+        if action not in _BROWSER_INSPECT_ACTIONS:
+            return HookDecision(
+                action=HookAction.DENY,
+                reason=(
+                    f"browser_inspect requires a valid action in "
+                    f"{sorted(_BROWSER_INSPECT_ACTIONS)}; got '{raw_action}'."
+                ),
+                risk_level="high",
+            )
+
+        # SSRF hard gate: validate any provided URL BEFORE user rules so a saved allow rule
+        # can never whitelist a non-local / credentialed / non-HTTP target.
+        url = str(args.get("url") or "").strip()
+        if url:
+            try:
+                # Reject raw C0 control chars / DEL (including tab/newline smuggling) and
+                # explicit port 0 before origin parsing.
+                raw_url = str(args.get("url") or "")
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+                    raise ValueError("control characters are not allowed in URL")
+                if urlsplit(url).port == 0:
+                    raise ValueError("explicit port 0 is not allowed")
+                # Lazy import: web_check imports SecurityPolicyHook at module import time.
+                from forge_agent.core.web_check import _origin
+
+                _origin(url)
+            except (ValueError, TypeError):
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=(
+                        "SSRF blocked: browser_inspect only allows http(s)://localhost / "
+                        "127.0.0.1 / [::1] without credentials."
+                    ),
+                    risk_level="high",
+                )
+        elif action == "open":
+            return HookDecision(
+                action=HookAction.DENY,
+                reason=(
+                    "browser_inspect 'open' requires a local http(s)://localhost / 127.0.0.1 / "
+                    "[::1] URL (fail closed)."
+                ),
+                risk_level="high",
+            )
+
+        user_rule = self._check_user_permission_rules("browser_inspect", args)
+        if user_rule is not None and user_rule.action == HookAction.DENY:
+            return user_rule
+
+        if action in {"click", "fill"}:
+            if self.plan_only:
+                return HookDecision(
+                    action=HookAction.DENY,
+                    reason=(
+                        f"Plan Mode is active (read-only): browser_inspect '{action}' "
+                        "browser interaction disabled."
+                    ),
+                    risk_level="medium",
+                )
+            if user_rule is not None:
+                return user_rule
+            if self.permission_mode in {"auto", "turbo"}:
+                return HookDecision(
+                    action=HookAction.ALLOW,
+                    reason=(
+                        f"browser_inspect '{action}' auto-approved in "
+                        f"'{self.permission_mode}' permission mode."
+                    ),
+                    risk_level="medium",
+                )
+            return HookDecision(
+                action=HookAction.REQUIRE_APPROVAL,
+                reason=(
+                    f"browser_inspect '{action}' interacts with a local page and requires approval."
+                ),
+                risk_level="medium",
+            )
+
+        # open / snapshot / console / network / screenshot / close: local-only read-only inspection
+        # or lifecycle cleanup. Allowed in Plan Mode as well (unless a user deny rule applies).
+        if user_rule is not None:
+            return user_rule
+        return HookDecision(
+            action=HookAction.ALLOW,
+            reason="Local-only read-only browser inspection (SSRF-hardened).",
+            risk_level="low",
+        )
+
     def evaluate(self, tool_name: str, arguments: dict[str, Any]) -> HookDecision:
         # 0. Mode-level explicit tool allow/deny restrictions
         if tool_name in self.denied_tools:
@@ -609,10 +748,15 @@ class SecurityPolicyHook:
                 risk_level="medium",
             )
 
+        # 0b. Local-only browser inspection: explicit classification BEFORE generic read-only /
+        #     mutation branches so click/fill can never be auto-allowed by read_only_tools.
+        if tool_name == "browser_inspect":
+            return self._evaluate_browser_inspect(arguments)
+
         # 1. Check secret file access across file & inspection tools (including multi-file apply_patch & git_inspect refs)
         if tool_name in {
             "read_file", "write_file", "edit_file", "multi_edit",
-            "grep_search", "lsp_diagnostics", "code_symbols", "git_inspect",
+            "grep_search", "lsp_diagnostics", "code_symbols", "codebase_search", "git_inspect",
         }:
             raw_path = str(arguments.get("path", "")).strip()
             if raw_path and self._is_denied_secret_path(raw_path):
@@ -675,7 +819,7 @@ class SecurityPolicyHook:
         if (
             tool_name in {
                 "read_file", "grep_search", "glob_files", "repo_map",
-                "lsp_diagnostics", "code_symbols", "git_inspect", "mcp_read_resource",
+                "lsp_diagnostics", "code_symbols", "codebase_search", "git_inspect", "mcp_read_resource",
                 "todo_write", "load_skill", "delegate_explore", "review_diff",
                 "process_output", "process_list", "memory_recall",
             }

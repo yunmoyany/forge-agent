@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from forge_agent.storage.tasks import validate_dependencies
 
@@ -21,6 +22,98 @@ def _cache_rate(hits: int, total: int) -> float | None:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_utc_iso(value: Any) -> str:
+    """Normalize an ISO-8601 timestamp to canonical UTC ``+00:00`` text.
+
+    SQLite stores timestamps as TEXT; lexical comparison only matches instant
+    order when every side uses the same UTC offset representation. Query bounds
+    using a trailing ``Z`` or an explicit offset such as ``+08:00`` must therefore
+    be normalized before comparing them with persisted UTC timestamps.
+    Unparseable values are returned stripped so legacy callers keep their old
+    (non-matching) behavior instead of raising inside SQL filters.
+    """
+    raw = str(value if value is not None else "").strip()
+    if not raw:
+        return raw
+    candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return raw
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return raw
+
+
+def _pid_is_alive(pid: Any) -> bool:
+    """Best-effort cross-platform process liveness check (never signals/kills)."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if pid_int <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.GetExitCodeProcess.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.OpenProcess(0x1000, False, pid_int)  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                # ERROR_ACCESS_DENIED means the process exists but is protected.
+                return int(ctypes.get_last_error()) == 5
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return True
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            # Conservative: if liveness cannot be determined, do not reap the run.
+            return True
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+_SCHEDULER_MODES = ("strict", "default", "auto")
+
+
+def _normalize_scheduled_permission_mode(value: Any, *, default: str | None = None) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if default is not None:
+            return default
+        raise ValueError("permission_mode is required.")
+    if not isinstance(value, str):
+        raise ValueError("permission_mode must be a string.")
+    mode = value.strip().lower()
+    if mode not in _SCHEDULER_MODES:
+        raise ValueError(
+            "Invalid permission_mode for scheduled jobs: only strict, default, auto are allowed."
+        )
+    return mode
 
 
 def _chunked(items: list[Any], size: int = 400) -> Iterator[list[Any]]:
@@ -125,6 +218,88 @@ class SessionStore:
         finally:
             conn.close()
 
+    def _migrate_scheduled_jobs_mode_check(self) -> None:
+        """Rebuild legacy ``scheduled_jobs`` tables so the DB-level CHECK exists.
+
+        SQLite cannot add a CHECK constraint with ALTER TABLE. The rebuild runs on
+        a dedicated connection with ``foreign_keys=OFF`` so dropping the old
+        parent table never cascades into ``job_runs``. Invalid legacy modes
+        (for example ``turbo``) are mapped fail-closed to ``default``.
+        """
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=30.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000;")
+            conn.execute("PRAGMA foreign_keys=OFF;")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='scheduled_jobs'"
+            ).fetchone()
+            table_sql = str(row["sql"] or "") if row is not None else ""
+            has_mode_check = bool(
+                re.search(r"check\s*\(\s*permission_mode\s+in\s*\(", table_sql, re.IGNORECASE)
+            )
+            if table_sql and not has_mode_check:
+                conn.execute("DROP TABLE IF EXISTS scheduled_jobs__new")
+                conn.execute(
+                    """
+                    CREATE TABLE scheduled_jobs__new (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        workspace TEXT NOT NULL,
+                        cron_expr TEXT NOT NULL,
+                        job_type TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        max_cost_usd REAL NOT NULL DEFAULT 0.25,
+                        daily_budget_usd REAL NOT NULL DEFAULT 1.00,
+                        permission_mode TEXT NOT NULL DEFAULT 'auto'
+                            CHECK (permission_mode IN ('strict', 'default', 'auto')),
+                        next_run_at TEXT NOT NULL,
+                        last_run_at TEXT DEFAULT NULL,
+                        last_status TEXT DEFAULT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO scheduled_jobs__new (
+                        id, name, workspace, cron_expr, job_type, payload_json,
+                        enabled, max_cost_usd, daily_budget_usd, permission_mode,
+                        next_run_at, last_run_at, last_status, created_at, updated_at
+                    )
+                    SELECT
+                        id, name, workspace, cron_expr, job_type, payload_json,
+                        enabled, max_cost_usd, daily_budget_usd,
+                        CASE
+                            WHEN lower(trim(COALESCE(permission_mode, ''))) IN ('strict', 'default', 'auto')
+                                THEN lower(trim(permission_mode))
+                            ELSE 'default'
+                        END,
+                        next_run_at, last_run_at, last_status, created_at, updated_at
+                    FROM scheduled_jobs
+                    """
+                )
+                conn.execute("DROP TABLE scheduled_jobs")
+                conn.execute("ALTER TABLE scheduled_jobs__new RENAME TO scheduled_jobs")
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
@@ -192,7 +367,7 @@ class SessionStore:
                     trace_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, model TEXT NOT NULL,
                     calls INTEGER NOT NULL, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
                     cached_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, price_revision TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL, hidden_at TEXT DEFAULT NULL
                 );
                 CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);
 
@@ -355,6 +530,62 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_episodic_workspace
                     ON episodic_memories(workspace_key, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    cron_expr TEXT NOT NULL,
+                    job_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    max_cost_usd REAL NOT NULL DEFAULT 0.25,
+                    daily_budget_usd REAL NOT NULL DEFAULT 1.00,
+                    permission_mode TEXT NOT NULL DEFAULT 'auto'
+                        CHECK (permission_mode IN ('strict', 'default', 'auto')),
+                    next_run_at TEXT NOT NULL,
+                    last_run_at TEXT DEFAULT NULL,
+                    last_status TEXT DEFAULT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS job_runs (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT DEFAULT NULL,
+                    session_id TEXT DEFAULT NULL,
+                    exit_code INTEGER DEFAULT NULL,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    owner_pid INTEGER DEFAULT NULL,
+                    owner_instance TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY(job_id) REFERENCES scheduled_jobs(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs(job_id, started_at DESC);
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT UNIQUE NOT NULL,
+                    ts TEXT NOT NULL,
+                    actor TEXT NOT NULL DEFAULT 'local',
+                    session_id TEXT DEFAULT '',
+                    event_type TEXT NOT NULL,
+                    resource TEXT NOT NULL DEFAULT '',
+                    outcome TEXT NOT NULL DEFAULT 'ok',
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    prev_hash TEXT NOT NULL,
+                    entry_hash TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_log(event_type, ts DESC);
                 """
             )
         with self._connect() as conn:
@@ -370,6 +601,8 @@ class SessionStore:
                 self._fts5_available = True
             except sqlite3.OperationalError:
                 self._fts5_available = False
+        # Legacy v0.67 databases were created without the permission_mode CHECK.
+        self._migrate_scheduled_jobs_mode_check()
         # Run schema column migrations atomically under BEGIN IMMEDIATE so concurrent startups never race on ALTER TABLE
         with self._connect(immediate=True) as conn:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
@@ -402,9 +635,56 @@ class SessionStore:
                 conn.execute("ALTER TABLE usage_ledger ADD COLUMN cache_reported INTEGER DEFAULT 1")
             if "cache_warm" not in ledger_cols:
                 conn.execute("ALTER TABLE usage_ledger ADD COLUMN cache_warm INTEGER DEFAULT 0")
+            if "hidden_at" not in ledger_cols:
+                conn.execute("ALTER TABLE usage_ledger ADD COLUMN hidden_at TEXT DEFAULT NULL")
             if conn.execute("INSERT OR IGNORE INTO store_migrations VALUES ('usage_v1')").rowcount:
                 for trace in conn.execute("SELECT id FROM traces WHERE kind IN ('llm','subagent','tool')"):
                     self._bill_trace(conn, trace["id"], "legacy")
+            job_run_cols = {r["name"] for r in conn.execute("PRAGMA table_info(job_runs)")}
+            if "owner_pid" not in job_run_cols:
+                conn.execute("ALTER TABLE job_runs ADD COLUMN owner_pid INTEGER DEFAULT NULL")
+            if "owner_instance" not in job_run_cols:
+                conn.execute(
+                    "ALTER TABLE job_runs ADD COLUMN owner_instance TEXT NOT NULL DEFAULT ''"
+                )
+            # Repair legacy duplicate running rows before enforcing the one-running partial index.
+            running_rows = conn.execute(
+                """
+                SELECT id, job_id FROM job_runs
+                WHERE status = 'running'
+                ORDER BY job_id ASC, started_at DESC, rowid DESC
+                """
+            ).fetchall()
+            seen_running_jobs: set[str] = set()
+            duplicate_run_ids: list[str] = []
+            for running_row in running_rows:
+                running_job_id = str(running_row["job_id"])
+                if running_job_id in seen_running_jobs:
+                    duplicate_run_ids.append(str(running_row["id"]))
+                else:
+                    seen_running_jobs.add(running_job_id)
+            if duplicate_run_ids:
+                now_repair = _utc_now()
+                placeholders = ", ".join("?" for _ in duplicate_run_ids)
+                conn.execute(
+                    f"""
+                    UPDATE job_runs
+                    SET status = 'failed',
+                        finished_at = COALESCE(finished_at, ?),
+                        error = CASE
+                            WHEN COALESCE(error, '') = '' THEN 'duplicate_running_run_repaired'
+                            ELSE error
+                        END
+                    WHERE id IN ({placeholders}) AND status = 'running'
+                    """,
+                    (now_repair, *duplicate_run_ids),
+                )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_job_runs_one_running
+                    ON job_runs(job_id) WHERE status = 'running'
+                """
+            )
             msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "reasoning_content" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN reasoning_content TEXT NOT NULL DEFAULT ''")
@@ -1434,9 +1714,11 @@ class SessionStore:
                        SUM(prompt_tokens*cache_reported) cache_prompt_tokens,
                        SUM(prompt_tokens*cache_warm) warm_total_tokens,
                        SUM(prompt_tokens*cache_warm*cache_reported) warm_prompt_tokens,
-                       SUM(cached_tokens*cache_warm) warm_cached_tokens,
-                       SUM(kind='subagent') legacy
-                FROM usage_ledger WHERE kind!='tool' GROUP BY model ORDER BY tokens DESC
+                SUM(cached_tokens*cache_warm) warm_cached_tokens,
+                SUM(kind='subagent') legacy
+                FROM usage_ledger
+                WHERE kind!='tool' AND COALESCE(hidden_at, '') = ''
+                GROUP BY model ORDER BY tokens DESC
             """)
             buckets = [dict(r) for r in rows]
             legacy = sum(b.pop("legacy") for b in buckets)
@@ -1611,7 +1893,8 @@ class SessionStore:
                             f"SELECT {usage_cols} FROM usage_ledger u "
                             "JOIN traces t ON t.id = u.trace_id "
                             f"WHERE t.session_id IN ({placeholders}) "
-                            "AND COALESCE(u.kind, '') != 'tool' AND u.created_at >= ?",
+                            "AND COALESCE(u.kind, '') != 'tool' "
+                            "AND COALESCE(u.hidden_at, '') = '' AND u.created_at >= ?",
                             params,
                         ).fetchall()
                     )
@@ -1640,7 +1923,8 @@ class SessionStore:
             else:
                 usage_rows = conn.execute(
                     f"SELECT {usage_cols} FROM usage_ledger u "
-                    "WHERE COALESCE(u.kind, '') != 'tool' AND u.created_at >= ?",
+                    "WHERE COALESCE(u.kind, '') != 'tool' "
+                    "AND COALESCE(u.hidden_at, '') = '' AND u.created_at >= ?",
                     (cutoff_iso,),
                 ).fetchall()
                 trace_rows = conn.execute(
@@ -1860,10 +2144,137 @@ class SessionStore:
             },
         }
 
-    def clear_usage(self) -> int:
-        """Forget cumulative billing rows without deleting any messages."""
+    @staticmethod
+    def _resolve_tenant_daily_cost_usd(value: float | None) -> float:
+        if value is not None:
+            try:
+                quota = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+            return quota if math.isfinite(quota) and quota > 0.0 else 0.0
+        raw = str(os.environ.get("FORGE_TENANT_DAILY_COST_USD", "") or "").strip()
+        if not raw:
+            return 0.0
+        try:
+            quota = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return quota if math.isfinite(quota) and quota > 0.0 else 0.0
+
+    def _record_usage_audit(
+        self,
+        *,
+        event_type: str,
+        actor: str,
+        outcome: str,
+        detail: dict[str, Any],
+    ) -> None:
+        try:
+            from forge_agent.core.audit import record_audit_event
+
+            record_audit_event(
+                self,
+                event_type=event_type,
+                actor=actor,
+                resource="/api/usage/summary",
+                outcome=outcome,
+                detail=detail,
+            )
+        except Exception:
+            pass
+
+    def hide_usage_history(
+        self,
+        *,
+        tenant_daily_cost_usd: float | None = None,
+        protect_quota: bool | None = None,
+        actor: str = "local",
+    ) -> dict[str, Any]:
+        """Soft-hide usage telemetry while preserving append-only quota billing.
+
+        Rows are never deleted: ``hidden_at`` only removes them from dashboard
+        summaries and observability windows. ``sum_usage_cost_since`` deliberately
+        keeps counting every billing row (hidden or visible), so the daily tenant
+        cost quota can never be reset by clearing usage history. When a tenant
+        daily cost quota is enabled (or ``protect_quota=True``), hiding is refused.
+        """
+        quota = self._resolve_tenant_daily_cost_usd(tenant_daily_cost_usd)
+        quota_enabled = quota > 0.0
+        should_block = bool(protect_quota) if protect_quota is not None else quota_enabled
+        if should_block:
+            reason = (
+                "tenant_daily_cost_quota_enabled"
+                if quota_enabled
+                else "quota_protection_enabled"
+            )
+            result = {
+                "cleared": 0,
+                "hidden_rows": 0,
+                "blocked": True,
+                "reason": reason,
+                "quota_enabled": quota_enabled,
+                "tenant_daily_cost_usd": quota,
+                "hidden_at": None,
+            }
+            self._record_usage_audit(
+                event_type="quota_exceeded",
+                actor=actor,
+                outcome="denied",
+                detail={
+                    "action": "usage_clear_blocked",
+                    "reason": reason,
+                    "quota_enabled": quota_enabled,
+                    "tenant_daily_cost_usd": quota,
+                },
+            )
+            return result
+        hidden_at = _utc_now()
         with self._connect(immediate=True) as conn:
-            return conn.execute("DELETE FROM usage_ledger").rowcount
+            cur = conn.execute(
+                """
+                UPDATE usage_ledger
+                SET hidden_at = ?
+                WHERE hidden_at IS NULL OR hidden_at = ''
+                """,
+                (hidden_at,),
+            )
+            hidden_rows = int(cur.rowcount) if cur.rowcount is not None and cur.rowcount >= 0 else 0
+        self._record_usage_audit(
+            event_type="usage_cleared",
+            actor=actor,
+            outcome="ok",
+            detail={
+                "action": "usage_history_hidden",
+                "hidden_rows": hidden_rows,
+                "hidden_at": hidden_at,
+                "quota_enabled": quota_enabled,
+                "tenant_daily_cost_usd": quota,
+            },
+        )
+        return {
+            "cleared": hidden_rows,
+            "hidden_rows": hidden_rows,
+            "blocked": False,
+            "reason": "",
+            "quota_enabled": quota_enabled,
+            "tenant_daily_cost_usd": quota,
+            "hidden_at": hidden_at,
+        }
+
+    def clear_usage(
+        self,
+        *,
+        tenant_daily_cost_usd: float | None = None,
+        protect_quota: bool | None = None,
+        actor: str = "local",
+    ) -> int:
+        """Soft-hide global usage history; returns hidden row count (0 if blocked)."""
+        result = self.hide_usage_history(
+            tenant_daily_cost_usd=tenant_daily_cost_usd,
+            protect_quota=protect_quota,
+            actor=actor,
+        )
+        return int(result.get("cleared") or 0)
 
     def get_session_stats(self, session_id: str) -> dict[str, Any]:
         with self._connect() as conn:
@@ -1911,6 +2322,7 @@ class SessionStore:
                     COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS completion_tokens
                 FROM usage_ledger
+                WHERE COALESCE(hidden_at, '') = ''
                 """
             ).fetchone()
             usage = self._summarize_calls(conn)
@@ -2699,3 +3111,940 @@ class SessionStore:
                     else:
                         raise
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Scheduled autonomous jobs & background job runs (v0.67.0)
+    # ------------------------------------------------------------------
+
+    _SCHEDULED_JOB_UPDATE_COLUMNS = frozenset(
+        {
+            "name",
+            "workspace",
+            "cron_expr",
+            "job_type",
+            "payload_json",
+            "enabled",
+            "max_cost_usd",
+            "daily_budget_usd",
+            "permission_mode",
+            "next_run_at",
+            "last_run_at",
+            "last_status",
+            "updated_at",
+        }
+    )
+    _JOB_RUN_UPDATE_COLUMNS = frozenset(
+        {
+            "status",
+            "finished_at",
+            "session_id",
+            "exit_code",
+            "total_tokens",
+            "cost_usd",
+            "summary",
+            "error",
+            "owner_pid",
+            "owner_instance",
+        }
+    )
+
+    @staticmethod
+    def _redact_job_text(value: Any) -> str:
+        # Lazy import: forge_agent.core.__init__ eagerly imports modules that
+        # import this store, so a module-level core import here would be circular.
+        from forge_agent.core.redaction import redact_text
+
+        if value is None:
+            return ""
+        return redact_text(str(value))
+
+    @staticmethod
+    def _coerce_job_enabled(value: Any) -> int:
+        if isinstance(value, str):
+            return 0 if value.strip().lower() in {"", "0", "false", "no", "off"} else 1
+        return 1 if value else 0
+
+    @staticmethod
+    def _row_to_scheduled_job(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        raw_payload = item.pop("payload_json", "{}")
+        try:
+            payload = json.loads(raw_payload) if raw_payload else {}
+        except (TypeError, ValueError):
+            payload = {}
+        item["payload"] = payload if isinstance(payload, dict) else {}
+        item["enabled"] = bool(item.get("enabled"))
+        max_cost = item.get("max_cost_usd")
+        item["max_cost_usd"] = float(max_cost) if max_cost is not None else 0.0
+        daily_budget = item.get("daily_budget_usd")
+        item["daily_budget_usd"] = float(daily_budget) if daily_budget is not None else 0.0
+        return item
+
+    @staticmethod
+    def _row_to_job_run(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        tokens = item.get("total_tokens")
+        item["total_tokens"] = int(tokens) if tokens is not None else 0
+        cost = item.get("cost_usd")
+        item["cost_usd"] = float(cost) if cost is not None else 0.0
+        exit_code = item.get("exit_code")
+        item["exit_code"] = int(exit_code) if exit_code is not None else None
+        owner_pid = item.get("owner_pid")
+        item["owner_pid"] = int(owner_pid) if owner_pid is not None else None
+        item["owner_instance"] = str(item.get("owner_instance") or "")
+        return item
+
+    def create_scheduled_job(self, job: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(job, dict):
+            raise ValueError("job must be a dict")
+        job_id = str(job.get("id") or "").strip()
+        if not job_id:
+            raise ValueError("Scheduled job 'id' is required.")
+        now = _utc_now()
+        raw_payload = job.get("payload_json")
+        if raw_payload is None and "payload" in job:
+            raw_payload = job.get("payload")
+        if raw_payload is None:
+            payload_json = "{}"
+        elif isinstance(raw_payload, str):
+            payload_json = raw_payload
+        else:
+            payload_json = json.dumps(raw_payload, ensure_ascii=False)
+        raw_enabled = job.get("enabled")
+        enabled = self._coerce_job_enabled(True if raw_enabled is None else raw_enabled)
+        raw_max_cost = job.get("max_cost_usd")
+        max_cost = float(raw_max_cost) if raw_max_cost is not None else 0.25
+        raw_daily_budget = job.get("daily_budget_usd")
+        daily_budget = float(raw_daily_budget) if raw_daily_budget is not None else 1.0
+        permission_mode = _normalize_scheduled_permission_mode(
+            job.get("permission_mode"),
+            default="auto",
+        )
+        created_at = str(job.get("created_at") or now)
+        updated_at = str(job.get("updated_at") or now)
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO scheduled_jobs (
+                    id, name, workspace, cron_expr, job_type, payload_json,
+                    enabled, max_cost_usd, daily_budget_usd, permission_mode,
+                    next_run_at, last_run_at, last_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    str(job.get("name") or ""),
+                    str(job.get("workspace") or ""),
+                    str(job.get("cron_expr") or ""),
+                    str(job.get("job_type") or ""),
+                    payload_json,
+                    enabled,
+                    max_cost,
+                    daily_budget,
+                    permission_mode,
+                    str(job.get("next_run_at") or now),
+                    job.get("last_run_at"),
+                    job.get("last_status"),
+                    created_at,
+                    updated_at,
+                ),
+            )
+        created = self.get_scheduled_job(job_id)
+        assert created is not None
+        return created
+
+    def get_scheduled_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_scheduled_job(row) if row else None
+
+    def list_scheduled_jobs(self, *, enabled: bool | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if enabled is None:
+                rows = conn.execute(
+                    "SELECT * FROM scheduled_jobs ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM scheduled_jobs WHERE enabled = ? ORDER BY created_at ASC, id ASC",
+                    (1 if enabled else 0,),
+                ).fetchall()
+        return [self._row_to_scheduled_job(r) for r in rows]
+
+    def update_scheduled_job(self, job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(fields, dict):
+            raise ValueError("fields must be a dict")
+        unknown = sorted(set(fields) - self._SCHEDULED_JOB_UPDATE_COLUMNS)
+        if unknown:
+            raise ValueError(f"Unknown scheduled job field(s): {', '.join(unknown)}")
+        updates: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key == "enabled":
+                updates[key] = self._coerce_job_enabled(value)
+            elif key in {"max_cost_usd", "daily_budget_usd"}:
+                updates[key] = float(value)
+            elif key == "payload_json":
+                if isinstance(value, str):
+                    updates[key] = value
+                else:
+                    updates[key] = json.dumps(value if value is not None else {}, ensure_ascii=False)
+            elif key == "permission_mode":
+                updates[key] = _normalize_scheduled_permission_mode(value)
+            elif key == "owner_pid":
+                updates[key] = int(value) if value is not None else None
+            elif key == "owner_instance":
+                updates[key] = str(value or "")
+            else:
+                updates[key] = value
+        if not updates.get("updated_at"):
+            updates["updated_at"] = _utc_now()
+        assignments = ", ".join(f"{col} = ?" for col in updates)
+        params = list(updates.values())
+        params.append(job_id)
+        with self._connect(immediate=True) as conn:
+            conn.execute(f"UPDATE scheduled_jobs SET {assignments} WHERE id = ?", params)
+            row = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        return self._row_to_scheduled_job(row) if row else None
+
+    def delete_scheduled_job(self, job_id: str) -> bool:
+        with self._connect(immediate=True) as conn:
+            conn.execute("DELETE FROM job_runs WHERE job_id = ?", (job_id,))
+            cur = conn.execute("DELETE FROM scheduled_jobs WHERE id = ?", (job_id,))
+            return cur.rowcount > 0
+
+    def create_job_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(run, dict):
+            raise ValueError("run must be a dict")
+        missing = [
+            key
+            for key in ("id", "job_id", "status", "started_at")
+            if not str(run.get(key) or "").strip()
+        ]
+        if missing:
+            raise ValueError(f"Job run missing required field(s): {', '.join(missing)}")
+        run_id = str(run["id"])
+        raw_exit_code = run.get("exit_code")
+        exit_code = int(raw_exit_code) if raw_exit_code is not None else None
+        raw_tokens = run.get("total_tokens")
+        total_tokens = int(raw_tokens) if raw_tokens is not None else 0
+        raw_cost = run.get("cost_usd")
+        cost_usd = float(raw_cost) if raw_cost is not None else 0.0
+        raw_owner_pid = run.get("owner_pid")
+        owner_pid = int(raw_owner_pid) if raw_owner_pid is not None else None
+        owner_instance = str(run.get("owner_instance") or "")
+        with self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO job_runs (
+                    id, job_id, status, started_at, finished_at, session_id,
+                    exit_code, total_tokens, cost_usd, summary, error,
+                    owner_pid, owner_instance
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    str(run["job_id"]),
+                    str(run["status"]),
+                    str(run["started_at"]),
+                    run.get("finished_at"),
+                    run.get("session_id"),
+                    exit_code,
+                    total_tokens,
+                    cost_usd,
+                    self._redact_job_text(run.get("summary")),
+                    self._redact_job_text(run.get("error")),
+                    owner_pid,
+                    owner_instance,
+                ),
+            )
+        created = self.get_job_run(run_id)
+        assert created is not None
+        return created
+
+    def update_job_run(self, run_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(fields, dict):
+            raise ValueError("fields must be a dict")
+        unknown = sorted(set(fields) - self._JOB_RUN_UPDATE_COLUMNS)
+        if unknown:
+            raise ValueError(f"Unknown job run field(s): {', '.join(unknown)}")
+        updates: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key in {"summary", "error"}:
+                updates[key] = self._redact_job_text(value)
+            elif key == "exit_code":
+                updates[key] = int(value) if value is not None else None
+            elif key == "total_tokens":
+                updates[key] = int(value) if value is not None else 0
+            elif key == "cost_usd":
+                updates[key] = float(value) if value is not None else 0.0
+            elif key == "owner_pid":
+                updates[key] = int(value) if value is not None else None
+            elif key == "owner_instance":
+                updates[key] = str(value or "")
+            else:
+                updates[key] = value
+        with self._connect(immediate=True) as conn:
+            if updates:
+                assignments = ", ".join(f"{col} = ?" for col in updates)
+                conn.execute(
+                    f"UPDATE job_runs SET {assignments} WHERE id = ?",
+                    (*updates.values(), run_id),
+                )
+            row = conn.execute(
+                "SELECT * FROM job_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._row_to_job_run(row) if row else None
+
+    def get_job_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM job_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._row_to_job_run(row) if row else None
+
+    def list_job_runs(self, job_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or limit is None:
+            limit_value = 20
+        else:
+            try:
+                limit_value = int(limit)
+            except (TypeError, ValueError):
+                limit_value = 20
+        limit_value = max(1, min(500, limit_value))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM job_runs
+                WHERE job_id = ?
+                ORDER BY started_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (job_id, limit_value),
+            ).fetchall()
+        return [self._row_to_job_run(r) for r in rows]
+
+    def has_running_job_run(self, job_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM job_runs WHERE job_id = ? AND status = 'running' LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        return row is not None
+
+    def claim_job_run(
+        self,
+        job_id: str,
+        *,
+        run_id: str,
+        started_at: str | None = None,
+        owner_pid: int | None = None,
+        owner_instance: str = "",
+        day_start: str | None = None,
+        tenant_daily_cost_usd: float = 0.0,
+    ) -> dict[str, Any]:
+        """Atomically check overlap + budgets and insert a ``running`` job run.
+
+        Runs inside one ``BEGIN IMMEDIATE`` transaction so concurrent schedulers
+        (threads or processes) serialize: only one can claim a running row per
+        job. The partial unique index ``idx_job_runs_one_running`` is the final
+        database-level guard.
+        """
+        run_id_clean = str(run_id or "").strip()
+        if not run_id_clean:
+            raise ValueError("run_id is required.")
+        started_iso = _normalize_utc_iso(started_at) if started_at else _utc_now()
+        if not started_iso:
+            started_iso = _utc_now()
+        if day_start is None:
+            try:
+                parsed_start = datetime.fromisoformat(
+                    started_iso[:-1] + "+00:00" if started_iso.endswith(("Z", "z")) else started_iso
+                )
+                if parsed_start.tzinfo is None:
+                    parsed_start = parsed_start.replace(tzinfo=timezone.utc)
+                day_start_iso = (
+                    parsed_start.astimezone(timezone.utc)
+                    .replace(hour=0, minute=0, second=0, microsecond=0)
+                    .isoformat()
+                )
+            except ValueError:
+                day_start_iso = f"{started_iso[:10]}T00:00:00+00:00"
+        else:
+            day_start_iso = _normalize_utc_iso(day_start)
+        owner_pid_value = int(owner_pid) if owner_pid is not None else os.getpid()
+        owner_instance_clean = str(owner_instance or "").strip() or (
+            f"store-{owner_pid_value}-{uuid.uuid4().hex[:8]}"
+        )
+        try:
+            tenant_quota = float(tenant_daily_cost_usd or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            tenant_quota = 0.0
+        if not math.isfinite(tenant_quota) or tenant_quota < 0.0:
+            tenant_quota = 0.0
+        with self._connect(immediate=True) as conn:
+            job_row = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if job_row is None:
+                return {"status": "not_found", "job_id": job_id}
+            try:
+                _normalize_scheduled_permission_mode(job_row["permission_mode"])
+            except ValueError:
+                return {
+                    "status": "invalid_permission_mode",
+                    "job_id": job_id,
+                    "permission_mode": job_row["permission_mode"],
+                }
+            running = conn.execute(
+                "SELECT id FROM job_runs WHERE job_id = ? AND status = 'running' LIMIT 1",
+                (job_id,),
+            ).fetchone()
+            if running is not None:
+                return {
+                    "status": "overlap",
+                    "job_id": job_id,
+                    "running_run_id": str(running["id"]),
+                }
+            budget = float(job_row["daily_budget_usd"] or 0.0)
+            spent_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+                FROM job_runs
+                WHERE job_id = ? AND started_at >= ?
+                """,
+                (job_id, day_start_iso),
+            ).fetchone()
+            spent = float(spent_row["total"] or 0.0) if spent_row is not None else 0.0
+            if spent >= budget - 1e-12:
+                return {
+                    "status": "budget_blocked",
+                    "job_id": job_id,
+                    "spent": round(spent, 6),
+                    "budget": budget,
+                }
+            if tenant_quota > 0.0:
+                usage_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+                    FROM usage_ledger
+                    WHERE created_at >= ?
+                    """,
+                    (day_start_iso,),
+                ).fetchone()
+                tenant_spent = (
+                    float(usage_row["total"] or 0.0) if usage_row is not None else 0.0
+                )
+                if tenant_spent >= tenant_quota - 1e-12:
+                    return {
+                        "status": "tenant_quota_blocked",
+                        "job_id": job_id,
+                        "tenant_spent": round(tenant_spent, 6),
+                        "tenant_quota": tenant_quota,
+                    }
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO job_runs (
+                        id, job_id, status, started_at, finished_at, session_id,
+                        exit_code, total_tokens, cost_usd, summary, error,
+                        owner_pid, owner_instance
+                    ) VALUES (?, ?, 'running', ?, NULL, NULL, NULL, 0, 0.0, '', '', ?, ?)
+                    """,
+                    (run_id_clean, job_id, started_iso, owner_pid_value, owner_instance_clean),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "unique" in str(exc).lower():
+                    return {"status": "overlap", "job_id": job_id}
+                raise
+            conn.execute(
+                "UPDATE scheduled_jobs SET last_run_at = ? WHERE id = ?",
+                (started_iso, job_id),
+            )
+            run_row = conn.execute(
+                "SELECT * FROM job_runs WHERE id = ?",
+                (run_id_clean,),
+            ).fetchone()
+            fresh_job = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            return {
+                "status": "claimed",
+                "job_id": job_id,
+                "run": self._row_to_job_run(run_row) if run_row is not None else None,
+                "job": self._row_to_scheduled_job(fresh_job) if fresh_job is not None else None,
+            }
+
+    def get_latest_job_run(self, job_id: str) -> dict[str, Any] | None:
+        """Return the most recent job run (including cost/tokens/summary/error)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM job_runs
+                WHERE job_id = ?
+                ORDER BY started_at DESC, rowid DESC
+                LIMIT 1
+                """,
+                (job_id,),
+            ).fetchone()
+        return self._row_to_job_run(row) if row is not None else None
+
+    def get_latest_job_runs(
+        self,
+        job_ids: Iterable[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Bulk ``last_run`` lookup for GET /api/schedules without N+1 queries."""
+        if job_ids is None:
+            with self._connect() as conn:
+                ids = [
+                    str(r["id"])
+                    for r in conn.execute("SELECT id FROM scheduled_jobs").fetchall()
+                ]
+        else:
+            ids = [str(item) for item in job_ids if str(item or "").strip()]
+        out: dict[str, dict[str, Any]] = {}
+        if not ids:
+            return out
+        with self._connect() as conn:
+            for jid in dict.fromkeys(ids):
+                row = conn.execute(
+                    """
+                    SELECT * FROM job_runs
+                    WHERE job_id = ?
+                    ORDER BY started_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (jid,),
+                ).fetchone()
+                if row is not None:
+                    out[jid] = self._row_to_job_run(row)
+        return out
+
+    def sum_job_cost_since(self, job_id: str, since_iso: str) -> float:
+        since_utc = _normalize_utc_iso(since_iso)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+                FROM job_runs
+                WHERE job_id = ? AND started_at >= ?
+                """,
+                (job_id, since_utc),
+            ).fetchone()
+        if row is None or row["total"] is None:
+            return 0.0
+        return float(row["total"])
+
+    def mark_orphaned_job_runs_failed(
+        self,
+        *,
+        error: str = "interrupted_on_restart",
+        finished_at: str | None = None,
+        owner_pid: int | None = None,
+        owner_instance: str | None = None,
+        live_instances: Iterable[str] | None = None,
+    ) -> int:
+        now = _utc_now()
+        clean_error = self._redact_job_text(error)
+        caller_pid = int(owner_pid) if owner_pid is not None else os.getpid()
+        caller_instance = str(owner_instance or "")
+        live_set = (
+            {str(item) for item in live_instances}
+            if live_instances is not None
+            else None
+        )
+        with self._connect(immediate=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, job_id, owner_pid, owner_instance
+                FROM job_runs WHERE status = 'running'
+                """
+            ).fetchall()
+            if not rows:
+                return 0
+            recover_ids: list[str] = []
+            recover_job_ids: set[str] = set()
+            for row in rows:
+                raw_owner_pid = row["owner_pid"]
+                row_instance = str(row["owner_instance"] or "")
+                should_recover = False
+                if raw_owner_pid is None and not row_instance:
+                    # Legacy v0.67 rows without owner metadata are treated as orphans.
+                    should_recover = True
+                elif owner_instance is not None and row_instance == caller_instance:
+                    should_recover = True
+                elif raw_owner_pid is None:
+                    should_recover = not (
+                        live_set is not None and row_instance in live_set
+                    )
+                else:
+                    try:
+                        row_pid = int(raw_owner_pid)
+                    except (TypeError, ValueError, OverflowError):
+                        should_recover = True
+                    else:
+                        if row_pid == caller_pid:
+                            if live_set is not None:
+                                should_recover = row_instance not in live_set
+                            else:
+                                # Conservative: another scheduler instance in this same
+                                # live process may still own the run (e.g. CLI run-now).
+                                should_recover = False
+                        else:
+                            should_recover = not _pid_is_alive(row_pid)
+                if should_recover:
+                    recover_ids.append(str(row["id"]))
+                    recover_job_ids.add(str(row["job_id"]))
+            if not recover_ids:
+                return 0
+            job_ids = sorted(recover_job_ids)
+            placeholders = ", ".join("?" for _ in recover_ids)
+            cur = conn.execute(
+                f"""
+                UPDATE job_runs
+                SET status = 'failed', error = ?, finished_at = COALESCE(?, ?)
+                WHERE status = 'running' AND id IN ({placeholders})
+                """,
+                (clean_error, finished_at, now, *recover_ids),
+            )
+            job_placeholders = ", ".join("?" for _ in job_ids)
+            conn.execute(
+                f"UPDATE scheduled_jobs SET last_status = 'failed', updated_at = ? WHERE id IN ({job_placeholders})",
+                (now, *job_ids),
+            )
+            updated = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(recover_ids)
+        return int(updated)
+
+    # ------------------------------------------------------------------
+    # Tamper-evident hash-chained audit log (v0.68.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_audit_entry(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        raw_detail = item.get("detail_json", "{}")
+        try:
+            parsed = json.loads(raw_detail) if raw_detail else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        item["seq"] = int(item.get("seq") or 0)
+        item["detail"] = parsed if isinstance(parsed, dict) else {}
+        return item
+
+    def append_audit_entry(
+        self,
+        build_row: Callable[[str], dict[str, Any]],
+        *,
+        genesis_hash: str = "0" * 64,
+    ) -> dict[str, Any]:
+        """Append one hash-chained audit row under a single BEGIN IMMEDIATE transaction.
+
+        The caller's ``build_row(prev_hash)`` runs while the write lock is held and
+        must return the fully hashed row. Values are stored verbatim (no redaction
+        or rewriting here) so the persisted hash chain stays verifiable.
+        """
+        if not callable(build_row):
+            raise ValueError("build_row must be callable")
+        with self._connect(immediate=True) as conn:
+            latest = conn.execute(
+                "SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = str(latest["entry_hash"]) if latest is not None else str(genesis_hash)
+            built = build_row(prev_hash)
+            if not isinstance(built, dict):
+                raise ValueError("build_row must return a dict")
+            missing = [
+                key
+                for key in ("id", "ts", "event_type", "prev_hash", "entry_hash")
+                if key not in built or built[key] is None or not str(built[key]).strip()
+            ]
+            if missing:
+                raise ValueError(f"Audit row missing required field(s): {', '.join(missing)}")
+            if str(built["prev_hash"]) != prev_hash:
+                raise ValueError("Audit row prev_hash does not match the latest chain head")
+            raw_actor = built.get("actor")
+            actor = "local" if raw_actor is None or not str(raw_actor).strip() else str(raw_actor)
+            raw_session = built.get("session_id")
+            session_id = "" if raw_session is None else str(raw_session)
+            raw_resource = built.get("resource")
+            resource = "" if raw_resource is None else str(raw_resource)
+            raw_outcome = built.get("outcome")
+            outcome = "ok" if raw_outcome is None or not str(raw_outcome).strip() else str(raw_outcome)
+            raw_detail = built.get("detail_json")
+            if raw_detail is None:
+                detail_json = "{}"
+            elif isinstance(raw_detail, str):
+                detail_json = raw_detail
+            else:
+                detail_json = json.dumps(raw_detail, ensure_ascii=False)
+            cur = conn.execute(
+                """
+                INSERT INTO audit_log (
+                    id, ts, actor, session_id, event_type, resource,
+                    outcome, detail_json, prev_hash, entry_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(built["id"]),
+                    str(built["ts"]),
+                    actor,
+                    session_id,
+                    str(built["event_type"]),
+                    resource,
+                    outcome,
+                    detail_json,
+                    prev_hash,
+                    str(built["entry_hash"]),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM audit_log WHERE seq = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_audit_entry(row)
+
+    @staticmethod
+    def _audit_filter_clause(
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        event_type: str | None = None,
+        session_id: str | None = None,
+        actor: str | None = None,
+        outcome: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None and since != "":
+            clauses.append("ts >= ?")
+            params.append(_normalize_utc_iso(since))
+        if until is not None and until != "":
+            clauses.append("ts <= ?")
+            params.append(_normalize_utc_iso(until))
+        for column, value in (
+            ("event_type", event_type),
+            ("session_id", session_id),
+            ("actor", actor),
+            ("outcome", outcome),
+        ):
+            if value is not None and value != "":
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return where, params
+
+    def list_audit_entries(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        event_type: str | None = None,
+        session_id: str | None = None,
+        actor: str | None = None,
+        outcome: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        ascending: bool = False,
+    ) -> list[dict[str, Any]]:
+        where, params = self._audit_filter_clause(
+            since=since,
+            until=until,
+            event_type=event_type,
+            session_id=session_id,
+            actor=actor,
+            outcome=outcome,
+        )
+        if isinstance(limit, bool) or limit is None:
+            limit_value = 100
+        else:
+            try:
+                limit_value = int(limit)
+            except (TypeError, ValueError):
+                limit_value = 100
+        limit_value = max(1, min(100000, limit_value))
+        if isinstance(offset, bool) or offset is None:
+            offset_value = 0
+        else:
+            try:
+                offset_value = int(offset)
+            except (TypeError, ValueError):
+                offset_value = 0
+        offset_value = max(0, offset_value)
+        order = "ASC" if ascending else "DESC"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM audit_log{where} ORDER BY seq {order} LIMIT ? OFFSET ?",
+                (*params, limit_value, offset_value),
+            ).fetchall()
+        return [self._row_to_audit_entry(r) for r in rows]
+
+    def count_audit_entries(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        event_type: str | None = None,
+        session_id: str | None = None,
+        actor: str | None = None,
+        outcome: str | None = None,
+    ) -> int:
+        where, params = self._audit_filter_clause(
+            since=since,
+            until=until,
+            event_type=event_type,
+            session_id=session_id,
+            actor=actor,
+            outcome=outcome,
+        )
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM audit_log{where}",
+                params,
+            ).fetchone()
+        if row is None or row["cnt"] is None:
+            return 0
+        return int(row["cnt"])
+
+    def get_audit_entry(self, seq: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM audit_log WHERE seq = ?",
+                (seq,),
+            ).fetchone()
+        return self._row_to_audit_entry(row) if row else None
+
+    def get_latest_audit_entry(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM audit_log ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+        return self._row_to_audit_entry(row) if row else None
+
+    def sum_usage_cost_since(self, since_iso: str) -> float:
+        since_utc = _normalize_utc_iso(since_iso)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0.0) AS total
+                FROM usage_ledger
+                WHERE created_at >= ?
+                """,
+                (since_utc,),
+            ).fetchone()
+        if row is None or row["total"] is None:
+            return 0.0
+        return float(row["total"])
+
+    def record_external_usage(
+        self,
+        *,
+        model: str = "unknown",
+        kind: str = "llm",
+        calls: int = 1,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached_tokens: int = 0,
+        cost_usd: float = 0.0,
+        price_revision: str = "external",
+        created_at: str | None = None,
+        cache_reported: bool | None = None,
+        cache_warm: bool = False,
+    ) -> dict[str, Any]:
+        """Persist non-session LLM usage (eval runs, scheduled CI reviews) in ``usage_ledger``.
+
+        These rows have no owning session/trace. They use a negative synthetic
+        ``trace_id`` allocated inside the write transaction, so they can never
+        collide with positive ``traces.id`` values billed by ``_bill_trace``.
+        ``hidden_at`` stays NULL so the spend is counted by
+        ``sum_usage_cost_since`` (tenant quota) and global usage summaries, and
+        is soft-hidden together with session usage by ``hide_usage_history``.
+        """
+
+        def _nonneg_int(value: Any, default: int = 0) -> int:
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return max(0, parsed)
+
+        kind_clean = str(kind or "llm").strip().lower()[:64] or "llm"
+        model_clean = str(model or "unknown").strip()[:200] or "unknown"
+        calls_clean = _nonneg_int(calls, 1)
+        prompt_clean = _nonneg_int(prompt_tokens, 0)
+        completion_clean = _nonneg_int(completion_tokens, 0)
+        cached_clean = min(_nonneg_int(cached_tokens, 0), prompt_clean)
+        try:
+            cost_value = float(cost_usd or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            cost_value = 0.0
+        if not math.isfinite(cost_value) or cost_value < 0.0:
+            cost_value = 0.0
+        cost_clean = round(cost_value, 6)
+        price_clean = str(price_revision or "external").strip()[:64] or "external"
+        created_clean = _normalize_utc_iso(created_at) if created_at else _utc_now()
+        if not created_clean:
+            created_clean = _utc_now()
+        if cache_reported is None:
+            reported_flag = 1 if cached_clean > 0 else 0
+        else:
+            reported_flag = 1 if cache_reported else 0
+        warm_flag = 1 if cache_warm else 0
+
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MIN(trace_id), 0) AS min_id FROM usage_ledger WHERE trace_id < 0"
+            ).fetchone()
+            min_id = int(row["min_id"] or 0) if row is not None else 0
+            synthetic_id = min(min_id, 0) - 1
+            conn.execute(
+                """
+                INSERT INTO usage_ledger (
+                    trace_id, kind, model, calls, prompt_tokens, completion_tokens,
+                    cached_tokens, cost_usd, price_revision, created_at,
+                    cache_reported, cache_warm, hidden_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    synthetic_id,
+                    kind_clean,
+                    model_clean,
+                    calls_clean,
+                    prompt_clean,
+                    completion_clean,
+                    cached_clean,
+                    cost_clean,
+                    price_clean,
+                    created_clean,
+                    reported_flag,
+                    warm_flag,
+                ),
+            )
+        return {
+            "trace_id": synthetic_id,
+            "kind": kind_clean,
+            "model": model_clean,
+            "calls": calls_clean,
+            "prompt_tokens": prompt_clean,
+            "completion_tokens": completion_clean,
+            "cached_tokens": cached_clean,
+            "cost_usd": cost_clean,
+            "price_revision": price_clean,
+            "created_at": created_clean,
+            "cache_reported": reported_flag,
+            "cache_warm": warm_flag,
+            "hidden_at": None,
+        }
+
+    def record_external_llm_usage(self, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`record_external_usage` (all arguments keyword-only)."""
+        return self.record_external_usage(**kwargs)

@@ -426,7 +426,9 @@ def test_web_zero_interpolated_inline_handlers_and_v37_hooks() -> None:
         hits = inline_rx.findall(text)
         assert hits == [], f"Found interpolated inline event handler(s) in {rel}: {hits[:3]}"
         assert "forge_api_token" in text
-        assert "withAuthTokenUrl" in text
+        assert "authFetch" in text
+        assert "createAuthEventSource" in text
+        assert "withAuthTokenUrl" not in text
 
     idx_text = (repo_root / "forge_agent/web/index.html").read_text(encoding="utf-8")
     assert "data-action=" in idx_text

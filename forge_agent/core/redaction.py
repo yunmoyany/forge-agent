@@ -20,6 +20,13 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "[REDACTED:private_key]",
     ),
     (
+        # Truncated PEM: a BEGIN marker with no matching END block. Redact
+        # everything that follows so partial key material never reaches logs.
+        "private_key_truncated",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$"),
+        "[REDACTED:private_key]",
+    ),
+    (
         "github_token",
         re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
         "[REDACTED:github_token]",
@@ -43,6 +50,60 @@ _SECRET_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "api_key",
         re.compile(r"\bsk-(?:proj-|ant-api\d+-|sp-|ws-|live-|test-)?[A-Za-z0-9._-]{20,}(?![A-Za-z0-9._-])"),
         "[REDACTED:api_key]",
+    ),
+    (
+        # Header / JSON form such as `X-Api-Key: <secret>` or `"x-api-key": "..."`.
+        # The hyphenated header name needs its own pattern (env_secret below only
+        # understands underscore-style variable names and word boundaries).
+        "api_key_header",
+        re.compile(
+            r"(\bX-Api-Key\b['\"]?\s*[:=]\s*['\"]?)(?!\[REDACTED:)([^'\"\s\r\n,;}\]]{4,})",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED:api_key_header]",
+    ),
+    (
+        "basic_auth",
+        re.compile(
+            r"(\bAuthorization\b['\"]?\s*[:=]\s*['\"]?Basic\s+)(?!\[REDACTED:)([A-Za-z0-9+/=._~-]{4,})",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED:basic_auth]",
+    ),
+    (
+        # Quoted Cookie / Set-Cookie values (JSON or `Cookie: "value"`): keep
+        # the surrounding quotes and redact the whole cookie value.
+        "cookie_header",
+        re.compile(
+            r"(\b(?:Set-)?Cookie\b['\"]?\s*:\s*['\"])(?!\[REDACTED:)([^'\"\r\n]+)(['\"])",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED:cookie]\3",
+    ),
+    (
+        # Plain HTTP header line: `Cookie: a=b; ...` / `Set-Cookie: a=b; ...`.
+        # Never matches `document.cookie = ...` (requires a colon, and the
+        # lookbehind rejects a leading dot).
+        "cookie_header",
+        re.compile(
+            r"((?<![\w.-])(?:Set-)?Cookie\b['\"]?\s*:\s*)"
+            r"(?!\s*(?:['\"]|\[REDACTED:))([^\r\n]+?)(\r?)$",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+        r"\1[REDACTED:cookie]\3",
+    ),
+    (
+        # URL query parameters carrying credentials, e.g. `?token=...`,
+        # `&access_token=...`, `&api_key=...`. Only the parameter value is
+        # replaced so the rest of the URL stays usable for diagnostics.
+        "url_query_secret",
+        re.compile(
+            r"([?&](?:amp;)?(?:access[_\-]?token|refresh[_\-]?token|id[_\-]?token|"
+            r"auth[_\-]?token|session[_\-]?token|token|api[_\-]?key)=)"
+            r"(?!\[REDACTED:)([^&#\s'\"<>]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED:url_query]",
     ),
     (
         "bearer_token",

@@ -267,7 +267,7 @@ wheels = [
 
 [[package]]
 name = "forge-agent"
-version = "0.62.0"
+version = "0.70.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

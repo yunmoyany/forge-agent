@@ -20,12 +20,35 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
 
+def _plugin_component_paths(
+    kind: str, extra_plugin_dirs: list[Path] | list[str] | None = None
+) -> list[Path]:
+    """Resolve enabled plugin component paths (lazy import; missing plugin module => [])."""
+    try:
+        from forge_agent.core.plugins import plugin_component_paths
+    except ImportError:
+        return []
+    try:
+        raw_paths = plugin_component_paths(kind, extra_plugin_dirs=extra_plugin_dirs)
+    except Exception:
+        return []
+    out: list[Path] = []
+    for raw in raw_paths or []:
+        try:
+            path = Path(raw)
+        except TypeError:
+            continue
+        if path not in out:
+            out.append(path)
+    return out
+
+
 @dataclass(slots=True)
 class SlashCommand:
     name: str
     description: str
     template: str
-    source: str  # "builtin" | "workspace"
+    source: str  # "builtin" | "plugin" | "workspace"
     path: str = ""
     takes_arguments: bool = False
 
@@ -86,7 +109,9 @@ BUILTIN_COMMANDS: tuple[SlashCommand, ...] = (
 )
 
 
-def _parse_command_markdown(name: str, raw: str, path: Path) -> SlashCommand:
+def _parse_command_markdown(
+    name: str, raw: str, path: Path, *, source: str = "workspace"
+) -> SlashCommand:
     text = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
     desc = ""
     body = text
@@ -121,21 +146,60 @@ def _parse_command_markdown(name: str, raw: str, path: Path) -> SlashCommand:
         name=name,
         description=desc or f"自定义指令 /{name}",
         template=body,
-        source="workspace",
+        source=source,
         path=str(path),
         takes_arguments="$ARGUMENTS" in body,
     )
 
 
 class SlashCommandRegistry:
-    """Discovers built-in + workspace `.forge/commands/*.md` custom prompt commands."""
+    """Discovers built-in -> enabled plugin commands -> workspace `.forge/commands/*.md`."""
 
-    def __init__(self, workspace_root: Path) -> None:
+    def __init__(
+        self,
+        workspace_root: Path,
+        *,
+        extra_plugin_dirs: list[Path] | list[str] | None = None,
+    ) -> None:
         self.workspace_root = workspace_root.resolve()
         self.commands_dir = self.workspace_root / ".forge" / "commands"
+        self.extra_plugin_dirs = extra_plugin_dirs
+
+    def _plugin_command_files(self) -> list[tuple[Path, str]]:
+        files: list[tuple[Path, str]] = []
+        for component in _plugin_component_paths("commands", self.extra_plugin_dirs):
+            try:
+                if component.is_file():
+                    if component.suffix.lower() != ".md":
+                        continue
+                    candidates = [component]
+                    base_dir = component.parent
+                elif component.is_dir():
+                    candidates = sorted(p for p in component.glob("*.md") if p.is_file())
+                    base_dir = component
+                else:
+                    continue
+            except OSError:
+                continue
+            for fp in candidates:
+                try:
+                    safe_fp = resolve_safe_path(base_dir, fp.name)
+                    if safe_fp.is_file():
+                        files.append((safe_fp, safe_fp.stem.lower()))
+                except (OSError, PermissionError):
+                    continue
+        return files
 
     def list_commands(self) -> list[SlashCommand]:
         merged: dict[str, SlashCommand] = {c.name: c for c in BUILTIN_COMMANDS}
+        for safe_fp, slug in self._plugin_command_files():
+            if not _SLUG_RE.match(slug):
+                continue
+            try:
+                raw = safe_fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            merged[slug] = _parse_command_markdown(slug, raw, safe_fp, source="plugin")
         if self.commands_dir.is_dir():
             for fp in sorted(self.commands_dir.glob("*.md")):
                 slug = fp.stem.lower()
@@ -149,8 +213,9 @@ class SlashCommandRegistry:
                 except (OSError, PermissionError):
                     continue
                 merged[slug] = _parse_command_markdown(slug, raw, safe_fp)
-        # Put workspace-defined commands first, then built-in sorted by name
-        return sorted(merged.values(), key=lambda c: (0 if c.source == "workspace" else 1, c.name))
+        # Workspace commands first, then plugin commands, then built-ins (each sorted by name)
+        order = {"workspace": 0, "plugin": 1}
+        return sorted(merged.values(), key=lambda c: (order.get(c.source, 2), c.name))
 
     def get(self, name: str) -> SlashCommand | None:
         slug = name.strip().lstrip("/").lower()

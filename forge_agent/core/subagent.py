@@ -51,7 +51,7 @@ EXPLORER_SYSTEM_PROMPT = """You are the Explorer Subagent of ForgeAgent — a st
 
 Rules:
 1. You operate inside an isolated context window so the parent agent's context stays clean and compact.
-2. You ONLY have read-only tools (`read_file`, `grep_search`, `glob_files`, `repo_map`). Never claim to edit files or run tests.
+2. You ONLY have read-only tools (`read_file`, `grep_search`, `glob_files`, `repo_map`, `code_symbols`, `codebase_search`). Never claim to edit files or run tests. Prefer `codebase_search` for concept questions and cross-file symbol discovery before reading full files.
 3. Call multiple read-only tools in parallel when inspecting several files—they execute concurrently.
 4. Locate relevant files, symbols, call paths, and root-cause clues quickly in as few steps as possible.
 5. Return a concise, high-signal report with exact file paths, line numbers, and key code observations."""
@@ -559,7 +559,7 @@ def build_readonly_explorer_registry() -> ToolRegistry:
 
     full = build_default_registry()
     readonly = ToolRegistry()
-    for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map", "code_symbols"):
+    for allowed_name in ("read_file", "grep_search", "glob_files", "repo_map", "code_symbols", "codebase_search"):
         tool = full.get(allowed_name)
         if tool is not None:
             readonly.register(tool)
@@ -582,6 +582,7 @@ class ExplorerSubagent:
         permission_store: Any = None,
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
         allow_container_secrets: bool = False,
+        lsp_manager: Any = None,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
@@ -592,6 +593,7 @@ class ExplorerSubagent:
         self.permission_store = permission_store
         self.deny_data_dirs = tuple(Path(p) for p in (deny_data_dirs or ()))
         self.allow_container_secrets = bool(allow_container_secrets)
+        self.lsp_manager = lsp_manager
         self.tools = build_readonly_explorer_registry()
         self.hooks = HookEngine(
             [
@@ -807,6 +809,11 @@ class ExplorerSubagent:
             run_id=parent_ctx.run_id if parent_ctx else sub_id,
             deny_data_dirs=self.deny_data_dirs,
             allow_container_secrets=self.allow_container_secrets,
+            lsp_manager=(
+                self.lsp_manager
+                if self.lsp_manager is not None
+                else getattr(parent_ctx, "lsp_manager", None)
+            ),
         )
 
         try:
@@ -1141,6 +1148,7 @@ def build_explorer_subagent_tool(
     permission_store: Any = None,
     deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     allow_container_secrets: bool = False,
+    lsp_manager: Any = None,
 ) -> Tool:
     """Expose `delegate_explore` as a read-only tool in the parent AgentHarness."""
 
@@ -1156,6 +1164,7 @@ def build_explorer_subagent_tool(
         permission_store=permission_store,
         deny_data_dirs=deny_data_dirs,
         allow_container_secrets=allow_container_secrets,
+        lsp_manager=lsp_manager,
     )
 
     async def _delegate_explore(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -1164,6 +1173,8 @@ def build_explorer_subagent_tool(
             return ToolExecutionResult(output="Error: 'task' is required.", is_error=True)
         raw_focus = args.get("focus_paths") or []
         focus_paths = [str(p) for p in raw_focus] if isinstance(raw_focus, list) else []
+        if getattr(ctx, "lsp_manager", None) is not None:
+            explorer.lsp_manager = ctx.lsp_manager
 
         sub_res = await explorer.explore(task=task, focus_paths=focus_paths, parent_ctx=ctx)
         header = (
@@ -1277,6 +1288,7 @@ class WorkerSubagent:
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
         allow_container_secrets: bool = False,
         permission_mode: str = "auto",
+        lsp_manager: Any = None,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
@@ -1288,6 +1300,7 @@ class WorkerSubagent:
         self.permission_store = permission_store
         self.extra_deny_data_dirs = tuple(Path(p) for p in (deny_data_dirs or ()))
         self.allow_container_secrets = bool(allow_container_secrets)
+        self.lsp_manager = lsp_manager
         self.permission_mode = (
             permission_mode
             if permission_mode in {"strict", "default", "auto", "turbo"}
@@ -1599,6 +1612,11 @@ class WorkerSubagent:
                 file_fingerprints=worker_fingerprints,
                 deny_data_dirs=effective_worker_deny_dirs,
                 allow_container_secrets=self.allow_container_secrets,
+                lsp_manager=(
+                    self.lsp_manager
+                    if self.lsp_manager is not None
+                    else getattr(parent_ctx, "lsp_manager", None)
+                ),
             )
 
             for step in range(1, self.max_steps + 1):
@@ -1841,6 +1859,7 @@ def build_worker_subagent_tool(
     deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     allow_container_secrets: bool = False,
     permission_mode: str = "auto",
+    lsp_manager: Any = None,
 ) -> Tool:
     """Expose `delegate_task` as a writable worker subagent tool (supports optional isolated Git Worktree)."""
 
@@ -1858,6 +1877,7 @@ def build_worker_subagent_tool(
         deny_data_dirs=deny_data_dirs,
         allow_container_secrets=allow_container_secrets,
         permission_mode=permission_mode,
+        lsp_manager=lsp_manager,
     )
 
     async def _delegate_task(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -1879,6 +1899,8 @@ def build_worker_subagent_tool(
         use_worktree = bool(args.get("use_worktree", False))
         branch_name = str(args.get("branch_name") or "").strip()
         retry_of = str(args.get("retry_of") or "").strip()
+        if getattr(ctx, "lsp_manager", None) is not None:
+            worker.lsp_manager = ctx.lsp_manager
 
         res = await worker.execute_task(
             task=task,
