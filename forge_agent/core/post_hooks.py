@@ -21,6 +21,7 @@ import time
 import tomllib
 import uuid
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,130 @@ from forge_agent.core.diagnostics import run_diagnostics
 from forge_agent.core.redaction import redact_text
 from forge_agent.core.verification import workspace_revision
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
+
+_MAX_MATCHER_LENGTH = 256
+_MAX_MATCHER_REPEAT = 512
+_MAX_MATCHER_DEPTH = 20
+_WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "multi_edit", "apply_patch"})
+
+
+def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False, depth: int = 0) -> tuple[str | None, bool, bool]:
+    """Static ReDoS screen over Python's regex parse tree.
+
+    Returns ``(error, has_repeat, has_alternation)``. Rejects nested/ambiguous
+    quantifiers, backreferences, lookarounds and excessively large repeats.
+    """
+    if depth > _MAX_MATCHER_DEPTH:
+        return "regex nesting is too deep", False, False
+    try:
+        from re import _constants as re_constants
+    except Exception:
+        re_constants = None  # type: ignore[assignment]
+    has_repeat = False
+    has_alternation = False
+    try:
+        items = list(subpattern)
+    except TypeError:
+        return "invalid regex parse tree", False, False
+    for op, arg in items:
+        name = str(op)
+        if name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+            try:
+                _min_repeat, max_repeat, child = arg
+            except Exception:
+                return "invalid repeat expression", False, False
+            max_is_unbounded = bool(
+                re_constants is not None and max_repeat == getattr(re_constants, "MAXREPEAT", None)
+            )
+            if not max_is_unbounded:
+                try:
+                    if int(max_repeat) > _MAX_MATCHER_REPEAT:
+                        return "regex quantifier bound is too large", False, False
+                except (TypeError, ValueError):
+                    return "invalid repeat bound", False, False
+            err, child_repeat, child_alt = _analyze_regex_subpattern(
+                child, repeated_context=True, depth=depth + 1
+            )
+            if err:
+                return err, False, False
+            if child_repeat:
+                return "nested quantifiers can cause catastrophic backtracking", False, False
+            if child_alt:
+                return "alternation inside a quantified group can cause catastrophic backtracking", False, False
+            has_repeat = True
+        elif name == "SUBPATTERN":
+            try:
+                child = arg[3]
+            except Exception:
+                return "invalid regex group", False, False
+            err, child_repeat, child_alt = _analyze_regex_subpattern(
+                child, repeated_context=repeated_context, depth=depth + 1
+            )
+            if err:
+                return err, False, False
+            has_repeat = has_repeat or child_repeat
+            has_alternation = has_alternation or child_alt
+        elif name == "BRANCH":
+            if repeated_context:
+                return "alternation inside a quantified group can cause catastrophic backtracking", False, False
+            try:
+                branches = arg[1]
+            except Exception:
+                return "invalid regex alternation", False, False
+            for branch in branches:
+                err, child_repeat, _child_alt = _analyze_regex_subpattern(
+                    branch, repeated_context=False, depth=depth + 1
+                )
+                if err:
+                    return err, False, False
+                has_repeat = has_repeat or child_repeat
+            has_alternation = True
+        elif name == "ATOMIC_GROUP":
+            err, child_repeat, child_alt = _analyze_regex_subpattern(
+                arg, repeated_context=repeated_context, depth=depth + 1
+            )
+            if err:
+                return err, False, False
+            has_repeat = has_repeat or child_repeat
+            has_alternation = has_alternation or child_alt
+        elif name in {"ASSERT", "ASSERT_NOT"}:
+            return "lookaround assertions are not allowed in hook matchers", False, False
+        elif name in {"GROUPREF", "GROUPREF_EXISTS"}:
+            return "backreferences are not allowed in hook matchers", False, False
+    return None, has_repeat, has_alternation
+
+
+@lru_cache(maxsize=512)
+def matcher_validation_error(matcher: str) -> str | None:
+    """Return a sanitized reason when ``matcher`` is unsafe/invalid, else ``None``.
+
+    Invalid regex syntax is left to the legacy fnmatch fallback (returns None);
+    valid-but-ReDoS-prone patterns are rejected.
+    """
+    if not isinstance(matcher, str):
+        return "matcher must be a string"
+    m = matcher.strip()
+    if not m:
+        return "matcher must not be empty"
+    if len(m) > _MAX_MATCHER_LENGTH:
+        return f"matcher exceeds maximum length ({_MAX_MATCHER_LENGTH})"
+    if "\x00" in m or any(ord(ch) < 32 and ch not in "\t" for ch in m):
+        return "matcher contains control characters"
+    if m == "*":
+        return None
+    try:
+        re.compile(m)
+    except re.error:
+        # Preserve legacy pipe/glob matcher support handled by fnmatch fallback.
+        return None
+    try:
+        from re import _parser as re_parser
+
+        parsed = re_parser.parse(m, 0)
+    except Exception:
+        return "matcher could not be safely analyzed"
+    err, _has_repeat, _has_alt = _analyze_regex_subpattern(parsed, repeated_context=False, depth=0)
+    return err
 
 
 def _plugin_component_paths(
@@ -180,6 +305,8 @@ class CustomPostHook:
     timeout: int = 15
     enabled: bool = True
     event: str = "PostToolUse"  # "PostToolUse" | "Stop"
+    source: str = "workspace"  # "workspace" | "plugin"
+    plugin_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -195,11 +322,18 @@ class CustomPostHook:
     def matches(self, tool_name: str) -> bool:
         if not self.enabled or self.event != "PostToolUse":
             return False
+        is_plugin_hook = self.source == "plugin" or str(self.id).startswith("plugin:")
+        # Plugin PostToolUse hooks are confined to write tools: a wildcard or
+        # broad regex can never attach them to run_bash/read_file/etc.
+        if is_plugin_hook and tool_name not in _WRITE_TOOL_NAMES:
+            return False
         m = self.matcher.strip()
         if not m:
             return False
         if m == "*":
             return True
+        if matcher_validation_error(m) is not None:
+            return False
         try:
             return re.fullmatch(m, tool_name) is not None
         except re.error:
@@ -263,15 +397,22 @@ class PostHookStore:
                 hook_id = raw_id if raw_id.startswith(prefix) else f"{prefix}{raw_id}"
             else:
                 hook_id = raw_id
+            matcher_val = str(item.get("matcher") or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit|apply_patch")).strip()
+            if source == "plugin" and matcher_validation_error(matcher_val) is not None:
+                # Reject ReDoS-prone/invalid plugin matchers at load time; runtime
+                # `matches()` enforces the same screen as defense in depth.
+                continue
             out.append(
                 CustomPostHook(
                     id=hook_id,
                     name=str(item.get("name") or cmd[:28]).strip(),
-                    matcher=str(item.get("matcher") or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit|apply_patch")).strip(),
+                    matcher=matcher_val,
                     command=cmd,
                     timeout=min(60, max(2, timeout_val)),
                     enabled=enabled_val,
                     event=ev_kind,
+                    source=source,
+                    plugin_id=plugin_id if source == "plugin" else "",
                 )
             )
         return out
@@ -441,6 +582,72 @@ class PostToolHookRunner:
     hook_store: PostHookStore | None = None
     enable_builtin_syntax: bool = True
     enable_static_diagnostics: bool = True
+    security_hook: Any = None
+    plan_only: bool = False
+
+    def __post_init__(self) -> None:
+        # Directly-constructed runners keep legacy permissive behavior while still
+        # passing every hook command through SecurityPolicyHook (turbo mode still
+        # blocks destructive/secret-reading DENY patterns). Production factory
+        # wiring injects the real session SecurityPolicyHook below.
+        if self.security_hook is None:
+            try:
+                from forge_agent.core.hooks import SecurityPolicyHook
+
+                self.security_hook = SecurityPolicyHook(permission_mode="turbo")
+            except Exception:
+                self.security_hook = None
+
+    @staticmethod
+    def _is_workspace_trusted_hook(hook: Any) -> bool:
+        """True only for hooks explicitly loaded from the user's workspace store.
+
+        Fail-closed provenance check: plugin hooks carry ``source='plugin'``,
+        a non-empty ``plugin_id`` and/or the ``plugin:`` id namespace. The hooks
+        JSON itself cannot override ``source`` (the loader sets it from the
+        provenance of the file, never from file content), so a plugin manifest
+        or plugin directory cannot masquerade as a workspace hook.
+        """
+        if hook is None:
+            return False
+        if getattr(hook, "source", None) != "workspace":
+            return False
+        if str(getattr(hook, "plugin_id", "") or ""):
+            return False
+        if str(getattr(hook, "id", "") or "").startswith("plugin:"):
+            return False
+        return True
+
+    def _policy_block_reason(
+        self,
+        command: str,
+        *,
+        plan_only: bool | None = None,
+        hook: Any = None,
+    ) -> str | None:
+        if self.plan_only or plan_only:
+            return "Plan Mode is active (read-only): shell hooks are skipped."
+        if self.security_hook is None:
+            return "security policy is unavailable"
+        try:
+            decision = self.security_hook.evaluate("run_bash", {"command": command})
+        except Exception as exc:
+            return f"security policy evaluation failed ({type(exc).__name__})"
+        action = getattr(decision, "action", None)
+        action_val = str(getattr(action, "value", action) or "").lower()
+        if action_val == "allow":
+            return None
+        # Explicitly user-configured workspace hooks are already trusted local
+        # configuration. In non-strict modes, SecurityPolicyHook returning
+        # REQUIRE_APPROVAL (e.g. `python -c` verification commands in auto mode)
+        # may run unattended; DENY/unknown/errors still block. Plugin hooks and
+        # strict mode remain ALLOW-only.
+        if action_val == "require_approval" and self._is_workspace_trusted_hook(hook):
+            mode = str(getattr(self.security_hook, "permission_mode", "") or "").strip().lower()
+            if mode in {"auto", "default"}:
+                return None
+        reason = str(getattr(decision, "reason", "") or f"policy decision '{action_val}'")
+        return f"blocked by SecurityPolicyHook ({action_val}): {redact_text(reason)[:240]}"
 
     async def run(
         self,
@@ -450,9 +657,11 @@ class PostToolHookRunner:
         is_error: bool,
         workspace_root: Path,
         sandbox: SandboxBackend,
+        plan_only: bool | None = None,
     ) -> list[PostHookResult]:
         if is_error:
             return []
+        effective_plan_only = bool(self.plan_only or plan_only)
 
         results: list[PostHookResult] = []
         rel_paths = _extract_tool_paths(tool_name, arguments)
@@ -488,7 +697,7 @@ class PostToolHookRunner:
                         )
 
         # 2. Custom persisted PostToolUse shell hooks
-        if self.hook_store is not None:
+        if self.hook_store is not None and not effective_plan_only:
             is_win_shell = bool(getattr(sandbox, "mode", "local") == "local" and sys.platform == "win32")
             for hook in self.hook_store.load():
                 if not hook.matches(tool_name):
@@ -505,6 +714,20 @@ class PostToolHookRunner:
                                 passed=False,
                                 message=f"{hook.name}: SKIPPED ({exc})",
                                 latency_ms=0,
+                            )
+                        )
+                        continue
+                    block_reason = self._policy_block_reason(
+                        cmd, plan_only=effective_plan_only, hook=hook
+                    )
+                    if block_reason:
+                        results.append(
+                            PostHookResult(
+                                name=f"hook:{hook.name}",
+                                passed=False,
+                                message=f"{hook.name}: SKIPPED ({block_reason})",
+                                latency_ms=0,
+                                command=redact_text(cmd),
                             )
                         )
                         continue
@@ -534,9 +757,11 @@ class PostToolHookRunner:
         *,
         workspace_root: Path,
         sandbox: SandboxBackend,
+        plan_only: bool | None = None,
     ) -> list[PostHookResult]:
         """Run deterministic `Stop` completion-gate hooks before letting the agent conclude."""
-        if self.hook_store is None:
+        effective_plan_only = bool(self.plan_only or plan_only)
+        if self.hook_store is None or effective_plan_only:
             return []
         stop_hooks = [h for h in self.hook_store.load() if h.matches_stop()]
         if not stop_hooks:
@@ -544,6 +769,21 @@ class PostToolHookRunner:
         results: list[PostHookResult] = []
         before = await workspace_revision(workspace_root)
         for hook in stop_hooks:
+            block_reason = self._policy_block_reason(
+                hook.command, plan_only=effective_plan_only, hook=hook
+            )
+            if block_reason:
+                results.append(
+                    PostHookResult(
+                        name=f"stop:{hook.name}",
+                        command=redact_text(hook.command),
+                        exit_code=None,
+                        passed=False,
+                        message=f"{hook.name}: SKIPPED ({block_reason})",
+                        latency_ms=0,
+                    )
+                )
+                continue
             t0 = time.perf_counter()
             res = await sandbox.run_command(hook.command, timeout=hook.timeout)
             ms = int((time.perf_counter() - t0) * 1000)

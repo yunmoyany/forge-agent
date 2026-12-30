@@ -189,6 +189,7 @@ class AgentHarness:
         reflexion_threshold: int = 3,
         post_edit_diagnostics: bool = True,
         lsp_manager: Any = None,
+        plan_only: bool = False,
     ) -> None:
         self.llm = llm
         self.compactor_llm = compactor_llm
@@ -212,6 +213,7 @@ class AgentHarness:
         self.reflexion_threshold = max(2, int(reflexion_threshold))
         self.post_edit_diagnostics = bool(post_edit_diagnostics)
         self.lsp_manager = lsp_manager
+        self.plan_only = bool(plan_only)
 
     def _record_trace(
         self,
@@ -1187,6 +1189,7 @@ class AgentHarness:
                     stop_results = await self.post_hooks.run_stop_hooks(
                         workspace_root=workspace_root,
                         sandbox=self.sandbox,
+                        plan_only=self.plan_only,
                     )
                     if stop_results:
                         stop_passed = all(r.passed for r in stop_results)
@@ -2124,6 +2127,7 @@ class AgentHarness:
                             is_error=exec_res.is_error,
                             workspace_root=workspace_root,
                             sandbox=self.sandbox,
+                            plan_only=self.plan_only,
                         )
                         if post_results:
                             feedback = format_post_hook_feedback(post_results)

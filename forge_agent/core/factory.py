@@ -125,8 +125,10 @@ def assemble_harness(
             workspace_root=workspace_root,
             extra_dirs=cfg.parsed_skills_dirs() if use_personal_context else [],
             user_skills_dir=user_skills_dir,
+            extra_plugin_dirs=None if use_personal_context else [],
         ),
         disabled_skills=disabled_skills,
+        extra_plugin_dirs=None if use_personal_context else [],
     )
     skills_catalog = ""
     if enable_skills and is_complex_repo and skill_registry.list_skills():
@@ -134,10 +136,26 @@ def assemble_harness(
         skills_catalog = skill_registry.format_catalog()
 
     effective_post_hook_store = (
-        post_hook_store or PostHookStore(cfg.resolved_db_path().parent / "hooks.json")
+        post_hook_store
+        or PostHookStore(
+            cfg.resolved_db_path().parent / "hooks.json",
+            extra_plugin_dirs=None if use_personal_context else [],
+        )
         if use_user_post_hooks
         else None
     )
+    if (
+        effective_post_hook_store is not None
+        and not use_personal_context
+        and effective_post_hook_store.extra_plugin_dirs is None
+    ):
+        # A caller-supplied store defaults to loading installed global plugin
+        # hooks; keep isolated (non-personal-context) harnesses plugin-free
+        # without mutating the caller's store instance.
+        effective_post_hook_store = PostHookStore(
+            effective_post_hook_store.path,
+            extra_plugin_dirs=[],
+        )
     post_hooks = PostToolHookRunner(hook_store=effective_post_hook_store)
 
     resolved_compact_threshold = resolve_session_compact_threshold(
@@ -247,7 +265,10 @@ def assemble_harness(
     if mcp_manager is not None:
         mcp_manager.mount_into_registry(registry)
 
-    mode_registry = ModeRegistry(workspace_root)
+    mode_registry = ModeRegistry(
+        workspace_root,
+        extra_plugin_dirs=None if use_personal_context else [],
+    )
     effective_mode_id = "plan" if (plan_only and (not agent_mode or agent_mode == "code")) else (agent_mode or "code")
     active_mode = mode_registry.get(effective_mode_id)
     effective_plan_only = bool(plan_only or active_mode.read_only)
@@ -279,6 +300,10 @@ def assemble_harness(
         mcp_policy_resolver=mcp_manager.resolve_policy_for_tool if mcp_manager is not None else None,
         workspace_root=workspace_root,
     )
+    # Runtime PostToolUse/Stop shell hooks share the session's real security
+    # policy and are skipped unconditionally in read-only Plan Mode.
+    post_hooks.security_hook = security_hook
+    post_hooks.plan_only = effective_plan_only
 
     def _check_web_fetch_redirect(original_url: str, next_url: str) -> tuple[bool, str]:
         decision = security_hook.evaluate("web_fetch", {"url": next_url})
@@ -334,5 +359,6 @@ def assemble_harness(
         enable_step_budget_guard=enable_step_budget_guard,
         post_edit_diagnostics=post_edit_diagnostics,
         lsp_manager=lsp_manager,
+        plan_only=effective_plan_only,
     )
     return harness, skill_registry

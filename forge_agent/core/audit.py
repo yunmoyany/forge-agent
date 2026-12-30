@@ -15,6 +15,7 @@ import io
 import json
 import math
 import re
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
@@ -76,25 +77,32 @@ def compute_entry_hash(prev_hash: str, payload: dict[str, Any]) -> str:
 
 def _is_sensitive_dict_key(raw_key: str) -> bool:
     stripped = raw_key.strip()
-    if _SENSITIVE_DICT_KEY_RE.search(stripped) or _SENSITIVE_DICT_KEY_RE.search(
-        stripped.replace("-", "_")
-    ):
+    # Split camelCase / PascalCase so keys such as ``userAuthToken``,
+    # ``myApiKey``, ``jwtSecret`` and ``userPassphrase`` are inspected as
+    # their word components rather than one opaque token.
+    camel = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", stripped)
+    camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", camel)
+    variants = {stripped, stripped.replace("-", "_"), camel, camel.replace("-", "_")}
+    for variant in variants:
+        if _SENSITIVE_DICT_KEY_RE.search(variant):
+            return True
+    norm = camel.lower()
+    segments = [part for part in re.split(r"[^a-z0-9]+", norm) if part]
+    if "jwt" in segments or "passphrase" in segments:
         return True
-    norm = stripped.lower()
-    if norm == "token" or norm.endswith("_token") or norm.endswith("-token"):
+    for index in range(len(segments) - 1):
+        if segments[index] == "pass" and segments[index + 1] == "phrase":
+            return True
+    compact = re.sub(r"[^a-z0-9]+", "_", norm).strip("_")
+    if compact == "token" or compact.endswith("_token"):
         return True
-    # Also treat `<sensitive-name>_key` / `<sensitive-name>-key` (a sensitive
-    # name with a `_key` / `-key` suffix) as sensitive.
-    if norm.endswith("_key") or norm.endswith("-key"):
-        prefix = stripped[:-4]
-        prefix_norm = prefix.strip().lower()
-        if (
-            prefix_norm == "token"
-            or prefix_norm.endswith("_token")
-            or prefix_norm.endswith("-token")
-            or _SENSITIVE_DICT_KEY_RE.search(prefix)
-            or _SENSITIVE_DICT_KEY_RE.search(prefix.replace("-", "_"))
-        ):
+    # Also treat `<sensitive-name>_key` (a sensitive name with a `_key`
+    # suffix) as sensitive.
+    if compact.endswith("_key"):
+        prefix_norm = compact[:-4]
+        if prefix_norm == "token" or prefix_norm.endswith("_token"):
+            return True
+        if _SENSITIVE_DICT_KEY_RE.search(prefix_norm) or "jwt" in prefix_norm.split("_"):
             return True
     return False
 
@@ -221,15 +229,73 @@ def record_audit_event(
     return append_fn(_build_row, genesis_hash=AUDIT_GENESIS_HASH)
 
 
-def _coerce_entries(store_or_entries: Any) -> list[Any]:
+def _iter_sqlite_audit_rows(store: Any, connect: Any) -> Iterable[Any]:
+    """Keyset-paginate the full audit table without the list API's row cap."""
+    page_size = 1000
+    # Start below any valid SQLite INTEGER so a tampered zero/negative seq is
+    # still visited and reported by the strict monotonicity check.
+    last_seq = -(2**63)
+    row_mapper = getattr(store, "_row_to_audit_entry", None)
+    with connect() as conn:
+        while True:
+            rows = conn.execute(
+                "SELECT * FROM audit_log WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                (last_seq, page_size),
+            ).fetchall()
+            if not rows:
+                return
+            for raw in rows:
+                raw_dict = dict(raw)
+                yield row_mapper(raw) if callable(row_mapper) else raw_dict
+            next_seq = rows[-1]["seq"]
+            try:
+                last_seq = int(next_seq)
+            except (TypeError, ValueError):
+                return
+
+
+def _iter_audit_entries(store_or_entries: Any) -> Iterable[Any]:
+    """Yield every audit row from a store (cursor paginated) or an iterable."""
+    connect = getattr(store_or_entries, "_connect", None)
+    if callable(connect):
+        try:
+            yielded = False
+            for row in _iter_sqlite_audit_rows(store_or_entries, connect):
+                yielded = True
+                yield row
+            return
+        except sqlite3.Error:
+            # A lightweight fake store may expose an unrelated ``_connect``;
+            # fall through to its public listing API instead.
+            if yielded:
+                raise
     lister = getattr(store_or_entries, "list_audit_entries", None)
     if callable(lister):
-        rows = lister(ascending=True, limit=100000, offset=0)
-        return list(rows or [])
+        page_size = 1000
+        offset = 0
+        previous_signature: Any = None
+        while True:
+            page = list(lister(ascending=True, limit=page_size, offset=offset) or [])
+            if not page:
+                return
+            for row in page:
+                yield row
+            if len(page) < page_size:
+                return
+            signature = tuple(
+                (row.get("seq"), row.get("id"), row.get("entry_hash"))
+                if isinstance(row, dict)
+                else id(row)
+                for row in (page[0], page[-1])
+            )
+            if signature == previous_signature:
+                return
+            previous_signature = signature
+            offset += len(page)
     if store_or_entries is None:
         raise AuditError("verify_audit_chain requires a store or an iterable of entries.")
     try:
-        return list(store_or_entries)
+        yield from store_or_entries
     except TypeError as exc:
         raise AuditError("verify_audit_chain requires a store or an iterable of entries.") from exc
 
@@ -245,66 +311,70 @@ def verify_audit_chain(
     *,
     genesis_hash: str = AUDIT_GENESIS_HASH,
 ) -> dict[str, Any]:
-    entries = _coerce_entries(store_or_entries)
-    total = len(entries)
-    if total == 0:
-        return {
-            "valid": True,
-            "total": 0,
-            "checked": 0,
-            "tampered_seq": None,
-            "first_bad_seq": None,
-            "reason": "",
-            "head_hash": genesis_hash,
-            "genesis_hash": genesis_hash,
-        }
-
-    last_row = entries[-1]
-    if isinstance(last_row, dict):
-        raw_head = last_row.get("entry_hash", "")
-        head_hash = raw_head if isinstance(raw_head, str) else str(raw_head)
-    else:
-        head_hash = ""
-
-    expected_prev = genesis_hash
+    total = 0
     checked = 0
-    for row in entries:
+    head_hash = genesis_hash
+    expected_prev = genesis_hash
+    previous_seq: int | None = None
+    failure: dict[str, Any] | None = None
+
+    for row in _iter_audit_entries(store_or_entries):
+        total += 1
+        if isinstance(row, dict):
+            raw_head = row.get("entry_hash", "")
+            head_hash = raw_head if isinstance(raw_head, str) else str(raw_head)
+        else:
+            head_hash = ""
+        if failure is not None:
+            continue
         if not isinstance(row, dict):
-            return {
-                "valid": False,
-                "total": total,
-                "checked": checked,
+            failure = {
                 "tampered_seq": None,
                 "first_bad_seq": None,
                 "reason": "invalid_entry",
-                "head_hash": head_hash,
-                "genesis_hash": genesis_hash,
             }
+            continue
         seq = row.get("seq")
+        seq_num: int | None = None
+        if isinstance(seq, bool):
+            seq_num = None
+        elif isinstance(seq, int):
+            seq_num = seq
+        elif isinstance(seq, str):
+            try:
+                seq_num = int(seq.strip())
+            except ValueError:
+                seq_num = None
+        if seq_num is None:
+            failure = {
+                "tampered_seq": seq,
+                "first_bad_seq": seq,
+                "reason": "invalid_entry",
+            }
+            continue
+        if previous_seq is not None and seq_num <= previous_seq:
+            failure = {
+                "tampered_seq": seq,
+                "first_bad_seq": seq,
+                "reason": "seq_not_increasing",
+            }
+            continue
         row_prev = row.get("prev_hash", "")
         if row_prev != expected_prev:
-            return {
-                "valid": False,
-                "total": total,
-                "checked": checked,
+            failure = {
                 "tampered_seq": seq,
                 "first_bad_seq": seq,
                 "reason": "prev_hash_mismatch",
-                "head_hash": head_hash,
-                "genesis_hash": genesis_hash,
             }
+            continue
         raw_detail_json = row.get("detail_json", "")
         if not isinstance(raw_detail_json, str):
-            return {
-                "valid": False,
-                "total": total,
-                "checked": checked,
+            failure = {
                 "tampered_seq": seq,
                 "first_bad_seq": seq,
                 "reason": "entry_hash_mismatch",
-                "head_hash": head_hash,
-                "genesis_hash": genesis_hash,
             }
+            continue
         payload = {
             "id": row.get("id", ""),
             "ts": row.get("ts", ""),
@@ -321,19 +391,36 @@ def verify_audit_chain(
         except Exception:
             expected_hash = ""
         if row.get("entry_hash") != expected_hash:
-            return {
-                "valid": False,
-                "total": total,
-                "checked": checked,
+            failure = {
                 "tampered_seq": seq,
                 "first_bad_seq": seq,
                 "reason": "entry_hash_mismatch",
-                "head_hash": head_hash,
-                "genesis_hash": genesis_hash,
             }
+            continue
         checked += 1
+        previous_seq = seq_num
         expected_prev = row.get("entry_hash", "")
 
+    if total == 0:
+        return {
+            "valid": True,
+            "total": 0,
+            "checked": 0,
+            "tampered_seq": None,
+            "first_bad_seq": None,
+            "reason": "",
+            "head_hash": genesis_hash,
+            "genesis_hash": genesis_hash,
+        }
+    if failure is not None:
+        return {
+            "valid": False,
+            "total": total,
+            "checked": checked,
+            **failure,
+            "head_hash": head_hash,
+            "genesis_hash": genesis_hash,
+        }
     return {
         "valid": True,
         "total": total,
@@ -406,8 +493,18 @@ def export_audit_jsonl(entries: Iterable[dict[str, Any]]) -> str:
 
 def _csv_safe(value: Any) -> str:
     text = "" if value is None else str(value)
-    if text and text[0] in _CSV_FORMULA_PREFIXES:
+    if not text:
+        return text
+
+    def _dangerous(line: str) -> bool:
+        candidate = line.lstrip(" \t\r\n\"'")
+        return bool(candidate and candidate[0] in _CSV_FORMULA_PREFIXES)
+
+    if _dangerous(text):
         return "'" + text
+    for line in text.splitlines():
+        if _dangerous(line):
+            return "'" + text
     return text
 
 

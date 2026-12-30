@@ -12,7 +12,10 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import uuid
+import warnings
+import zipfile
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -547,12 +550,25 @@ def _reconcile_breakdown_with_llm(
 
 
 _SPEND_PATH_RE = re.compile(
-    r"^/api/(?:sessions/[^/]+/runs|recipes/run|eval/runs|schedules/[^/]+/run-now)$"
+    r"^/api/(?:"
+    r"sessions/[^/]+/(?:runs|review|review-and-fix|extract-memories|compact|"
+    r"handoffs/[^/]+/review)"
+    r"|recipes/run|eval/runs|schedules/[^/]+/run-now"
+    r"|providers/[^/]+/test|providers/probe-model-limits|config/llm/test"
+    r")$"
 )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    raw_api_token = cfg.forge_api_token or ""
+    api_token = raw_api_token.strip()
+    if raw_api_token and not api_token:
+        warnings.warn(
+            "FORGE_API_TOKEN is whitespace-only; ignoring it and keeping API token authentication disabled.",
+            UserWarning,
+            stacklevel=2,
+        )
     store = SessionStore(cfg.resolved_db_path())
     store.expire_orphaned_approvals(active_run_ids=())
     from forge_agent.core.scheduler import JobNotFoundError, JobScheduler, SchedulerError
@@ -566,6 +582,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             record_audit_event(store, **kwargs)
         except Exception:
             pass
+
+    async def _audit_async(**kwargs: Any) -> None:
+        try:
+            from forge_agent.core.audit import record_audit_event
+
+            await asyncio.to_thread(record_audit_event, store, **kwargs)
+        except Exception:
+            pass
+
+    _AUTH_AUDIT_LIMIT = 5
+    _AUTH_AUDIT_WINDOW_SECONDS = 10.0
+    _auth_audit_buckets: dict[str, deque[float]] = {}
+
+    def _allow_auth_failure_audit(client_key: str) -> bool:
+        now_mono = time.monotonic()
+        bucket = _auth_audit_buckets.get(client_key)
+        if bucket is None:
+            bucket = deque()
+            _auth_audit_buckets[client_key] = bucket
+        while bucket and now_mono - bucket[0] >= _AUTH_AUDIT_WINDOW_SECONDS:
+            bucket.popleft()
+        if len(bucket) >= _AUTH_AUDIT_LIMIT:
+            return False
+        bucket.append(now_mono)
+        if len(_auth_audit_buckets) > 2048:
+            stale = [
+                key
+                for key, times in _auth_audit_buckets.items()
+                if not times or now_mono - times[-1] >= _AUTH_AUDIT_WINDOW_SECONDS
+            ]
+            for key in stale[:1024]:
+                _auth_audit_buckets.pop(key, None)
+        return True
 
     approvals = ApprovalManager(store=store)
     mcp_manager = MCPManager()
@@ -759,41 +808,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await mcp_manager.connect_from_file(user_mcp_path)
 
         # Optionally mount MCP servers declared by enabled plugin bundles. Plugin-provided specs
-        # are always forced to require_approval (never silently auto-approved); failures are
-        # isolated per plugin so a malformed bundle never blocks server startup.
+        # are always attributed to their plugin and forced to require_approval; stdio launches
+        # require explicit manifest trust_mcp_servers=true and are enforced by MCPManager.
         try:
-            def _load_plugin_mcp_payloads() -> list[dict[str, Any]]:
+            def _load_plugin_mcp_entries() -> list[dict[str, Any]]:
                 from forge_agent.core.plugins import get_plugin_manager
 
-                raw_paths = get_plugin_manager().enabled_component_paths().get("mcp_servers", [])
-                if isinstance(raw_paths, (str, Path)):
-                    raw_paths = [raw_paths]
-                payloads: list[dict[str, Any]] = []
-                for raw_path in raw_paths or []:
-                    try:
-                        config_path = Path(raw_path)
-                        if not config_path.is_file():
-                            continue
-                        parsed = json.loads(config_path.read_text(encoding="utf-8"))
-                        servers_map = parsed.get("mcpServers") if isinstance(parsed, dict) else None
-                        if not isinstance(servers_map, dict) or not servers_map:
-                            continue
-                        hardened: dict[str, Any] = {}
-                        for server_name, spec in servers_map.items():
-                            if isinstance(spec, dict):
-                                spec_copy = dict(spec)
-                                spec_copy["policy"] = "require_approval"
-                                hardened[str(server_name)] = spec_copy
-                            else:
-                                hardened[str(server_name)] = spec
-                        payloads.append({"mcpServers": hardened})
-                    except Exception:
-                        continue
-                return payloads
+                manager = get_plugin_manager()
+                getter = getattr(manager, "enabled_mcp_server_entries", None)
+                if callable(getter):
+                    return list(getter() or [])
+                return []
 
-            for plugin_mcp_payload in await asyncio.to_thread(_load_plugin_mcp_payloads):
+            for entry in await asyncio.to_thread(_load_plugin_mcp_entries):
                 try:
-                    await mcp_manager.connect_from_dict(plugin_mcp_payload)
+                    config_path = Path(str(entry.get("path") or ""))
+                    if not config_path.is_file():
+                        continue
+                    plugin_id = str(entry.get("plugin_id") or "")
+                    plugin_root = entry.get("plugin_root")
+                    trusted = entry.get("trusted") is True
+                    plugin_connector = getattr(mcp_manager, "connect_plugin_from_file", None)
+                    if callable(plugin_connector):
+                        await plugin_connector(
+                            config_path,
+                            plugin_id,
+                            trusted=trusted,
+                            plugin_root=plugin_root,
+                        )
+                    else:
+                        await mcp_manager.connect_from_file(
+                            config_path,
+                            plugin_id=plugin_id,
+                            plugin_trusted=trusted,
+                            plugin_root=plugin_root,
+                        )
                 except Exception:
                     continue
         except Exception:
@@ -819,11 +868,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            if scheduler_started:
-                try:
-                    await asyncio.wait_for(scheduler.stop(), timeout=20.0)
-                except BaseException:
-                    pass
+            try:
+                await asyncio.wait_for(scheduler.stop(), timeout=20.0)
+            except BaseException:
+                pass
             _do_begin_shutdown()
             reaper_task.cancel()
             try:
@@ -909,41 +957,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def security_guard_middleware(request: Request, call_next: Any) -> Response:
-        api_token = (cfg.forge_api_token or "").strip()
+        req_path = request.url.path
+        is_api_path = req_path.startswith("/api/")
+        is_docs_path = req_path in {"/openapi.json", "/docs", "/redoc", "/docs/oauth2-redirect"}
 
-        # 1. Optional bearer/header/query token authentication on /api/* (except /api/health)
+        # 1. Optional Bearer / X-Forge-Token authentication. Query-string tokens are
+        # intentionally not accepted; /api/health stays public but returns only a
+        # minimal liveness payload unless the caller presents a valid token.
         token_authed = False
-        if api_token and request.url.path.startswith("/api/") and request.url.path != "/api/health":
+        if api_token:
             auth_hdr = request.headers.get("authorization", "")
             supplied = (
                 auth_hdr[7:].strip()
                 if auth_hdr.lower().startswith("bearer ")
-                else (request.headers.get("x-forge-token", "").strip() or request.query_params.get("token", "").strip())
+                else request.headers.get("x-forge-token", "").strip()
             )
-            if not supplied or not hmac.compare_digest(supplied, api_token):
-                try:
-                    from forge_agent.core.audit import record_audit_event
-
-                    record_audit_event(
-                        store,
-                        event_type="auth_failed",
-                        actor="server",
-                        resource=request.url.path,
-                        outcome="denied",
-                        detail={
-                            "method": request.method,
-                            "path": request.url.path,
-                            "reason": "missing_or_invalid_token",
-                            "client": request.client.host if request.client else "",
-                        },
+            supplied_valid = bool(supplied) and hmac.compare_digest(supplied, api_token)
+            if is_api_path and req_path != "/api/health":
+                if not supplied_valid:
+                    client_host = request.client.host if request.client else ""
+                    if _allow_auth_failure_audit(client_host or "unknown"):
+                        await _audit_async(
+                            event_type="auth_failed",
+                            actor="server",
+                            resource=req_path,
+                            outcome="denied",
+                            detail={
+                                "method": request.method,
+                                "path": req_path,
+                                "reason": "missing_or_invalid_token",
+                                "client": client_host,
+                            },
+                        )
+                    return JSONResponse(
+                        {"detail": "Unauthorized: missing or invalid ForgeAgent API token."},
+                        status_code=401,
                     )
-                except Exception:
-                    pass
-                return JSONResponse(
-                    {"detail": "Unauthorized: missing or invalid ForgeAgent API token."},
-                    status_code=401,
-                )
-            token_authed = True
+                token_authed = True
+            elif is_docs_path:
+                if not supplied_valid:
+                    return JSONResponse(
+                        {"detail": "Unauthorized: missing or invalid ForgeAgent API token."},
+                        status_code=401,
+                    )
+                token_authed = True
+            elif req_path == "/api/health" and supplied_valid:
+                token_authed = True
+        request.state.token_authed = token_authed
 
         # 2. DNS-Rebinding Host header validation (unless wildcard allowed or token-authenticated)
         req_default_port = 443 if request.url.scheme == "https" else 80
@@ -1000,23 +1060,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
             spent = float(await asyncio.to_thread(store.sum_usage_cost_since, day_start) or 0.0)
             if spent >= quota - 1e-12:
-                try:
-                    from forge_agent.core.audit import record_audit_event
-
-                    record_audit_event(
-                        store,
-                        event_type="quota_exceeded",
-                        actor="server",
-                        resource=request.url.path,
-                        outcome="denied",
-                        detail={
-                            "spent_usd": round(spent, 6),
-                            "quota_usd": quota,
-                            "tenant_id": request.headers.get("x-tenant-id", "default"),
-                        },
-                    )
-                except Exception:
-                    pass
+                await _audit_async(
+                    event_type="quota_exceeded",
+                    actor="server",
+                    resource=request.url.path,
+                    outcome="denied",
+                    detail={
+                        "spent_usd": round(spent, 6),
+                        "quota_usd": quota,
+                        "tenant_id": request.headers.get("x-tenant-id", "default"),
+                    },
+                )
                 next_utc_midnight = (now + timedelta(days=1)).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
@@ -1070,7 +1124,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(content=_favicon_svg, media_type="image/svg+xml")
 
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
+    async def health(request: Request) -> dict[str, Any]:
+        if api_token and not getattr(request.state, "token_authed", False):
+            return {"status": "ok", "version": __version__}
         skills = _build_skill_registry()
         return {
             "status": "ok",
@@ -1647,26 +1703,139 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"name": slug, "status": "deleted"}
 
     # ==================== PLUGIN BUNDLES (v0.66.0) ====================
+    def _plugin_allowed_roots() -> list[Path]:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        explicit = os.environ.get("FORGE_PLUGIN_ALLOWED_ROOTS", "").strip()
+        candidates: list[Path] = []
+        if explicit:
+            for item in explicit.split(os.pathsep):
+                cleaned = item.strip()
+                if cleaned:
+                    candidates.append(Path(cleaned))
+        else:
+            try:
+                candidates.append(Path(get_plugin_manager().data_dir))
+            except Exception:
+                pass
+            staging = os.environ.get("FORGE_PLUGIN_STAGING_DIR", "").strip()
+            if staging:
+                candidates.append(Path(staging))
+            try:
+                candidates.append(Path(llm_config.default_workspace))
+            except Exception:
+                pass
+            # Staging/upload sources commonly live under the OS temp directory
+            # (including pytest tmp_path and zip extraction directories).
+            candidates.append(Path(tempfile.gettempdir()))
+        roots: list[Path] = []
+        seen: set[str] = set()
+        for item in candidates:
+            try:
+                if not item.exists() or not item.is_dir():
+                    continue
+                resolved = item.resolve()
+            except (OSError, ValueError, RuntimeError):
+                continue
+            key = str(resolved).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            roots.append(resolved)
+        return roots
+
     def _plugin_source_path(raw_path: str) -> Path:
         cleaned = raw_path.strip()
         if not cleaned:
             raise HTTPException(status_code=400, detail="Plugin path is required.")
-        try:
-            candidate = Path(cleaned).expanduser()
-            if not candidate.is_absolute():
-                candidate = Path.cwd() / candidate
-            exists = candidate.exists()
-        except (OSError, ValueError) as exc:
+        if "\x00" in cleaned or any(ord(ch) < 32 for ch in cleaned):
+            raise HTTPException(status_code=400, detail="Plugin path contains control characters.")
+        if cleaned.startswith(("\\\\", "//")):
             raise HTTPException(
-                status_code=400,
-                detail=redact_text(f"Invalid plugin path: {exc}"),
-            ) from exc
-        if not exists:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Plugin path not found: {redact_text(cleaned)[:500]}",
+                status_code=403,
+                detail="UNC plugin paths are not allowed.",
             )
-        return candidate
+        from forge_agent.core.plugins import (
+            PluginError,
+            PluginSecurityError,
+            resolve_plugin_path_within_root,
+        )
+
+        roots = _plugin_allowed_roots()
+        if not roots:
+            raise HTTPException(
+                status_code=403,
+                detail="No allowed plugin staging/workspace roots are configured.",
+            )
+        failures: list[tuple[int, BaseException]] = []
+        for root in roots:
+            try:
+                return resolve_plugin_path_within_root(root, cleaned, must_exist=True)
+            except PluginSecurityError as exc:
+                failures.append((403, exc))
+            except PluginError as exc:
+                failures.append((400, exc))
+            except (OSError, ValueError, RuntimeError) as exc:
+                failures.append((400, exc))
+        for status, exc in failures:
+            if status == 400 and "not found" in str(exc).lower():
+                raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
+        if failures and all(status == 400 for status, _ in failures):
+            raise HTTPException(status_code=400, detail=redact_text(str(failures[0][1]))) from failures[0][1]
+        raise HTTPException(
+            status_code=403,
+            detail="Plugin path must stay within an allowed plugin staging/workspace root.",
+        )
+
+    def _plugin_precheck_package(candidate: Path) -> None:
+        from forge_agent.core.plugins import PLUGIN_MANIFEST_FILENAME
+
+        if candidate.is_dir():
+            manifest = candidate / PLUGIN_MANIFEST_FILENAME
+            if manifest.is_symlink() or not manifest.is_file():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required 'forge-plugin.json' manifest at the plugin root.",
+                )
+            return
+        if candidate.is_file():
+            if candidate.suffix.lower() != ".zip":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unsupported plugin source file (expected a .zip archive).",
+                )
+            try:
+                with zipfile.ZipFile(candidate) as zf:
+                    names: list[str] = []
+                    for raw_name in zf.namelist():
+                        norm = raw_name.replace("\\", "/")
+                        while norm.startswith("./"):
+                            norm = norm[2:]
+                        if norm and not norm.endswith("/"):
+                            names.append(norm)
+            except (zipfile.BadZipFile, OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=redact_text(f"Invalid plugin archive: {exc}")[:2000],
+                ) from exc
+            if PLUGIN_MANIFEST_FILENAME in names:
+                return
+            top_dirs = {name.split("/", 1)[0] for name in names if "/" in name}
+            if len(top_dirs) == 1:
+                only = next(iter(top_dirs))
+                if f"{only}/{PLUGIN_MANIFEST_FILENAME}" in names:
+                    return
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Plugin archive must contain 'forge-plugin.json' at its root "
+                    "or inside a single top-level directory."
+                ),
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="Plugin source must be a directory or .zip archive.",
+        )
 
     def _plugin_error_detail(exc: BaseException, fallback: str) -> str:
         return redact_text(str(exc)).strip()[:2000] or fallback
@@ -1721,6 +1890,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         raw_path = req.path if req is not None else ""
         candidate = _plugin_source_path(raw_path)
+        _plugin_precheck_package(candidate)
         manager = get_plugin_manager()
         try:
             audit = await asyncio.to_thread(manager.verify, candidate)
@@ -1748,6 +1918,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raw_path = req.path if req is not None else ""
         force = bool(req.force) if req is not None else False
         candidate = _plugin_source_path(raw_path)
+        _plugin_precheck_package(candidate)
         manager = get_plugin_manager()
         try:
             plugin = await asyncio.to_thread(manager.install, candidate, force=force)
@@ -1816,6 +1987,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ) from exc
         if not plugin:
             raise HTTPException(status_code=404, detail=f"Plugin '{safe_id}' not found.")
+        if not plugin.get("enabled", False):
+            disconnect = getattr(mcp_manager, "disconnect_plugin_servers", None)
+            if callable(disconnect):
+                try:
+                    await disconnect(pid)
+                except Exception:
+                    pass
         return redact_value(plugin)
 
     @app.delete("/api/plugins/{plugin_id}")
@@ -1827,6 +2005,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not pid:
             raise HTTPException(status_code=400, detail="Plugin id is required.")
         manager = get_plugin_manager()
+        disconnect = getattr(mcp_manager, "disconnect_plugin_servers", None)
+        if callable(disconnect):
+            try:
+                await disconnect(pid)
+            except Exception:
+                pass
         try:
             removed = await asyncio.to_thread(manager.remove, pid)
         except KeyError as exc:
@@ -1863,52 +2047,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return "not found" in str(exc).lower()
 
     def _validate_schedule_workspace(raw_ws: str) -> Path:
+        from forge_agent.core.scheduler import (
+            ScheduleValidationError,
+            WorkspaceNotAllowedError,
+            validate_scheduler_workspace,
+        )
+
         try:
-            ws = _resolve_workspace_dir(raw_ws)
+            return validate_scheduler_workspace(
+                raw_ws,
+                settings=cfg,
+                store=store,
+                extra_roots=[llm_config.default_workspace],
+            )
+        except WorkspaceNotAllowedError as exc:
+            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (ScheduleValidationError, OSError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
-        try:
-            if not ws.exists() or not ws.is_dir():
-                raise HTTPException(status_code=400, detail="Workspace directory does not exist.")
-            roots = {
-                Path.cwd().resolve(),
-                Path(llm_config.default_workspace).resolve(),
-                Path(cfg.resolved_db_path().parent).resolve(),
-                Path(tempfile.gettempdir()).resolve(),
-            }
-            for session in store.list_sessions():
-                raw_session_ws = session.get("workspace") if isinstance(session, dict) else ""
-                if raw_session_ws:
-                    try:
-                        roots.add(Path(str(raw_session_ws)).resolve())
-                    except (OSError, ValueError, RuntimeError):
-                        continue
-            for item in os.environ.get("FORGE_SCHEDULER_ALLOWED_ROOTS", "").split(os.pathsep):
-                cleaned = item.strip()
-                if not cleaned:
-                    continue
-                try:
-                    roots.add(Path(cleaned).resolve())
-                except (OSError, ValueError, RuntimeError):
-                    continue
-            if not any(ws == root or ws.is_relative_to(root) for root in roots):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Workspace is outside the allowed scheduler roots.",
-                )
-        except HTTPException:
-            raise
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
-        return ws
 
     @app.get("/api/schedules")
     async def list_schedules() -> dict[str, Any]:
-        schedules = await asyncio.to_thread(scheduler.list_jobs)
+        def _collect_schedules() -> list[dict[str, Any]]:
+            schedules = list(scheduler.list_jobs() or [])
+            latest_by_job: dict[str, dict[str, Any]] = {}
+            all_preloaded = bool(schedules) and all(
+                isinstance(job, dict) and "last_run" in job for job in schedules
+            )
+            if not all_preloaded:
+                bulk_getter = getattr(store, "get_latest_job_runs", None)
+                if callable(bulk_getter):
+                    try:
+                        latest_by_job = bulk_getter([str(j.get("id") or "") for j in schedules])
+                    except Exception:
+                        latest_by_job = {}
+            enriched: list[dict[str, Any]] = []
+            for job in schedules:
+                item = dict(job)
+                job_id = str(item.get("id") or "")
+                preloaded = item.get("last_run") if isinstance(item.get("last_run"), dict) else None
+                latest = preloaded or latest_by_job.get(job_id)
+                if latest is None and not all_preloaded:
+                    try:
+                        runs = scheduler.list_runs(job_id, limit=1)
+                        latest = runs[0] if runs else None
+                    except Exception:
+                        latest = None
+                if isinstance(latest, dict):
+                    item["last_run"] = {
+                        "id": latest.get("id"),
+                        "status": latest.get("status"),
+                        "started_at": latest.get("started_at"),
+                        "finished_at": latest.get("finished_at"),
+                        "cost_usd": float(latest.get("cost_usd") or 0.0),
+                        "total_tokens": int(latest.get("total_tokens") or 0),
+                        "summary": str(latest.get("summary") or ""),
+                        "error": str(latest.get("error") or ""),
+                    }
+                else:
+                    item["last_run"] = None
+                enriched.append(item)
+            return enriched
+
+        schedules = await asyncio.to_thread(_collect_schedules)
         return {"schedules": schedules, "count": len(schedules)}
 
     @app.post("/api/schedules")
@@ -3064,8 +3266,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return store.get_global_usage_summary()
 
     @app.delete("/api/usage/summary")
-    async def clear_usage_summary() -> dict[str, int]:
-        return {"cleared": store.clear_usage()}
+    async def clear_usage_summary() -> dict[str, Any]:
+        quota = float(getattr(cfg, "forge_tenant_daily_cost_usd", 0.0) or 0.0)
+        hide_usage = getattr(store, "hide_usage_history", None)
+        if not callable(hide_usage):
+            raise HTTPException(
+                status_code=503,
+                detail="Usage history soft-hide support is not available in this build.",
+            )
+        result = await asyncio.to_thread(
+            hide_usage,
+            tenant_daily_cost_usd=quota,
+            actor="server",
+        )
+        if isinstance(result, dict) and result.get("blocked"):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Cannot clear usage counters while a daily tenant cost quota is enabled "
+                    f"({result.get('reason') or 'quota_protection_enabled'})."
+                ),
+            )
+        if isinstance(result, dict):
+            return result
+        return {"cleared": result}
 
     @app.get("/api/workspace/files")
     async def list_workspace_files_direct(workspace: str = "") -> dict[str, Any]:
@@ -4985,6 +5209,67 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _prune_completed_channels(eval_channels)
         eval_tokens_settled = False
 
+        def _record_eval_usage(eval_res: Any) -> int:
+            """Persist one main-ledger usage row per completed evaluation case."""
+            outcomes = getattr(eval_res, "outcomes", None)
+            if outcomes is None and isinstance(eval_res, dict):
+                outcomes = eval_res.get("outcomes")
+            if not isinstance(outcomes, (list, tuple)):
+                return 0
+            default_model = (
+                getattr(eval_res, "model", None)
+                or (eval_res.get("model") if isinstance(eval_res, dict) else None)
+                or req.model
+                or llm_config.effective_default_model()
+                or "unknown"
+            )
+            record_usage = getattr(store, "record_external_usage", None)
+            if not callable(record_usage):
+                return 0
+            recorded = 0
+
+            def _field(item: Any, name: str, default: Any = None) -> Any:
+                if isinstance(item, dict):
+                    return item.get(name, default)
+                return getattr(item, name, default)
+
+            for outcome in outcomes:
+                try:
+                    steps = int(_field(outcome, "steps", 0) or 0)
+                    raw_calls = _field(outcome, "calls", None)
+                    calls = int(raw_calls) if raw_calls is not None else max(1, steps)
+                    prompt_tokens = int(_field(outcome, "prompt_tokens", 0) or 0)
+                    completion_tokens = int(_field(outcome, "completion_tokens", 0) or 0)
+                    cached_tokens = int(_field(outcome, "cached_tokens", 0) or 0)
+                    cost_usd = float(_field(outcome, "estimated_cost_usd", 0.0) or 0.0)
+                    cache_prompt_tokens = int(_field(outcome, "cache_prompt_tokens", 0) or 0)
+                    cache_warm = bool(_field(outcome, "cache_warm", False))
+                    raw_cache_reported = _field(outcome, "cache_reported", None)
+                    cache_reported = (
+                        bool(raw_cache_reported)
+                        if raw_cache_reported is not None
+                        else bool(cache_prompt_tokens > 0 or cached_tokens > 0 or cache_warm)
+                    )
+                    record_usage(
+                        kind="llm",
+                        model=str(_field(outcome, "model", None) or default_model),
+                        calls=max(0, calls),
+                        prompt_tokens=max(0, prompt_tokens),
+                        completion_tokens=max(0, completion_tokens),
+                        cached_tokens=max(0, cached_tokens),
+                        cost_usd=max(0.0, cost_usd),
+                        price_revision="external",
+                        created_at=_field(outcome, "created_at", None)
+                        or datetime.now(timezone.utc).isoformat(),
+                        cache_reported=cache_reported,
+                        cache_warm=cache_warm,
+                    )
+                    recorded += 1
+                except Exception:
+                    # Billing a completed case must never turn a finished evaluation into a failure.
+                    continue
+            return recorded
+
         async def _eval_worker() -> None:
             nonlocal eval_tokens_settled
             try:
@@ -5020,6 +5305,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         for s_item in (eval_res.get("summary") or {}).values():
                             if isinstance(s_item, dict):
                                 total_eval_tokens += int(s_item.get("total_tokens") or 0)
+                await asyncio.to_thread(_record_eval_usage, eval_res)
                 rate_limiter.record_token_usage(x_tenant_id, total_eval_tokens)
                 eval_tokens_settled = True
             except asyncio.CancelledError:

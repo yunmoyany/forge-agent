@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_MCP_TOOL_DESC_CHARS = 800
 _MCP_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
 _MCP_POLICY_RANK: dict[str, int] = {
     "default": 1,
     "read_only": 2,
@@ -104,8 +105,36 @@ class MCPManager:
         self._failed: dict[str, str] = {}
         self._failed_configs: dict[str, MCPServerConfig] = {}
         self._explicitly_disconnected: set[str] = set()
+        # Provenance map: server name -> owning plugin id. Entries are retained
+        # after disconnect/disable so plugin configs are never serialized into
+        # the user's mcp_servers.json and cannot be hijacked by another plugin.
+        self._plugin_servers: dict[str, str] = {}
+        # Names explicitly owned by user/workspace configs (including disabled
+        # or failed entries); plugin servers may never take these over.
+        self._user_configured_names: set[str] = set()
         self._lock = asyncio.Lock()
         self._save_lock = threading.Lock()
+
+    def plugin_id_for_server(self, server_name: str) -> str | None:
+        """Return the owning plugin id for a connected/failed/known plugin MCP server."""
+        return self._plugin_servers.get(str(server_name or ""))
+
+    def plugin_server_names(self, plugin_id: str) -> list[str]:
+        """Return all server names currently attributed to ``plugin_id``."""
+        pid = str(plugin_id or "")
+        return sorted(name for name, owner in self._plugin_servers.items() if owner == pid)
+
+    def _effective_policy_for_entry(self, server_name: str, entry: ConnectedMCPServer) -> str:
+        pol = normalize_mcp_policy(entry.config.policy)
+        if server_name in self._plugin_servers:
+            pol = _strictest_mcp_policy(pol, "require_approval")
+        return pol
+
+    def _effective_policy_for_name(self, server_name: str, cfg: MCPServerConfig | None) -> str:
+        pol = normalize_mcp_policy(cfg.policy) if cfg is not None else "default"
+        if server_name in self._plugin_servers:
+            pol = _strictest_mcp_policy(pol, "require_approval")
+        return pol
 
     @staticmethod
     def _decrypt_map(raw_map: Any, cipher: SecretCipher) -> dict[str, str]:
@@ -331,6 +360,10 @@ class MCPManager:
         self,
         config: MCPServerConfig,
         client_override: MCPClient | None = None,
+        *,
+        plugin_id: str | None = None,
+        plugin_trusted: bool = False,
+        plugin_root: Path | str | None = None,
     ) -> list[MCPToolDef]:
         validate_mcp_server_name(config.name)
         config.timeout = _validate_finite_float(
@@ -348,8 +381,54 @@ class MCPManager:
             config.name,
         )
         config.policy = normalize_mcp_policy(config.policy)
+        if plugin_id is not None:
+            if not isinstance(plugin_id, str) or not _PLUGIN_ID_RE.match(plugin_id):
+                raise ValueError(f"Invalid plugin id for MCP server '{config.name}'.")
+            config.policy = _strictest_mcp_policy(config.policy, "require_approval")
+            if config.transport != "http" and not plugin_trusted:
+                raise PermissionError(
+                    f"Plugin MCP server '{config.name}' requires explicit trust_mcp_servers=true "
+                    "before stdio auto-launch."
+                )
+            try:
+                from forge_agent.core.plugins import audit_mcp_server_spec
+
+                runtime_problems = audit_mcp_server_spec(
+                    {
+                        "transport": config.transport,
+                        "command": config.command,
+                        "args": list(config.args),
+                        "cwd": config.cwd,
+                        "url": config.url,
+                    },
+                    server=config.name,
+                    plugin_root=plugin_root,
+                    trusted=bool(plugin_trusted),
+                )
+            except Exception as exc:
+                runtime_problems = [f"runtime audit failed: {type(exc).__name__}"]
+            if runtime_problems:
+                raise ValueError(
+                    f"Plugin MCP server '{config.name}' rejected: {'; '.join(runtime_problems[:4])}"
+                )
 
         async with self._lock:
+            if plugin_id is not None:
+                owner = self._plugin_servers.get(config.name)
+                if (
+                    config.name in self._user_configured_names
+                    or (owner is not None and owner != plugin_id)
+                    or (config.name in self._servers and owner != plugin_id)
+                    or (config.name in self._failed and owner != plugin_id)
+                ):
+                    raise ValueError(
+                        f"Plugin MCP server '{config.name}' conflicts with an existing "
+                        "user/workspace or other-plugin MCP server name."
+                    )
+                self._plugin_servers[config.name] = plugin_id
+            else:
+                self._user_configured_names.add(config.name)
+                self._plugin_servers.pop(config.name, None)
             self._explicitly_disconnected.discard(config.name)
             if config.name in self._servers:
                 await self._disconnect_server_unlocked(config.name)
@@ -430,10 +509,13 @@ class MCPManager:
 
             cipher = SecretCipher(config_path.parent)
             servers_map: dict[str, Any] = {}
+            plugin_names = set(self._plugin_servers)
 
             # Preserve disabled (`enabled: false`) entries from disk unless explicitly disconnected or re-connected.
             for existing_name, existing_spec in existing_map.items():
                 if (
+                    existing_name not in plugin_names
+                    and
                     isinstance(existing_spec, dict)
                     and existing_spec.get("enabled") is False
                     and existing_name not in self._servers
@@ -443,6 +525,8 @@ class MCPManager:
 
             # Preserve failed servers' saved definitions so a transient outage never wipes user config.
             for failed_name in self._failed:
+                if failed_name in plugin_names:
+                    continue
                 if failed_name in existing_map:
                     servers_map[failed_name] = existing_map[failed_name]
                 elif failed_name in self._failed_configs:
@@ -451,6 +535,8 @@ class MCPManager:
                     )
 
             for name, entry in self._servers.items():
+                if name in plugin_names:
+                    continue
                 servers_map[name] = self._serialize_config(entry.config, cipher)
 
             payload_text = json.dumps({"mcpServers": servers_map}, ensure_ascii=False, indent=2)
@@ -480,8 +566,19 @@ class MCPManager:
                     pass
                 raise
 
-    async def connect_from_dict(self, raw: dict[str, Any]) -> dict[str, Any]:
-        """Connect MCP servers from a parsed `{"mcpServers": {...}}` JSON object with per-server error isolation."""
+    async def connect_from_dict(
+        self,
+        raw: dict[str, Any],
+        *,
+        plugin_id: str | None = None,
+        plugin_trusted: bool = False,
+        plugin_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Connect MCP servers from a parsed `{"mcpServers": {...}}` JSON object with per-server error isolation.
+
+        Passing ``plugin_id`` marks every server as plugin-owned (policy floored at
+        require_approval, excluded from user config saves, never overriding user names).
+        """
         servers_map = raw.get("mcpServers") if isinstance(raw, dict) else None
         if not isinstance(servers_map, dict):
             raise ValueError('JSON must contain a top-level "mcpServers" object.')
@@ -489,23 +586,52 @@ class MCPManager:
         errors: dict[str, str] = {}
         for name, spec in servers_map.items():
             raw_name = str(name)
+            if plugin_id is None and _MCP_SERVER_NAME_RE.match(raw_name):
+                self._user_configured_names.add(raw_name)
             try:
                 cfg = self._parse_server_config(raw_name, spec, cipher=None)
             except Exception as exc:
                 err_str = redact_text(f"{type(exc).__name__}: {exc}")
                 errors[raw_name] = err_str
-                self._failed[raw_name] = err_str
+                if plugin_id is None:
+                    self._failed[raw_name] = err_str
                 continue
             if cfg is None:
                 continue
             try:
-                await self.connect_server(cfg)
+                if plugin_id is not None:
+                    from forge_agent.core.plugins import audit_mcp_server_spec
+
+                    spec_problems = audit_mcp_server_spec(
+                        spec,
+                        server=cfg.name,
+                        plugin_root=plugin_root,
+                        trusted=bool(plugin_trusted),
+                    )
+                    if spec_problems:
+                        raise ValueError(
+                            "Plugin MCP server rejected: " + "; ".join(spec_problems[:6])
+                        )
+                await self.connect_server(
+                    cfg,
+                    plugin_id=plugin_id,
+                    plugin_trusted=plugin_trusted,
+                    plugin_root=plugin_root,
+                )
                 connected.append(cfg.name)
             except Exception as exc:
                 errors[cfg.name] = redact_text(f"{type(exc).__name__}: {exc}")
         return {"connected": connected, "errors": errors}
 
-    async def connect_from_file(self, config_path: Path) -> dict[str, Any]:
+    async def connect_from_file(
+        self,
+        config_path: Path,
+        *,
+        plugin_id: str | None = None,
+        plugin_trusted: bool = False,
+        plugin_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        config_path = Path(config_path)
         if not config_path.exists():
             return {"connected": [], "errors": {}}
         raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -517,25 +643,94 @@ class MCPManager:
         errors: dict[str, str] = {}
         for name, spec in servers_map.items():
             raw_name = str(name)
+            if plugin_id is None and _MCP_SERVER_NAME_RE.match(raw_name):
+                self._user_configured_names.add(raw_name)
             try:
                 cfg = self._parse_server_config(raw_name, spec, cipher=cipher)
             except Exception as exc:
                 err_str = redact_text(f"{type(exc).__name__}: {exc}")
                 errors[raw_name] = err_str
-                self._failed[raw_name] = err_str
+                if plugin_id is None:
+                    self._failed[raw_name] = err_str
                 continue
             if cfg is None:
                 continue
             try:
-                await self.connect_server(cfg)
+                if plugin_id is not None:
+                    from forge_agent.core.plugins import audit_mcp_server_spec
+
+                    spec_problems = audit_mcp_server_spec(
+                        spec,
+                        server=cfg.name,
+                        plugin_root=plugin_root,
+                        trusted=bool(plugin_trusted),
+                    )
+                    if spec_problems:
+                        raise ValueError(
+                            "Plugin MCP server rejected: " + "; ".join(spec_problems[:6])
+                        )
+                await self.connect_server(
+                    cfg,
+                    plugin_id=plugin_id,
+                    plugin_trusted=plugin_trusted,
+                    plugin_root=plugin_root,
+                )
                 connected.append(cfg.name)
             except Exception as exc:
                 errors[cfg.name] = redact_text(f"{type(exc).__name__}: {exc}")
         return {"connected": connected, "errors": errors}
 
+    async def connect_plugin_from_file(
+        self,
+        config_path: Path | str,
+        plugin_id: str,
+        *,
+        trusted: bool = False,
+        plugin_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Load one installed plugin's MCP config file with provenance + trust enforcement."""
+        path = Path(config_path)
+        root = Path(plugin_root) if plugin_root is not None else path.parent
+        return await self.connect_from_file(
+            path,
+            plugin_id=plugin_id,
+            plugin_trusted=bool(trusted),
+            plugin_root=root,
+        )
+
     async def disconnect_server(self, name: str) -> bool:
         async with self._lock:
             return await self._disconnect_server_unlocked(name)
+
+    async def disconnect_plugin_servers(self, plugin_id: str) -> list[str]:
+        """Immediately close every MCP process belonging to ``plugin_id``.
+
+        Returns the sorted names of connected/failed plugin servers that were
+        removed. Provenance is retained so user config saves still exclude them.
+        """
+        pid = str(plugin_id or "")
+        if not _PLUGIN_ID_RE.match(pid):
+            return []
+        async with self._lock:
+            names = sorted(
+                name
+                for name, owner in self._plugin_servers.items()
+                if owner == pid
+                and (
+                    name in self._servers
+                    or name in self._failed
+                    or name in self._failed_configs
+                )
+            )
+            removed: list[str] = []
+            for name in names:
+                if await self._disconnect_server_unlocked(name):
+                    removed.append(name)
+            return removed
+
+    async def disconnect_plugin(self, plugin_id: str) -> list[str]:
+        """Alias of :meth:`disconnect_plugin_servers`."""
+        return await self.disconnect_plugin_servers(plugin_id)
 
     async def close_all(self) -> None:
         for name in list(self._servers.keys()):
@@ -579,7 +774,7 @@ class MCPManager:
                 "qualified_name": qname,
                 "description": redact_text(tool_def.description),
                 "read_only": tool_def.read_only,
-                "policy": normalize_mcp_policy(entry.config.policy),
+                "policy": self._effective_policy_for_entry(server_name, entry),
             }
             for server_name, entry, tool_def, qname in self._compute_qualified_names()
         ]
@@ -594,7 +789,7 @@ class MCPManager:
         result: list[MCPResourceDef] = []
         for name in sorted(self._servers):
             entry = self._servers[name]
-            if not include_denied and normalize_mcp_policy(entry.config.policy) == "deny":
+            if not include_denied and self._effective_policy_for_entry(name, entry) == "deny":
                 continue
             result.extend(sorted(entry.resources, key=lambda r: (r.server_name, r.uri)))
         return result
@@ -603,7 +798,7 @@ class MCPManager:
         entry = self._servers.get(server_name)
         if entry is None:
             raise KeyError(f"MCP server '{server_name}' is not connected.")
-        if normalize_mcp_policy(entry.config.policy) == "deny":
+        if self._effective_policy_for_entry(server_name, entry) == "deny":
             raise PermissionError(
                 f"MCP server '{server_name}' resource access is blocked by policy ('deny')."
             )
@@ -639,7 +834,7 @@ class MCPManager:
         result: list[MCPPromptDef] = []
         for name in sorted(self._servers):
             entry = self._servers[name]
-            if not include_denied and normalize_mcp_policy(entry.config.policy) == "deny":
+            if not include_denied and self._effective_policy_for_entry(name, entry) == "deny":
                 continue
             result.extend(sorted(entry.prompts, key=lambda p: (p.server_name, p.name)))
         return result
@@ -660,7 +855,7 @@ class MCPManager:
         entry = self._servers.get(server_name)
         if entry is None:
             raise KeyError(f"MCP server '{server_name}' is not connected.")
-        if normalize_mcp_policy(entry.config.policy) == "deny":
+        if self._effective_policy_for_entry(server_name, entry) == "deny":
             raise PermissionError(
                 f"MCP server '{server_name}' prompt access is blocked by policy ('deny')."
             )
@@ -701,8 +896,16 @@ class MCPManager:
             raise ValueError(
                 f"Invalid MCP policy '{policy}'. Expected one of: {', '.join(VALID_MCP_POLICIES)}"
             )
+        if (
+            server_name in self._plugin_servers
+            and _MCP_POLICY_RANK.get(clean, 0) < _MCP_POLICY_RANK["require_approval"]
+        ):
+            raise ValueError(
+                f"Plugin MCP server '{server_name}' policy is locked at least at "
+                "'require_approval' and cannot be lowered."
+            )
         entry.config.policy = clean  # type: ignore[assignment]
-        return clean
+        return self._effective_policy_for_entry(server_name, entry)
 
     def reset_circuit(self, server_name: str) -> dict[str, Any]:
         """Synchronously reset a server's circuit breaker (preserved for backward compatibility)."""
@@ -766,9 +969,9 @@ class MCPManager:
         """Return policy map indexed by both server name and collision-resolved qualified tool names."""
         policies: dict[str, str] = {}
         for name in sorted(self._servers):
-            policies[name] = normalize_mcp_policy(self._servers[name].config.policy)
-        for _server_name, entry, _tool_def, qname in self._compute_qualified_names():
-            policies[qname] = normalize_mcp_policy(entry.config.policy)
+            policies[name] = self._effective_policy_for_entry(name, self._servers[name])
+        for server_name, entry, _tool_def, qname in self._compute_qualified_names():
+            policies[qname] = self._effective_policy_for_entry(server_name, entry)
         return policies
 
     def resolve_policy_for_tool(
@@ -778,9 +981,9 @@ class MCPManager:
         args = arguments if isinstance(arguments, dict) else {}
         if tool_name.startswith("mcp__"):
             # 1. Exact mounted qualified tool name -> owning server
-            for _server_name, entry, _tool_def, qname in self._compute_qualified_names():
+            for server_name, entry, _tool_def, qname in self._compute_qualified_names():
                 if qname == tool_name:
-                    return normalize_mcp_policy(entry.config.policy)
+                    return self._effective_policy_for_entry(server_name, entry)
             # 2. Longest normalized prefix fallback (`mcp__{safe_srv}__`)
             low_tool = tool_name.lower()
             best_len = -1
@@ -791,7 +994,7 @@ class MCPManager:
                     continue
                 prefix = f"mcp__{safe_srv}__"
                 if low_tool.startswith(prefix):
-                    pol = normalize_mcp_policy(entry.config.policy)
+                    pol = self._effective_policy_for_entry(server_name, entry)
                     if len(prefix) > best_len:
                         best_len = len(prefix)
                         best_pol = pol
@@ -803,10 +1006,10 @@ class MCPManager:
             srv = str(args.get("server") or "").strip()
             if srv:
                 if srv in self._servers:
-                    return normalize_mcp_policy(self._servers[srv].config.policy)
+                    return self._effective_policy_for_entry(srv, self._servers[srv])
                 safe_srv = normalize_mcp_server_key(srv)
                 matched_pols = [
-                    normalize_mcp_policy(e.config.policy)
+                    self._effective_policy_for_entry(name, e)
                     for name, e in self._servers.items()
                     if normalize_mcp_server_key(name) == safe_srv
                 ]
@@ -816,8 +1019,8 @@ class MCPManager:
                         pol = _strictest_mcp_policy(pol, p)
                     return pol
                 if any(
-                    normalize_mcp_policy(e.config.policy) in {"deny", "require_approval"}
-                    for e in self._servers.values()
+                    self._effective_policy_for_entry(name, e) in {"deny", "require_approval"}
+                    for name, e in self._servers.items()
                 ):
                     return "require_approval"
                 return "default"
@@ -826,8 +1029,8 @@ class MCPManager:
             uri = str(args.get("uri") or "").strip()
             if uri:
                 matched_uri_pols = [
-                    normalize_mcp_policy(entry.config.policy)
-                    for entry in self._servers.values()
+                    self._effective_policy_for_entry(name, entry)
+                    for name, entry in self._servers.items()
                     if any(r.uri == uri for r in entry.resources)
                 ]
                 if matched_uri_pols:
@@ -838,8 +1041,8 @@ class MCPManager:
 
             # Unresolved URI while any connected server has a restricted policy -> fail closed.
             if any(
-                normalize_mcp_policy(e.config.policy) in {"deny", "require_approval"}
-                for e in self._servers.values()
+                self._effective_policy_for_entry(name, e) in {"deny", "require_approval"}
+                for name, e in self._servers.items()
             ):
                 return "require_approval"
             return "default"
@@ -859,7 +1062,7 @@ class MCPManager:
             )
 
         # Defense-in-depth policy enforcement directly inside MCPManager
-        pol = normalize_mcp_policy(entry.config.policy)
+        pol = self._effective_policy_for_entry(server_name, entry)
         if pol == "deny":
             return ToolExecutionResult(
                 output=f"[MCP Policy Denied] Server '{server_name}' tool '{remote_name}' is blocked by policy ('deny').",
@@ -1160,7 +1363,8 @@ class MCPManager:
                     "name": name,
                     "transport": entry.config.transport,
                     "status": "degraded" if health["state"] == "open" else "connected",
-                    "policy": normalize_mcp_policy(entry.config.policy),
+                    "policy": self._effective_policy_for_entry(name, entry),
+                    "plugin_id": self._plugin_servers.get(name),
                     "health": health,
                     "server_info": safe_server_info if isinstance(safe_server_info, dict) else {},
                     "tools": [
@@ -1204,7 +1408,8 @@ class MCPManager:
                     "name": name,
                     "transport": failed_cfg.transport if failed_cfg is not None else "unknown",
                     "status": "error",
-                    "policy": normalize_mcp_policy(failed_cfg.policy) if failed_cfg is not None else "default",
+                    "policy": self._effective_policy_for_name(name, failed_cfg),
+                    "plugin_id": self._plugin_servers.get(name),
                     "health": {
                         "state": "error",
                         "consecutive_failures": 1,

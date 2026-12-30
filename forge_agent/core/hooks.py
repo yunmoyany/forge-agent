@@ -101,8 +101,30 @@ _DATA_DIR_SENSITIVE_FILENAMES = frozenset(
         "hooks.json",
         "permissions.json",
         "modes.json",
+        "plugins.json",
     }
 )
+
+
+def _is_protected_data_path(r_obj: Path, deny_dirs: tuple[Path, ...]) -> bool:
+    """Return True for sensitive control files or anything under ``<data_dir>/plugins/``."""
+    try:
+        fname = normalize_secret_check_path(r_obj.name).lower()
+    except Exception:
+        fname = ""
+    sensitive_name = fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env")
+    for ddir in deny_dirs or ():
+        try:
+            d_res = ddir.resolve()
+            rel = r_obj.resolve().relative_to(d_res)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if sensitive_name:
+            return True
+        rel_parts = [normalize_secret_check_path(part).lower() for part in rel.parts]
+        if rel_parts and rel_parts[0] == "plugins":
+            return True
+    return False
 
 
 def _path_resolves_in_dirs(
@@ -171,14 +193,8 @@ def matches_denied_secret_path(
         if extra_deny_dirs:
             try:
                 r_obj = resolved_path.resolve()
-                fname = normalize_secret_check_path(r_obj.name).lower()
-                if fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env"):
-                    for ddir in extra_deny_dirs:
-                        try:
-                            r_obj.relative_to(ddir.resolve())
-                            return True
-                        except (OSError, ValueError):
-                            continue
+                if _is_protected_data_path(r_obj, extra_deny_dirs):
+                    return True
             except OSError:
                 pass
     elif extra_deny_dirs and cands:
@@ -194,14 +210,8 @@ def matches_denied_secret_path(
                     r_obj = _resolve_candidate_path(cand, workspace_root)
                 except (OSError, ValueError, RuntimeError):
                     continue
-                fname = normalize_secret_check_path(r_obj.name).lower()
-                if fname in _DATA_DIR_SENSITIVE_FILENAMES or fname.startswith(".env"):
-                    for d_res in resolved_dirs:
-                        try:
-                            r_obj.relative_to(d_res)
-                            return True
-                        except (OSError, ValueError):
-                            continue
+                if _is_protected_data_path(r_obj, tuple(resolved_dirs)):
+                    return True
     for cand in cands:
         for pat in SecurityPolicyHook.DENY_PATH_PATTERNS:
             if pat.search(cand):
@@ -407,7 +417,8 @@ class SecurityPolicyHook:
         re.compile(r"(^|[\\/])id_(?:rsa|ed25519|ecdsa|dsa)(\.|$)|\.pem$|\.key$", re.IGNORECASE),
         re.compile(
             r"(^|[\\/])\.forge[\\/](?:\.secret\.key|llm_config\.json|mcp_servers\.json|"
-            r"hooks\.json|permissions\.json|modes\.json|forge\.db(?:-(?:wal|shm))?)$",
+            r"hooks\.json|permissions\.json|modes\.json|forge\.db(?:-(?:wal|shm))?|"
+            r"plugins\.json|plugins(?:[\\/].*)?)$",
             re.IGNORECASE,
         ),
         re.compile(r"(^|[\\/])\.(?:npmrc|netrc|pypirc)$", re.IGNORECASE),

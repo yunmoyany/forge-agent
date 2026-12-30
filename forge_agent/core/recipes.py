@@ -8,6 +8,7 @@ gates (`verify_cmd`) between stages.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import sys
 import time
@@ -31,6 +32,7 @@ from forge_agent.storage.store import SessionStore
 
 _PARAM_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
 _RECIPE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+_RECIPE_PERMISSION_MODES = ("strict", "default", "auto")
 
 
 def _plugin_component_paths(
@@ -175,6 +177,7 @@ class RecipeRunResult:
     total_tokens: int = 0
     estimated_cost_usd: float = 0.0
     latency_ms: int = 0
+    error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,6 +187,7 @@ class RecipeRunResult:
             "total_tokens": self.total_tokens,
             "estimated_cost_usd": round(self.estimated_cost_usd, 6),
             "latency_ms": self.latency_ms,
+            "error": self.error,
             "step_outcomes": [s.to_dict() for s in self.step_outcomes],
         }
 
@@ -445,6 +449,81 @@ class RecipeRegistry:
         return None
 
 
+def _resolve_recipe_permission_mode(
+    permission_mode: str | None,
+    auto_approve: bool,
+    cfg: Settings,
+) -> str:
+    """Resolve the effective permission mode without ever escalating to turbo.
+
+    Scheduled callers pass ``permission_mode`` explicitly (strict/default/auto).
+    Legacy callers without it keep backward-compatible mapping: auto_approve=True
+    maps to ``auto`` (never turbo); auto_approve=False inherits the configured
+    mode when it is one of the three allowed modes, otherwise fail-closed default.
+    """
+    if permission_mode is not None:
+        if not isinstance(permission_mode, str):
+            raise ValueError(
+                "permission_mode must be one of strict, default, auto (turbo is forbidden)."
+            )
+        mode = permission_mode.strip().lower()
+        if mode not in _RECIPE_PERMISSION_MODES:
+            raise ValueError(
+                f"permission_mode '{permission_mode}' is not allowed for recipes "
+                "(turbo is forbidden; allowed: strict, default, auto)."
+            )
+        return mode
+    if auto_approve:
+        return "auto"
+    raw = str(getattr(cfg, "forge_permission_mode", "default") or "default").strip().lower()
+    return raw if raw in _RECIPE_PERMISSION_MODES else "default"
+
+
+def _resolve_recipe_cost_budget(max_cost_usd: float | None, cfg: Settings) -> float:
+    raw = max_cost_usd if max_cost_usd is not None else getattr(cfg, "forge_max_cost_usd", 0.0)
+    try:
+        budget = float(raw or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(budget) or budget <= 0.0:
+        return 0.0
+    return budget
+
+
+def _is_plugin_recipe(recipe: RecipeSpec) -> bool:
+    if str(recipe.source or "").strip().lower() == "plugin":
+        return True
+    raw_path = str(recipe.path or "").strip()
+    if not raw_path:
+        return False
+    try:
+        recipe_path = Path(raw_path).resolve()
+        for base in _plugin_component_paths("recipes"):
+            base_path = Path(base).resolve()
+            if recipe_path == base_path or recipe_path.is_relative_to(base_path):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _recheck_plugin_verify_cmd(recipe: RecipeSpec, command: str) -> list[str]:
+    """Re-validate a plugin recipe's rendered verify_cmd at run time (fail-closed)."""
+    if not command or not _is_plugin_recipe(recipe):
+        return []
+    try:
+        from forge_agent.core.plugins import _check_recipe_verify_cmd
+    except Exception as exc:
+        return [f"plugin verify_cmd validator unavailable: {type(exc).__name__}"]
+    try:
+        problems = _check_recipe_verify_cmd(command)
+    except Exception as exc:
+        return [f"plugin verify_cmd validation failed: {type(exc).__name__}"]
+    if not isinstance(problems, (list, tuple)):
+        return ["plugin verify_cmd validation returned an invalid result"]
+    return [str(problem) for problem in problems if str(problem).strip()]
+
+
 async def run_recipe(
     recipe: RecipeSpec,
     *,
@@ -454,14 +533,24 @@ async def run_recipe(
     sandbox: SandboxBackend,
     store: SessionStore,
     auto_approve: bool = True,
+    permission_mode: str | None = None,
+    max_cost_usd: float | None = None,
     explorer_llm: LLMClient | None = None,
     reviewer_llm: LLMClient | None = None,
     worker_llm: LLMClient | None = None,
     compactor_llm: LLMClient | None = None,
+    mcp_manager: Any | None = None,
 ) -> RecipeRunResult:
     """Execute a multi-stage YAML Recipe sequentially inside one shared session."""
     t0 = time.perf_counter()
     resolved_params = recipe.resolve_params(params)
+    effective_permission_mode = _resolve_recipe_permission_mode(
+        permission_mode,
+        auto_approve,
+        cfg,
+    )
+    cost_budget = _resolve_recipe_cost_budget(max_cost_usd, cfg)
+    require_edits_approval = effective_permission_mode != "auto"
 
     session = store.create_session(
         workspace=str(sandbox.workspace_root),
@@ -472,32 +561,74 @@ async def run_recipe(
     )
 
     async def _auto_resolve(_req: dict[str, Any]) -> ApprovalResult:
-        return ApprovalResult(approved=auto_approve, comment="Recipe runner approval policy")
+        # Recipe runs are unattended: never auto-approve a REQUIRE_APPROVAL request.
+        return ApprovalResult(
+            approved=False,
+            comment="Unattended recipe runner: interactive approval is unavailable.",
+        )
 
     outcomes: list[RecipeStepOutcome] = []
     total_tokens = 0
     total_cost = 0.0
     overall_status = "completed"
+    overall_error = ""
 
     for step_spec in recipe.steps:
+        if cost_budget > 0.0 and total_cost >= cost_budget - 1e-12:
+            overall_status = "failed"
+            overall_error = "max_cost_usd_exceeded"
+            break
         rendered_prompt = render_recipe_template(step_spec.prompt, resolved_params)
         step_mode = step_spec.mode or recipe.mode or "code"
+        rendered_verify_cmd = (
+            render_recipe_template(step_spec.verify_cmd, resolved_params)
+            if step_spec.verify_cmd
+            else ""
+        )
+        plugin_problems = _recheck_plugin_verify_cmd(recipe, rendered_verify_cmd)
+        if plugin_problems:
+            verify_out = redact_text(
+                "Plugin recipe verification command blocked by secondary validation: "
+                + "; ".join(plugin_problems)
+            )[:4000]
+            outcomes.append(
+                RecipeStepOutcome(
+                    step_id=step_spec.id,
+                    status="verify_failed",
+                    final_answer="",
+                    agent_steps=0,
+                    tokens=0,
+                    cost_usd=0.0,
+                    verify_exit_code=-1,
+                    verify_output=verify_out,
+                    attempts=0,
+                    acceptance="failed",
+                    revision="",
+                )
+            )
+            overall_status = "failed"
+            overall_error = "plugin_verify_cmd_blocked"
+            break
         harness, _ = assemble_harness(
             cfg=cfg,
             llm=llm,
             sandbox=sandbox,
             store=store,
-            approvals=ApprovalManager(),
-            require_approval_for_edits=not auto_approve,
+            approvals=ApprovalManager(store=store),
+            require_approval_for_edits=require_edits_approval,
+            permission_mode=effective_permission_mode,
             agent_mode=step_mode,
             session_id=session["id"],
             explorer_llm=explorer_llm,
             reviewer_llm=reviewer_llm,
             worker_llm=worker_llm,
             compactor_llm=compactor_llm,
+            mcp_manager=mcp_manager,
         )
         if step_spec.max_steps > 0:
             harness.max_steps = step_spec.max_steps
+        if cost_budget > 0.0:
+            harness.max_cost_usd = max(0.0, cost_budget - total_cost)
 
         step_tokens = 0
         step_cost = 0.0
@@ -506,11 +637,20 @@ async def run_recipe(
         verify_out = ""
         st_status = "failed"
         final_answer = ""
+        acceptance = "failed"
+        revision = ""
         attempts = 0
         current_prompt = rendered_prompt
         max_attempts = 1 + max(0, step_spec.max_retries)
 
         while attempts < max_attempts:
+            if cost_budget > 0.0:
+                remaining_budget = cost_budget - (total_cost + step_cost)
+                if remaining_budget <= 1e-12:
+                    st_status = "failed"
+                    overall_error = "max_cost_usd_exceeded"
+                    break
+                harness.max_cost_usd = remaining_budget
             attempts += 1
             res = await harness.run(
                 session_id=session["id"],
@@ -522,30 +662,52 @@ async def run_recipe(
             if res.status == "cancelled":
                 raise asyncio.CancelledError("Recipe execution cancelled")
             acceptance, revision = res.acceptance, res.revision
-            step_tokens += res.total_tokens
-            step_cost = round(step_cost + res.estimated_cost_usd, 6)
-            step_agent_steps += res.steps
+            step_tokens += int(res.total_tokens or 0)
+            step_cost = round(step_cost + float(res.estimated_cost_usd or 0.0), 6)
+            step_agent_steps += int(res.steps or 0)
             final_answer = res.final_answer
             st_status = "completed" if res.status == "completed" else "failed"
+            cumulative_cost = total_cost + step_cost
+            if res.status == "budget_exceeded" or (
+                cost_budget > 0.0 and cumulative_cost > cost_budget + 1e-12
+            ):
+                st_status = "failed"
+                overall_error = "max_cost_usd_exceeded"
+                break
             if st_status != "completed" or not step_spec.verify_cmd:
                 break
 
             vcmd = render_recipe_template(step_spec.verify_cmd, resolved_params)
+            plugin_problems = _recheck_plugin_verify_cmd(recipe, vcmd)
+            if plugin_problems:
+                verify_exit = -1
+                verify_out = redact_text(
+                    "Plugin recipe verification command blocked by secondary validation: "
+                    + "; ".join(plugin_problems)
+                )[:4000]
+                st_status = "verify_failed"
+                overall_error = "plugin_verify_cmd_blocked"
+                break
             data_dir = cfg.resolved_db_path().parent
             perm_store = PermissionRuleStore(data_dir / "permissions.json")
             active_mode = ModeRegistry(sandbox.workspace_root).get(step_mode)
             verify_policy = SecurityPolicyHook(
-                require_approval_for_edits=not auto_approve,
+                require_approval_for_edits=require_edits_approval,
                 plan_only=active_mode.read_only,
-                permission_mode="turbo" if auto_approve else cfg.forge_permission_mode,
+                permission_mode=effective_permission_mode,
                 permission_store=perm_store,
                 deny_data_dirs=(data_dir,),
                 is_windows=bool(sandbox.mode == "local" and sys.platform == "win32"),
                 workspace_root=Path(sandbox.workspace_root).resolve(),
             )
             vdecision = verify_policy.evaluate("run_bash", {"command": vcmd})
+            # Scheduled / explicit-permission runs are unattended and must fail closed on
+            # REQUIRE_APPROVAL; legacy direct run_recipe(auto_approve=True, permission_mode=None)
+            # keeps its historical non-interactive verify behavior while still using "auto"
+            # (never escalating to "turbo") for the policy evaluation itself.
+            _unattended_explicit = permission_mode is not None or not auto_approve
             if vdecision.action == HookAction.DENY or (
-                vdecision.action == HookAction.REQUIRE_APPROVAL and not auto_approve
+                vdecision.action == HookAction.REQUIRE_APPROVAL and _unattended_explicit
             ):
                 verify_exit = -1
                 verify_out = redact_text(
@@ -577,13 +739,16 @@ async def run_recipe(
                 break
             st_status = "verify_failed"
             if attempts < max_attempts:
+                if cost_budget > 0.0 and (total_cost + step_cost) >= cost_budget - 1e-12:
+                    overall_error = "max_cost_usd_exceeded"
+                    break
                 current_prompt = (
                     f"Verification command `{vcmd}` failed (exit={vres.exit_code}). "
                     f"Diagnose and fix the issue based on this output:\n{verify_out}"
                 )
 
         total_tokens += step_tokens
-        total_cost += step_cost
+        total_cost = round(total_cost + step_cost, 6)
 
         outcomes.append(
             RecipeStepOutcome(
@@ -612,4 +777,5 @@ async def run_recipe(
         total_tokens=total_tokens,
         estimated_cost_usd=round(total_cost, 6),
         latency_ms=int((time.perf_counter() - t0) * 1000),
+        error=overall_error,
     )

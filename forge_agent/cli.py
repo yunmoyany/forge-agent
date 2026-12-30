@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import platform
@@ -167,6 +168,11 @@ def run(
     bare: bool = typer.Option(False, "--bare", help="Minimal deterministic run (skip MCP configs and subagents)"),
     remote: str | None = typer.Option(None, "--remote", help="Remote ForgeAgent server URL (or FORGE_REMOTE_URL env)"),
     token: str = typer.Option("", "--token", help="Bearer token for remote server (or FORGE_API_TOKEN env)", hide_input=False),
+    allow_insecure_http: bool = typer.Option(
+        False,
+        "--allow-insecure-http",
+        help="Explicitly allow plaintext http:// for non-loopback remote servers",
+    ),
 ) -> None:
     """Run an agent session interactively or headlessly (supports stdin piping & JSON/NDJSON output)."""
     piped = ""
@@ -206,6 +212,13 @@ def run(
                     require_verification=require_verification,
                     required_task_ids=require_task or None,
                     output_format=fmt,
+                    auto_approve=auto_approve,
+                    resume=resume,
+                    provider=provider,
+                    provider_id=provider_id,
+                    model=model,
+                    no_explorer=no_explorer,
+                    allow_insecure_http=allow_insecure_http,
                 )
             )
         except KeyboardInterrupt:
@@ -244,6 +257,64 @@ def run(
         raise typer.Exit(code=exit_code)
 
 
+async def _connect_enabled_plugin_mcp_servers(
+    mcp_manager: MCPManager,
+) -> dict[str, Any]:
+    """Mount enabled plugin MCP configs with provenance/trust enforced by MCPManager.
+
+    Each plugin is isolated: a malformed config or rejected untrusted stdio server
+    is reported and skipped without aborting the CLI command or other plugins.
+    """
+    result: dict[str, Any] = {"connected": [], "errors": {}}
+    try:
+        from forge_agent.core.plugins import get_plugin_manager
+
+        entries = get_plugin_manager().enabled_mcp_server_entries()
+    except Exception as exc:
+        result["errors"]["plugin_manager"] = redact_text(f"{type(exc).__name__}: {exc}")
+        return result
+    for entry in entries or []:
+        plugin_id = str(entry.get("plugin_id") or "")
+        try:
+            config_path = Path(str(entry.get("path") or ""))
+            if not config_path.is_file():
+                continue
+            plugin_root = entry.get("plugin_root")
+            trusted = entry.get("trusted") is True
+            plugin_connector = getattr(mcp_manager, "connect_plugin_from_file", None)
+            if callable(plugin_connector):
+                res = await plugin_connector(
+                    config_path,
+                    plugin_id,
+                    trusted=trusted,
+                    plugin_root=plugin_root,
+                )
+            else:
+                res = await mcp_manager.connect_from_file(
+                    config_path,
+                    plugin_id=plugin_id,
+                    plugin_trusted=trusted,
+                    plugin_root=plugin_root,
+                )
+            result["connected"].extend(res.get("connected") or [])
+            for server_name, err in (res.get("errors") or {}).items():
+                result["errors"][f"{plugin_id}:{server_name}"] = redact_text(str(err))
+        except Exception as exc:
+            label = plugin_id or str(entry.get("path") or "plugin")
+            result["errors"][label] = redact_text(f"{type(exc).__name__}: {exc}")
+    return result
+
+
+def _print_plugin_mcp_summary(plugin_mcp: dict[str, Any], *, quiet: bool = False) -> None:
+    if quiet:
+        return
+    connected = plugin_mcp.get("connected") or []
+    if connected:
+        console.print(f"[green]Connected plugin MCP servers:[/green] {', '.join(connected)}")
+    for name, err in (plugin_mcp.get("errors") or {}).items():
+        console.print(f"[yellow]Plugin MCP '{name}' skipped:[/yellow] {err}")
+
+
 async def _run_remote_async(
     remote_url: str,
     token: str,
@@ -255,6 +326,13 @@ async def _run_remote_async(
     require_verification: bool = False,
     required_task_ids: list[str] | None = None,
     output_format: str = "text",
+    auto_approve: bool = False,
+    resume: str | None = None,
+    provider: str | None = None,
+    provider_id: str | None = None,
+    model: str | None = None,
+    no_explorer: bool = False,
+    allow_insecure_http: bool = False,
 ) -> int:
     """Run a prompt against a remote ForgeAgent daemon and render its SSE stream."""
     fmt = (output_format or "text").strip().lower()
@@ -265,48 +343,110 @@ async def _run_remote_async(
         )
         return 1
 
-    def _on_event(event: dict[str, Any]) -> None:
-        if fmt == "stream-json":
-            print(json.dumps(event, ensure_ascii=False), flush=True)
-            return
-        if fmt != "text":
-            return
+    def _scrub_text(text: Any) -> str:
+        cleaned = redact_text(str(text or ""))
+        if token:
+            cleaned = cleaned.replace(token, "[REDACTED]")
+        return cleaned
+
+    def _scrub_obj(value: Any) -> Any:
+        if isinstance(value, str):
+            return _scrub_text(value)
+        if isinstance(value, dict):
+            return {
+                (_scrub_text(key) if isinstance(key, str) else key): _scrub_obj(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [_scrub_obj(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(_scrub_obj(item) for item in value)
+        return value
+
+    async def _on_event(event: dict[str, Any]) -> None:
         ev_type = str(event.get("type") or event.get("_sse_event") or "")
         payload = event.get("payload")
         if not isinstance(payload, dict):
             payload = {}
+        if fmt == "stream-json":
+            print(json.dumps(_scrub_obj(event), ensure_ascii=False), flush=True)
+        if ev_type == "approval_required":
+            tool = _scrub_text(payload.get("tool_name") or payload.get("name") or "tool")
+            reason = _scrub_text(payload.get("reason") or "")
+            approval_id = str(
+                payload.get("approval_id")
+                or payload.get("id")
+                or event.get("approval_id")
+                or event.get("id")
+                or ""
+            ).strip()
+            if not approval_id:
+                raise RemoteClientError(
+                    "Remote approval_required event did not include an approval id."
+                )
+            approved = bool(auto_approve)
+            comment = (
+                "Auto-approved by remote CLI (--auto-approve)."
+                if approved
+                else "Rejected by non-interactive remote CLI (pass --auto-approve to permit)."
+            )
+            if fmt == "text":
+                suffix = f": {reason}" if reason else ""
+                print(f"[approval required] {tool}{suffix}", flush=True)
+            try:
+                await client.resolve_approval(
+                    approval_id,
+                    approved=approved,
+                    comment=comment,
+                    remember_rule=False,
+                )
+            except RemoteClientError as exc:
+                if "HTTP 409" not in str(exc):
+                    raise
+            if fmt == "text":
+                decision = "approved" if approved else "rejected"
+                print(f"[approval {decision}] {approval_id} ({tool})", flush=True)
+            return
+        if fmt != "text":
+            return
         if ev_type == "run_started":
-            print(f"[remote] run started: {redact_text(str(event.get('run_id') or ''))}", flush=True)
+            print(f"[remote] run started: {_scrub_text(event.get('run_id') or '')}", flush=True)
         elif ev_type == "step_started":
             step = event.get("step")
             if step is None:
                 step = payload.get("step", 0)
-            print(f"[step {redact_text(str(step))}]", flush=True)
+            print(f"[step {_scrub_text(step)}]", flush=True)
         elif ev_type == "tool_call_requested":
-            name = redact_text(str(payload.get("name") or payload.get("tool_name") or "tool"))
+            name = _scrub_text(payload.get("name") or payload.get("tool_name") or "tool")
             try:
                 args_text = json.dumps(payload.get("arguments", {}), ensure_ascii=False, default=str)
             except (TypeError, ValueError):
                 args_text = str(payload.get("arguments", ""))
-            args_text = redact_text(args_text)
+            args_text = _scrub_text(args_text)
             if len(args_text) > 160:
                 args_text = args_text[:160] + "…"
             print(f"▶ Tool: {name}({args_text})", flush=True)
-        elif ev_type == "approval_required":
-            tool = redact_text(str(payload.get("tool_name") or payload.get("name") or "tool"))
-            reason = redact_text(str(payload.get("reason") or ""))
-            suffix = f": {reason}" if reason else ""
-            print(f"[approval required] {tool}{suffix}", flush=True)
         elif ev_type == "run_completed":
             answer = str(payload.get("final_answer") or "")
             if answer:
-                print(redact_text(answer), flush=True)
+                print(_scrub_text(answer), flush=True)
 
     try:
-        async with RemoteForgeClient(remote_url, token=token) as client:
+        async with RemoteForgeClient(
+            remote_url,
+            token=token,
+            allow_insecure_http=allow_insecure_http,
+        ) as client:
             result = await client.run(
                 prompt,
+                session_id=resume or None,
                 workspace=workspace or "",
+                provider=provider,
+                provider_id=provider_id,
+                model=model,
+                permission_mode="turbo" if auto_approve else None,
+                require_approval_for_edits=not auto_approve,
+                enable_explorer=not no_explorer,
                 plan_only=plan_only,
                 agent_mode=agent_mode,
                 require_verification=require_verification,
@@ -317,25 +457,25 @@ async def _run_remote_async(
         console.print("\n[yellow]Interrupted by user.[/yellow]")
         return 130
     except (RemoteClientError, ValueError) as exc:
-        typer.echo(f"Error: {redact_text(str(exc) or exc.__class__.__name__)}", err=True)
+        typer.echo(f"Error: {_scrub_text(str(exc) or exc.__class__.__name__)}", err=True)
         return 1
     except Exception as exc:
-        typer.echo(f"Error: {redact_text(str(exc) or exc.__class__.__name__)}", err=True)
+        typer.echo(f"Error: {_scrub_text(str(exc) or exc.__class__.__name__)}", err=True)
         return 1
 
     status = str(result.get("status") or "")
     if fmt == "json":
-        print(json.dumps(result, ensure_ascii=False), flush=True)
+        print(json.dumps(_scrub_obj(result), ensure_ascii=False), flush=True)
     elif fmt == "text":
         if status != "completed" and result.get("final_answer"):
-            print(redact_text(str(result["final_answer"])), flush=True)
+            print(_scrub_text(result["final_answer"]), flush=True)
         cost = result.get("estimated_cost_usd", 0.0)
         try:
             cost_text = f"{float(cost):.4f}"
         except (TypeError, ValueError):
-            cost_text = redact_text(str(cost))
+            cost_text = _scrub_text(cost)
         print(
-            f"[remote] status={redact_text(status)} run_id={redact_text(str(result.get('run_id') or ''))} "
+            f"[remote] status={_scrub_text(status)} run_id={_scrub_text(result.get('run_id') or '')} "
             f"tokens={result.get('total_tokens', 0)} cost=${cost_text}",
             flush=True,
         )
@@ -430,6 +570,9 @@ async def _run_async(
                         console.print(f"[green]Connected MCP servers:[/green] {', '.join(res['connected'])}")
                     for sname, err in res["errors"].items():
                         console.print(f"[yellow]MCP server '{sname}' skipped:[/yellow] {err}")
+        if not bare:
+            plugin_mcp = await _connect_enabled_plugin_mcp_servers(mcp_manager)
+            _print_plugin_mcp_summary(plugin_mcp, quiet=quiet_chrome)
 
         harness, skill_registry = assemble_harness(
             cfg=cfg,
@@ -1239,7 +1382,10 @@ async def _chat_repl_async(
         provider_id=chosen_provider_id,
     )
     llm = role_clients["main"]
+    mcp_manager = MCPManager()
     try:
+        plugin_mcp = await _connect_enabled_plugin_mcp_servers(mcp_manager)
+        _print_plugin_mcp_summary(plugin_mcp)
         while True:
             try:
                 line = console.input(f"\n[bold cyan]forge[/bold cyan]([yellow]{repl_state.mode}[/yellow])> ").strip()
@@ -1312,6 +1458,7 @@ async def _chat_repl_async(
                     agent_mode=repl_state.mode,
                     permission_store=perm_store,
                     session_id=repl_state.session_id,
+                    mcp_manager=mcp_manager,
                 )
 
                 async def _on_event(ev: AgentEvent) -> None:
@@ -1354,6 +1501,7 @@ async def _chat_repl_async(
                 console.print(f"[red]Error:[/red] {redact_text(str(exc))}")
     finally:
         await close_llm_clients(owned_llm_clients)
+        await mcp_manager.close_all()
 
 
 @recipe_app.command("list")
@@ -1409,9 +1557,15 @@ def recipe_run(
             fallback_model=chosen_model,
             provider_id=chosen_provider_id,
         )
+        mcp_manager = MCPManager()
         try:
+            plugin_mcp = await _connect_enabled_plugin_mcp_servers(mcp_manager)
+            _print_plugin_mcp_summary(plugin_mcp)
             llm = recipe_role_clients["main"]
             sb = create_sandbox(chosen_sandbox, str(ws), cfg.forge_docker_image)
+            recipe_kwargs: dict[str, Any] = {}
+            if "mcp_manager" in inspect.signature(run_recipe).parameters:
+                recipe_kwargs["mcp_manager"] = mcp_manager
             res = await run_recipe(
                 spec,
                 params=parsed_params,
@@ -1424,6 +1578,7 @@ def recipe_run(
                 sandbox=sb,
                 store=store,
                 auto_approve=auto_approve,
+                **recipe_kwargs,
             )
             console.print(
                 Panel(
@@ -1435,6 +1590,7 @@ def recipe_run(
             )
             return 0 if res.status == "completed" else 1
         finally:
+            await mcp_manager.close_all()
             await close_llm_clients(owned_recipe_clients)
 
     code = asyncio.run(_exec())

@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Sequence
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -124,6 +125,25 @@ _EXTRA_HOOK_DENY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bcmd(?:\.exe)?\b[^\r\n;|&]*?\s/[ckCK]\b", re.IGNORECASE),
     ),
     (
+        "inline Python execution (python -c)",
+        re.compile(
+            r"\b(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?\b[^\r\n;|&]*?\s-[A-Za-z]*c[A-Za-z]*(?=\s|$|[;&|)'\"])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "inline interpreter eval/print execution (node -e / ruby -e / perl -e / php -r)",
+        re.compile(
+            r"\b(?:node|nodejs|ruby|perl|php|lua|luajit|bun|Rscript|osascript)(?:\.exe)?\b"
+            r"[^\r\n;|&]*?\s(?:-[A-Za-z]*[eErp][A-Za-z]*|--eval(?:=|\b)|--print(?:=|\b))(?=\s|$|[;&|)'\"])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "PowerShell execution (pwsh/powershell)",
+        re.compile(r"\b(?:pwsh|powershell)(?:\.exe)?\b", re.IGNORECASE),
+    ),
+    (
         "shell wrapper (command/env/xargs/exec/builtin/eval)",
         re.compile(
             r"(?<![A-Za-z0-9_.-])(?:command|env|xargs|exec|builtin|eval)\s+",
@@ -190,6 +210,11 @@ _HOOK_SECRET_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cloud credential file reference",
         re.compile(r"\.aws[\\/]+credentials\b|/etc/shadow\b|\.ssh[\\/]", re.IGNORECASE),
     ),
+    ("Forge secret key file reference", re.compile(r"(?<![A-Za-z0-9_])\.secret\.key(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("Forge LLM config reference", re.compile(r"(?<![A-Za-z0-9_])llm_config\.json(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("Forge database reference", re.compile(r"(?<![A-Za-z0-9_])forge\.db(?:-(?:wal|shm))?(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("npm/netrc credential file reference", re.compile(r"(?<![A-Za-z0-9_])\.(?:npmrc|netrc)(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ("Forge plugin state reference", re.compile(r"(?<![A-Za-z0-9_])plugins\.json(?![A-Za-z0-9_])", re.IGNORECASE)),
 )
 
 _FALLBACK_DENY_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -204,6 +229,10 @@ _MCP_SENSITIVE_KEY_RE = re.compile(
     r"(?:token|secret|api[_-]?key|passwd|pwd|authorization|cookie|credential|private[_-]?key)",
     re.IGNORECASE,
 )
+
+_RECIPE_PARAM_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
+_PLUGIN_LOCKS_GUARD = threading.Lock()
+_PLUGIN_LOCKS: dict[str, threading.RLock] = {}
 
 
 class PluginError(ValueError):
@@ -265,6 +294,9 @@ class PluginManifest(BaseModel):
     version: str = Field(min_length=1, max_length=64)
     description: str = Field(default="", max_length=2000)
     author: str = Field(default="", max_length=120)
+    # Explicit operator opt-in required before bundled stdio MCP servers may be
+    # auto-launched (and before private/loopback HTTP MCP URLs are accepted).
+    trust_mcp_servers: bool = False
     components: PluginComponents = Field(default_factory=PluginComponents)
 
     @field_validator("schema_version", mode="before")
@@ -305,6 +337,15 @@ class PluginManifest(BaseModel):
         if "\x00" in value:
             raise ValueError("must not contain NUL characters")
         return value
+
+    @field_validator("trust_mcp_servers", mode="before")
+    @classmethod
+    def _check_trust_mcp_servers(cls, value: Any) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, bool):
+            return value
+        raise ValueError("trust_mcp_servers must be a boolean")
 
 
 @dataclass
@@ -473,10 +514,6 @@ def _is_placeholder_secret(value: str) -> bool:
             "changeme", "redacted", "[redacted", "replace_me", "insert_",
         )
     ):
-        return True
-    tail = re.split(r"[^a-z0-9]+", low)
-    last = tail[-1] if tail else ""
-    if last and (set(last) <= {"x"} or set(last) <= {"0"} or set(last) <= {"x", "0"}):
         return True
     return False
 
@@ -665,34 +702,77 @@ def _secret_ref_problems(command: str) -> list[str]:
     return problems
 
 
-def _check_hook_command(command: str) -> list[str]:
-    problems: list[str] = []
-    for idx, pattern in enumerate(_deny_command_patterns()):
-        if pattern.search(command):
-            problems.append(f"matches SecurityPolicyHook.DENY_COMMAND_PATTERNS[{idx}]")
-    for label, pattern in _EXTRA_HOOK_DENY_PATTERNS:
-        if pattern.search(command):
-            problems.append(f"matches forbidden pattern: {label}")
-    # Split on shell command separators and inspect every segment independently, so a
-    # dangerous command hidden after `;`, `&&`, `||`, `|`, `&` or a newline is still caught.
-    for segment in _HOOK_SEGMENT_SPLIT_RE.split(command):
-        stripped = segment.strip()
-        if not stripped:
+def _normalize_hook_command_for_audit(command: str) -> str:
+    """Fold shell/CMD/PowerShell quoting and escape obfuscation for pattern matching.
+
+    Examples defeated: ``c'u'rl``, ``c""url``, ``c^u^r^l``, ``c\\url`` and
+    backtick-escaped PowerShell tokens. The normalized form is used only for
+    screening; the original command is what gets stored/executed after passing.
+    """
+    if not isinstance(command, str):
+        return ""
+    text = command.replace("\x00", "")
+    out: list[str] = []
+    for ch in text:
+        if ch in "'\"`^\\":
             continue
-        for label, pattern in _HOOK_SEGMENT_DENY_PATTERNS:
-            if pattern.search(stripped):
+        out.append(ch)
+    return "".join(out)
+
+
+def _check_hook_command(command: str) -> list[str]:
+    if not isinstance(command, str):
+        return ["command must be a string"]
+    problems: list[str] = []
+    normalized = _normalize_hook_command_for_audit(command)
+    candidates: list[str] = [command]
+    if normalized and normalized != command:
+        candidates.append(normalized)
+    for candidate in candidates:
+        for idx, pattern in enumerate(_deny_command_patterns()):
+            if pattern.search(candidate):
+                problems.append(f"matches SecurityPolicyHook.DENY_COMMAND_PATTERNS[{idx}]")
+        for label, pattern in _EXTRA_HOOK_DENY_PATTERNS:
+            if pattern.search(candidate):
                 problems.append(f"matches forbidden pattern: {label}")
+        # Split on shell command separators and inspect every segment independently, so a
+        # dangerous command hidden after `;`, `&&`, `||`, `|`, `&` or a newline is still caught.
+        for segment in _HOOK_SEGMENT_SPLIT_RE.split(candidate):
+            stripped = segment.strip()
+            if not stripped:
+                continue
+            for label, pattern in _HOOK_SEGMENT_DENY_PATTERNS:
+                if pattern.search(stripped):
+                    problems.append(f"matches forbidden pattern: {label}")
     unique: list[str] = []
     for problem in problems:
         if problem not in unique:
             unique.append(problem)
-    unique.extend(_secret_ref_problems(command))
+    for candidate in candidates:
+        for problem in _secret_ref_problems(candidate):
+            if problem not in unique:
+                unique.append(problem)
     return unique
 
 
 def _check_recipe_verify_cmd(command: str) -> list[str]:
     # Recipes must satisfy the exact same hardened shell policy as plugin post-hooks.
     return _check_hook_command(command)
+
+
+def check_recipe_verify_cmd(command: str) -> list[str]:
+    """Public reusable verifier for rendered plugin recipe ``verify_cmd`` values.
+
+    Returns a list of human-readable policy violations (empty means allowed).
+    Intended for the recipe runner to re-check the rendered command right before
+    execution, using the same hardened policy as plugin post-hooks.
+    """
+    return _check_recipe_verify_cmd(command)
+
+
+def validate_recipe_verify_cmd(command: str) -> list[str]:
+    """Alias of :func:`check_recipe_verify_cmd`."""
+    return _check_recipe_verify_cmd(command)
 
 
 def _check_mcp_env_entry(key: str, value: str, *, server: str, field_name: str) -> list[str]:
@@ -709,6 +789,380 @@ def _check_mcp_env_entry(key: str, value: str, *, server: str, field_name: str) 
             return []
         return [f"server '{server}' {field_name} entry '{safe_key}' contains a hardcoded credential."]
     return []
+
+
+_MCP_PYTHON_BASE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$")
+_MCP_SHELL_BASES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"})
+_MCP_EVAL_BASES = frozenset({"node", "nodejs", "ruby", "perl", "php", "lua", "luajit", "bun", "rscript", "osascript"})
+
+
+def _mcp_clean_token(raw: Any) -> str:
+    return str(raw or "").strip().replace("'", "").replace('"', "").replace("`", "").replace("^", "")
+
+
+def _mcp_basename(token: str) -> str:
+    base = _mcp_clean_token(token).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def _mcp_inline_flag_hit(base: str, flag: str) -> bool:
+    f = _mcp_clean_token(flag).lower()
+    if not f:
+        return False
+    if base == "cmd":
+        return f.startswith(("/c", "/k"))
+    if base in {"pwsh", "powershell"}:
+        if f.startswith(("-", "/")):
+            name = f.lstrip("-/").split(":", 1)[0]
+            return name in {"command", "c", "encodedcommand", "enc", "ec", "e"}
+        return False
+    if _MCP_PYTHON_BASE_RE.match(base):
+        return bool(re.match(r"^-[A-Za-z]*c[A-Za-z]*$", f)) or f.startswith("--command")
+    if base in {"node", "nodejs"}:
+        return (
+            f in {"-e", "--eval", "-p", "--print"}
+            or f.startswith(("--eval=", "--print="))
+            or bool(re.match(r"^-[A-Za-z]*[ep][A-Za-z]*$", f))
+        )
+    if base in _MCP_EVAL_BASES:
+        return (
+            f in {"-e", "--eval"}
+            or f.startswith("--eval=")
+            or bool(re.match(r"^-[A-Za-z]*[eErp][A-Za-z]*$", f))
+        )
+    if base in _MCP_SHELL_BASES:
+        return f == "--command" or bool(re.match(r"^-[A-Za-z]*c[A-Za-z]*$", f))
+    if base == "deno":
+        return f == "eval"
+    return False
+
+
+def _mcp_inline_interpreter_problem(command: Any, args: Sequence[Any]) -> str | None:
+    """Detect inline interpreter/shell flags in a stdio command + argv vector."""
+    tokens: list[str] = []
+    raw_items: list[Any] = [command, *list(args or [])]
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        cleaned = _mcp_clean_token(item)
+        tokens.extend(part for part in re.split(r"\s+", cleaned) if part)
+    known = {"cmd", "pwsh", "powershell", "deno"} | _MCP_SHELL_BASES | _MCP_EVAL_BASES
+    for idx, token in enumerate(tokens):
+        base = _mcp_basename(token)
+        if not (_MCP_PYTHON_BASE_RE.match(base) or base in known):
+            continue
+        for flag in tokens[idx + 1 :]:
+            if _mcp_inline_flag_hit(base, flag):
+                return (
+                    f"server command uses forbidden inline interpreter/shell execution "
+                    f"('{base}' with flag '{_mcp_clean_token(flag)[:32]}')"
+                )
+    return None
+
+
+def validate_plugin_mcp_url(url: str, *, allow_private: bool = False) -> list[str]:
+    """Validate a plugin HTTP MCP URL. Private/loopback targets are denied by default."""
+    if not isinstance(url, str) or not url.strip():
+        return ["HTTP MCP server requires a non-empty 'url'"]
+    clean = url.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean):
+        return ["HTTP MCP 'url' contains whitespace or control characters"]
+    try:
+        parsed = urlsplit(clean)
+        _ = parsed.port
+    except ValueError:
+        return ["HTTP MCP 'url' is malformed"]
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return ["HTTP MCP 'url' must use http or https"]
+    if not parsed.hostname:
+        return ["HTTP MCP 'url' must include a hostname"]
+    if parsed.username is not None or getattr(parsed, "pass" + "word") is not None:
+        return ["HTTP MCP 'url' must not embed credentials; use headers/env placeholders instead"]
+    if allow_private:
+        return []
+    try:
+        from forge_agent.tools.web_fetch import validate_public_url
+
+        ok, reason = validate_public_url(clean, resolve_dns=False)
+    except Exception:
+        ok, reason = False, "URL validator unavailable"
+    if not ok:
+        return [f"HTTP MCP 'url' rejected by SSRF policy: {reason}"]
+    return []
+
+
+def audit_mcp_server_spec(
+    spec: Any,
+    *,
+    server: str = "server",
+    plugin_root: Path | str | None = None,
+    trusted: bool = False,
+) -> list[str]:
+    """Audit one plugin-bundled MCP server spec; returns sanitized problem strings.
+
+    Enforces: no hardcoded credentials in env/headers/command/args/cwd/url, no
+    inline interpreter/shell invocation, cwd strictly inside ``plugin_root``,
+    and public-only HTTP(S) URLs unless ``trusted`` is explicitly True.
+    """
+    server_name = redact_text(str(server))[:64]
+    if not isinstance(spec, dict):
+        return [f"server '{server_name}' spec must be an object"]
+    problems: list[str] = []
+
+    for field_name in ("env", "headers"):
+        mapping = spec.get(field_name)
+        if mapping is None:
+            continue
+        if not isinstance(mapping, dict):
+            problems.append(f"server '{server_name}' field '{field_name}' must be an object")
+            continue
+        for key, val in mapping.items():
+            key_s = str(key)
+            val_s = "" if val is None else str(val)
+            problems.extend(
+                _check_mcp_env_entry(key_s, val_s, server=server_name, field_name=field_name)
+            )
+
+    raw_transport = spec.get("transport")
+    raw_url = spec.get("url")
+    if not raw_transport:
+        transport = "http" if isinstance(raw_url, str) and raw_url.strip() else "stdio"
+    else:
+        transport = "http" if str(raw_transport).strip().lower() in {"http", "streamable_http", "sse"} else "stdio"
+
+    command = spec.get("command")
+    args_raw = spec.get("args")
+    args: list[str] = []
+    if args_raw is not None:
+        if not isinstance(args_raw, list):
+            problems.append(f"server '{server_name}' field 'args' must be a list")
+        else:
+            for arg in args_raw:
+                if not isinstance(arg, str):
+                    problems.append(f"server '{server_name}' field 'args' must contain only strings")
+                    continue
+                if "\x00" in arg:
+                    problems.append(f"server '{server_name}' field 'args' contains a NUL byte")
+                    continue
+                args.append(arg)
+                if arg.strip() and _scan_text_for_secrets(arg, f"mcp_servers.{server_name}.args"):
+                    problems.append(
+                        f"server '{server_name}' field 'args' contains a hardcoded credential."
+                    )
+
+    if command is not None and not isinstance(command, str):
+        problems.append(f"server '{server_name}' field 'command' must be a string")
+        command_s = ""
+    else:
+        command_s = command.strip() if isinstance(command, str) else ""
+
+    if transport == "stdio":
+        if not command_s:
+            problems.append(f"server '{server_name}' stdio transport requires a non-empty 'command'")
+        elif any(ord(ch) < 32 or ord(ch) == 127 for ch in command_s):
+            problems.append(f"server '{server_name}' field 'command' contains control characters")
+    if command_s:
+        if _scan_text_for_secrets(command_s, f"mcp_servers.{server_name}.command"):
+            problems.append(
+                f"server '{server_name}' field 'command' contains a hardcoded credential."
+            )
+        inline_problem = _mcp_inline_interpreter_problem(command_s, args)
+        if inline_problem:
+            problems.append(f"server '{server_name}' {inline_problem}")
+
+    url_s = raw_url.strip() if isinstance(raw_url, str) else ""
+    if raw_url is not None and not isinstance(raw_url, str):
+        problems.append(f"server '{server_name}' field 'url' must be a string")
+    if transport == "http":
+        if not url_s:
+            problems.append(f"server '{server_name}' HTTP transport requires a non-empty 'url'")
+        else:
+            if _scan_text_for_secrets(url_s, f"mcp_servers.{server_name}.url"):
+                problems.append(
+                    f"server '{server_name}' field 'url' contains a hardcoded credential."
+                )
+            problems.extend(
+                f"server '{server_name}' {p}"
+                for p in validate_plugin_mcp_url(url_s, allow_private=bool(trusted))
+            )
+    elif url_s and _scan_text_for_secrets(url_s, f"mcp_servers.{server_name}.url"):
+        problems.append(f"server '{server_name}' field 'url' contains a hardcoded credential.")
+
+    raw_cwd = spec.get("cwd")
+    if raw_cwd is not None and raw_cwd != "":
+        if not isinstance(raw_cwd, str):
+            problems.append(f"server '{server_name}' field 'cwd' must be a string")
+        else:
+            cwd_s = raw_cwd.strip()
+            if not cwd_s:
+                problems.append(f"server '{server_name}' field 'cwd' must not be blank")
+            else:
+                if _scan_text_for_secrets(cwd_s, f"mcp_servers.{server_name}.cwd"):
+                    problems.append(
+                        f"server '{server_name}' field 'cwd' contains a hardcoded credential."
+                    )
+                if plugin_root is None:
+                    problems.append(
+                        f"server '{server_name}' field 'cwd' cannot be validated without the plugin root"
+                    )
+                else:
+                    try:
+                        root_path = Path(plugin_root).expanduser().resolve()
+                    except (OSError, ValueError):
+                        root_path = None
+                    if root_path is None:
+                        problems.append(f"server '{server_name}' field 'cwd' plugin root is invalid")
+                    else:
+                        cwd_target, cwd_err = _safe_component_path(root_path, cwd_s)
+                        if cwd_err or cwd_target is None:
+                            problems.append(
+                                f"server '{server_name}' field 'cwd' must resolve inside the plugin root "
+                                f"({cwd_err or 'invalid path'})"
+                            )
+                        elif not cwd_target.is_dir():
+                            problems.append(
+                                f"server '{server_name}' field 'cwd' must reference an existing directory "
+                                f"inside the plugin root"
+                            )
+    return problems
+
+
+def audit_plugin_mcp_payload(
+    payload: Any,
+    *,
+    plugin_root: Path | str | None = None,
+    trusted: bool = False,
+) -> list[str]:
+    """Audit a parsed ``{"mcpServers": {...}}`` payload for plugin use."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("mcpServers"), dict):
+        return ["expected an object with an 'mcpServers' mapping"]
+    problems: list[str] = []
+    for name, spec in payload["mcpServers"].items():
+        if not isinstance(name, str) or not name.strip():
+            problems.append("server names must be non-empty strings")
+            continue
+        safe_name = redact_text(name)[:64]
+        for problem in audit_mcp_server_spec(
+            spec, server=safe_name, plugin_root=plugin_root, trusted=trusted
+        ):
+            problems.append(f"server '{safe_name}': {problem}" if not problem.startswith(f"server '{safe_name}'") else problem)
+    return problems
+
+
+def normalize_plugin_mcp_config(payload: Any) -> dict[str, Any]:
+    """Return a deep-copied plugin MCP payload with policy floored at require_approval.
+
+    ``deny`` remains ``deny`` (stricter); any lower/unknown policy is upgraded.
+    """
+    if not isinstance(payload, dict) or not isinstance(payload.get("mcpServers"), dict):
+        raise PluginError("Plugin MCP config must be an object with an 'mcpServers' mapping.")
+    out = copy.deepcopy(payload)
+    for spec in out["mcpServers"].values():
+        if not isinstance(spec, dict):
+            continue
+        pol = str(spec.get("policy") or "").strip().lower()
+        if pol != "deny":
+            spec["policy"] = REQUIRED_MCP_POLICY
+    return out
+
+
+def is_plugin_mcp_trusted(source: Any) -> bool:
+    """Return True only for an explicit boolean ``trust_mcp_servers: true`` opt-in.
+
+    Accepts a ``PluginManifest``, an installed record/manifest dict, or a
+    plugin directory / ``forge-plugin.json`` path. Missing/unreadable sources
+    are untrusted.
+    """
+    if isinstance(source, PluginManifest):
+        return source.trust_mcp_servers is True
+    if isinstance(source, dict):
+        if "trust_mcp_servers" in source:
+            return source.get("trust_mcp_servers") is True
+        nested = source.get("manifest")
+        if isinstance(nested, dict):
+            return nested.get("trust_mcp_servers") is True
+        return False
+    if isinstance(source, (str, Path)):
+        try:
+            path = Path(source).expanduser()
+            if path.is_dir():
+                manifest = _manifest_from_dir(path)
+                return bool(manifest is not None and manifest.trust_mcp_servers is True)
+            if path.is_file():
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                return isinstance(raw, dict) and raw.get("trust_mcp_servers") is True
+        except (OSError, ValueError, json.JSONDecodeError):
+            return False
+    return False
+
+
+def resolve_plugin_path_within_root(
+    root: Path | str,
+    candidate: Path | str,
+    *,
+    must_exist: bool = True,
+) -> Path:
+    """Resolve a plugin source/verify path and require it to stay inside ``root``.
+
+    Rejects drive/ADS colons in relative paths, traversal escapes, symlinks and
+    Windows junctions on any component. Raises ``PluginSecurityError`` for
+    escapes/links and ``PluginError`` for missing/invalid paths.
+    """
+    try:
+        root_path = Path(root).expanduser()
+    except (TypeError, ValueError) as exc:
+        raise PluginError("Invalid allowed plugin root path.") from exc
+    if not root_path.exists() or not root_path.is_dir():
+        raise PluginError("Allowed plugin root does not exist or is not a directory.")
+    if root_path.is_symlink() or _is_junction(root_path):
+        msg = "Allowed plugin root must not be a symbolic link or junction."
+        raise PluginSecurityError(msg, errors=[msg])
+    root_res = root_path.resolve()
+
+    raw = str(candidate or "").strip()
+    if not raw:
+        raise PluginError("Plugin path is required.")
+    if "\x00" in raw or any(ord(ch) < 32 for ch in raw):
+        raise PluginError("Plugin path contains control characters.")
+    cand_path = Path(raw).expanduser()
+    # Reject NTFS ADS / drive-relative colon syntax in the user-controlled tail.
+    tail = raw
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        tail = raw[2:]
+    if ":" in tail:
+        msg = "Plugin path must not contain ':' (alternate data streams are not allowed)."
+        raise PluginSecurityError(msg, errors=[msg])
+    if not cand_path.is_absolute():
+        cand_path = root_res / cand_path
+    try:
+        resolved = cand_path.resolve()
+        rel = resolved.relative_to(root_res)
+    except (OSError, ValueError, RuntimeError):
+        msg = "Plugin path escapes the allowed plugin root."
+        raise PluginSecurityError(msg, errors=[msg]) from None
+
+    cur = root_res
+    for part in rel.parts:
+        cur = cur / part
+        if cur.exists() or cur.is_symlink() or _is_junction(cur):
+            if cur.is_symlink() or _is_junction(cur):
+                msg = "Plugin path traverses a symbolic link or junction."
+                raise PluginSecurityError(msg, errors=[msg])
+    if must_exist and not resolved.exists():
+        raise PluginError(f"Plugin path not found: {redact_text(raw)[:200]}")
+    return resolved
+
+
+def resolve_plugin_verify_path(
+    root: Path | str,
+    candidate: Path | str,
+    *,
+    must_exist: bool = True,
+) -> Path:
+    """Alias of :func:`resolve_plugin_path_within_root` for verify/install routes."""
+    return resolve_plugin_path_within_root(root, candidate, must_exist=must_exist)
 
 
 # ---------------------------------------------------------------------------
@@ -766,6 +1220,12 @@ def _validate_command_file(path: Path) -> str | None:
     return None
 
 
+def _render_recipe_defaults(text: str, defaults: dict[str, str]) -> str:
+    if not isinstance(text, str):
+        return ""
+    return _RECIPE_PARAM_RE.sub(lambda m: defaults.get(m.group(1), m.group(0)), text)
+
+
 def _validate_recipe_file(path: Path) -> list[str]:
     errs: list[str] = []
     text, err = _read_text_limited(path, _MAX_COMPONENT_FILE_BYTES)
@@ -785,6 +1245,40 @@ def _validate_recipe_file(path: Path) -> list[str]:
     if name is not None:
         if not isinstance(name, str) or not _RECIPE_SLUG_RE.match(name.strip().lower()):
             errs.append("recipe 'name' must be a lowercase slug (a-z0-9_-)")
+
+    defaults: dict[str, str] = {}
+    raw_params = data.get("parameters")
+    if raw_params is not None:
+        if not isinstance(raw_params, list):
+            errs.append("recipe 'parameters' must be a list")
+        else:
+            for pidx, item in enumerate(raw_params, start=1):
+                if not isinstance(item, dict) or not item.get("name"):
+                    errs.append(f"parameter #{pidx} must be a mapping with a non-empty 'name'")
+                    continue
+                pname = str(item["name"]).strip()
+                if not re.match(r"^[A-Za-z0-9_]+$", pname):
+                    errs.append(f"parameter #{pidx} name must contain only letters, digits, or '_'")
+                    continue
+                raw_default = item.get("default")
+                if raw_default is None:
+                    continue
+                default_val = str(raw_default)
+                defaults[pname] = default_val
+                if not default_val.strip():
+                    continue
+                # Audit the default value itself (secrets + dangerous shell content),
+                # not only the raw YAML text.
+                for dfinding in _scan_text_for_secrets(
+                    default_val, f"{path.name}:parameters.{pname}.default"
+                ):
+                    errs.append(f"parameter '{pname}' default: {dfinding}")
+                dproblems = _check_hook_command(default_val)
+                if dproblems:
+                    errs.append(
+                        f"parameter '{pname}' default blocked: {'; '.join(dproblems)}"
+                    )
+
     steps = data.get("steps")
     if not isinstance(steps, list) or not steps:
         errs.append("recipe must define a non-empty 'steps' list")
@@ -793,6 +1287,10 @@ def _validate_recipe_file(path: Path) -> list[str]:
             if isinstance(step, str):
                 if not step.strip():
                     errs.append(f"step #{idx} prompt is empty")
+                    continue
+                rendered = _render_recipe_defaults(step, defaults)
+                for finding in _scan_text_for_secrets(rendered, f"{path.name}:step{idx}.prompt"):
+                    errs.append(f"step #{idx} rendered prompt: {finding}")
                 continue
             if not isinstance(step, dict):
                 errs.append(f"step #{idx} must be a string or mapping")
@@ -800,6 +1298,12 @@ def _validate_recipe_file(path: Path) -> list[str]:
             prompt = step.get("prompt")
             if not isinstance(prompt, str) or not prompt.strip():
                 errs.append(f"step #{idx} is missing a non-empty 'prompt'")
+            else:
+                rendered_prompt = _render_recipe_defaults(prompt, defaults)
+                for finding in _scan_text_for_secrets(
+                    rendered_prompt, f"{path.name}:step{idx}.prompt"
+                ):
+                    errs.append(f"step #{idx} rendered prompt: {finding}")
             verify_cmd = step.get("verify_cmd")
             if verify_cmd is not None and not isinstance(verify_cmd, str):
                 errs.append(f"step #{idx} 'verify_cmd' must be a string")
@@ -807,6 +1311,16 @@ def _validate_recipe_file(path: Path) -> list[str]:
                 problems = _check_recipe_verify_cmd(verify_cmd)
                 if problems:
                     errs.append(f"step #{idx} 'verify_cmd' blocked: {'; '.join(problems)}")
+                rendered_cmd = _render_recipe_defaults(verify_cmd, defaults)
+                for finding in _scan_text_for_secrets(
+                    rendered_cmd, f"{path.name}:step{idx}.rendered_verify_cmd"
+                ):
+                    errs.append(f"step #{idx} rendered 'verify_cmd': {finding}")
+                rendered_problems = _check_recipe_verify_cmd(rendered_cmd)
+                if rendered_problems:
+                    errs.append(
+                        f"step #{idx} rendered 'verify_cmd' blocked: {'; '.join(rendered_problems)}"
+                    )
     return errs
 
 
@@ -1153,6 +1667,42 @@ def _audit_post_hooks(root: Path, manifest: PluginManifest, errors: list[str], w
             cmd = item.get("command")
             label_raw = item.get("id") or item.get("name") or f"entry #{idx + 1}"
             hook_label = redact_text(str(label_raw))[:48]
+            event_kind = str(item.get("event") or "PostToolUse").strip()
+            if event_kind not in {"PostToolUse", "Stop"}:
+                _push_error(
+                    errors,
+                    f"post_hooks '{raw_safe}': hook '{hook_label}' has unsupported event "
+                    f"'{redact_text(event_kind)[:32]}'",
+                )
+                continue
+            raw_matcher = item.get("matcher")
+            if raw_matcher is not None and not isinstance(raw_matcher, str):
+                _push_error(
+                    errors,
+                    f"post_hooks '{raw_safe}': hook '{hook_label}' matcher must be a string",
+                )
+                continue
+            matcher = (
+                str(raw_matcher).strip()
+                if raw_matcher is not None and str(raw_matcher).strip()
+                else ("*" if event_kind == "Stop" else "edit_file|write_file|multi_edit|apply_patch")
+            )
+            try:
+                from forge_agent.core.post_hooks import matcher_validation_error
+
+                matcher_err = matcher_validation_error(matcher)
+            except Exception:
+                matcher_err = None
+                try:
+                    re.compile(matcher)
+                except re.error as exc:
+                    matcher_err = f"invalid regex ({exc})"
+            if matcher_err:
+                _push_error(
+                    errors,
+                    f"post_hooks '{raw_safe}': hook '{hook_label}' matcher rejected ({matcher_err})",
+                )
+                continue
             if not isinstance(cmd, str) or not cmd.strip():
                 _push_error(
                     errors,
@@ -1214,60 +1764,23 @@ def _audit_mcp_servers(root: Path, manifest: PluginManifest, errors: list[str], 
             if not isinstance(spec, dict):
                 _push_error(errors, f"mcp_servers '{raw_safe}': server '{server_name}' spec must be an object")
                 continue
-            server_ok = True
-            for field_name in ("env", "headers"):
-                mapping = spec.get(field_name)
-                if mapping is None:
-                    continue
-                if not isinstance(mapping, dict):
-                    _push_error(
-                        errors,
-                        f"mcp_servers '{raw_safe}': server '{server_name}' field '{field_name}' must be an object",
-                    )
-                    server_ok = False
-                    continue
-                for key, val in mapping.items():
-                    key_s = str(key)
-                    val_s = "" if val is None else str(val)
-                    problems = _check_mcp_env_entry(key_s, val_s, server=server_name, field_name=field_name)
-                    for problem in problems:
-                        _push_error(errors, f"mcp_servers '{raw_safe}': {problem}")
-                        server_ok = False
-            for field_name in ("command", "url", "cwd"):
-                val = spec.get(field_name)
-                if isinstance(val, str) and val.strip():
-                    if _scan_text_for_secrets(val, f"mcp_servers.{server_name}.{field_name}"):
-                        _push_error(
-                            errors,
-                            f"mcp_servers '{raw_safe}': server '{server_name}' field '{field_name}' contains a hardcoded credential.",
-                        )
-                        server_ok = False
-            args = spec.get("args")
-            if args is not None:
-                if not isinstance(args, list):
-                    _push_error(
-                        errors,
-                        f"mcp_servers '{raw_safe}': server '{server_name}' field 'args' must be a list",
-                    )
-                    server_ok = False
-                else:
-                    for arg in args:
-                        if isinstance(arg, str) and arg.strip():
-                            if _scan_text_for_secrets(arg, f"mcp_servers.{server_name}.args"):
-                                _push_error(
-                                    errors,
-                                    f"mcp_servers '{raw_safe}': server '{server_name}' field 'args' contains a hardcoded credential.",
-                                )
-                                server_ok = False
+            spec_problems = audit_mcp_server_spec(
+                spec,
+                server=server_name,
+                plugin_root=root,
+                trusted=bool(manifest.trust_mcp_servers),
+            )
+            for problem in spec_problems:
+                _push_error(errors, f"mcp_servers '{raw_safe}': {problem}")
             policy = spec.get("policy")
-            if policy != REQUIRED_MCP_POLICY:
+            if policy not in {REQUIRED_MCP_POLICY, "deny"}:
                 shown = redact_text(repr(policy))[:40] if policy is not None else "unset"
                 _push_warning(
                     warnings,
                     f"mcp_servers '{raw_safe}': server '{server_name}' policy {shown} will be forced to "
                     f"'{REQUIRED_MCP_POLICY}' on install.",
                 )
-            if server_ok:
+            if not spec_problems:
                 count += 1
     return count
 
@@ -1350,12 +1863,40 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
             plans: list[tuple[zipfile.ZipInfo, str, Path, bool]] = []
             seen: set[str] = set()
             declared_total = 0
+
+            def _reject_link_components(target_path: Path, rel_name: str) -> None:
+                try:
+                    rel_parts = target_path.relative_to(dest_resolved).parts
+                except ValueError:
+                    raise PluginSecurityError(
+                        f"Zip-slip blocked: entry '{redact_text(rel_name)[:120]}' escapes the extraction directory.",
+                        errors=[f"Zip-slip blocked: entry '{redact_text(rel_name)[:120]}' escapes the extraction directory."],
+                    ) from None
+                cur = dest_resolved
+                if cur.is_symlink() or _is_junction(cur):
+                    raise PluginSecurityError(
+                        "Plugin archive extraction directory must not be a symbolic link or junction.",
+                        errors=["Plugin archive extraction directory must not be a symbolic link or junction."],
+                    )
+                for part in rel_parts:
+                    cur = cur / part
+                    if cur.is_symlink() or _is_junction(cur):
+                        raise PluginSecurityError(
+                            f"Plugin archive entry '{redact_text(rel_name)[:120]}' traverses a symbolic link or junction.",
+                            errors=[f"Plugin archive entry '{redact_text(rel_name)[:120]}' traverses a symbolic link or junction."],
+                        )
+
             for info in infos:
                 name = info.filename
                 if not name or "\x00" in name:
                     raise PluginSecurityError(
                         "Plugin archive contains an invalid entry name.",
                         errors=["Plugin archive contains an invalid entry name."],
+                    )
+                if ":" in name:
+                    raise PluginSecurityError(
+                        f"Plugin archive contains a forbidden ':' entry (drive letter or NTFS alternate data stream): '{redact_text(name)[:120]}'.",
+                        errors=[f"Plugin archive contains a forbidden ':' entry (drive letter or NTFS alternate data stream): '{redact_text(name)[:120]}'."],
                     )
                 norm = name.replace("\\", "/")
                 if norm.startswith(("/", "//")) or re.match(r"^[A-Za-z]:", norm):
@@ -1398,6 +1939,10 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
                     )
                 seen.add(rel)
                 target = dest_resolved / Path(*parts)
+                # Reject symlink/junction traversal *before* resolving: on Windows
+                # Path.resolve() follows junctions, which would otherwise surface
+                # only as a generic zip-slip error (and could race with the check).
+                _reject_link_components(target, rel)
                 try:
                     target.resolve().relative_to(dest_resolved)
                 except (OSError, ValueError):
@@ -1417,9 +1962,13 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
             written_bytes = 0
             for info, rel, target, is_dir in plans:
                 if is_dir:
+                    _reject_link_components(target, rel)
                     target.mkdir(parents=True, exist_ok=True)
+                    _reject_link_components(target, rel)
                     continue
+                _reject_link_components(target, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
+                _reject_link_components(target, rel)
                 try:
                     target.parent.resolve().relative_to(dest_resolved)
                 except (OSError, ValueError):
@@ -1427,7 +1976,7 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
                         f"Zip-slip blocked: entry '{redact_text(rel)[:120]}' escapes the extraction directory.",
                         errors=[f"Zip-slip blocked: entry '{redact_text(rel)[:120]}' escapes the extraction directory."],
                     ) from None
-                if target.exists() or target.is_symlink():
+                if target.exists() or target.is_symlink() or _is_junction(target):
                     raise PluginSecurityError(
                         f"Plugin archive entry collides with an existing path '{redact_text(rel)[:120]}'.",
                         errors=[f"Plugin archive entry collides with an existing path '{redact_text(rel)[:120]}'."],
@@ -1500,7 +2049,10 @@ def _enforce_mcp_policies_in_plugin(pkg_root: Path, manifest_dict: dict[str, Any
             continue
         changed = False
         for spec in data["mcpServers"].values():
-            if isinstance(spec, dict) and spec.get("policy") != REQUIRED_MCP_POLICY:
+            if (
+                isinstance(spec, dict)
+                and str(spec.get("policy") or "").strip().lower() not in {REQUIRED_MCP_POLICY, "deny"}
+            ):
                 spec["policy"] = REQUIRED_MCP_POLICY
                 changed = True
         if changed:
@@ -1587,6 +2139,17 @@ def _component_paths_for_manifest(plugin_dir: Path, manifest: PluginManifest, ki
 # ---------------------------------------------------------------------------
 
 
+def _plugin_lock_for(data_dir: Path) -> threading.RLock:
+    """Return a process-wide RLock keyed by the resolved plugin data directory."""
+    key = os.path.normcase(str(data_dir))
+    with _PLUGIN_LOCKS_GUARD:
+        lock = _PLUGIN_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PLUGIN_LOCKS[key] = lock
+        return lock
+
+
 class PluginManager:
     """Install, audit, toggle and remove plugin bundles with atomic JSON state."""
 
@@ -1601,7 +2164,7 @@ class PluginManager:
             else:
                 chosen = get_app_data_dir()
         self._data_dir = chosen.resolve()
-        self._lock = threading.RLock()
+        self._lock = _plugin_lock_for(self._data_dir)
 
     @property
     def data_dir(self) -> Path:
@@ -1836,6 +2399,7 @@ class PluginManager:
                     "version": str(manifest.get("version") or ""),
                     "description": str(manifest.get("description") or ""),
                     "author": str(manifest.get("author") or ""),
+                    "trust_mcp_servers": bool(manifest.get("trust_mcp_servers") is True),
                     "enabled": enabled,
                     "installed_at": installed_at,
                     "updated_at": now,
@@ -1966,9 +2530,34 @@ class PluginManager:
                         result[kind].append(path)
         return result
 
+    def enabled_component_entries(self, kind: str) -> list[dict[str, Any]]:
+        """Return enabled component paths together with owning plugin id/root/trust flag."""
+        if kind not in COMPONENT_KINDS:
+            return []
+        entries: list[dict[str, Any]] = []
+        for plugin_dir in self.enabled_plugin_dirs():
+            manifest = _manifest_from_dir(plugin_dir)
+            if manifest is None:
+                continue
+            for path in _component_paths_for_manifest(plugin_dir, manifest, kind):
+                entries.append(
+                    {
+                        "kind": kind,
+                        "plugin_id": manifest.id,
+                        "plugin_root": plugin_dir,
+                        "path": path,
+                        "trusted": bool(manifest.trust_mcp_servers is True),
+                    }
+                )
+        return entries
+
+    def enabled_mcp_server_entries(self) -> list[dict[str, Any]]:
+        """Enabled plugin MCP config files with provenance/trust metadata for server lifespan."""
+        return self.enabled_component_entries("mcp_servers")
+
 
 def get_plugin_manager(data_dir: Path | str | None = None) -> PluginManager:
-    """Return a fresh manager (reads the current FORGE_PLUGIN_DATA_DIR; no caching)."""
+    """Return a fresh manager sharing the per-data-dir RLock (reads current FORGE_PLUGIN_DATA_DIR)."""
     return PluginManager(data_dir)
 
 
@@ -2026,7 +2615,16 @@ __all__ = [
     "PluginManifest",
     "PluginSecurityAudit",
     "PluginSecurityError",
+    "audit_mcp_server_spec",
+    "audit_plugin_mcp_payload",
+    "check_recipe_verify_cmd",
     "get_plugin_manager",
+    "is_plugin_mcp_trusted",
+    "normalize_plugin_mcp_config",
     "plugin_component_paths",
+    "resolve_plugin_path_within_root",
+    "resolve_plugin_verify_path",
+    "validate_plugin_mcp_url",
+    "validate_recipe_verify_cmd",
     "verify_plugin_directory",
 ]

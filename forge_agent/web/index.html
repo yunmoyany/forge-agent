@@ -1637,8 +1637,11 @@
         return '';
       }
     }
+    let _authPromptPromise = null;
+    let _authPromptSuppressed = false;
     function setApiToken(tok) {
       const clean = String(tok || '').trim();
+      _authPromptSuppressed = false;
       try {
         if (clean) {
           sessionStorage.setItem('forge_api_token', clean);
@@ -1660,11 +1663,28 @@
         }
       } catch (_) {}
     })();
-    function withAuthTokenUrl(url) {
-      const tok = getApiToken();
-      if (!tok) return url;
-      const sep = url.includes('?') ? '&' : '?';
-      return `${url}${sep}token=${encodeURIComponent(tok)}`;
+    function promptForApiTokenOnce() {
+      if (_authPromptSuppressed) return Promise.resolve(null);
+      if (!_authPromptPromise) {
+        _authPromptPromise = Promise.resolve().then(() => {
+          let entered = null;
+          try {
+            entered = prompt('服务端已开启 FORGE_API_TOKEN 鉴权，请输入 API Token：', getApiToken() || '');
+          } catch (_) {
+            entered = null;
+          }
+          const clean = String(entered || '').trim();
+          if (!clean) {
+            _authPromptSuppressed = true;
+            return null;
+          }
+          setApiToken(clean);
+          return clean;
+        }).finally(() => {
+          _authPromptPromise = null;
+        });
+      }
+      return _authPromptPromise;
     }
     function safeParseEventData(ev) {
       try {
@@ -1674,20 +1694,33 @@
       }
     }
 
-    async function api(path, opts = {}) {
+    async function authFetch(path, opts = {}) {
       const { headers: extraHeaders, _retriedAuth, ...restOpts } = opts;
-      const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
+      const headers = { ...(extraHeaders || {}) };
       const tok = getApiToken();
-      if (tok && !headers['X-Forge-Token'] && !headers['Authorization']) {
-        headers['X-Forge-Token'] = tok;
+      const hasExplicitAuth = Object.keys(headers).some(k => {
+        const lk = String(k).toLowerCase();
+        return lk === 'authorization' || lk === 'x-forge-token';
+      });
+      if (tok && !hasExplicitAuth) {
+        headers['Authorization'] = `Bearer ${tok}`;
       }
       const res = await fetch(path, { ...restOpts, headers });
       if (res.status === 401 && !_retriedAuth) {
-        const entered = prompt('服务端已开启 FORGE_API_TOKEN 鉴权，请输入 API Token：', tok);
-        if (entered && entered.trim()) {
-          setApiToken(entered.trim());
-          return api(path, { ...opts, _retriedAuth: true });
+        const nextToken = await promptForApiTokenOnce();
+        if (nextToken) {
+          return authFetch(path, { ...opts, _retriedAuth: true });
         }
+      }
+      return res;
+    }
+
+    async function api(path, opts = {}) {
+      const { headers: extraHeaders, ...restOpts } = opts;
+      const headers = { 'Content-Type': 'application/json', ...(extraHeaders || {}) };
+      const res = await authFetch(path, { ...restOpts, headers });
+      if (res.status === 401) {
+        throw new Error('Unauthorized: 请提供有效的 ForgeAgent API Token。');
       }
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -1711,6 +1744,104 @@
         throw new Error(msg);
       }
       return res.json();
+    }
+
+    function createAuthEventSource(url) {
+      const listeners = new Map();
+      const controller = new AbortController();
+      let closed = false;
+      const source = {
+        readyState: 0,
+        onerror: null,
+        addEventListener(type, fn) {
+          const key = String(type || 'message');
+          if (!listeners.has(key)) listeners.set(key, []);
+          listeners.get(key).push(fn);
+        },
+        close() {
+          if (closed) return;
+          closed = true;
+          source.readyState = 2;
+          try { controller.abort(); } catch (_) {}
+        },
+      };
+      (async () => {
+        try {
+          const res = await authFetch(url, {
+            headers: { Accept: 'text/event-stream' },
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (!res.ok) throw new Error(`SSE HTTP ${res.status}`);
+          if (!res.body) throw new Error('SSE response body is unavailable');
+          source.readyState = 1;
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let eventName = 'message';
+          let dataLines = [];
+          let lastEventId = '';
+          const dispatchFrame = () => {
+            if (!dataLines.length) {
+              eventName = 'message';
+              return;
+            }
+            const ev = { data: dataLines.join('\n'), lastEventId, type: eventName };
+            const fns = (listeners.get(eventName) || []).slice();
+            eventName = 'message';
+            dataLines = [];
+            for (const fn of fns) {
+              try { fn(ev); } catch (e) { console.error(e); }
+            }
+          };
+          const processLine = (rawLine) => {
+            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+            if (line === '') {
+              dispatchFrame();
+              return;
+            }
+            if (line.startsWith(':')) return;
+            const idx = line.indexOf(':');
+            let field = line;
+            let value = '';
+            if (idx >= 0) {
+              field = line.slice(0, idx);
+              value = line.slice(idx + 1);
+              if (value.startsWith(' ')) value = value.slice(1);
+            }
+            if (field === 'event') eventName = value || 'message';
+            else if (field === 'data') dataLines.push(value);
+            else if (field === 'id') lastEventId = value;
+          };
+          while (!closed) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let nl = buffer.indexOf('\n');
+            while (nl >= 0) {
+              const line = buffer.slice(0, nl);
+              buffer = buffer.slice(nl + 1);
+              processLine(line);
+              nl = buffer.indexOf('\n');
+            }
+          }
+          buffer += decoder.decode();
+          if (!closed) {
+            if (buffer) {
+              processLine(buffer);
+              buffer = '';
+            }
+            if (dataLines.length) dispatchFrame();
+            source.readyState = 2;
+            if (typeof source.onerror === 'function') source.onerror(new Error('SSE stream closed'));
+          }
+        } catch (err) {
+          if (closed) return;
+          source.readyState = 2;
+          if (typeof source.onerror === 'function') source.onerror(err);
+        }
+      })();
+      return source;
     }
 
     window.closeModal = (id) => $(id)?.classList.remove('open');
@@ -5235,12 +5366,21 @@
       }
     };
 
-    window.exportSessionHtmlById = (id) => {
-      const a = document.createElement('a');
-      a.href = withAuthTokenUrl(`/api/sessions/${encodeURIComponent(id)}/export?format=html`);
-      a.download = `forge_replay_${id}.html`;
-      a.click();
-      showToast(`已开始下载交互式 HTML 回放 (forge_replay_${id}.html)`, 'ok');
+    window.exportSessionHtmlById = async (id) => {
+      try {
+        const res = await authFetch(`/api/sessions/${encodeURIComponent(id)}/export?format=html`);
+        if (!res.ok) throw new Error(res.status === 401 ? '需要有效的 ForgeAgent API Token' : `HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `forge_replay_${id}.html`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast(`已开始下载交互式 HTML 回放 (forge_replay_${id}.html)`, 'ok');
+      } catch (e) {
+        showToast('导出失败: ' + e.message, 'err');
+      }
     };
 
     window.copySessionWorkspace = async (wsPath) => {
@@ -6551,7 +6691,7 @@
 
     function listenRun(runId, opts = {}) {
       if (state.eventSource) state.eventSource.close();
-      const es = new EventSource(withAuthTokenUrl(`/api/runs/${runId}/events`));
+      const es = createAuthEventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
       state.eventSource = es;
 
       const runSession = opts.runSessionId || state.activeSessionId;
@@ -6950,7 +7090,7 @@
       });
       es.onerror = () => {
         if (finished) return;
-        if (es.readyState === EventSource.CLOSED) {
+        if (es.readyState === 2) {
           const banner = `<div class="event-chip err">实时事件流已断开，请检查后端服务状态后重试。</div>`;
           appendLiveNode(banner, liveBody);
           showToast('实时连接已断开', 'err');

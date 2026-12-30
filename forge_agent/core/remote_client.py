@@ -10,6 +10,8 @@ The client talks to a remote ForgeAgent daemon over HTTP(S):
 Security properties:
 
 * Only ``http`` / ``https`` URLs without embedded credentials, query or fragment.
+  Plain ``http`` is allowed only for loopback hosts unless the caller
+  explicitly opts in with ``allow_insecure_http=True``.
 * Hostnames are resolved before connecting; link-local, unspecified, multicast,
   reserved and carrier-grade NAT addresses are rejected (cloud metadata SSRF).
 * ``verify_tls=False`` is accepted only for loopback hosts.
@@ -61,6 +63,7 @@ _METADATA_HOSTNAMES = frozenset(
 )
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_AWS_IPV6_IMDS = ipaddress.ip_address("fd00:ec2::254")
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -99,6 +102,8 @@ def _blocked_ip_reason(
     # Unwrap IPv4-mapped IPv6 (::ffff:169.254.169.254) so it is checked as IPv4.
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    if ip == _AWS_IPV6_IMDS:
+        return "AWS IPv6 metadata endpoint"
     if ip.is_loopback:
         return None
     if ip.is_link_local:
@@ -114,7 +119,12 @@ def _blocked_ip_reason(
     return None
 
 
-def validate_remote_url(url: str, *, verify_tls: bool = True) -> str:
+def validate_remote_url(
+    url: str,
+    *,
+    verify_tls: bool = True,
+    allow_insecure_http: bool = False,
+) -> str:
     """Validate and normalize a remote ForgeAgent base URL.
 
     Returns ``scheme://host[:port]`` without a trailing slash. Raises
@@ -122,7 +132,8 @@ def validate_remote_url(url: str, *, verify_tls: bool = True) -> str:
     query/fragment components, non-HTTP schemes, unresolvable hostnames and
     SSRF-unsafe destinations (cloud metadata, link-local, unspecified,
     multicast, reserved or CGNAT addresses). Loopback and private LAN
-    addresses are allowed for self-hosted deployments.
+    addresses are allowed for self-hosted deployments; non-loopback hosts
+    must use HTTPS unless ``allow_insecure_http=True`` is explicitly passed.
     """
     if not isinstance(url, str):
         raise RemoteConfigError("Remote URL must be a string.")
@@ -211,6 +222,11 @@ def validate_remote_url(url: str, *, verify_tls: bool = True) -> str:
         if reason is not None:
             raise RemoteConfigError(f"Blocked remote host '{host}' ({ip}): {reason} address.")
     all_loopback = bool(addresses) and all(ip.is_loopback for ip in addresses)
+    if scheme == "http" and not all_loopback and not allow_insecure_http:
+        raise RemoteConfigError(
+            "Plaintext http:// is only allowed for loopback hosts; use https:// "
+            "or explicitly enable allow_insecure_http."
+        )
     if not verify_tls and not all_loopback:
         raise RemoteConfigError("TLS verification can only be disabled for loopback hosts")
 
@@ -248,11 +264,16 @@ class RemoteForgeClient:
         *,
         timeout: float = 30.0,
         verify_tls: bool = True,
+        allow_insecure_http: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
             raise RemoteConfigError("Remote client timeout must be a positive number.")
-        self.base_url = validate_remote_url(base_url, verify_tls=verify_tls)
+        self.base_url = validate_remote_url(
+            base_url,
+            verify_tls=verify_tls,
+            allow_insecure_http=allow_insecure_http,
+        )
         self._token = token or ""
         self._verify_tls = bool(verify_tls)
         headers: dict[str, str] = {}
@@ -283,7 +304,7 @@ class RemoteForgeClient:
     # ------------------------------------------------------------------ errors
     def _scrub(self, text: str) -> str:
         scrubbed = redact_text(str(text or ""))
-        if self._token and len(self._token) >= 4:
+        if self._token:
             scrubbed = scrubbed.replace(self._token, "[REDACTED]")
         return scrubbed
 
@@ -402,6 +423,42 @@ class RemoteForgeClient:
         sid = quote(str(session_id), safe="")
         return await self._request_json("POST", f"/api/sessions/{sid}/runs", json=payload)
 
+    async def resolve_approval(
+        self,
+        approval_id: str,
+        *,
+        approved: bool = False,
+        comment: str = "",
+        remember_rule: bool = False,
+    ) -> dict[str, Any]:
+        """POST /api/approvals/{approval_id} to approve or reject a paused run."""
+        clean_id = str(approval_id or "").strip()
+        if not clean_id:
+            raise RemoteClientError("Remote approval id is required.")
+        safe_id = quote(clean_id, safe="")
+        payload = {
+            "approved": bool(approved),
+            "comment": str(comment or ""),
+            "remember_rule": bool(remember_rule),
+        }
+        return await self._request_json("POST", f"/api/approvals/{safe_id}", json=payload)
+
+    @staticmethod
+    def _decode_sse_frame(
+        raw_data: str, current_name: str | None, event_id: int | None
+    ) -> dict[str, Any] | None:
+        if raw_data.strip() == "[DONE]":
+            return None
+        try:
+            parsed = json.loads(raw_data)
+        except (ValueError, TypeError) as exc:
+            raise RemoteConnectionError("Invalid SSE JSON frame") from exc
+        if not isinstance(parsed, dict):
+            raise RemoteConnectionError("Invalid SSE JSON frame")
+        parsed.setdefault("_sse_id", event_id)
+        parsed.setdefault("_sse_event", current_name)
+        return parsed
+
     # ------------------------------------------------------------------ SSE
     async def stream_run_events(
         self, run_id: str, *, after_id: int = 0
@@ -430,16 +487,9 @@ class RemoteForgeClient:
                             data_lines = []
                             current_name = event_name
                             event_name = None
-                            if raw_data.strip() == "[DONE]":
+                            parsed = self._decode_sse_frame(raw_data, current_name, event_id)
+                            if parsed is None:
                                 continue
-                            try:
-                                parsed = json.loads(raw_data)
-                            except (ValueError, TypeError) as exc:
-                                raise RemoteConnectionError("Invalid SSE JSON frame") from exc
-                            if not isinstance(parsed, dict):
-                                raise RemoteConnectionError("Invalid SSE JSON frame")
-                            parsed.setdefault("_sse_id", event_id)
-                            parsed.setdefault("_sse_event", current_name)
                             yield parsed
                             ev_type = str(
                                 parsed.get("type") or parsed.get("_sse_event") or ""
@@ -467,6 +517,22 @@ class RemoteForgeClient:
                         except (TypeError, ValueError):
                             pass
                     # retry and unknown fields are ignored.
+                # SSE frames are normally terminated by a blank line, but some
+                # servers close the connection right after the final data line.
+                # Flush that trailing frame before treating EOF as a disconnect.
+                if data_lines:
+                    raw_data = "\n".join(data_lines)
+                    data_lines = []
+                    current_name = event_name
+                    event_name = None
+                    parsed = self._decode_sse_frame(raw_data, current_name, event_id)
+                    if parsed is not None:
+                        yield parsed
+                        ev_type = str(
+                            parsed.get("type") or parsed.get("_sse_event") or ""
+                        )
+                        if ev_type in _TERMINAL_EVENT_TYPES:
+                            return
         except httpx.ConnectError as exc:
             raise self._connection_error(exc) from exc
         except (httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException) as exc:
@@ -518,13 +584,22 @@ class RemoteForgeClient:
         session_id: str | None = None,
         workspace: str = "",
         title: str = "Remote CLI",
+        provider: str | None = None,
+        provider_id: str | None = None,
+        model: str | None = None,
         on_event: Callable[[dict[str, Any]], Any] | None = None,
         **start_kwargs: Any,
     ) -> dict[str, Any]:
         """Create (or reuse) a session, start a run, and stream it to completion."""
         sid = str(session_id).strip() if session_id else ""
         if not sid:
-            created = await self.create_session(workspace=workspace, title=title)
+            created = await self.create_session(
+                workspace=workspace,
+                title=title,
+                provider=provider,
+                provider_id=provider_id,
+                model=model,
+            )
             sid = str(created.get("id") or "").strip()
             if not sid:
                 inner = created.get("session")
