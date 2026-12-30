@@ -290,10 +290,12 @@
 ## v0.70.0 · 发布前收口与 v1.0.0 就绪门禁
 
 - **版本一致性**：`pyproject.toml`、`forge_agent/__init__.py`、`desktop/package.json`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`uv.lock`（仅 `forge-agent` 包）全部同步为 `0.70.0`；README 徽章与架构文档当前版本同步更新。
-- **发布就绪门禁**：新增 `scripts/verify_v70_release.py`（零 LLM、零外呼、纯标准库），实跑 `--expected-version 0.70.0 --check-collect` 得 **`SUMMARY: 103 passed / 0 failed`**，退出码 0；覆盖版本一致性、关键交付文件、文档卫生、改动/新增文件凭据扫描（`.env` 真实值、`sk-`、`ghp_`、`AKIA`、私钥块、双大括号均 0 命中）与 live 收集 `154/522（368 deselected）`。
-- **真 API 回归**：在 v0.69.0 提交树复验 `tests/test_live_api_v68_audit_auth_and_remote.py` 得 **`4 passed in 16.46s`**（无 429、无重试）。
-- **发布就绪报告**：新增 [V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md)，汇总 v0.69 两项真实实验（Harbor 15 题 × 2 档、本地 6 题 × 2 臂定位）与后续索引/安全加固复测结论、遗留限制（R1 154 题单次连续大通关未完成列为 v1.0.0 门禁；R2 哈希链尾部截断/重算固有观察；R3 `redaction.py` 自由文本通用 `token=`/`secret=` 观察；R4 Harbor `nginx-request-logging` 回归待定位；R5 定位对比样本较小；R6 未 push/未合并 main/未打 tag；R7 历史存量扫描仅登记）与复现命令。
-- **边界**：本版不新增 pytest 题目（题库保持 154/522），不执行 push、合并到 `main`、打 tag 或 v1.0.0 双端打包终验。
+- **发布就绪门禁**：新增 `scripts/verify_v70_release.py`（零 LLM、零外呼、纯标准库），主干合并后实跑 `--expected-version 0.70.0 --check-collect --since origin/main` 得 **`SUMMARY: 108 passed / 0 failed`**，退出码 0；覆盖版本一致性、关键交付文件、文档卫生、改动/新增文件凭据扫描（`.env` 真实值、`sk-`、`ghp_`、`AKIA`、私钥块、双大括号、个人本机路径均 0 命中）与 live 收集 `154/522（368 deselected）`。
+- **双端全量真 API 验收（`v0.63–v0.68` 共 24 题，合并提交 `b81e94a`）**：
+  - 本地 Windows 阿里云 `deepseek-v4.1-flash-1214` 整批连续实跑 **`24 passed in 572.75s`**（0 失败 / 0 跳过 / 0 重试）；
+  - 腾讯云 `tx4c4g` Linux（已补装 `aiohttp==3.14.5`、`playwright==1.66.1` 与 Chromium Headless Shell 1260）以 `suite="live"` 整批连续实跑 **`24 passed in 253.09s`**（`exit_code=0`，0 失败 / 0 跳过，含 `v65` 真无头浏览器调试与 `v66_04` Chromium XSS 渲染验证），运行 ID **`tr_20261230_050155_3b1e76`**。
+- **发布就绪报告**：新增 [V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md)，汇总 v0.69 两项真实实验（Harbor 15 题 × 2 档、本地 6 题 × 2 臂定位）、主干合并双端 24/24 真云端复验与遗留限制（R1 154 题单次连续大通关留待 v1.0.0 正式发布前执行，远端环境已就绪；R2–R5/R7 如实登记）与复现命令。
+- **边界**：本版已合入 `main` 并推送 `origin/main` 与同步 `tx4c4g`（题库保持 154/522）；正式 `v1.0.0` Release Tag、双端安装包终验与 154 题单次连续大通关保留为 `v1.0.0` 门禁。
 
 ## 下一阶段规划（v1.0.0）
 
