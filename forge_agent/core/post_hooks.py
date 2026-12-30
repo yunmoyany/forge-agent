@@ -711,6 +711,8 @@ class PostToolHookRunner:
         workspace_root: Path,
         sandbox: SandboxBackend,
         plan_only: bool | None = None,
+        lsp_manager: Any = None,
+        deny_data_dirs: Any = None,
     ) -> list[PostHookResult]:
         if is_error:
             return []
@@ -736,6 +738,10 @@ class PostToolHookRunner:
                     and (syn is None or syn.passed)
                 ):
                     diag_lsp_manager, diag_deny_data_dirs = self._diagnostics_context()
+                    if diag_lsp_manager is None:
+                        diag_lsp_manager = lsp_manager
+                    if not diag_deny_data_dirs and deny_data_dirs:
+                        diag_deny_data_dirs = deny_data_dirs
                     diag = await run_diagnostics(
                         workspace_root,
                         rel_path=rel_path,

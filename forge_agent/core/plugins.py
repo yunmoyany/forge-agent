@@ -1112,6 +1112,8 @@ def _mcp_python_policy_problem(rest: Sequence[str]) -> str | None:
         if not tok:
             i += 1
             continue
+        if tok == "--":
+            return "server command uses forbidden Python script file execution"
         low = tok.lower()
         if low in {"-c", "--command"} or (
             tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]

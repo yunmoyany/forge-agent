@@ -571,7 +571,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
     store = SessionStore(cfg.resolved_db_path())
     store.expire_orphaned_approvals(active_run_ids=())
-    from forge_agent.core.scheduler import JobNotFoundError, JobScheduler, SchedulerError
+    from forge_agent.core.scheduler import (
+        JobNotFoundError,
+        JobScheduler,
+        SchedulerError,
+        WorkspaceNotAllowedError,
+    )
 
     llm_config = RuntimeLLMConfig(cfg)
     scheduler = JobScheduler(
@@ -1564,6 +1569,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tpm_limit=cfg.forge_tenant_tpm_limit,
         )
         telemetry.otlp_endpoint = cfg.forge_otlp_endpoint
+        scheduler.default_workspace = str(llm_config.default_workspace)
         return updated
 
     @app.get("/api/capabilities")
@@ -2139,7 +2145,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         except HTTPException:
             raise
-        except PermissionError as exc:
+        except (PermissionError, WorkspaceNotAllowedError) as exc:
             raise HTTPException(status_code=403, detail=redact_text(str(exc))) from exc
         except (SchedulerError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=redact_text(str(exc))) from exc
@@ -2173,6 +2179,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job = await asyncio.to_thread(scheduler.update_job, job_id, **changes)
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (PermissionError, WorkspaceNotAllowedError) as exc:
+            raise HTTPException(status_code=403, detail=_schedule_error_detail(exc)) from exc
         except (SchedulerError, ValueError) as exc:
             if _schedule_is_not_found(exc):
                 raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
@@ -2191,6 +2199,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             deleted = await asyncio.to_thread(scheduler.delete_job, job_id)
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (PermissionError, WorkspaceNotAllowedError) as exc:
+            raise HTTPException(status_code=403, detail=_schedule_error_detail(exc)) from exc
         except (SchedulerError, ValueError) as exc:
             if _schedule_is_not_found(exc):
                 raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
@@ -2205,6 +2215,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job = await asyncio.to_thread(scheduler.pause_job, job_id)
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (PermissionError, WorkspaceNotAllowedError) as exc:
+            raise HTTPException(status_code=403, detail=_schedule_error_detail(exc)) from exc
         except (SchedulerError, ValueError) as exc:
             if _schedule_is_not_found(exc):
                 raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
@@ -2219,6 +2231,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job = await asyncio.to_thread(scheduler.resume_job, job_id)
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (PermissionError, WorkspaceNotAllowedError) as exc:
+            raise HTTPException(status_code=403, detail=_schedule_error_detail(exc)) from exc
         except (SchedulerError, ValueError) as exc:
             if _schedule_is_not_found(exc):
                 raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
@@ -2233,6 +2247,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             run = await scheduler.run_now(job_id)
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
+        except (PermissionError, WorkspaceNotAllowedError) as exc:
+            raise HTTPException(status_code=403, detail=_schedule_error_detail(exc)) from exc
         except (SchedulerError, ValueError) as exc:
             if _schedule_is_not_found(exc):
                 raise HTTPException(status_code=404, detail=_schedule_error_detail(exc, "Schedule not found.")) from exc
@@ -5278,6 +5294,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 return False
 
+        eval_resolved_model: str | None = req.model
+
         def _record_eval_usage(eval_res: Any) -> int:
             """Fallback sweep for any completed evaluation cases not already billed live."""
             outcomes = getattr(eval_res, "outcomes", None)
@@ -5288,6 +5306,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             default_model = (
                 getattr(eval_res, "model", None)
                 or (eval_res.get("model") if isinstance(eval_res, dict) else None)
+                or eval_resolved_model
                 or req.model
                 or llm_config.effective_default_model()
                 or "unknown"
@@ -5297,13 +5316,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 key = _eval_unit_key(outcome)
                 if key in billed_eval_units:
                     continue
-                billed_eval_units.add(key)
                 if _record_single_eval_outcome(outcome, str(default_model)):
+                    billed_eval_units.add(key)
                     recorded += 1
             return recorded
 
         async def _on_eval_progress(ev: str, payload: dict[str, Any]) -> None:
             """Publish SSE progress and bill each completed task to usage_ledger immediately."""
+            nonlocal eval_resolved_model
+            if ev == "eval_started" and isinstance(payload, dict) and payload.get("model"):
+                eval_resolved_model = str(payload["model"])
             if ev == "task_completed" and isinstance(payload, dict) and payload.get("outcome") is not None:
                 outcome = payload["outcome"]
                 key = _eval_unit_key(outcome)
@@ -5311,8 +5333,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     # Single event-loop thread: mark before awaiting to_thread so duplicate
                     # frames or concurrent completions never double-bill the same unit.
                     billed_eval_units.add(key)
-                    default_model = req.model or llm_config.effective_default_model() or "unknown"
-                    await asyncio.to_thread(_record_single_eval_outcome, outcome, str(default_model))
+                    default_model = eval_resolved_model or req.model or llm_config.effective_default_model() or "unknown"
+                    ok = await asyncio.to_thread(_record_single_eval_outcome, outcome, str(default_model))
+                    if not ok:
+                        billed_eval_units.discard(key)
             await ch.publish(ev, payload)
 
         async def _eval_worker() -> None:

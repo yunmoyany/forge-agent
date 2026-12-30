@@ -387,7 +387,7 @@ class MCPManager:
             config.policy = _strictest_mcp_policy(config.policy, "require_approval")
             if config.transport != "http" and not plugin_trusted:
                 raise PermissionError(
-                    f"Plugin MCP server '{config.name}' requires explicit trust_mcp_servers=true "
+                    f"Plugin MCP server '{config.name}' requires explicit operator MCP trust "
                     "before stdio auto-launch."
                 )
             try:
@@ -411,6 +411,14 @@ class MCPManager:
                 raise ValueError(
                     f"Plugin MCP server '{config.name}' rejected: {'; '.join(runtime_problems[:4])}"
                 )
+            if config.transport != "http" and config.cwd and plugin_root is not None:
+                resolved_root = Path(plugin_root).resolve()
+                resolved_cwd = (resolved_root / str(config.cwd).strip()).resolve()
+                if not resolved_cwd.is_relative_to(resolved_root):
+                    raise ValueError(
+                        f"Plugin MCP server '{config.name}' cwd escapes plugin root."
+                    )
+                config.cwd = str(resolved_cwd)
 
         async with self._lock:
             if plugin_id is not None:

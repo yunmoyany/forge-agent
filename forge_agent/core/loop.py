@@ -2128,6 +2128,8 @@ class AgentHarness:
                             workspace_root=workspace_root,
                             sandbox=self.sandbox,
                             plan_only=self.plan_only,
+                            lsp_manager=self.lsp_manager,
+                            deny_data_dirs=ctx_deny_data_dirs,
                         )
                         if post_results:
                             feedback = format_post_hook_feedback(post_results)
