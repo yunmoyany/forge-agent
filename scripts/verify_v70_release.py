@@ -22,13 +22,13 @@ Checks:
      workflow and template files never fail on brace sequences. Findings print
      only file:line and rule/key names, never the suspected secret content.
      Scan scope (reported as "mode=... scanned=N skipped=M"):
-       - default: paths from git status --porcelain while the working tree is
-         dirty; when it is clean, the committed diff from git merge-base main
-         HEAD to HEAD is scanned, so a clean branch still scans more than zero
-         files. When main is unavailable (or its diff against HEAD is empty)
-         the scope falls back to HEAD~1 and says so in the note; when HEAD~1 is
-         also unavailable it falls back to git ls-files.
-       - --since REF: git diff --name-only REF...HEAD (merge-base three-dot).
+       - default dirty tree: union of committed branch diff (git merge-base main
+         HEAD to HEAD) and uncommitted/untracked paths from git status --porcelain.
+         When the tree is clean, the committed diff from git merge-base main
+         HEAD to HEAD is scanned. When main is unavailable (or its diff against
+         HEAD is empty on a clean tree) it falls back to HEAD~1, then git ls-files.
+       - --since REF: union of git diff REF...HEAD, merge-base(main,HEAD)..HEAD
+         and current uncommitted/untracked files.
        - --all-tracked: every git-tracked path (takes precedence over --since).
      Only existing regular text files are scanned; deleted (missing), binary,
      non-UTF-8 and oversized (> 5 MiB) paths count as skipped with reasons. A
@@ -403,25 +403,7 @@ def _diff_name_only(spec: str, shown: str) -> list[str]:
     return _decode_nul_paths(proc.stdout)
 
 
-def _collect_scan_targets(all_tracked: bool, since: str = "") -> tuple[list[str], str, str]:
-    """Return (paths, mode, note) describing the scan scope.
-
-    mode is a short label that ends up in every "mode=... scanned=N" detail line;
-    note explains how the scope was chosen (auto base, fallback, explicit flag).
-    """
-    if all_tracked:
-        proc = _run_git(["ls-files", "-z"])
-        if proc.returncode != 0:
-            raise RuntimeError(f"git ls-files -z failed rc={proc.returncode}")
-        note = "explicit --all-tracked: every git-tracked path (takes precedence over --since and dirty-tree detection)"
-        return _normalize_targets(_decode_nul_paths(proc.stdout)), "all-tracked", note
-
-    if since:
-        ref = _validate_since(since)
-        paths = _diff_name_only(f"{ref}...HEAD", f"{ref}...HEAD")
-        note = f"explicit --since {ref}: merge-base three-dot diff git diff --name-only {ref}...HEAD"
-        return _normalize_targets(paths), f"since:{ref}...HEAD", note
-
+def _porcelain_status_paths() -> list[str]:
     proc = _run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
     if proc.returncode != 0:
         raise RuntimeError(f"git status -z failed rc={proc.returncode}: {_git_error_summary(proc)}")
@@ -438,10 +420,58 @@ def _collect_scan_targets(all_tracked: bool, since: str = "") -> tuple[list[str]
         if "R" in xy or "C" in xy:
             i += 1  # rename/copy records carry the original path as the next token
         paths.append(rel)
-    targets = _normalize_targets(paths)
-    if targets:
-        note = f"working tree dirty: {len(targets)} changed/untracked path(s) reported by git status --porcelain"
-        return targets, "git-status(dirty)", note
+    return _normalize_targets(paths)
+
+
+def _merge_base_main_paths() -> tuple[list[str], str]:
+    """Return (committed diff paths merge-base(main,HEAD)..HEAD, base short sha); ([], '') on failure."""
+    mb = _run_git(["merge-base", "main", "HEAD"])
+    base_sha = mb.stdout.decode("utf-8", errors="replace").strip() if mb.returncode == 0 else ""
+    if mb.returncode == 0 and base_sha:
+        short = base_sha[:12]
+        try:
+            return _diff_name_only(f"{base_sha}..HEAD", f"{short}..HEAD"), short
+        except RuntimeError:
+            return [], short
+    return [], ""
+
+
+def _collect_scan_targets(all_tracked: bool, since: str = "") -> tuple[list[str], str, str]:
+    """Return (paths, mode, note) describing the scan scope.
+
+    mode is a short label that ends up in every "mode=... scanned=N" detail line;
+    note explains how the scope was chosen (auto base, fallback, explicit flag).
+    """
+    if all_tracked:
+        proc = _run_git(["ls-files", "-z"])
+        if proc.returncode != 0:
+            raise RuntimeError(f"git ls-files -z failed rc={proc.returncode}")
+        note = "explicit --all-tracked: every git-tracked path (takes precedence over --since and dirty-tree detection)"
+        return _normalize_targets(_decode_nul_paths(proc.stdout)), "all-tracked", note
+
+    if since:
+        ref = _validate_since(since)
+        paths = _diff_name_only(f"{ref}...HEAD", f"{ref}...HEAD")
+        mb_paths, short = _merge_base_main_paths()
+        dirty_paths = _porcelain_status_paths()
+        union = _normalize_targets(mb_paths + paths + dirty_paths)
+        mb_label = f"merge-base(main,HEAD)={short}..HEAD" if short else "merge-base(main,HEAD) unavailable"
+        note = (
+            f"explicit --since {ref} union scan: {len(paths)} path(s) from {ref}...HEAD + "
+            f"{len(mb_paths)} path(s) from {mb_label} + {len(dirty_paths)} uncommitted/untracked path(s)"
+        )
+        return union, f"union:since({ref})+{mb_label}+dirty", note
+
+    status_paths = _porcelain_status_paths()
+    if status_paths:
+        mb_paths, short = _merge_base_main_paths()
+        targets = _normalize_targets(mb_paths + status_paths)
+        mb_part = f"{len(mb_paths)} committed path(s) from merge-base(main,HEAD)={short}..HEAD" if short else "merge-base(main,HEAD) unavailable"
+        note = (
+            f"dirty-tree union scan: {mb_part} union {len(status_paths)} uncommitted/untracked path(s) "
+            "from git status --porcelain"
+        )
+        return targets, f"union:git-status(dirty)+merge-base({short or 'none'}..HEAD)", note
 
     # Clean working tree: use the committed diff so a clean branch never scans zero files.
     fallback_reason = ""
@@ -679,6 +709,31 @@ def check_hygiene_file(ctx: ScanContext, rel: str) -> tuple[bool, str]:
     return False, shown + more
 
 
+_PERSONAL_HOME_RE = re.compile(r"(?:[A-Za-z]:[\\/]+Users[\\/]+|/Users/)([A-Za-z0-9_.-]+)")
+_GENERIC_HOME_USERS = frozenset(
+    {"public", "default", "all users", "default user", "user", "username", "admin", "administrator", "name"}
+)
+
+
+def check_personal_paths(ctx: ScanContext) -> tuple[bool, str]:
+    """Reject developer-specific C:\\Users\\<name> or /Users/<name> paths in scanned files."""
+    locs: list[str] = []
+    for rel, text in ctx.texts.items():
+        for m in _PERSONAL_HOME_RE.finditer(text):
+            uname = m.group(1).strip().lower()
+            if uname in _GENERIC_HOME_USERS or uname.startswith("<") or uname.startswith("$"):
+                continue
+            locs.append(f"{rel}:{text.count(chr(10), 0, m.start()) + 1}")
+    header = f"mode={ctx.mode} scanned={len(ctx.texts)} text files hits={len(locs)}"
+    if locs:
+        shown = ", ".join(locs[:MAX_HITS_PER_RULE])
+        more = f" (+{len(locs) - MAX_HITS_PER_RULE} more)" if len(locs) > MAX_HITS_PER_RULE else ""
+        return False, header + " | personal_home_paths: " + shown + more
+    if not ctx.texts:
+        return False, header + " | scanned=0: empty scan scope is never a PASS"
+    return True, header
+
+
 # ---------------------------------------------------------------------------
 # 5) Optional pytest collection count (no tests executed)
 # ---------------------------------------------------------------------------
@@ -778,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         run_check("secrets.scan_scope", lambda: check_scan_scope(ctx))
         run_check("secrets.patterns", lambda: check_secrets_patterns(ctx))
+        run_check("secrets.personal_paths", lambda: check_personal_paths(ctx))
         run_check("secrets.env_values", lambda: check_secrets_env_values(ctx))
         for rel in sorted(ctx.texts):
             run_check(f"hygiene.{rel}", lambda rel=rel: check_hygiene_file(ctx, rel))

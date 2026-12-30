@@ -1127,22 +1127,34 @@ class WorkspaceCodeIndex:
             conn.execute(_FTS_AU_TRIGGER_SQL.strip())
 
     def _inside_denied_data_dir(self, resolved: Path) -> bool:
+        # Whole-directory exclusions are reserved for the index storage itself and the
+        # app data dir. User-supplied deny_data_dirs may be the workspace root itself
+        # (e.g. FORGE_DB_PATH=./forge.db), so only sensitive control files and the
+        # plugins/ subtree may be excluded there; ordinary source files stay indexed.
         denied: list[Path] = [self.index_dir]
         try:
             denied.append(get_app_data_dir().resolve())
         except (OSError, ValueError):
             pass
-        for d in self.deny_data_dirs:
-            try:
-                denied.append(d.resolve())
-            except (OSError, ValueError):
-                continue
         for d in denied:
             try:
                 if resolved.is_relative_to(d):
                     return True
-            except ValueError:
+            except (OSError, ValueError, RuntimeError):
                 continue
+        if self.deny_data_dirs:
+            try:
+                from forge_agent.core.hooks import _is_protected_data_path
+
+                deny_tuple = tuple(
+                    Path(p) for p in self.deny_data_dirs if p is not None and str(p).strip()
+                )
+                if deny_tuple and _is_protected_data_path(resolved, deny_tuple):
+                    return True
+            except Exception:
+                # matches_denied_secret_path() already ran before this helper; keep ordinary
+                # source files indexable if the auxiliary control-file check itself fails.
+                return False
         return False
 
     # ------------------------------------------------------------------ incremental sync
@@ -1507,8 +1519,10 @@ class WorkspaceCodeIndex:
             return []
         top_k = max(1, min(50, int(top_k or 8)))
         prefix = (path_prefix or "").replace("\\", "/").strip()
-        if prefix.startswith("./"):
+        while prefix.startswith("./"):
             prefix = prefix[2:]
+        if prefix == ".":
+            prefix = ""
         if not self.exists():
             return []
 
@@ -1526,8 +1540,29 @@ class WorkspaceCodeIndex:
             prefix_clause = ""
             prefix_params: list[Any] = []
             if prefix:
-                prefix_clause = " AND c.rel_path LIKE ? ESCAPE '\\'"
-                prefix_params = [_like_escape(prefix) + "%"]
+                prefix_clean = prefix.rstrip("/")
+                is_dir = prefix.endswith("/")
+                if not is_dir and prefix_clean:
+                    try:
+                        is_dir = (self.workspace_root / prefix_clean).is_dir()
+                    except OSError:
+                        is_dir = False
+                if is_dir and prefix_clean:
+                    prefix_clause = " AND c.rel_path LIKE ? ESCAPE '\\'"
+                    prefix_params = [_like_escape(prefix_clean) + "/%"]
+                elif prefix_clean and Path(prefix_clean).suffix:
+                    prefix_clause = " AND c.rel_path = ?"
+                    prefix_params = [prefix_clean]
+                elif prefix_clean:
+                    escaped = _like_escape(prefix_clean)
+                    prefix_clause = (
+                        " AND (c.rel_path = ? OR c.rel_path LIKE ? ESCAPE '\\')"
+                    )
+                    prefix_params = [prefix_clean, escaped + "/%"]
+                else:
+                    # Degenerate root-like prefix such as "/": preserve the old no-match shape.
+                    prefix_clause = " AND c.rel_path LIKE ? ESCAPE '\\'"
+                    prefix_params = [_like_escape(prefix) + "%"]
 
             if fts_terms:
                 sql = (

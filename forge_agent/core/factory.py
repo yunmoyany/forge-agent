@@ -307,6 +307,8 @@ def assemble_harness(
     # policy and are skipped unconditionally in read-only Plan Mode.
     post_hooks.security_hook = security_hook
     post_hooks.plan_only = effective_plan_only
+    post_hooks.lsp_manager = lsp_manager
+    post_hooks.deny_data_dirs = tuple(getattr(security_hook, "deny_data_dirs", ()) or (data_dir,))
 
     def _check_web_fetch_redirect(original_url: str, next_url: str) -> tuple[bool, str]:
         decision = security_hook.evaluate("web_fetch", {"url": next_url})

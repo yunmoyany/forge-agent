@@ -497,6 +497,10 @@ def _csv_safe(value: Any) -> str:
         return text
 
     def _dangerous(line: str) -> bool:
+        # Leading TAB/CR are formula-leading prefixes in spreadsheet apps themselves,
+        # so check them before lstrip() removes them from the candidate string.
+        if line[:1] in ("\t", "\r"):
+            return True
         candidate = line.lstrip(" \t\r\n\"'")
         return bool(candidate and candidate[0] in _CSV_FORMULA_PREFIXES)
 

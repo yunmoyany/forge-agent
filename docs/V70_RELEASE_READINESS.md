@@ -5,7 +5,7 @@
 ## 1. 收口结论
 
 - **版本状态**：6 处版本清单（`pyproject.toml`、`forge_agent/__init__.py`、`desktop/package.json`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`uv.lock` 的 `forge-agent` 包）全部同步为 `0.70.0`；README 徽章同步为 `v0.70.0`。
-- **自动化发布门禁**：`scripts/verify_v70_release.py --expected-version 0.70.0 --check-collect` 最终实跑 **`SUMMARY: 49 passed / 0 failed`**，退出码 0（含版本一致性、关键交付文件、文档卫生、秘密扫描与 live 收集数）。
+- **自动化发布门禁**：`scripts/verify_v70_release.py --expected-version 0.70.0 --check-collect` 最终实跑 **`SUMMARY: 103 passed / 0 failed`**，退出码 0（含版本一致性、关键交付文件、文档卫生、秘密/个人路径扫描与 live 收集数）。
 - **真实真 API 回归**：在 v0.69.0 树上复验 v0.68 真 API 套件 **`4 passed in 16.46s`**（无 429、无重试）；`pytest --collect-only -q -m live -p no:cacheprovider` 收集 **`154/522 tests collected (368 deselected)`**。
 - **分支状态**：全部工作提交在本地 `feat/v069` → `dsh-forge-agent` 历史；未 push、未合并到 `main`、未打 tag、未提交 `.env`。
 
@@ -15,15 +15,15 @@
 
 ```text
 python scripts/verify_v70_release.py --expected-version 0.70.0 --check-collect
-SUMMARY: 49 passed / 0 failed
+SUMMARY: 103 passed / 0 failed
 EXIT=0
 ```
 
 覆盖项：
 - 版本：`forge_agent.__version__ == 0.70.0`，五个清单文件与 `uv.lock` 的 `forge-agent` 包版本均为 `0.70.0`；
-- 交付文件：v0.63 → v0.69 核心模块、LSP 客户端、调度器、浏览器会话、插件包、审计/远程客户端、v0.69 实验脚本与报告、v0.68 审查报告与真 API 测试文件均存在且非空；
+- 交付文件：v0.63 → v0.69 核心模块、LSP 客户端、调度器、浏览器会话、插件包、审计/远程客户端、v0.69 实验脚本与报告、发布门禁脚本与真 API 测试文件均存在且非空（早期内部安全审查草稿与临时验证脚本已按仓库瘦身要求清理，不在交付清单内）；
 - 文档卫生：README / ROADMAP 双大括号占位符 0；定位对比与全量 live 报告包含约定真实证据关键字；
-- 秘密与卫生：`.env` 未被跟踪；改动/新增文本文件扫描 `sk-`、`ghp_`、`AKIA`、私钥块、双大括号、`.env` 真实值（排除 3 个公开默认值与短配置）全部 0 命中；
+- 秘密与卫生：`.env` 未被跟踪；扫描 `merge-base(main,HEAD)..HEAD` 与未提交/未跟踪文件并集文本，检查 `sk-`、`ghp_`、`AKIA`、私钥块、发布文档双大括号、`.env` 真实值（排除 3 个公开默认值与短配置）以及本机个人 `Users` 目录路径，全部 0 命中；
 - live 收集：`154/522 tests collected (368 deselected)`。
 
 ### 2.2 真 API 回归
@@ -46,11 +46,12 @@ EXIT=0
 - 稳定性：两档 0 异常终止 / 0 Agent 超时 / 0 预算触顶 / 0 缺失 trial；零凭据泄露扫描（summary JSON、compare JSON、报告 6 文件）env 命中 0、凭据模式 0、双大括号 0。
 - 原始脱敏数据：[docs/eval_v69/](eval_v69/)；完整报告：[EVAL_HARNESS_ABLATION_V69.md](EVAL_HARNESS_ABLATION_V69.md)。
 
-### 3.2 本地 6 题 × 2 臂定位对比（真实阿里云 API）
+### 3.2 本地 6 题 × 2 臂定位对比（真实阿里云 API，索引重构后复跑口径）
 
-- `grep_only`（`grep_search` + `read_file`）：6/6 正确，平均 3.33 步 / 3.50 次工具调用 / 20,174 Prompt Tokens，首轮定位命中率 100%。
-- `code_intel`（`codebase_search` + `repo_map` + `code_symbols` + `read_file`）：5/6 正确，平均 3.83 步 / 4.50 次工具调用 / 31,622 Prompt Tokens（+56.7%），首轮定位命中率 83.3%；`q5_codebase_search_handler` 达到 `max_steps_exceeded`（6 步 / 9 次工具调用 / 54,094 Prompt Tokens）。
-- 仅 `q6_browser_manager` 一题 `code_intel` 更省（3 步 / 20,654 Prompt Tokens vs 4 步 / 22,208）。该样本上混合索引臂未显示步数与 Token 优势，如实披露。完整报告：[EVAL_V69_LOCALIZATION.md](EVAL_V69_LOCALIZATION.md)。
+- 以下为本轮 `code_index.py` 重构与路径口径收紧后的重跑结果（`FORGE_INDEX_DIR` 指向临时目录，首轮命中只统计第 1 步成功工具输出，路径命中要求规范相对路径；详细逐题数据见 [EVAL_V69_LOCALIZATION.md](EVAL_V69_LOCALIZATION.md)）：
+- `grep_only`（`grep_search` + `read_file`）：6/6 正确，平均 3.17 步 / 3.50 次工具调用 / 20,070 Prompt Tokens，首轮命中率 100%（新口径）。
+- `code_intel`（`codebase_search` + `repo_map` + `code_symbols` + `read_file`）：6/6 正确，平均 3.17 步 / 3.33 次工具调用 / 21,438 Prompt Tokens（较 `grep_only` +6.8%），首轮命中率 100%（新口径）；`q5_codebase_search_handler` 已从旧版索引的 `max_steps_exceeded` 恢复为 3 步正确命中（Prompt Tokens 19,589，比同轮 `grep_only` 低 31.9%）。
+- `code_intel` 在 `q3`/`q4`/`q5` 更省，在 `q1`/`q2`/`q6` Prompt Token 更高；整体平均步数持平、工具调用略少（-4.8%）、估算费用基本持平（+1.25%），如实披露其未在整体 Token 与耗时上占优。完整报告：[EVAL_V69_LOCALIZATION.md](EVAL_V69_LOCALIZATION.md)。
 
 ## 4. 遗留限制与开放项
 
@@ -60,7 +61,7 @@ EXIT=0
 | R2 | 观察项（既有设计边界） | 开放 | 无外部锚定的 SHA-256 哈希链对「尾部截断」与「尾部重算」两类攻击固有不可检出（v0.68 安全红队 2 条 observation，0 P1/P2/P3）；可通过外部锚定/定期签名进一步加固。 |
 | R3 | P3（既有规则范围） | 开放观察 | `redaction.py` 不匹配自由文本中的通用 `token=`/`secret=` 赋值（值无厂商特征时原样保留）；敏感 dict 键与带厂商特征值已由 `audit.py`/`redaction.py` 覆盖。 |
 | R4 | 实验观察 | 待后续定位 | Harbor 15 题样本中 `full_harness` 相对 `baseline_react` 出现 1 题回归（`nginx-request-logging`）与 1 题修复（`db-wal-recovery`），Pass@1 持平；单轮 15 题样本不做显著性结论，回归原因待查。 |
-| R5 | 实验观察 | 待扩大样本 | 本地定位对比仅 6 题 × 单次运行（temperature=0.0），`code_intel` 正确率 5/6、Prompt Token 更高；需在更大仓库、更多题目与更高步数预算下复验，并治理检索输出长度与符号名归一化。 |
+| R5 | 实验观察 | 待扩大样本 | 本地定位对比仅 6 题 × 单次运行（temperature=0.0），修复后两臂正确率均 6/6，但 `code_intel` 平均 Prompt Token 仍高 6.8%、平均耗时更高；需在更大仓库、更多题目与更高步数预算下复验，并继续压缩检索输出长度。 |
 | R6 | 发布流程 | 按约定保持 | 未 push、未合并到 `main`、未打 tag；未执行 v1.0.0 双端打包终验与白皮书发布。 |
 | R7 | 历史存量扫描 | 仅登记 | `scripts/verify_v70_release.py --all-tracked` 会命中仓库历史文档/工作流/测试夹具中的模式示例（如 GitHub Actions 表达式、测试假密钥）；默认门禁仅扫描改动/新增文件（0 命中），存量清理不纳入 v0.70.0 改动面。 |
 

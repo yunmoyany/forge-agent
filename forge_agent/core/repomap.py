@@ -35,6 +35,7 @@ IGNORED_DIRS = {
 
 CODE_EXTENSIONS = {
     ".py",
+    ".pyi",
     ".js",
     ".jsx",
     ".ts",
@@ -55,6 +56,45 @@ _MAX_PARSE_BYTES = 512_000
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _RAW_IDENT_RE = re.compile(r"[A-Za-z0-9_$]+")
+_FILENAME_QUERY_RE = re.compile(r"^([^\s/\\]+)\.([A-Za-z0-9]{1,10})$")
+_KNOWN_FILE_EXTENSIONS = frozenset(
+    {
+        *(ext.lstrip(".").lower() for ext in CODE_EXTENSIONS),
+        "pyi",
+        "json",
+        "jsonl",
+        "md",
+        "txt",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "cfg",
+        "conf",
+        "sql",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "sh",
+        "bash",
+        "ps1",
+        "bat",
+        "cmd",
+        "c",
+        "h",
+        "cc",
+        "cpp",
+        "hpp",
+        "cs",
+        "rb",
+        "php",
+        "swift",
+        "kt",
+        "xml",
+        "csv",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -123,7 +163,79 @@ def _name_tokens(text: str) -> set[str]:
 
 def _is_path_like_query(query: str) -> bool:
     q = (query or "").strip()
-    return "/" in q or "\\" in q or "." in q
+    if not q or any(ch.isspace() for ch in q) or "(" in q or ")" in q:
+        return False
+    normalized = q.replace("\\", "/")
+    if "/" in normalized:
+        return True
+    match = _FILENAME_QUERY_RE.fullmatch(normalized)
+    if not match:
+        return False
+    stem, ext = match.groups()
+    # `SessionStore.append_audit_entry` / `Class.method` are qualified symbols, not
+    # filenames. A real filename may still start uppercase when its suffix is a known
+    # file extension (e.g. `Audit.py`).
+    if stem[:1].isupper() and ext.lower() not in _KNOWN_FILE_EXTENSIONS:
+        return False
+    return True
+
+
+def _query_tokens(query: str) -> list[str]:
+    """Split a repo-map query into path/symbol tokens, dropping filename extensions."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for chunk in (query or "").lower().strip().split():
+        parts = [tok for tok in re.split(r"[/._-]+", chunk) if tok]
+        if _is_path_like_query(chunk) and "." in chunk:
+            clean = chunk.replace("\\", "/").rstrip("/")
+            basename = clean.rsplit("/", 1)[-1]
+            if "." in basename:
+                ext_tok = basename.rsplit(".", 1)[-1].lower()
+                if parts and parts[-1] == ext_tok:
+                    parts = parts[:-1]
+        for tok in parts:
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    return out
+
+
+def _query_hints(query: str) -> tuple[list[str], list[str]]:
+    """Return explicit `(path_hints, symbol_hints)` from a whitespace-separated query."""
+    path_hints: list[str] = []
+    symbol_hints: list[str] = []
+    for raw_chunk in (query or "").strip().split():
+        chunk = raw_chunk.strip("`'\"")
+        if not chunk:
+            continue
+        if "." in chunk or "/" in chunk or "\\" in chunk:
+            if _is_path_like_query(chunk):
+                norm = _normalize_rel_path(chunk).lower()
+                if norm and norm not in path_hints:
+                    path_hints.append(norm)
+                continue
+        if not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$.]*", chunk):
+            continue
+        looks_symbolic = (
+            "_" in chunk
+            or "." in chunk
+            or any(ch.isupper() for ch in chunk[1:])
+        )
+        if looks_symbolic:
+            low = chunk.lower()
+            if low not in symbol_hints:
+                symbol_hints.append(low)
+    return path_hints, symbol_hints
+
+
+def _symbol_matches_hint(name: str, hint: str) -> bool:
+    if not name or not hint:
+        return False
+    if name == hint:
+        return True
+    if "." in hint:
+        return name == hint.rsplit(".", 1)[-1]
+    return name.rsplit(".", 1)[-1] == hint
 
 
 def _path_matches_query_path(rel: str, query_path: str) -> bool:
@@ -318,7 +430,7 @@ def _parse_file_cached(
         return [], set()
 
     ext = path.suffix.lower()
-    if ext == ".py":
+    if ext in {".py", ".pyi"}:
         parsed = _extract_python(text)
     else:
         parsed = _extract_regex_lang(text, ext)
@@ -346,7 +458,8 @@ def build_repo_map(
     root = workspace_root.resolve()
     deny_dirs = _normalize_deny_dirs(deny_data_dirs, root)
     raw_query = query or ""
-    q_tokens = [tok for tok in re.split(r"[\s/._-]+", raw_query.lower().strip()) if tok]
+    q_tokens = _query_tokens(raw_query)
+    path_hints, symbol_hints = _query_hints(raw_query)
     focus_set = {_normalize_rel_path(f) for f in (focus_files or []) if f}
     path_like_query = _is_path_like_query(raw_query)
     query_path = _normalize_rel_path(raw_query) if path_like_query else ""
@@ -471,6 +584,39 @@ def build_repo_map(
             else:
                 score += hits * 12.0
                 matched_zoom = True
+        if path_hints:
+            if any(_path_matches_query_path(rel, hint) for hint in path_hints):
+                score += 80.0
+                matched_zoom = True
+            else:
+                score *= 0.2
+        if symbol_hints:
+            sym_names = [str(sym.get("name") or "").lower() for sym in symbols]
+            if any(
+                _symbol_matches_hint(sym_name, hint)
+                for sym_name in sym_names
+                for hint in symbol_hints
+            ):
+                score += 120.0
+                matched_zoom = True
+            else:
+                score *= 0.2
+        matched_sym_indices: list[int] = []
+        if q_tokens or symbol_hints:
+            ranked_syms: list[tuple[int, int, int]] = []
+            for sym_idx, sym in enumerate(symbols):
+                sym_name = str(sym.get("name") or "")
+                sym_low = sym_name.lower()
+                sym_tokens = _name_tokens(sym_name)
+                tok_hits = sum(1 for tok in q_tokens if tok in sym_tokens)
+                hint_hit = any(
+                    _symbol_matches_hint(sym_low, hint) for hint in symbol_hints
+                )
+                if tok_hits or hint_hit:
+                    ranked_syms.append((0 if hint_hit else 1, -tok_hits, sym_idx))
+            ranked_syms.sort()
+            matched_sym_indices = [sym_idx for _, _, sym_idx in ranked_syms]
+        item["matched_symbol_indices"] = matched_sym_indices
         item["matched_zoom"] = matched_zoom
         item["score"] = round(score, 2)
 
@@ -530,14 +676,38 @@ def build_repo_map(
         file_cap = per_file_sym_cap
         if has_targeting and zoom_matches > 0 and not item.get("matched_zoom"):
             file_cap = min(per_file_sym_cap, 12)
-        shown_syms = all_syms[:file_cap]
+        matched_indices: list[int] = list(item.get("matched_symbol_indices") or [])
+        if matched_indices:
+            selected_indices = matched_indices[:file_cap]
+            selected_set = set(selected_indices)
+            for sym_idx in range(len(all_syms)):
+                if len(selected_indices) >= file_cap:
+                    break
+                if sym_idx not in selected_set:
+                    selected_indices.append(sym_idx)
+                    selected_set.add(sym_idx)
+            selected_indices.sort()
+            shown_syms = [all_syms[sym_idx] for sym_idx in selected_indices]
+            matched_names = {
+                str(all_syms[sym_idx].get("name") or "")
+                for sym_idx in matched_indices[:file_cap]
+            }
+        else:
+            shown_syms = all_syms[:file_cap]
+            matched_names = set()
         block = _render_file_block(item["path"], shown_syms, len(all_syms))
 
         if len(block) > remaining:
             min_syms = min(2, len(all_syms))
             trimmed_syms = shown_syms
             while len(trimmed_syms) > min_syms and len(block) > remaining:
-                trimmed_syms = trimmed_syms[:-1]
+                drop_idx = len(trimmed_syms) - 1
+                if matched_names:
+                    for cand_idx in range(len(trimmed_syms) - 1, -1, -1):
+                        if str(trimmed_syms[cand_idx].get("name") or "") not in matched_names:
+                            drop_idx = cand_idx
+                            break
+                trimmed_syms = trimmed_syms[:drop_idx] + trimmed_syms[drop_idx + 1 :]
                 block = _render_file_block(item["path"], trimmed_syms, len(all_syms))
             if len(block) > remaining and lines:
                 truncated = True

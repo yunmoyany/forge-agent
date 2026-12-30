@@ -573,7 +573,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store.expire_orphaned_approvals(active_run_ids=())
     from forge_agent.core.scheduler import JobNotFoundError, JobScheduler, SchedulerError
 
-    scheduler = JobScheduler(store=store, settings=cfg)
+    llm_config = RuntimeLLMConfig(cfg)
+    scheduler = JobScheduler(
+        store=store,
+        settings=cfg,
+        default_workspace=str(llm_config.default_workspace),
+    )
 
     def _audit_safe(**kwargs: Any) -> None:
         try:
@@ -621,7 +626,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     docker_pool = DockerSandboxPool()
     permission_store = PermissionRuleStore(cfg.resolved_db_path().parent / "permissions.json")
     post_hook_store = PostHookStore(cfg.resolved_db_path().parent / "hooks.json")
-    llm_config = RuntimeLLMConfig(cfg)
     eval_runner = EvalRunner(cfg, llm_config=llm_config)
     rate_limiter = TenantRateLimiter(
         rpm_limit=cfg.forge_tenant_rpm_limit,
@@ -809,7 +813,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         # Optionally mount MCP servers declared by enabled plugin bundles. Plugin-provided specs
         # are always attributed to their plugin and forced to require_approval; stdio launches
-        # require explicit manifest trust_mcp_servers=true and are enforced by MCPManager.
+        # require explicit administrator-side trust (manifest self-claims are ignored) enforced by MCPManager.
         try:
             def _load_plugin_mcp_entries() -> list[dict[str, Any]]:
                 from forge_agent.core.plugins import get_plugin_manager
@@ -1750,7 +1754,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Plugin path is required.")
         if "\x00" in cleaned or any(ord(ch) < 32 for ch in cleaned):
             raise HTTPException(status_code=400, detail="Plugin path contains control characters.")
-        if cleaned.startswith(("\\\\", "//")):
+        # Normalize '/' to '\\' before UNC detection so mixed-slash forms such as
+        # `\/attacker/share` and `/\attacker/share` cannot bypass the check.
+        normalized_slashes = cleaned.replace("/", "\\")
+        if normalized_slashes.startswith("\\\\"):
             raise HTTPException(
                 status_code=403,
                 detail="UNC plugin paths are not allowed.",
@@ -3126,6 +3133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 depth=safe_depth,
                 max_nodes=80,
                 subpath=path.strip() or ".",
+                deny_data_dirs=(cfg.resolved_db_path().parent,),
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -5154,6 +5162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             query=query,
             max_files=min(50, max(1, max_files)),
             max_chars=min(8000, max(400, max_chars)),
+            deny_data_dirs=(cfg.resolved_db_path().parent,),
         )
         return {
             "workspace": str(ws),
@@ -5215,8 +5224,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _prune_completed_channels(eval_channels)
         eval_tokens_settled = False
 
+        billed_eval_units: set[tuple[str, str, int]] = set()
+
+        def _field(item: Any, name: str, default: Any = None) -> Any:
+            if isinstance(item, dict):
+                return item.get(name, default)
+            return getattr(item, name, default)
+
+        def _eval_unit_key(outcome: Any) -> tuple[str, str, int]:
+            return (
+                str(_field(outcome, "strategy_id", "") or ""),
+                str(_field(outcome, "task_id", "") or ""),
+                int(_field(outcome, "trial", 1) or 1),
+            )
+
+        def _record_single_eval_outcome(outcome: Any, default_model: str) -> bool:
+            record_usage = getattr(store, "record_external_usage", None)
+            if not callable(record_usage):
+                return False
+            try:
+                steps = int(_field(outcome, "steps", 0) or 0)
+                raw_calls = _field(outcome, "calls", None)
+                calls = int(raw_calls) if raw_calls is not None else max(1, steps)
+                prompt_tokens = int(_field(outcome, "prompt_tokens", 0) or 0)
+                completion_tokens = int(_field(outcome, "completion_tokens", 0) or 0)
+                cached_tokens = int(_field(outcome, "cached_tokens", 0) or 0)
+                cost_usd = float(
+                    _field(outcome, "estimated_cost_usd", _field(outcome, "cost_usd", 0.0)) or 0.0
+                )
+                cache_prompt_tokens = int(_field(outcome, "cache_prompt_tokens", 0) or 0)
+                cache_warm = bool(_field(outcome, "cache_warm", False))
+                raw_cache_reported = _field(outcome, "cache_reported", None)
+                cache_reported = (
+                    bool(raw_cache_reported)
+                    if raw_cache_reported is not None
+                    else bool(cache_prompt_tokens > 0 or cached_tokens > 0 or cache_warm)
+                )
+                record_usage(
+                    kind="llm",
+                    model=str(_field(outcome, "model", None) or default_model),
+                    calls=max(0, calls),
+                    prompt_tokens=max(0, prompt_tokens),
+                    completion_tokens=max(0, completion_tokens),
+                    cached_tokens=max(0, cached_tokens),
+                    cost_usd=max(0.0, cost_usd),
+                    price_revision="external",
+                    created_at=_field(outcome, "created_at", None)
+                    or datetime.now(timezone.utc).isoformat(),
+                    cache_reported=cache_reported,
+                    cache_warm=cache_warm,
+                )
+                return True
+            except Exception:
+                return False
+
         def _record_eval_usage(eval_res: Any) -> int:
-            """Persist one main-ledger usage row per completed evaluation case."""
+            """Fallback sweep for any completed evaluation cases not already billed live."""
             outcomes = getattr(eval_res, "outcomes", None)
             if outcomes is None and isinstance(eval_res, dict):
                 outcomes = eval_res.get("outcomes")
@@ -5229,52 +5292,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 or llm_config.effective_default_model()
                 or "unknown"
             )
-            record_usage = getattr(store, "record_external_usage", None)
-            if not callable(record_usage):
-                return 0
             recorded = 0
-
-            def _field(item: Any, name: str, default: Any = None) -> Any:
-                if isinstance(item, dict):
-                    return item.get(name, default)
-                return getattr(item, name, default)
-
             for outcome in outcomes:
-                try:
-                    steps = int(_field(outcome, "steps", 0) or 0)
-                    raw_calls = _field(outcome, "calls", None)
-                    calls = int(raw_calls) if raw_calls is not None else max(1, steps)
-                    prompt_tokens = int(_field(outcome, "prompt_tokens", 0) or 0)
-                    completion_tokens = int(_field(outcome, "completion_tokens", 0) or 0)
-                    cached_tokens = int(_field(outcome, "cached_tokens", 0) or 0)
-                    cost_usd = float(_field(outcome, "estimated_cost_usd", 0.0) or 0.0)
-                    cache_prompt_tokens = int(_field(outcome, "cache_prompt_tokens", 0) or 0)
-                    cache_warm = bool(_field(outcome, "cache_warm", False))
-                    raw_cache_reported = _field(outcome, "cache_reported", None)
-                    cache_reported = (
-                        bool(raw_cache_reported)
-                        if raw_cache_reported is not None
-                        else bool(cache_prompt_tokens > 0 or cached_tokens > 0 or cache_warm)
-                    )
-                    record_usage(
-                        kind="llm",
-                        model=str(_field(outcome, "model", None) or default_model),
-                        calls=max(0, calls),
-                        prompt_tokens=max(0, prompt_tokens),
-                        completion_tokens=max(0, completion_tokens),
-                        cached_tokens=max(0, cached_tokens),
-                        cost_usd=max(0.0, cost_usd),
-                        price_revision="external",
-                        created_at=_field(outcome, "created_at", None)
-                        or datetime.now(timezone.utc).isoformat(),
-                        cache_reported=cache_reported,
-                        cache_warm=cache_warm,
-                    )
-                    recorded += 1
-                except Exception:
-                    # Billing a completed case must never turn a finished evaluation into a failure.
+                key = _eval_unit_key(outcome)
+                if key in billed_eval_units:
                     continue
+                billed_eval_units.add(key)
+                if _record_single_eval_outcome(outcome, str(default_model)):
+                    recorded += 1
             return recorded
+
+        async def _on_eval_progress(ev: str, payload: dict[str, Any]) -> None:
+            """Publish SSE progress and bill each completed task to usage_ledger immediately."""
+            if ev == "task_completed" and isinstance(payload, dict) and payload.get("outcome") is not None:
+                outcome = payload["outcome"]
+                key = _eval_unit_key(outcome)
+                if key not in billed_eval_units:
+                    # Single event-loop thread: mark before awaiting to_thread so duplicate
+                    # frames or concurrent completions never double-bill the same unit.
+                    billed_eval_units.add(key)
+                    default_model = req.model or llm_config.effective_default_model() or "unknown"
+                    await asyncio.to_thread(_record_single_eval_outcome, outcome, str(default_model))
+            await ch.publish(ev, payload)
 
         async def _eval_worker() -> None:
             nonlocal eval_tokens_settled
@@ -5287,7 +5326,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     model=req.model,
                     sandbox_mode=req.sandbox_mode,
                     max_concurrency=req.max_concurrency,
-                    on_progress=ch.publish,
+                    on_progress=_on_eval_progress,
                     eval_id=eval_id,
                 )
                 total_eval_tokens = 0

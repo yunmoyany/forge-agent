@@ -1803,7 +1803,13 @@ async def _repo_map(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResu
     query = str(args.get("query", "")).strip()
     max_files = _opt_int(args, "max_files", 40, lo=1, hi=120)
     max_chars = _opt_int(args, "max_chars", 8000, lo=400, hi=30_000)
-    res = build_repo_map(ctx.workspace_root, query=query, max_files=max_files, max_chars=max_chars)
+    res = build_repo_map(
+        ctx.workspace_root,
+        query=query,
+        max_files=max_files,
+        max_chars=max_chars,
+        deny_data_dirs=getattr(ctx, "deny_data_dirs", ()) or None,
+    )
     if not res.text:
         return ToolExecutionResult(
             output="No code symbols indexed in this workspace.",
@@ -2121,6 +2127,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     line = _opt_int(args, "line", 0, lo=0, hi=10_000_000)
     column = _opt_int(args, "column", 1, lo=1, hi=1_000_000)
     new_name = str(args.get("new_name") or "").strip()
+    deny_dirs = getattr(ctx, "deny_data_dirs", ()) or None
 
     if raw_mode:
         # Backward compatibility: mode="definition" without a cursor stays the legacy AST definitions alias.
@@ -2154,7 +2161,6 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
 
     if lsp_mode:
         ws = ctx.workspace_root
-        deny_dirs = getattr(ctx, "deny_data_dirs", ()) or ()
         try:
             lsp_target = resolve_safe_path(ws, subpath)
         except PermissionError as exc:
@@ -2239,7 +2245,9 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
             preview = await lsp_rename_preview(
                 ws, subpath, line, column, new_name, lsp_manager=mgr, deny_data_dirs=deny_dirs or None
             )
-            old_name = symbol or identifier_at_position(ws, subpath, line, column)
+            old_name = symbol or identifier_at_position(
+                ws, subpath, line, column, deny_data_dirs=deny_dirs
+            )
             return ToolExecutionResult(
                 output=_format_rename_preview(preview, "lsp", old_name, new_name),
                 metadata={
@@ -2277,7 +2285,9 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
             reason = redact_text(f"{type(exc).__name__}: {exc}")[:220]
             try:
                 if lsp_mode == "hover":
-                    fb = ast_fallback_hover(ws, subpath, line, column, symbol=symbol)
+                    fb = ast_fallback_hover(
+                        ws, subpath, line, column, symbol=symbol, deny_data_dirs=deny_dirs
+                    )
                     out = (
                         f"[Hover fallback] {fb.get('path')}:{line}:{column} "
                         f"(backend: ast_fallback; LSP unavailable: {reason})\n{fb.get('contents', '')}"
@@ -2294,7 +2304,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
                     locs = ast_fallback_locations(
                         ws, subpath, line, column,
                         action="references" if lsp_mode == "references" else "definition",
-                        symbol=symbol, max_results=max_results,
+                        symbol=symbol, max_results=max_results, deny_data_dirs=deny_dirs,
                     )
                     red_total = sum(int(loc.get("secrets_redacted", 0) or 0) for loc in locs)
                     label = "definition" if lsp_mode == "definition" else "reference"
@@ -2310,8 +2320,12 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
                             "secrets_redacted": red_total,
                         },
                     )
-                preview = ast_fallback_rename_preview(ws, subpath, line, column, new_name, symbol=symbol)
-                old_name = symbol or identifier_at_position(ws, subpath, line, column)
+                preview = ast_fallback_rename_preview(
+                    ws, subpath, line, column, new_name, symbol=symbol, deny_data_dirs=deny_dirs
+                )
+                old_name = symbol or identifier_at_position(
+                    ws, subpath, line, column, deny_data_dirs=deny_dirs
+                )
                 return ToolExecutionResult(
                     output=_format_rename_preview(preview, "ast_fallback", old_name, new_name, approximate=True),
                     metadata={
@@ -2338,7 +2352,12 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
     if mode in {"definitions", "references"}:
         action = "definition" if mode == "definitions" else "references"
         raw_hits = find_symbols(
-            ctx.workspace_root, symbol, action=action, subpath=subpath, max_results=max_results + 1
+            ctx.workspace_root,
+            symbol,
+            action=action,
+            subpath=subpath,
+            max_results=max_results + 1,
+            deny_data_dirs=deny_dirs,
         )
         truncated = len(raw_hits) > max_results
         hits = raw_hits[:max_results]
@@ -2363,8 +2382,22 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         )
 
     if mode == "all":
-        defs = find_symbols(ctx.workspace_root, symbol, action="definition", subpath=subpath, max_results=max_results)
-        refs = find_symbols(ctx.workspace_root, symbol, action="references", subpath=subpath, max_results=max_results)
+        defs = find_symbols(
+            ctx.workspace_root,
+            symbol,
+            action="definition",
+            subpath=subpath,
+            max_results=max_results,
+            deny_data_dirs=deny_dirs,
+        )
+        refs = find_symbols(
+            ctx.workspace_root,
+            symbol,
+            action="references",
+            subpath=subpath,
+            max_results=max_results,
+            deny_data_dirs=deny_dirs,
+        )
         combined = (defs + refs)[:max_results]
         lines = [f"Symbol summary for '{symbol}' ({len(defs)} definition(s), {len(refs)} reference(s)):"]
         lines.extend(f"- {h.format_line()}" for h in combined)
@@ -2379,7 +2412,9 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
 
     if mode == "callers":
         cap = min(200, max_results)
-        callers = find_callers(ctx.workspace_root, symbol, max_results=cap, subpath=subpath)
+        callers = find_callers(
+            ctx.workspace_root, symbol, max_results=cap, subpath=subpath, deny_data_dirs=deny_dirs
+        )
         if not callers:
             return ToolExecutionResult(
                 output=f"No call sites found for symbol '{symbol}' under '{subpath}'.",
@@ -2408,6 +2443,7 @@ async def _code_symbols(args: dict[str, Any], ctx: ToolContext) -> ToolExecution
         depth=depth,
         max_nodes=max_nodes,
         subpath=subpath,
+        deny_data_dirs=deny_dirs,
     )
     return ToolExecutionResult(
         output=str(impact["text"]),

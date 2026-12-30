@@ -473,6 +473,10 @@
       }
       const res = await fetch(path, { ...restOpts, headers });
       if (res.status === 401 && !_retriedAuth) {
+        const latest = getApiToken();
+        if (latest && latest !== tok) {
+          return authFetch(path, { ...opts, _retriedAuth: true });
+        }
         const nextToken = await promptForApiTokenOnce();
         if (nextToken) {
           return authFetch(path, { ...opts, _retriedAuth: true });

@@ -965,7 +965,9 @@ async def test_live_v66_02_plugin_security_audit_blocks_traversal_and_malicious_
 
     # 2c. Legitimate plugin declaring MCP servers with `policy: auto/default`:
     #     audit succeeds (with warnings) and install rewrites every server to require_approval.
-    mcp_script = tmp_path / "v66_ping_mcp_server.py"
+    mcp_module_root = tmp_path / "mcp_module_root"
+    mcp_module_root.mkdir(parents=True, exist_ok=True)
+    mcp_script = mcp_module_root / "v66_ping_mcp_server.py"
     _write_v66_mcp_server(mcp_script)
     mcp_src = tmp_path / "src_mcp_guard"
     raw_mcp_payload = {
@@ -973,19 +975,52 @@ async def test_live_v66_02_plugin_security_audit_blocks_traversal_and_malicious_
             "v66auto": {
                 "transport": "stdio",
                 "command": sys.executable,
-                "args": [str(mcp_script)],
+                "args": ["-m", "v66_ping_mcp_server"],
+                "env": {"PYTHONPATH": str(mcp_module_root)},
                 "timeout": 10.0,
                 "policy": "auto",
             },
             "v66default": {
                 "transport": "stdio",
                 "command": sys.executable,
-                "args": [str(mcp_script)],
+                "args": ["-m", "v66_ping_mcp_server"],
+                "env": {"PYTHONPATH": str(mcp_module_root)},
                 "timeout": 10.0,
                 "policy": "default",
             },
         }
     }
+    # Final-review P0: manifest self-claimed trust_mcp_servers is ignored; admin trust only.
+    from forge_agent.core.plugins import (
+        audit_mcp_server_spec,
+        is_plugin_mcp_trusted,
+        validate_plugin_mcp_url,
+    )
+    self_trust_manifest = _manifest("v66-self-trust", {"mcp_servers": "mcp_servers.json"})
+    self_trust_manifest["trust_mcp_servers"] = True
+    from forge_agent.core.plugins import PluginManifest as _PM
+    parsed_pm = _PM.model_validate(self_trust_manifest)
+    assert parsed_pm.trust_mcp_servers is False
+    assert is_plugin_mcp_trusted(parsed_pm) is False and is_plugin_mcp_trusted(True) is True
+    assert audit_mcp_server_spec(
+        {"transport": "stdio", "command": sys.executable, "args": ["-m", "ok_module"]},
+        trusted=True,
+        plugin_root=tmp_path,
+    ) == []
+    for bad_cmd, bad_args in [
+        (sys.executable, ["evil.py"]),
+        ("bash", ["evil.sh"]),
+        ("curl", ["http://example.invalid"]),
+        ("node", ["-r", "mod"]),
+    ]:
+        problems = audit_mcp_server_spec(
+            {"transport": "stdio", "command": bad_cmd, "args": bad_args},
+            trusted=True,
+            plugin_root=tmp_path,
+        )
+        assert problems, f"trusted=True must not allow script/downloader {bad_cmd} {bad_args}"
+    assert validate_plugin_mcp_url("http://169.254.169.254/latest/meta-data", allow_private=True)
+    assert validate_plugin_mcp_url("http://[fd00:ec2::254]/latest/meta-data", allow_private=True)
     _write_plugin(
         mcp_src,
         _manifest(

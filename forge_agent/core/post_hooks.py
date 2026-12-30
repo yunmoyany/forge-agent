@@ -12,7 +12,6 @@ immediately on the very next step without wasting extra discovery turns.
 from __future__ import annotations
 
 import ast
-import fnmatch
 import json
 import re
 import shlex
@@ -30,20 +29,32 @@ from forge_agent.core.redaction import redact_text
 from forge_agent.core.verification import workspace_revision
 from forge_agent.sandbox.base import SandboxBackend, resolve_safe_path
 
-_MAX_MATCHER_LENGTH = 256
+_MAX_MATCHER_LENGTH = 512
 _MAX_MATCHER_REPEAT = 512
 _MAX_MATCHER_DEPTH = 20
+_MAX_MATCHER_REPEAT_NODES = 8
+_MAX_MATCHER_BRANCH_NODES = 8
+_MAX_MATCHER_BRANCH_TOTAL = 16
 _WRITE_TOOL_NAMES = frozenset({"write_file", "edit_file", "multi_edit", "apply_patch"})
 
 
-def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False, depth: int = 0) -> tuple[str | None, bool, bool]:
+def _analyze_regex_subpattern(
+    subpattern: Any,
+    *,
+    repeated_context: bool = False,
+    depth: int = 0,
+    _stats: dict[str, int] | None = None,
+) -> tuple[str | None, bool, bool]:
     """Static ReDoS screen over Python's regex parse tree.
 
     Returns ``(error, has_repeat, has_alternation)``. Rejects nested/ambiguous
-    quantifiers, backreferences, lookarounds and excessively large repeats.
+    quantifiers, backreferences, lookarounds, excessive repeat/alternation
+    density and excessively large repeat bounds.
     """
     if depth > _MAX_MATCHER_DEPTH:
         return "regex nesting is too deep", False, False
+    if _stats is None:
+        _stats = {"repeat_nodes": 0, "branch_nodes": 0, "branches": 0}
     try:
         from re import _constants as re_constants
     except Exception:
@@ -57,6 +68,9 @@ def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False
     for op, arg in items:
         name = str(op)
         if name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+            _stats["repeat_nodes"] += 1
+            if _stats["repeat_nodes"] > _MAX_MATCHER_REPEAT_NODES:
+                return "too many repeat quantifiers can cause catastrophic backtracking", False, False
             try:
                 _min_repeat, max_repeat, child = arg
             except Exception:
@@ -71,7 +85,7 @@ def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False
                 except (TypeError, ValueError):
                     return "invalid repeat bound", False, False
             err, child_repeat, child_alt = _analyze_regex_subpattern(
-                child, repeated_context=True, depth=depth + 1
+                child, repeated_context=True, depth=depth + 1, _stats=_stats
             )
             if err:
                 return err, False, False
@@ -86,7 +100,7 @@ def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False
             except Exception:
                 return "invalid regex group", False, False
             err, child_repeat, child_alt = _analyze_regex_subpattern(
-                child, repeated_context=repeated_context, depth=depth + 1
+                child, repeated_context=repeated_context, depth=depth + 1, _stats=_stats
             )
             if err:
                 return err, False, False
@@ -99,9 +113,15 @@ def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False
                 branches = arg[1]
             except Exception:
                 return "invalid regex alternation", False, False
+            _stats["branch_nodes"] += 1
+            _stats["branches"] += len(branches)
+            if _stats["branch_nodes"] > _MAX_MATCHER_BRANCH_NODES:
+                return "too many alternation groups in hook matcher", False, False
+            if _stats["branches"] > _MAX_MATCHER_BRANCH_TOTAL:
+                return "too many alternation branches in hook matcher", False, False
             for branch in branches:
                 err, child_repeat, _child_alt = _analyze_regex_subpattern(
-                    branch, repeated_context=False, depth=depth + 1
+                    branch, repeated_context=False, depth=depth + 1, _stats=_stats
                 )
                 if err:
                     return err, False, False
@@ -109,7 +129,7 @@ def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False
             has_alternation = True
         elif name == "ATOMIC_GROUP":
             err, child_repeat, child_alt = _analyze_regex_subpattern(
-                arg, repeated_context=repeated_context, depth=depth + 1
+                arg, repeated_context=repeated_context, depth=depth + 1, _stats=_stats
             )
             if err:
                 return err, False, False
@@ -126,8 +146,8 @@ def _analyze_regex_subpattern(subpattern: Any, *, repeated_context: bool = False
 def matcher_validation_error(matcher: str) -> str | None:
     """Return a sanitized reason when ``matcher`` is unsafe/invalid, else ``None``.
 
-    Invalid regex syntax is left to the legacy fnmatch fallback (returns None);
-    valid-but-ReDoS-prone patterns are rejected.
+    Invalid regex syntax and valid-but-ReDoS-prone patterns are both rejected;
+    matching never falls back to fnmatch.
     """
     if not isinstance(matcher, str):
         return "matcher must be a string"
@@ -142,9 +162,8 @@ def matcher_validation_error(matcher: str) -> str | None:
         return None
     try:
         re.compile(m)
-    except re.error:
-        # Preserve legacy pipe/glob matcher support handled by fnmatch fallback.
-        return None
+    except Exception as exc:
+        return f"invalid regex syntax: {redact_text(str(exc))[:160]}"
     try:
         from re import _parser as re_parser
 
@@ -336,8 +355,8 @@ class CustomPostHook:
             return False
         try:
             return re.fullmatch(m, tool_name) is not None
-        except re.error:
-            return any(fnmatch.fnmatchcase(tool_name, p.strip()) for p in m.split("|") if p.strip())
+        except Exception:
+            return False
 
     def matches_stop(self) -> bool:
         return self.enabled and self.event == "Stop"
@@ -398,9 +417,14 @@ class PostHookStore:
             else:
                 hook_id = raw_id
             matcher_val = str(item.get("matcher") or ("*" if ev_kind == "Stop" else "edit_file|write_file|multi_edit|apply_patch")).strip()
-            if source == "plugin" and matcher_validation_error(matcher_val) is not None:
-                # Reject ReDoS-prone/invalid plugin matchers at load time; runtime
-                # `matches()` enforces the same screen as defense in depth.
+            try:
+                invalid_matcher = matcher_validation_error(matcher_val) is not None
+            except Exception:
+                invalid_matcher = True
+            if invalid_matcher:
+                # Reject ReDoS-prone/invalid matchers at load time for every
+                # source; runtime `matches()` enforces the same screen as
+                # defense in depth and never falls back to fnmatch.
                 continue
             out.append(
                 CustomPostHook(
@@ -584,17 +608,17 @@ class PostToolHookRunner:
     enable_static_diagnostics: bool = True
     security_hook: Any = None
     plan_only: bool = False
+    lsp_manager: Any = None
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None
 
     def __post_init__(self) -> None:
-        # Directly-constructed runners keep legacy permissive behavior while still
-        # passing every hook command through SecurityPolicyHook (turbo mode still
-        # blocks destructive/secret-reading DENY patterns). Production factory
-        # wiring injects the real session SecurityPolicyHook below.
+        # Directly-constructed runners default to the safer "default" policy
+        # mode; production factory wiring injects the real session hook.
         if self.security_hook is None:
             try:
                 from forge_agent.core.hooks import SecurityPolicyHook
 
-                self.security_hook = SecurityPolicyHook(permission_mode="turbo")
+                self.security_hook = SecurityPolicyHook(permission_mode="default")
             except Exception:
                 self.security_hook = None
 
@@ -669,6 +693,15 @@ class PostToolHookRunner:
         reason = str(getattr(decision, "reason", "") or f"policy decision '{action_val}'")
         return f"blocked by SecurityPolicyHook ({action_val}): {redact_text(reason)[:240]}"
 
+    def _diagnostics_context(self) -> tuple[Any, Any]:
+        lsp_manager = self.lsp_manager
+        if lsp_manager is None and self.security_hook is not None:
+            lsp_manager = getattr(self.security_hook, "lsp_manager", None)
+        deny_data_dirs = self.deny_data_dirs
+        if not deny_data_dirs and self.security_hook is not None:
+            deny_data_dirs = getattr(self.security_hook, "deny_data_dirs", None)
+        return lsp_manager, deny_data_dirs
+
     async def run(
         self,
         *,
@@ -702,7 +735,14 @@ class PostToolHookRunner:
                     and Path(rel_path).suffix.lower() in {".py", ".ts", ".tsx", ".js", ".jsx"}
                     and (syn is None or syn.passed)
                 ):
-                    diag = await run_diagnostics(workspace_root, rel_path=rel_path, timeout=5.0)
+                    diag_lsp_manager, diag_deny_data_dirs = self._diagnostics_context()
+                    diag = await run_diagnostics(
+                        workspace_root,
+                        rel_path=rel_path,
+                        timeout=5.0,
+                        lsp_manager=diag_lsp_manager,
+                        deny_data_dirs=diag_deny_data_dirs,
+                    )
                     if diag.error_count > 0:
                         top_lines = "\n".join(d.format_line() for d in diag.items[:20])
                         if len(diag.items) > 20:

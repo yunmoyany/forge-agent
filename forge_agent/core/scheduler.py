@@ -127,10 +127,11 @@ def resolve_scheduler_allowed_roots(
 
     When ``FORGE_SCHEDULER_ALLOWED_ROOTS`` is non-empty it is the *exclusive*
     allowlist (extra/default roots are ignored). Otherwise the default roots
-    are: current working directory, temp dir, DB parent, plus any caller-supplied
-    ``extra_roots`` (e.g. the server's configured default workspace). Arbitrary
-    session workspaces recorded in ``store.list_sessions()`` are NEVER trusted as
-    allowlist roots (creating a session must not bypass the allowlist).
+    are: current working directory, temp dir, plus any caller-supplied
+    ``extra_roots`` (e.g. the configured default workspace). The DB parent
+    directory is never trusted implicitly. Arbitrary session workspaces recorded
+    in ``store.list_sessions()`` are NEVER trusted as allowlist roots (creating a
+    session must not bypass the allowlist).
     """
     configured, env_roots = _env_scheduler_allowed_roots(environ)
     if configured:
@@ -152,11 +153,6 @@ def resolve_scheduler_allowed_roots(
 
     _add(Path.cwd())
     _add(tempfile.gettempdir())
-    if settings is not None:
-        try:
-            _add(Path(settings.resolved_db_path()).parent)
-        except Exception:
-            pass
     for extra in extra_roots or []:
         _add(extra)
     return roots
@@ -797,6 +793,7 @@ class JobScheduler:
         store: SessionStore,
         *,
         settings: Settings | None = None,
+        default_workspace: str | Path | None = None,
         role_llm_factory: Callable[[Settings, str], Any] | None = None,
         tick_seconds: float = 1.0,
         job_timeout_s: float = 900.0,
@@ -805,6 +802,7 @@ class JobScheduler:
     ) -> None:
         self.store = store
         self._settings = settings
+        self.default_workspace = default_workspace
         self._role_llm_factory = role_llm_factory
         self._tick_seconds = float(tick_seconds)
         self._job_timeout_s = float(job_timeout_s)
@@ -818,6 +816,21 @@ class JobScheduler:
         self.owner_pid = os.getpid()
         self.instance_id = f"{self.owner_pid}-{uuid.uuid4().hex[:12]}"
         _LIVE_SCHEDULERS.add(self)
+
+    def _default_extra_roots(
+        self,
+        extra_roots: Iterable[str | Path] | None = None,
+    ) -> list[str | Path]:
+        """Merge the scheduler's configured default workspace into extra roots."""
+        merged: list[str | Path] = []
+        if self.default_workspace is not None:
+            merged.append(self.default_workspace)
+        if extra_roots is not None:
+            if isinstance(extra_roots, (str, Path)):
+                merged.append(extra_roots)
+            else:
+                merged.extend(extra_roots)
+        return merged
 
     # ------------------------------------------------------------------ time
 
@@ -863,6 +876,7 @@ class JobScheduler:
             permission_mode=permission_mode,
             settings=self._settings,
             store=self.store,
+            extra_roots=self._default_extra_roots(),
         )
         now_dt = self._now()
         now_iso = now_dt.isoformat()
@@ -936,6 +950,7 @@ class JobScheduler:
             ),
             settings=self._settings,
             store=self.store,
+            extra_roots=self._default_extra_roots(),
         )
         now_dt = self._now()
         now_iso = now_dt.isoformat()
@@ -1436,6 +1451,7 @@ class JobScheduler:
                 str(job.get("workspace") or ""),
                 settings=self._settings,
                 store=self.store,
+                extra_roots=self._default_extra_roots(),
             )
         except WorkspaceNotAllowedError:
             return JobRunOutcome(status="failed", error="workspace_not_allowed")

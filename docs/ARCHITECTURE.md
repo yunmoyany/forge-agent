@@ -190,7 +190,7 @@ flowchart TB
 | **v0.67** | ✅ 已完成 | **持久化定时自治调度器与后台作业引擎**：`scheduler.py` 持久化 cron 作业、预算硬熔断、重叠防护、重启恢复与 CLI/REST/Web 接入；真 API 题库 146 → 150 题 |
 | **v0.68** | ✅ 已完成 | **企业级哈希链审计日志、Bearer 鉴权与远程守护模式**：`audit.py` 哈希链与 JSONL/CSV 导出、`FORGE_API_TOKEN`、租户日费用配额 429、`remote_client.py` SSE 客户端与 `forge run --remote`；真 API 题库 150 → 154 题 |
 | **v0.69** | ✅ 已完成 | **同题 Harness 消融实证、新能力定向对比与白皮书预汇编**：tx4c4g 零宿主挂载隔离 Docker 上 15 题 × 2 档（`baseline_react` vs `full_harness`）成对消融（见 [EVAL_HARNESS_ABLATION_V69.md](EVAL_HARNESS_ABLATION_V69.md)）；本地 6 题 × 2 臂（`grep_only` vs `code_intel`）真实 API 定位对比（见 [EVAL_V69_LOCALIZATION.md](EVAL_V69_LOCALIZATION.md)）；`ARCHITECTURE.md`/`README.md`/`ROADMAP.md` 更新；154 题单次连续大通关登记为 v1.0.0 门禁（见 [EVAL_V69_FULL_LIVE.md](EVAL_V69_FULL_LIVE.md)） |
-| **v0.70（当前）** | ✅ 已完成 | **发布前收口与 v1.0.0 就绪门禁**：版本 `0.70.0` 六处一致；`scripts/verify_v70_release.py --expected-version 0.70.0 --check-collect` 实跑 49 passed / 0 failed；[V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md) 汇总真实实验、安全审查、遗留限制与复现命令；未 push、未合并 main、未打 tag |
+| **v0.70（当前）** | ✅ 已完成 | **发布前收口与 v1.0.0 就绪门禁**：版本 `0.70.0` 六处一致；`scripts/verify_v70_release.py --expected-version 0.70.0 --check-collect` 实跑 103 passed / 0 failed；[V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md) 汇总真实实验、安全审查、遗留限制与复现命令；未 push、未合并 main、未打 tag |
 
 ---
 

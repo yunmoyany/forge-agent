@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import codecs
 import copy
+import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import tempfile
@@ -294,8 +296,9 @@ class PluginManifest(BaseModel):
     version: str = Field(min_length=1, max_length=64)
     description: str = Field(default="", max_length=2000)
     author: str = Field(default="", max_length=120)
-    # Explicit operator opt-in required before bundled stdio MCP servers may be
-    # auto-launched (and before private/loopback HTTP MCP URLs are accepted).
+    # Retained only for backward-compatible manifests. A manifest is untrusted
+    # plugin input and can never grant MCP trust; administrators must opt in
+    # explicitly on the host side.
     trust_mcp_servers: bool = False
     components: PluginComponents = Field(default_factory=PluginComponents)
 
@@ -340,12 +343,10 @@ class PluginManifest(BaseModel):
 
     @field_validator("trust_mcp_servers", mode="before")
     @classmethod
-    def _check_trust_mcp_servers(cls, value: Any) -> bool:
-        if value is None:
-            return False
-        if isinstance(value, bool):
-            return value
-        raise ValueError("trust_mcp_servers must be a boolean")
+    def _ignore_trust_mcp_servers(cls, value: Any) -> bool:
+        # Ignore any manifest-provided value (including legacy `true`) so it
+        # can never influence trust decisions or install records.
+        return False
 
 
 @dataclass
@@ -720,6 +721,187 @@ def _normalize_hook_command_for_audit(command: str) -> str:
     return "".join(out)
 
 
+_HOOK_PYTHON_BASE_RE = re.compile(r"^(?:pythonw?(?:\d+(?:\.\d+)*)?|pyw?)$")
+_HOOK_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_HOOK_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HOOK_SHELL_BASES = frozenset(
+    {"bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh", "cmd", "pwsh", "powershell"}
+)
+_HOOK_NODE_BASES = frozenset({"node", "nodejs"})
+_HOOK_EVAL_BASES = frozenset(
+    {"ruby", "perl", "php", "lua", "luajit", "bun", "rscript", "osascript", "deno"}
+)
+_HOOK_PACKAGE_RUNNERS = frozenset(
+    {"npx", "pnpx", "bunx", "uv", "uvx", "pip", "pip3", "pipx", "poetry", "pdm", "hatch"}
+)
+_HOOK_FORBIDDEN_WRAPPERS = frozenset(
+    {
+        "command",
+        "env",
+        "xargs",
+        "exec",
+        "builtin",
+        "eval",
+        "sudo",
+        "doas",
+        "nohup",
+        "call",
+        "timeout",
+        "nice",
+        "setsid",
+        "stdbuf",
+        "time",
+        "watch",
+        "busybox",
+    }
+)
+_HOOK_DOWNLOADER_BASES = frozenset(
+    {
+        "curl",
+        "wget",
+        "wget2",
+        "nc",
+        "ncat",
+        "netcat",
+        "socat",
+        "telnet",
+        "ftp",
+        "tftp",
+        "ssh",
+        "scp",
+        "sftp",
+        "rsync",
+        "bitsadmin",
+        "certutil",
+        "mshta",
+        "regsvr32",
+        "rundll32",
+        "iwr",
+        "irm",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "invoke-expression",
+        "iex",
+    }
+)
+_HOOK_PYTHON_FORBIDDEN_MODULES = frozenset({"pip", "pipx", "ensurepip", "venv", "virtualenv"})
+
+
+def _hook_clean_token(raw: Any) -> str:
+    return (
+        str(raw or "")
+        .strip()
+        .replace("'", "")
+        .replace('"', "")
+        .replace("`", "")
+        .replace("^", "")
+    )
+
+
+def _hook_basename(token: str) -> str:
+    base = _hook_clean_token(token).strip().lstrip("@(").rstrip(")")
+    base = base.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat", ".com"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+def _hook_python_policy_problem(rest: Sequence[str]) -> str | None:
+    i = 0
+    saw_option = False
+    only_info = True
+    while i < len(rest):
+        tok = _hook_clean_token(rest[i])
+        if not tok:
+            i += 1
+            continue
+        if tok == "--":
+            if i + 1 < len(rest):
+                return "Python script file execution is not allowed"
+            return "bare Python interpreter execution is not allowed"
+        if tok == "-c" or tok == "--command" or (
+            tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]
+        ):
+            return "inline Python execution (-c) is not allowed"
+        if tok == "-m" or (tok.startswith("-m") and len(tok) > 2):
+            if tok == "-m":
+                if i + 1 >= len(rest):
+                    return "python -m requires a module name"
+                module = _hook_clean_token(rest[i + 1])
+            else:
+                module = _hook_clean_token(tok[2:])
+            if not _HOOK_MODULE_RE.match(module):
+                return "python -m module name is invalid"
+            root = module.split(".", 1)[0].lower()
+            if root in _HOOK_PYTHON_FORBIDDEN_MODULES:
+                return f"python -m {root} package/environment execution is not allowed"
+            return None
+        if tok in {"-W", "-X"}:
+            saw_option = True
+            only_info = False
+            i += 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            saw_option = True
+            if tok not in {"-V", "-VV", "--version", "-h", "--help"}:
+                only_info = False
+            i += 1
+            continue
+        return "Python script file execution is not allowed"
+    if saw_option and only_info:
+        return None
+    return "bare Python interpreter execution is not allowed"
+
+
+def _hook_node_policy_problem(rest: Sequence[str]) -> str | None:
+    for raw in rest:
+        tok = _hook_clean_token(raw).lower()
+        if tok in {"-r", "--require", "--import", "--loader", "--experimental-loader"} or tok.startswith(
+            ("--require=", "--import=", "--loader=", "--experimental-loader=")
+        ) or (tok.startswith("-r") and not tok.startswith("--")):
+            return "node module-loading flags (-r/--require/--import) are not allowed"
+    return "node script/interpreter execution is not allowed"
+
+
+def _hook_segment_policy_problem(segment: str) -> str | None:
+    try:
+        tokens = shlex.split(segment, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = segment.split()
+    tokens = [tok for tok in tokens if tok]
+    if not tokens:
+        return None
+    idx = 0
+    while idx < len(tokens) and _HOOK_ENV_ASSIGN_RE.match(_hook_clean_token(tokens[idx])):
+        idx += 1
+    if idx >= len(tokens):
+        return None
+    base = _hook_basename(tokens[idx])
+    rest = tokens[idx + 1 :]
+    if not base:
+        return None
+    if base in _HOOK_SHELL_BASES:
+        return f"shell interpreter '{base}' is not allowed"
+    if base in _HOOK_DOWNLOADER_BASES:
+        return f"network/downloader tool '{base}' is not allowed"
+    if base in _HOOK_FORBIDDEN_WRAPPERS:
+        return f"command wrapper '{base}' is not allowed"
+    if base in _HOOK_PACKAGE_RUNNERS:
+        return f"package runner/manager '{base}' is not allowed"
+    if base in {"npm", "pnpm", "yarn"}:
+        if rest and _hook_clean_token(rest[0]).lower() in {"exec", "x", "dlx"}:
+            return f"package runner '{base} {rest[0]}' is not allowed"
+        return None
+    if _HOOK_PYTHON_BASE_RE.match(base):
+        return _hook_python_policy_problem(rest)
+    if base in _HOOK_NODE_BASES:
+        return _hook_node_policy_problem(rest)
+    if base in _HOOK_EVAL_BASES:
+        return f"script interpreter '{base}' is not allowed"
+    return None
+
+
 def _check_hook_command(command: str) -> list[str]:
     if not isinstance(command, str):
         return ["command must be a string"]
@@ -744,6 +926,9 @@ def _check_hook_command(command: str) -> list[str]:
             for label, pattern in _HOOK_SEGMENT_DENY_PATTERNS:
                 if pattern.search(stripped):
                     problems.append(f"matches forbidden pattern: {label}")
+            segment_problem = _hook_segment_policy_problem(stripped)
+            if segment_problem:
+                problems.append(f"forbidden command execution: {segment_problem}")
     unique: list[str] = []
     for problem in problems:
         if problem not in unique:
@@ -791,9 +976,84 @@ def _check_mcp_env_entry(key: str, value: str, *, server: str, field_name: str) 
     return []
 
 
-_MCP_PYTHON_BASE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$")
+_MCP_PYTHON_BASE_RE = re.compile(r"^(?:pythonw?(?:\d+(?:\.\d+)*)?|pyw?)$")
 _MCP_SHELL_BASES = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "csh", "tcsh"})
 _MCP_EVAL_BASES = frozenset({"node", "nodejs", "ruby", "perl", "php", "lua", "luajit", "bun", "rscript", "osascript"})
+_MCP_SHELL_ALL = _MCP_SHELL_BASES | frozenset({"cmd", "pwsh", "powershell"})
+_MCP_PACKAGE_RUNNERS = frozenset(
+    {
+        "npx",
+        "pnpx",
+        "bunx",
+        "uv",
+        "uvx",
+        "pip",
+        "pip3",
+        "pipx",
+        "poetry",
+        "pdm",
+        "hatch",
+        "npm",
+        "pnpm",
+        "yarn",
+    }
+)
+_MCP_DOWNLOADER_BASES = frozenset(
+    {
+        "curl",
+        "wget",
+        "wget2",
+        "nc",
+        "ncat",
+        "netcat",
+        "socat",
+        "telnet",
+        "ftp",
+        "tftp",
+        "ssh",
+        "scp",
+        "sftp",
+        "rsync",
+        "bitsadmin",
+        "certutil",
+        "mshta",
+        "regsvr32",
+        "rundll32",
+        "iwr",
+        "irm",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "invoke-expression",
+        "iex",
+        "aria2c",
+        "axel",
+    }
+)
+_MCP_FORBIDDEN_WRAPPERS = frozenset(
+    {
+        "command",
+        "env",
+        "xargs",
+        "exec",
+        "builtin",
+        "eval",
+        "sudo",
+        "doas",
+        "nohup",
+        "call",
+        "start-process",
+        "timeout",
+        "nice",
+        "setsid",
+        "stdbuf",
+        "time",
+        "watch",
+        "busybox",
+    }
+)
+_MCP_PYTHON_FORBIDDEN_MODULES = frozenset({"pip", "pipx", "ensurepip", "venv", "virtualenv"})
+_MCP_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_MCP_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def _mcp_clean_token(raw: Any) -> str:
@@ -802,8 +1062,9 @@ def _mcp_clean_token(raw: Any) -> str:
 
 def _mcp_basename(token: str) -> str:
     base = _mcp_clean_token(token).replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if base.endswith(".exe"):
-        base = base[:-4]
+    for suffix in (".exe", ".cmd", ".bat", ".com"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
     return base
 
 
@@ -840,25 +1101,210 @@ def _mcp_inline_flag_hit(base: str, flag: str) -> bool:
 
 
 def _mcp_inline_interpreter_problem(command: Any, args: Sequence[Any]) -> str | None:
-    """Detect inline interpreter/shell flags in a stdio command + argv vector."""
-    tokens: list[str] = []
-    raw_items: list[Any] = [command, *list(args or [])]
-    for item in raw_items:
-        if not isinstance(item, str):
+    """Compatibility wrapper for the hardened MCP command policy."""
+    return _mcp_command_policy_problem(command, args)
+
+
+def _mcp_python_policy_problem(rest: Sequence[str]) -> str | None:
+    i = 0
+    while i < len(rest):
+        tok = _mcp_clean_token(rest[i]).strip()
+        if not tok:
+            i += 1
             continue
-        cleaned = _mcp_clean_token(item)
-        tokens.extend(part for part in re.split(r"\s+", cleaned) if part)
-    known = {"cmd", "pwsh", "powershell", "deno"} | _MCP_SHELL_BASES | _MCP_EVAL_BASES
-    for idx, token in enumerate(tokens):
-        base = _mcp_basename(token)
-        if not (_MCP_PYTHON_BASE_RE.match(base) or base in known):
+        low = tok.lower()
+        if low in {"-c", "--command"} or (
+            tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]
+        ):
+            return "server command uses forbidden inline Python execution (-c)"
+        if tok == "-m" or (tok.startswith("-m") and len(tok) > 2):
+            if tok == "-m":
+                if i + 1 >= len(rest):
+                    return "server command uses python -m without a module name"
+                module = _mcp_clean_token(rest[i + 1]).strip()
+            else:
+                module = _mcp_clean_token(tok[2:]).strip()
+            if not _MCP_MODULE_RE.match(module):
+                return "server command uses an invalid python -m module name"
+            root = module.split(".", 1)[0].lower()
+            if root in _MCP_PYTHON_FORBIDDEN_MODULES:
+                return f"server command uses forbidden python -m {root} execution"
+            return None
+        if tok in {"-W", "-X"}:
+            i += 2
             continue
-        for flag in tokens[idx + 1 :]:
-            if _mcp_inline_flag_hit(base, flag):
-                return (
-                    f"server command uses forbidden inline interpreter/shell execution "
-                    f"('{base}' with flag '{_mcp_clean_token(flag)[:32]}')"
-                )
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        return "server command uses forbidden Python script file execution"
+    return "server command uses forbidden bare/interactive Python execution"
+
+
+def _mcp_node_policy_problem(rest: Sequence[str]) -> str | None:
+    for raw in rest:
+        tok = _mcp_clean_token(raw).lower()
+        if tok in {"-r", "--require", "--import", "--loader", "--experimental-loader"} or tok.startswith(
+            ("--require=", "--import=", "--loader=", "--experimental-loader=")
+        ) or (tok.startswith("-r") and not tok.startswith("--")):
+            return "server command uses forbidden node module-loading flags (-r/--require/--import)"
+    return "server command uses forbidden node script/interpreter execution"
+
+
+def _mcp_command_policy_problem_tokens(raw_tokens: Sequence[str]) -> str | None:
+    tokens = [_mcp_clean_token(tok).strip() for tok in raw_tokens]
+    tokens = [tok for tok in tokens if tok]
+    if not tokens:
+        return None
+    idx = 0
+    while idx < len(tokens) and _MCP_ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return None
+    base = _mcp_basename(tokens[idx])
+    rest = tokens[idx + 1 :]
+    if not base:
+        return None
+    if base in _MCP_SHELL_ALL:
+        return f"server command uses forbidden shell interpreter ('{base}')"
+    if base in _MCP_DOWNLOADER_BASES:
+        return f"server command uses forbidden downloader/network tool ('{base}')"
+    if base in _MCP_FORBIDDEN_WRAPPERS:
+        return f"server command uses forbidden command wrapper ('{base}')"
+    if base in _MCP_PACKAGE_RUNNERS:
+        return f"server command uses forbidden package runner/manager ('{base}')"
+    if _MCP_PYTHON_BASE_RE.match(base):
+        return _mcp_python_policy_problem(rest)
+    if base in _MCP_EVAL_BASES:
+        if base in {"node", "nodejs"}:
+            return _mcp_node_policy_problem(rest)
+        return f"server command uses forbidden script interpreter ('{base}')"
+    if base == "deno":
+        return "server command uses forbidden script interpreter ('deno')"
+    return None
+
+
+def _mcp_command_policy_problem(command: Any, args: Sequence[Any]) -> str | None:
+    """Reject script/interpreter/package-runner/downloader launches for MCP stdio.
+
+    Preserves direct executable launches (for example ``my-mcp-server``) and
+    module launches such as ``python -m my_mcp`` while blocking script files,
+    inline evaluation, shells, downloaders and package runners.
+    """
+    command_token = _mcp_clean_token(command).strip()
+    primary: list[str] = []
+    if command_token:
+        primary.append(command_token)
+    for item in list(args or []):
+        if isinstance(item, str):
+            cleaned = _mcp_clean_token(item).strip()
+            if cleaned:
+                primary.append(cleaned)
+    candidates: list[list[str]] = []
+    if primary:
+        candidates.append(primary)
+    # Also screen a whitespace-folded view to catch combined command strings
+    # like ``command="python evil.py"`` or args containing embedded flags.
+    flat: list[str] = []
+    for item in [command, *list(args or [])]:
+        if isinstance(item, str):
+            cleaned = _mcp_clean_token(item)
+            flat.extend(part for part in re.split(r"\s+", cleaned) if part)
+    if flat and flat != primary:
+        candidates.append(flat)
+    for tokens in candidates:
+        problem = _mcp_command_policy_problem_tokens(tokens)
+        if problem:
+            return problem
+    return None
+
+
+_METADATA_HOSTNAMES = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "metadata.azure.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+_METADATA_IP_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::/32"),
+)
+_METADATA_EXPLICIT_IPS = frozenset(
+    {"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254"}
+)
+
+
+def _coerce_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    h = str(host or "").strip().strip("[]")
+    if "%" in h:
+        h = h.split("%", 1)[0]
+    if not h:
+        return None
+    try:
+        return ipaddress.ip_address(h)
+    except ValueError:
+        pass
+    try:
+        if re.fullmatch(r"0[xX][0-9a-fA-F]+", h):
+            return ipaddress.IPv4Address(int(h, 16))
+        if re.fullmatch(r"0[0-7]+", h):
+            return ipaddress.IPv4Address(int(h, 8))
+        if re.fullmatch(r"\d+", h):
+            return ipaddress.IPv4Address(int(h, 10))
+        parts = h.split(".")
+        if 1 <= len(parts) <= 4 and all(
+            re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|0[0-7]*|\d+)", p) for p in parts
+        ):
+            nums: list[int] = []
+            for p in parts:
+                if p.lower().startswith("0x"):
+                    nums.append(int(p, 16))
+                elif len(p) > 1 and p.startswith("0"):
+                    nums.append(int(p, 8))
+                else:
+                    nums.append(int(p, 10))
+            if len(parts) == 1:
+                val = nums[0]
+            elif len(parts) == 2:
+                if nums[0] > 255:
+                    return None
+                val = (nums[0] << 24) | nums[1]
+            elif len(parts) == 3:
+                if nums[0] > 255 or nums[1] > 255:
+                    return None
+                val = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+            else:
+                if any(n > 255 for n in nums):
+                    return None
+                val = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+            if 0 <= val <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(val)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _metadata_host_problem(host: str) -> str | None:
+    norm = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if not norm:
+        return None
+    if norm in _METADATA_HOSTNAMES or norm.endswith(".metadata.google.internal"):
+        return f"cloud metadata hostname '{norm[:80]}' is forbidden"
+    ip = _coerce_ip_literal(norm)
+    if ip is None:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if str(ip) in _METADATA_EXPLICIT_IPS:
+        return f"cloud metadata address '{ip}' is forbidden"
+    for network in _METADATA_IP_NETWORKS:
+        if ip.version == network.version and ip in network:
+            return f"cloud metadata/link-local address '{ip}' is forbidden"
     return None
 
 
@@ -880,6 +1326,9 @@ def validate_plugin_mcp_url(url: str, *, allow_private: bool = False) -> list[st
         return ["HTTP MCP 'url' must include a hostname"]
     if parsed.username is not None or getattr(parsed, "pass" + "word") is not None:
         return ["HTTP MCP 'url' must not embed credentials; use headers/env placeholders instead"]
+    metadata_problem = _metadata_host_problem(parsed.hostname)
+    if metadata_problem:
+        return [f"HTTP MCP 'url' rejected by SSRF policy: {metadata_problem}"]
     if allow_private:
         return []
     try:
@@ -1021,11 +1470,19 @@ def audit_mcp_server_spec(
                                 f"server '{server_name}' field 'cwd' must resolve inside the plugin root "
                                 f"({cwd_err or 'invalid path'})"
                             )
-                        elif not cwd_target.is_dir():
-                            problems.append(
-                                f"server '{server_name}' field 'cwd' must reference an existing directory "
-                                f"inside the plugin root"
-                            )
+                        else:
+                            try:
+                                cwd_target.resolve().relative_to(root_path)
+                            except (OSError, ValueError):
+                                problems.append(
+                                    f"server '{server_name}' field 'cwd' escapes the plugin root"
+                                )
+                            else:
+                                if not cwd_target.is_dir():
+                                    problems.append(
+                                        f"server '{server_name}' field 'cwd' must reference an existing directory "
+                                        f"inside the plugin root"
+                                    )
     return problems
 
 
@@ -1069,33 +1526,27 @@ def normalize_plugin_mcp_config(payload: Any) -> dict[str, Any]:
 
 
 def is_plugin_mcp_trusted(source: Any) -> bool:
-    """Return True only for an explicit boolean ``trust_mcp_servers: true`` opt-in.
+    """Return True only when an administrator passes the literal bool ``True``.
 
-    Accepts a ``PluginManifest``, an installed record/manifest dict, or a
-    plugin directory / ``forge-plugin.json`` path. Missing/unreadable sources
-    are untrusted.
+    Plugin manifests, install records, dicts, and paths are untrusted data and
+    always return False, regardless of any ``trust_mcp_servers`` content.
     """
-    if isinstance(source, PluginManifest):
-        return source.trust_mcp_servers is True
-    if isinstance(source, dict):
-        if "trust_mcp_servers" in source:
-            return source.get("trust_mcp_servers") is True
-        nested = source.get("manifest")
-        if isinstance(nested, dict):
-            return nested.get("trust_mcp_servers") is True
+    return source is True
+
+
+def _is_unc(raw: Any) -> bool:
+    """Detect Windows UNC/device paths, including mixed-slash and quoted forms."""
+    if not isinstance(raw, str):
         return False
-    if isinstance(source, (str, Path)):
-        try:
-            path = Path(source).expanduser()
-            if path.is_dir():
-                manifest = _manifest_from_dir(path)
-                return bool(manifest is not None and manifest.trust_mcp_servers is True)
-            if path.is_file():
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                return isinstance(raw, dict) and raw.get("trust_mcp_servers") is True
-        except (OSError, ValueError, json.JSONDecodeError):
-            return False
-    return False
+    text = raw.strip().strip("\"'").strip()
+    if not text:
+        return False
+    normalized = text.replace("/", "\\")
+    return normalized.startswith("\\\\")
+
+
+# Backward-compatible private alias used by callers/tests that probe UNC detection.
+_is_unc_path = _is_unc
 
 
 def resolve_plugin_path_within_root(
@@ -1126,6 +1577,9 @@ def resolve_plugin_path_within_root(
         raise PluginError("Plugin path is required.")
     if "\x00" in raw or any(ord(ch) < 32 for ch in raw):
         raise PluginError("Plugin path contains control characters.")
+    if _is_unc(raw):
+        msg = "UNC/device plugin paths are not allowed."
+        raise PluginSecurityError(msg, errors=[msg])
     cand_path = Path(raw).expanduser()
     # Reject NTFS ADS / drive-relative colon syntax in the user-controlled tail.
     tail = raw
@@ -1768,7 +2222,8 @@ def _audit_mcp_servers(root: Path, manifest: PluginManifest, errors: list[str], 
                 spec,
                 server=server_name,
                 plugin_root=root,
-                trusted=bool(manifest.trust_mcp_servers),
+                # Manifest content is untrusted and can never grant MCP trust.
+                trusted=False,
             )
             for problem in spec_problems:
                 _push_error(errors, f"mcp_servers '{raw_safe}': {problem}")
@@ -2399,7 +2854,6 @@ class PluginManager:
                     "version": str(manifest.get("version") or ""),
                     "description": str(manifest.get("description") or ""),
                     "author": str(manifest.get("author") or ""),
-                    "trust_mcp_servers": bool(manifest.get("trust_mcp_servers") is True),
                     "enabled": enabled,
                     "installed_at": installed_at,
                     "updated_at": now,
@@ -2530,10 +2984,26 @@ class PluginManager:
                         result[kind].append(path)
         return result
 
-    def enabled_component_entries(self, kind: str) -> list[dict[str, Any]]:
-        """Return enabled component paths together with owning plugin id/root/trust flag."""
+    def enabled_component_entries(
+        self,
+        kind: str,
+        *,
+        admin_trusted_ids: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return enabled component paths with owning plugin id/root/trust flag.
+
+        ``trusted`` is False unless the host administrator explicitly supplies
+        the plugin id through ``admin_trusted_ids``; manifest/install-record
+        content is never consulted for trust.
+        """
         if kind not in COMPONENT_KINDS:
             return []
+        if admin_trusted_ids is None:
+            trusted_ids: set[str] = set()
+        elif isinstance(admin_trusted_ids, str):
+            trusted_ids = {admin_trusted_ids}
+        else:
+            trusted_ids = {str(pid) for pid in admin_trusted_ids}
         entries: list[dict[str, Any]] = []
         for plugin_dir in self.enabled_plugin_dirs():
             manifest = _manifest_from_dir(plugin_dir)
@@ -2546,14 +3016,20 @@ class PluginManager:
                         "plugin_id": manifest.id,
                         "plugin_root": plugin_dir,
                         "path": path,
-                        "trusted": bool(manifest.trust_mcp_servers is True),
+                        "trusted": manifest.id in trusted_ids,
                     }
                 )
         return entries
 
-    def enabled_mcp_server_entries(self) -> list[dict[str, Any]]:
+    def enabled_mcp_server_entries(
+        self,
+        *,
+        admin_trusted_ids: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
         """Enabled plugin MCP config files with provenance/trust metadata for server lifespan."""
-        return self.enabled_component_entries("mcp_servers")
+        return self.enabled_component_entries(
+            "mcp_servers", admin_trusted_ids=admin_trusted_ids
+        )
 
 
 def get_plugin_manager(data_dir: Path | str | None = None) -> PluginManager:

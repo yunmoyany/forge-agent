@@ -28,7 +28,7 @@
 | v0.67 | P2（已完成） | 如何支持无人值守 Cron 巡检与预算硬熔断？ | SQLite 持久化定时调度器（`forge_agent/core/scheduler.py`）+ `forge schedule` + Web 面板，150 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#5-v0670--持久化定时自治调度器与后台作业引擎scheduler146--150-题真-api)） |
 | v0.68 | P2（已完成） | 如何满足团队云端部署的合规审计、鉴权与远程接入？ | 防篡改哈希链 `audit_log`、Bearer 鉴权、租户日预算熔断与 `forge --remote`，154 题真 API（见 [PLAN_V63_TO_V69.md](PLAN_V63_TO_V69.md#6-v0680--企业级哈希链审计日志bearer-鉴权与远程守护模式150--154-题真-api)） |
 | v0.69 | P0（已完成） | 如何用硬核消融与全量实测数据为 v1.0.0 正式发布背书？ | 15 题 × 2 档 Harbor 成对消融（13/15 vs 13/15，FIXED 1 / REGRESSED 1，KV-Cache +0.86pp，有效 Token -1.2%，单成功成本 -2.0%，见 [EVAL_HARNESS_ABLATION_V69.md](EVAL_HARNESS_ABLATION_V69.md)）+ 6 题 × 2 臂本地定位对比（见 [EVAL_V69_LOCALIZATION.md](EVAL_V69_LOCALIZATION.md)）；154 题单次连续大通关登记为 v1.0.0 门禁（见 [EVAL_V69_FULL_LIVE.md](EVAL_V69_FULL_LIVE.md)） |
-| v0.70 | P0（已完成） | 如何完成 v1.0.0 发布前收口并固化发布就绪门禁？ | 版本 `0.70.0` 六处一致；发布就绪门禁脚本 `scripts/verify_v70_release.py` 49 passed / 0 failed；[V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md) 登记全部真实证据与遗留门禁；未 push / 未合并 main / 未打 tag |
+| v0.70 | P0（已完成） | 如何完成 v1.0.0 发布前收口并固化发布就绪门禁？ | 版本 `0.70.0` 六处一致；发布就绪门禁脚本 `scripts/verify_v70_release.py` 103 passed / 0 failed；[V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md) 登记全部真实证据与遗留门禁；未 push / 未合并 main / 未打 tag |
 | v1.0.0 | P0（已规划） | 如何完成 1.0 正式版发布、双端打包与完整基准白皮书？ | 154+ 题终验、Win/Linux 双端与 wheel 终验、白皮书与 Release Tag 发布（详见 [PLAN_V60_TO_V100.md](PLAN_V60_TO_V100.md#4-v100--正式版发布双端打包终验与公开基准白皮书)） |
 
 **已有证据**　[v0.53 真实工单评测报告](EVAL_V53.md)与[84 条脱敏数据](eval-v53.csv)记录了 12 道公开历史真实工单（72 条）与 8/9 文件发票阈值对照（12 条）在 `deepseek-v4.1-flash-1214` 下的 `baseline_react` vs `adaptive_harness` 成对三轮实测，以及将遗留静态 `16k` 压缩阈值修复为按模型上下文窗口动态 `60% / 512k` 后的全量复测前后对照（`adaptive_harness` 严格通过由 14/36=38.9% 升至 **23/36=63.9%**、未命中降 **50.1%**、三轮均通过达 **7/12=58.3%** 反超 `baseline_react` 4/12=33.3%，`baseline_react` 严格通过 24/36=66.7%）。[v0.52 真实开发缓存报告](CACHE_V52.md)与[逐轮脱敏数据](cache-v52.csv)记录了冻结提交 `a4754cb` 上 4 类真实开发场景 × 3 轮的 `v0.51.0` vs `v0.52.0` 云端对照（`deepseek-v4.1-flash-1214` 连续开发热缓存由 94.378% 升至 **96.409%** 达标，`qwen4-35b-a3b` 达 100% 零客户端前缀失效且费用降 20.3%，因 256-token 服务端分页粒度停在 94.526%）。此前[本地缓存报告](CACHE.md)记录了 40 轮固定回放（热缓存 96.014%），另有一份 [14 题历史评测](BENCHMARK_REPORT.md)。各组条件不同，分开保留。
@@ -223,7 +223,7 @@
 
 - **独立索引库与增量同步**：索引落盘 `<data_dir>/indexes/<sha1(workspace)[:16]>.db`（WAL、`busy_timeout=5000`、外键级联、FTS5 外部内容触发器），绝不污染 `forge.db`；复用 `iter_workspace_files` 并二次过滤秘钥路径、数据目录控制文件、软链接逃逸、二进制 NUL 与超大文件；按 `mtime_ns`/`size_bytes`/`sha256` 增量重解析并清理已删除文件；单事务提交/回滚。
 - **多语言分块与 PageRank**：Python AST 抽取顶层函数/类/方法精确起止行；JS/TS/Go/Rust/Java/Markdown 正则边界 + 80 行滑窗（步长 60）；文件 `import`/符号引用构图后运行 20 轮阻尼 0.85 的 PageRank；`build_repo_map` 在索引存在时按 PageRank 文件中心度排序（无索引 100% 保持原逻辑）。
-- **双语 RRF 检索**：FTS5 BM25（trigram 分词，失败回退 unicode61）+ 中文 2/3-gram 与 LIKE 加权回退；RRF 融合 `1/(60+r_bm25) + 0.35·PageRank_norm + I[vec]·1/(60+r_cos)`；`update_embeddings` 写入归一化向量、`search(query_embedding=...)` 启用余弦通道；snippet ≤ 600 字符并强制 `redact_secrets()`。
+- **双语 RRF 检索**：FTS5 BM25（trigram 分词，失败回退 unicode61）+ 中文 2/3-gram 与 LIKE 加权回退；混合检索融合采用词法 RRF 基础分 `1/(60+r_lex)` 乘精确匹配/短语/覆盖率加权与 `(1 + 0.15·pr_norm)` 有界 PageRank 增益，向量通道按 RRF 叠加；`update_embeddings` 写入归一化向量、`search(query_embedding=...)` 启用余弦通道；snippet ≤ 600 字符并强制 `redact_secrets()`。
 - **工具/权限/接口**：新增只读 `codebase_search`（`query`/`path`/`top_k` 1..20，输出 ≤ 8000 字符），加入 `SecurityPolicyHook` 只读集合、用户 DENY 规则与 `ExplorerSubagent` 只读工具集；新增 `POST /api/workspace/index/rebuild`、`GET /api/workspace/index/status`、`GET /api/workspace/search/semantic`（越界/秘钥 403、缺失 404、空查询 400）。
 - **v0.63.0 审查修复**：提交 `4173c7a` 修复半开熔断探测收到合法 JSON-RPC 错误后永久锁死、hover 未捕获 `LSPError`/超时返回 500、LRU 驱逐与空闲回收异步竞态、诊断等待器关闭不唤醒、`_code_symbols` 按进程 CWD 判目录与漏传 `deny_data_dirs`、factory 覆写全局 LSP 单例、`clientInfo.version` 动态读取、`prepareRename` 不支持时回退 `rename` 并保留服务端 `newText`。
 
@@ -281,18 +281,18 @@
   - `baseline_react`（job `forge_v69_ablation_base`，03:21:03 → 03:33:20，rc=0）：13/15（86.7%），KV-Cache 94.70%，有效 Token 335,076，估算费用 $0.1276，单成功成本 $0.009815，平均步数 15.47，平均耗时 85.08s。
   - `full_harness`（job `forge_v69_ablation_full`，03:33:20 → 03:46:41，rc=0）：13/15（86.7%），KV-Cache 95.56%（+0.86pp），有效 Token 331,021（-1.2%），估算费用 $0.1250（-2.0%），单成功成本 $0.009615（-2.0%），平均步数 15.73（+0.26），平均耗时 93.61s（+8.53s）。
   - 翻转：**FIXED** `db-wal-recovery`（基线 FAIL → Harness PASS）；**REGRESSED** `nginx-request-logging`（基线 PASS → Harness FAIL，失败项 `test_outputs.py::test_index_page_content` 等 2 项）；BOTH_PASS 12 题；BOTH_FAIL `extract-elf`（`test_outputs.py::test_output_matches_reference`）。两档 0 异常终止 / 0 Agent 超时 / 0 预算触顶 / 0 缺失 trial。零凭据泄露扫描 0 命中。原始脱敏 summary 与对比 JSON 留档于 `docs/eval_v69/`。
-- **本地定位定向对比（真实阿里云 API，`temperature=0.0`，`max_steps=6`，6 题 × 2 臂）**：`grep_only`（`grep_search` + `read_file`）6/6，平均 3.33 步 / 20,174 Prompt Tokens / 首轮命中率 100%；`code_intel`（`codebase_search` + `repo_map` + `code_symbols` + `read_file`）5/6，平均 3.83 步 / 31,622 Prompt Tokens（+56.7%）/ 首轮命中率 83.3%；`q5_codebase_search_handler` 在 `code_intel` 上达到 `max_steps_exceeded`（6 步 / 9 次工具调用 / 54,094 Prompt Tokens）。仅 `q6_browser_manager` 一题 `code_intel` 更省（3 步 / 20,654 Prompt Tokens vs 4 步 / 22,208）。如实记录该样本上的负向结果。
+- **本地定位定向对比（真实阿里云 API，`temperature=0.0`，`max_steps=6`，6 题 × 2 臂）**：`grep_only`（`grep_search` + `read_file`）6/6，平均 3.33 步 / 20,174 Prompt Tokens / 首轮命中率 100%；`code_intel`（`codebase_search` + `repo_map` + `code_symbols` + `read_file`）在索引重构与口径收紧后重跑达 **6/6**（`q5_codebase_search_handler` 恢复为 3 步命中）；`grep_only` 与 `code_intel` 平均步数均 3.17、首轮工具输出命中率均 100%（新口径），平均 Prompt Token 20,070 vs 21,438（+6.8%）、平均工具调用 3.50 vs 3.33（-4.8%）、估算费用 +1.25% 基本持平。如实记录：正确率追平但未在整体 Token 与耗时上占优。
 - **全量 154 题单次连续大通关**：live 收集 154/522（368 deselected）不变；单次连续全量实测未完成，原因与已完成证据见 [EVAL_V69_FULL_LIVE.md](EVAL_V69_FULL_LIVE.md)，保留为 v1.0.0 门禁，不计入 v0.69.0 已完成指标。
 - **文档与版本**：`docs/ARCHITECTURE.md` 更新至 v0.69.0 并增补 v0.63 → v0.69 架构与实证数字；`README.md`、`docs/ROADMAP.md` 同步；6 处版本号 `0.69.0`。
 
-**验收结果**（仅真实运行证据）　Harbor 15 题 × 2 档：`baseline_react` **13/15（86.7%）**、`full_harness` **13/15（86.7%）**，FIXED 1 / REGRESSED 1，KV-Cache **94.70% → 95.56%**，有效 Token **335,076 → 331,021（-1.2%）**，估算总费用 **$0.1276 → $0.1250（-2.0%）**，单成功成本 **$0.009815 → $0.009615（-2.0%）**，两档 0 超时/0 异常/0 预算触顶/0 缺失，零凭据泄露扫描 0 命中。本地定位对比：`grep_only` **6/6** vs `code_intel` **5/6**，平均步数 3.33 vs 3.83，平均 Prompt Token 20,174 vs 31,622，首轮命中率 100% vs 83.3%。在 v0.69.0 树上复验 v0.68 真 API 回归 **4 passed in 16.46s**（无 429 无重试）；`pytest --collect-only -q -m live` 收集 **154/522（368 deselected）**。本次仅本地与 `tx4c4g` 真实运行证据，未推送、未合并。
+**验收结果**（仅真实运行证据）　Harbor 15 题 × 2 档：`baseline_react` **13/15（86.7%）**、`full_harness` **13/15（86.7%）**，FIXED 1 / REGRESSED 1，KV-Cache **94.70% → 95.56%**，有效 Token **335,076 → 331,021（-1.2%）**，估算总费用 **$0.1276 → $0.1250（-2.0%）**，单成功成本 **$0.009815 → $0.009615（-2.0%）**，两档 0 超时/0 异常/0 预算触顶/0 缺失，零凭据泄露扫描 0 命中。本地定位对比（索引重构后重跑）：`grep_only` **6/6** vs `code_intel` **6/6**，平均步数 3.17 vs 3.17，平均 Prompt Token 20,070 vs 21,438，首轮命中率（新口径）100% vs 100%。在 v0.69.0 树上复验 v0.68 真 API 回归 **4 passed in 16.46s**（无 429 无重试）；`pytest --collect-only -q -m live` 收集 **154/522（368 deselected）**。本次仅本地与 `tx4c4g` 真实运行证据，未推送、未合并。
 
 ## v0.70.0 · 发布前收口与 v1.0.0 就绪门禁
 
 - **版本一致性**：`pyproject.toml`、`forge_agent/__init__.py`、`desktop/package.json`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`uv.lock`（仅 `forge-agent` 包）全部同步为 `0.70.0`；README 徽章与架构文档当前版本同步更新。
-- **发布就绪门禁**：新增 `scripts/verify_v70_release.py`（零 LLM、零外呼、纯标准库），实跑 `--expected-version 0.70.0 --check-collect` 得 **`SUMMARY: 49 passed / 0 failed`**，退出码 0；覆盖版本一致性、关键交付文件、文档卫生、改动/新增文件凭据扫描（`.env` 真实值、`sk-`、`ghp_`、`AKIA`、私钥块、双大括号均 0 命中）与 live 收集 `154/522（368 deselected）`。
+- **发布就绪门禁**：新增 `scripts/verify_v70_release.py`（零 LLM、零外呼、纯标准库），实跑 `--expected-version 0.70.0 --check-collect` 得 **`SUMMARY: 103 passed / 0 failed`**，退出码 0；覆盖版本一致性、关键交付文件、文档卫生、改动/新增文件凭据扫描（`.env` 真实值、`sk-`、`ghp_`、`AKIA`、私钥块、双大括号均 0 命中）与 live 收集 `154/522（368 deselected）`。
 - **真 API 回归**：在 v0.69.0 提交树复验 `tests/test_live_api_v68_audit_auth_and_remote.py` 得 **`4 passed in 16.46s`**（无 429、无重试）。
-- **发布就绪报告**：新增 [V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md)，汇总 v0.69 两项真实实验（Harbor 15 题 × 2 档、本地 6 题 × 2 臂定位）、v0.68 安全/接线审查结论、遗留限制（R1 154 题单次连续大通关未完成列为 v1.0.0 门禁；R2 哈希链尾部截断/重算固有观察；R3 `redaction.py` 自由文本通用 `token=`/`secret=` 观察；R4 Harbor `nginx-request-logging` 回归待定位；R5 定位对比样本较小；R6 未 push/未合并 main/未打 tag；R7 历史存量扫描仅登记）与复现命令。
+- **发布就绪报告**：新增 [V70_RELEASE_READINESS.md](V70_RELEASE_READINESS.md)，汇总 v0.69 两项真实实验（Harbor 15 题 × 2 档、本地 6 题 × 2 臂定位）与后续索引/安全加固复测结论、遗留限制（R1 154 题单次连续大通关未完成列为 v1.0.0 门禁；R2 哈希链尾部截断/重算固有观察；R3 `redaction.py` 自由文本通用 `token=`/`secret=` 观察；R4 Harbor `nginx-request-logging` 回归待定位；R5 定位对比样本较小；R6 未 push/未合并 main/未打 tag；R7 历史存量扫描仅登记）与复现命令。
 - **边界**：本版不新增 pytest 题目（题库保持 154/522），不执行 push、合并到 `main`、打 tag 或 v1.0.0 双端打包终验。
 
 ## 下一阶段规划（v1.0.0）
@@ -312,7 +312,7 @@
 - [x] **v0.67.0　持久化定时自治调度器与后台作业引擎（Scheduler）**（146 → 150 题真 API）
 - [x] **v0.68.0　企业级哈希链审计日志、Bearer 鉴权与远程守护模式**（150 → 154 题真 API）
 - [x] **v0.69.0　同题 Harness 消融实证与全量 154+ 题压测收口**（Harbor 15 题 × 2 档 + 本地 6 题 × 2 臂已完成；154 题单次连续大通关登记为 v1.0.0 门禁）
-- [x] **v0.70.0　发布前收口与 v1.0.0 就绪门禁**（版本 0.70.0、发布门禁 49 passed / 0 failed、V70_RELEASE_READINESS.md）
+- [x] **v0.70.0　发布前收口与 v1.0.0 就绪门禁**（版本 0.70.0、发布门禁 103 passed / 0 failed、V70_RELEASE_READINESS.md）
 - [ ] **v1.0.0　1.0 正式版发布、双端打包终验与公开基准白皮书**
 
 ## 进度维护

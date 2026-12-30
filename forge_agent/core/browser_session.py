@@ -709,6 +709,12 @@ class BrowserSession:
         # allowed until an approved click/fill interaction unlocks mutations.
         self._allow_mutations = False
 
+    @property
+    def busy_count(self) -> int:
+        """Active or queued manager operations for this session's key."""
+        counts = getattr(self._manager, "_busy_counts", {})
+        return int(counts.get(str(self.session_id), 0))
+
     # ------------------------------------------------------------------ helpers
     def _redact_record(self, text: str) -> str:
         cleaned, count = redact_secrets(text)
@@ -737,6 +743,24 @@ class BrowserSession:
             return
         bad_url = self._safe_url()
         self.blocked_requests += 1
+        raise _ActionError(
+            f"Blocked {action}: current page URL left the allowed local origin "
+            f"(origin_escape: {bad_url or 'unknown'})"
+        )
+
+    async def _assert_page_url_allowed_checked(self, action: str) -> None:
+        """Async escape check that also tears down the polluted context/page.
+
+        ``_assert_page_url_allowed`` stays a pure synchronous check for callers
+        that only need the boolean guard.  All browser action paths are async and
+        use this checked variant so an escaped page can never be reused and its
+        context/routes/listeners are closed before the failure is reported.
+        """
+        if self._page_url_allowed():
+            return
+        bad_url = self._safe_url()
+        self.blocked_requests += 1
+        await self._reset_after_escape()
         raise _ActionError(
             f"Blocked {action}: current page URL left the allowed local origin "
             f"(origin_escape: {bad_url or 'unknown'})"
@@ -1182,7 +1206,7 @@ class BrowserSession:
     async def _do_click(self, selector: str, timeout: int) -> dict[str, Any]:
         sel = self._validate_selector(selector)
         self._require_open()
-        self._assert_page_url_allowed("click")
+        await self._assert_page_url_allowed_checked("click")
         self._timeout_ms = timeout
         # Reached only after the approval layer allowed this interaction.
         self._allow_mutations = True
@@ -1204,7 +1228,7 @@ class BrowserSession:
     async def _do_fill(self, selector: str, text: str, timeout: int) -> dict[str, Any]:
         sel = self._validate_selector(selector)
         self._require_open()
-        self._assert_page_url_allowed("fill")
+        await self._assert_page_url_allowed_checked("fill")
         self._timeout_ms = timeout
         value = "" if text is None else str(text)
         if len(value) > 20000:
@@ -1222,12 +1246,13 @@ class BrowserSession:
 
     async def _do_snapshot(self, timeout: int) -> dict[str, Any]:
         self._require_open()
-        self._assert_page_url_allowed("snapshot")
+        await self._assert_page_url_allowed_checked("snapshot")
         self._timeout_ms = timeout
         try:
             raw_elements = await self.page.evaluate(_SNAPSHOT_JS)
         except Exception as exc:
             raise _ActionError(f"snapshot failed: {exc}") from exc
+        await self._assert_page_url_allowed_checked("snapshot")
         if not isinstance(raw_elements, list):
             raw_elements = []
         total = len(raw_elements)
@@ -1268,10 +1293,23 @@ class BrowserSession:
                 cleaned = self._redact_record(str(raw_val)[: limits[field]])
                 entry[field] = cleaned
             entry["disabled"] = bool(item.get("disabled", False))
-            if entry["value"] and (item.get("value_redacted") or self._is_sensitive_input(item)):
+            sensitive = bool(item.get("value_redacted") or self._is_sensitive_input(item))
+            masked_value = False
+            masked_text = False
+            if entry["value"] and sensitive:
                 if item.get("value_redacted") or not entry["value"].startswith("[REDACTED:"):
                     self.secrets_redacted_total += 1
                 entry["value"] = "[REDACTED:sensitive_input]"
+                masked_value = True
+            is_textbox_like = entry["tag"].lower() == "textarea" or (
+                entry["role"].lower() == "textbox" and entry["tag"].lower() != "button"
+            )
+            if sensitive and is_textbox_like and entry["text"]:
+                if not entry["text"].startswith("[REDACTED:"):
+                    self.secrets_redacted_total += 1
+                entry["text"] = "[REDACTED:sensitive_input]"
+                masked_text = True
+            if masked_value or masked_text:
                 masked_inputs += 1
             elements.append(entry)
 
@@ -1351,7 +1389,7 @@ class BrowserSession:
 
     async def _do_screenshot(self, timeout: int, full_page: bool) -> dict[str, Any]:
         self._require_open()
-        self._assert_page_url_allowed("screenshot")
+        await self._assert_page_url_allowed_checked("screenshot")
         ws = self.workspace_root
         key = str(self.session_id)
         with _SHOT_COUNTS_LOCK:
@@ -1390,16 +1428,18 @@ class BrowserSession:
                 f"{self.max_screenshot_bytes} bytes)",
             )
         width, height = _png_dimensions(raw)
+        # The page could have escaped while page.screenshot() was awaiting;
+        # tear down the polluted context before committing anything to disk.
+        if not self._page_url_allowed():
+            bad_url = self._safe_url()
+            self.blocked_requests += 1
+            await self._reset_after_escape()
+            return self._fail(
+                "screenshot",
+                "Blocked screenshot: current page URL left the allowed local origin "
+                f"(origin_escape: {bad_url or 'unknown'})",
+            )
         with _SHOT_COUNTS_LOCK:
-            # The page could have escaped while page.screenshot() was awaiting;
-            # re-check before committing anything to disk.
-            if not self._page_url_allowed():
-                self.blocked_requests += 1
-                return self._fail(
-                    "screenshot",
-                    "Blocked screenshot: current page URL left the allowed local origin "
-                    f"(origin_escape: {self._safe_url() or 'unknown'})",
-                )
             shots_dir, dir_error = _prepare_browser_shots_dir(ws)
             if shots_dir is None:
                 return self._fail(
@@ -1520,6 +1560,8 @@ class BrowserSessionManager:
         self.network_limit = max(1, int(network_limit))
         self._sessions: dict[str, BrowserSession] = {}
         self._key_locks: dict[str, asyncio.Lock] = {}
+        self._busy_counts: dict[str, int] = {}
+        self._state_lock = threading.RLock()
         self._global_lock: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._playwright: Any = None
@@ -1535,8 +1577,10 @@ class BrowserSessionManager:
         if self._loop is not loop:
             self._loop = loop
             self._global_lock = asyncio.Lock()
-            self._key_locks = {}
-            self._sessions = {}
+            with self._state_lock:
+                self._key_locks = {}
+                self._busy_counts = {}
+                self._sessions = {}
             self._reaper_task = None
         return loop
 
@@ -1545,8 +1589,10 @@ class BrowserSessionManager:
         self._playwright = None
         self._browser = None
         self._driver_job = None
-        self._sessions = {}
-        self._key_locks = {}
+        with self._state_lock:
+            self._sessions = {}
+            self._key_locks = {}
+            self._busy_counts = {}
         self._reaper_task = None
         self._loop = None
         self._global_lock = None
@@ -1561,14 +1607,39 @@ class BrowserSessionManager:
             _force_kill_sync(proc, descendants)
 
     def _get_session_lock(self, key: str) -> asyncio.Lock:
-        lock = self._key_locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._key_locks[key] = lock
-        return lock
+        with self._state_lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def _busy_enter(self, key: str) -> None:
+        """Mark ``key`` busy before any await so queued operations are counted."""
+        with self._state_lock:
+            self._busy_counts[key] = int(self._busy_counts.get(key, 0)) + 1
+
+    def _busy_exit(self, key: str) -> None:
+        """Release one busy lease; counts never go negative."""
+        with self._state_lock:
+            current = int(self._busy_counts.get(key, 0))
+            if current <= 1:
+                self._busy_counts.pop(key, None)
+            else:
+                self._busy_counts[key] = current - 1
 
     def _prune_key_lock(self, key: str) -> None:
-        if key not in self._sessions:
+        """Remove an idle key lock only when no operation/close is in flight.
+
+        The busy count includes requests waiting to acquire the key lock, so a
+        finishing holder must not delete the lock underneath its waiters.
+        """
+        with self._state_lock:
+            if int(self._busy_counts.get(key, 0)) > 0:
+                return
+            session = self._sessions.get(key)
+            if session is not None and not bool(getattr(session, "closed", False)):
+                return
             lock = self._key_locks.get(key)
             if lock is not None and not lock.locked():
                 self._key_locks.pop(key, None)
@@ -1701,17 +1772,24 @@ class BrowserSessionManager:
 
     async def _evict_locked(self, keep_key: str) -> None:
         while len(self._sessions) >= self.max_browser_contexts:
-            candidates = [
-                (session.last_used_at, key)
-                for key, session in self._sessions.items()
-                if key != keep_key
-            ]
+            candidates: list[tuple[float, str]] = []
+            with self._state_lock:
+                for key, session in self._sessions.items():
+                    if key == keep_key:
+                        continue
+                    if int(self._busy_counts.get(key, 0)) > 0:
+                        continue
+                    key_lock = self._key_locks.get(key)
+                    if key_lock is not None and key_lock.locked():
+                        continue
+                    candidates.append((session.last_used_at, key))
             if not candidates:
                 break
             _, victim_key = min(candidates)
             victim = self._sessions.pop(victim_key, None)
             if victim is not None:
                 cancelled = await _await_cleanup(victim.close())
+                self._prune_key_lock(victim_key)
                 if cancelled:
                     raise asyncio.CancelledError()
 
@@ -1743,6 +1821,7 @@ class BrowserSessionManager:
                 self._browser is not None or self._playwright is not None
             ):
                 await _await_cleanup(self._shutdown_browser_locked())
+        self._prune_key_lock(key)
 
     async def _create_session(self, key: str, ws: Path) -> BrowserSession:
         lock = self._global_lock
@@ -1826,15 +1905,22 @@ class BrowserSessionManager:
         if lock is None:
             return 0
         now = time.monotonic()
-        expired: list[BrowserSession] = []
+        expired: list[tuple[str, BrowserSession]] = []
         async with lock:
-            for key, session in list(self._sessions.items()):
-                if now - session.last_used_at >= self.idle_ttl_s:
-                    self._sessions.pop(key, None)
-                    expired.append(session)
+            with self._state_lock:
+                for key, session in list(self._sessions.items()):
+                    if int(self._busy_counts.get(key, 0)) > 0:
+                        continue
+                    key_lock = self._key_locks.get(key)
+                    if key_lock is not None and key_lock.locked():
+                        continue
+                    if now - session.last_used_at >= self.idle_ttl_s:
+                        self._sessions.pop(key, None)
+                        expired.append((key, session))
         pending_cancel: BaseException | None = None
-        for session in expired:
+        for key, session in expired:
             cancelled = await _await_cleanup(session.close())
+            self._prune_key_lock(key)
             if cancelled and pending_cancel is None:
                 pending_cancel = asyncio.CancelledError()
         try:
@@ -1877,17 +1963,18 @@ class BrowserSessionManager:
             validate_local_url(url)
         if action == "close":
             return await self._close_with_info(key)
-        ws = Path(workspace_root).expanduser()
+        self._busy_enter(key)
         try:
-            ws = ws.resolve(strict=True)
-        except OSError as exc:
-            raise BrowserPolicyError(f"workspace_root is not accessible: {ws}") from exc
-        if not ws.is_dir():
-            raise BrowserPolicyError("workspace_root must be a directory")
-        await self.reap_idle()
-        lock = self._get_session_lock(key)
-        session: BrowserSession | None = None
-        try:
+            ws = Path(workspace_root).expanduser()
+            try:
+                ws = ws.resolve(strict=True)
+            except OSError as exc:
+                raise BrowserPolicyError(f"workspace_root is not accessible: {ws}") from exc
+            if not ws.is_dir():
+                raise BrowserPolicyError("workspace_root must be a directory")
+            await self.reap_idle()
+            lock = self._get_session_lock(key)
+            session: BrowserSession | None = None
             async with lock:
                 try:
                     session = self._sessions.get(key)
@@ -1913,6 +2000,10 @@ class BrowserSessionManager:
                         timeout_ms=timeout_ms,
                         full_page=full_page,
                     )
+                    if session.closed:
+                        # An origin escape resets the context/page during dispatch;
+                        # drop the closed session and stop an idle browser now.
+                        await self._cleanup_session_locked(key, session)
                     return result
                 except BaseException:
                     # Includes asyncio.CancelledError (wait_for timeout / task.cancel):
@@ -1921,34 +2012,40 @@ class BrowserSessionManager:
                     await self._cleanup_session_locked(key, session)
                     raise
         finally:
+            self._busy_exit(key)
             self._prune_key_lock(key)
 
     async def _close_with_info(self, key: str) -> dict[str, Any]:
-        lock = self._get_session_lock(key)
+        self._ensure_loop()
+        self._busy_enter(key)
         total = 0
         blocked = 0
         closed = False
         cancelled = False
-        async with lock:
-            global_lock = self._global_lock
-            session: BrowserSession | None = None
-            if global_lock is not None:
-                async with global_lock:
-                    session = self._sessions.pop(key, None)
-            if session is not None:
-                total = session.secrets_redacted_total
-                blocked = session.blocked_requests
-                cancelled = await _await_cleanup(session.close()) or cancelled
-                closed = True
-            if global_lock is not None:
-                async with global_lock:
-                    if not self._sessions and (
-                        self._browser is not None or self._playwright is not None
-                    ):
-                        cancelled = (
-                            await _await_cleanup(self._shutdown_browser_locked()) or cancelled
-                        )
-        self._prune_key_lock(key)
+        try:
+            lock = self._get_session_lock(key)
+            async with lock:
+                global_lock = self._global_lock
+                session: BrowserSession | None = None
+                if global_lock is not None:
+                    async with global_lock:
+                        session = self._sessions.pop(key, None)
+                if session is not None:
+                    total = session.secrets_redacted_total
+                    blocked = session.blocked_requests
+                    cancelled = await _await_cleanup(session.close()) or cancelled
+                    closed = True
+                if global_lock is not None:
+                    async with global_lock:
+                        if not self._sessions and (
+                            self._browser is not None or self._playwright is not None
+                        ):
+                            cancelled = (
+                                await _await_cleanup(self._shutdown_browser_locked()) or cancelled
+                            )
+        finally:
+            self._busy_exit(key)
+            self._prune_key_lock(key)
         if cancelled:
             raise asyncio.CancelledError()
         return {
@@ -1972,25 +2069,29 @@ class BrowserSessionManager:
             self._abandon_previous_loop_sync()
             return False
         key = str(session_key or "default")
-        lock = self._get_session_lock(key)
+        self._busy_enter(key)
         session: BrowserSession | None = None
         cancelled = False
-        async with lock:
-            global_lock = self._global_lock
-            if global_lock is not None:
-                async with global_lock:
-                    session = self._sessions.pop(key, None)
-            if session is not None:
-                cancelled = await _await_cleanup(session.close()) or cancelled
-            if global_lock is not None:
-                async with global_lock:
-                    if not self._sessions and (
-                        self._browser is not None or self._playwright is not None
-                    ):
-                        cancelled = (
-                            await _await_cleanup(self._shutdown_browser_locked()) or cancelled
-                        )
-        self._prune_key_lock(key)
+        try:
+            lock = self._get_session_lock(key)
+            async with lock:
+                global_lock = self._global_lock
+                if global_lock is not None:
+                    async with global_lock:
+                        session = self._sessions.pop(key, None)
+                if session is not None:
+                    cancelled = await _await_cleanup(session.close()) or cancelled
+                if global_lock is not None:
+                    async with global_lock:
+                        if not self._sessions and (
+                            self._browser is not None or self._playwright is not None
+                        ):
+                            cancelled = (
+                                await _await_cleanup(self._shutdown_browser_locked()) or cancelled
+                            )
+        finally:
+            self._busy_exit(key)
+            self._prune_key_lock(key)
         if cancelled:
             raise asyncio.CancelledError()
         return session is not None
@@ -2022,11 +2123,22 @@ class BrowserSessionManager:
                 async with lock:
                     sessions = list(self._sessions.values())
                     self._sessions.clear()
-                    self._key_locks.clear()
                     for session in sessions:
                         cancelled = (
                             await _await_cleanup(session.close()) or cancelled
                         )
+                    with self._state_lock:
+                        # All old sessions are closed now.  Keep locks that still
+                        # have active/queued operations; their own finally blocks
+                        # prune them once busy_count reaches zero.
+                        for key in list(self._key_locks):
+                            if int(self._busy_counts.get(key, 0)) == 0:
+                                self._key_locks.pop(key, None)
+                        self._busy_counts = {
+                            key: count
+                            for key, count in self._busy_counts.items()
+                            if int(count) > 0
+                        }
                     cancelled = (
                         await _await_cleanup(self._shutdown_browser_locked()) or cancelled
                     )

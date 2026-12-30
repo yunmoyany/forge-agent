@@ -2125,8 +2125,15 @@ def _schedule_runtime() -> Any:
     from forge_agent.core.scheduler import JobScheduler
 
     cfg = get_settings()
+    llm_cfg = RuntimeLLMConfig(cfg)
     store = SessionStore(cfg.resolved_db_path())
-    return JobScheduler(store, settings=cfg)
+    return JobScheduler(
+        store,
+        settings=cfg,
+        default_workspace=str(
+            llm_cfg.default_workspace or get_default_workspace() or os.getcwd()
+        ),
+    )
 
 
 def _schedule_fail(error: BaseException | str) -> NoReturn:
