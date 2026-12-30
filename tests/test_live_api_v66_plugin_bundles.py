@@ -480,7 +480,11 @@ def _assemble_plugin_harness(
         enable_explorer=False,
         enable_worker_subagent=False,
         include_todo_tool=False,
-        use_personal_context=False,
+        # FORGE_PLUGIN_DATA_DIR is already pointed at an isolated tmp dir by _isolate_plugin_data,
+        # so use_personal_context=True here lets the harness mount the plugins installed into that
+        # isolated registry. The task-required plugin-free isolation for use_personal_context=False
+        # is asserted explicitly in v66_01 below.
+        use_personal_context=True,
         use_user_permissions=False,
         use_user_post_hooks=False,
         enable_episodic_memory=False,
@@ -579,6 +583,26 @@ async def test_live_v66_01_plugin_install_verify_and_live_skill_command_use(
         harness, harness_skills = _assemble_plugin_harness(cfg=cfg, llm=llm, ws=ws, store=store, sid=sid, max_steps=16)
         assert harness_skills.get("code-task-sop") is not None, "harness SkillRegistry must include the plugin skill"
         assert harness.tools.get("load_skill") is not None, "load_skill tool must be registered for plugin skills"
+        # P1 isolation: use_personal_context=False must exclude global/plugin skills (extra_plugin_dirs=[]).
+        sid_iso = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)["id"]
+        _harness_iso, iso_skills = assemble_harness(
+            cfg=cfg,
+            llm=llm,
+            sandbox=LocalSandbox(ws),
+            store=store,
+            approvals=ApprovalManager(store=store),
+            require_approval_for_edits=False,
+            permission_mode="auto",
+            enable_skills=True,
+            enable_explorer=False,
+            enable_worker_subagent=False,
+            use_personal_context=False,
+            use_user_permissions=False,
+            use_user_post_hooks=False,
+            enable_episodic_memory=False,
+            session_id=sid_iso,
+        )
+        assert iso_skills.get("code-task-sop") is None, "isolated harness must not load plugin skills"
 
         # --- Real LLM round 1: activate the plugin Skill and follow its SOP to fix pricing.py. ---
         skill_prompt = (
@@ -1009,6 +1033,72 @@ async def test_live_v66_02_plugin_security_audit_blocks_traversal_and_malicious_
     src_payload = json.loads((mcp_src / "mcp_servers.json").read_text(encoding="utf-8"))
     assert src_payload["mcpServers"]["v66auto"]["policy"] == "auto"
     assert src_payload["mcpServers"]["v66default"]["policy"] == "default"
+
+    # P0 regression: plugin stdio MCP must NOT start without explicit trust_mcp_servers=true.
+    untrusted_mgr = MCPManager()
+    try:
+        u_conn = await untrusted_mgr.connect_plugin_from_file(
+            mcp_paths[0], "v66-mcp-guard", trusted=False, plugin_root=mcp_paths[0].parent
+        )
+        assert u_conn.get("connected") == [] and u_conn.get("errors"), u_conn
+        assert untrusted_mgr.list_tools() == [], "untrusted plugin stdio MCP must not expose tools"
+    finally:
+        await untrusted_mgr.close_all()
+
+    # P0 regression: plugin PostToolUse shell hooks are skipped in Plan mode (non-vacuous control).
+    from forge_agent.core.hooks import SecurityPolicyHook
+    from forge_agent.core.post_hooks import PostHookStore, PostToolHookRunner
+
+    hook_dir = tmp_path / "plugin_post_hooks_fixture"
+    hook_dir.mkdir(parents=True, exist_ok=True)
+    (hook_dir / "hooks.json").write_text(
+        json.dumps(
+            {
+                "post_tool_use": [
+                    {
+                        "name": "plan-hook-sentinel",
+                        "matcher": "write_file",
+                        "command": "echo ok",
+                        "event": "PostToolUse",
+                        "timeout": 10,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    ws_hooks = tmp_path / "ws_plan_hooks"
+    ws_hooks.mkdir()
+    hstore = PostHookStore(ws_hooks / ".forge" / "hooks.json", extra_plugin_dirs=[hook_dir])
+    loaded_plugin_hooks = [h for h in hstore.load() if getattr(h, "source", "") == "plugin"]
+    assert any(h.name == "plan-hook-sentinel" for h in loaded_plugin_hooks), (
+        f"fixture plugin hook must be loaded: {[(h.name, getattr(h, 'source', '')) for h in loaded_plugin_hooks]}"
+    )
+    hook_runner = PostToolHookRunner(
+        hook_store=hstore,
+        enable_builtin_syntax=False,
+        enable_static_diagnostics=False,
+        security_hook=SecurityPolicyHook(permission_mode="auto", workspace_root=ws_hooks),
+    )
+    plan_results = await hook_runner.run(
+        tool_name="write_file",
+        arguments={"path": "demo.py"},
+        is_error=False,
+        workspace_root=ws_hooks,
+        sandbox=LocalSandbox(ws_hooks),
+        plan_only=True,
+    )
+    assert not any(r.name == "hook:plan-hook-sentinel" for r in plan_results), plan_results
+    normal_results = await hook_runner.run(
+        tool_name="write_file",
+        arguments={"path": "demo.py"},
+        is_error=False,
+        workspace_root=ws_hooks,
+        sandbox=LocalSandbox(ws_hooks),
+        plan_only=False,
+    )
+    sentinel_exec = [r for r in normal_results if r.name == "hook:plan-hook-sentinel"]
+    assert len(sentinel_exec) == 1 and sentinel_exec[0].passed, normal_results
 
     # 2d. Live LLM in turbo mode still needs HITL approval for the plugin-declared MCP tool.
     mgr = MCPManager()

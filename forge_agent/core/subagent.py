@@ -809,7 +809,11 @@ class ExplorerSubagent:
             run_id=parent_ctx.run_id if parent_ctx else sub_id,
             deny_data_dirs=self.deny_data_dirs,
             allow_container_secrets=self.allow_container_secrets,
-            lsp_manager=self.lsp_manager,
+            lsp_manager=(
+                self.lsp_manager
+                if self.lsp_manager is not None
+                else getattr(parent_ctx, "lsp_manager", None)
+            ),
         )
 
         try:
@@ -1284,6 +1288,7 @@ class WorkerSubagent:
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
         allow_container_secrets: bool = False,
         permission_mode: str = "auto",
+        lsp_manager: Any = None,
     ) -> None:
         self.llm = llm
         self.sandbox = sandbox
@@ -1295,6 +1300,7 @@ class WorkerSubagent:
         self.permission_store = permission_store
         self.extra_deny_data_dirs = tuple(Path(p) for p in (deny_data_dirs or ()))
         self.allow_container_secrets = bool(allow_container_secrets)
+        self.lsp_manager = lsp_manager
         self.permission_mode = (
             permission_mode
             if permission_mode in {"strict", "default", "auto", "turbo"}
@@ -1606,6 +1612,11 @@ class WorkerSubagent:
                 file_fingerprints=worker_fingerprints,
                 deny_data_dirs=effective_worker_deny_dirs,
                 allow_container_secrets=self.allow_container_secrets,
+                lsp_manager=(
+                    self.lsp_manager
+                    if self.lsp_manager is not None
+                    else getattr(parent_ctx, "lsp_manager", None)
+                ),
             )
 
             for step in range(1, self.max_steps + 1):
@@ -1848,6 +1859,7 @@ def build_worker_subagent_tool(
     deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     allow_container_secrets: bool = False,
     permission_mode: str = "auto",
+    lsp_manager: Any = None,
 ) -> Tool:
     """Expose `delegate_task` as a writable worker subagent tool (supports optional isolated Git Worktree)."""
 
@@ -1865,6 +1877,7 @@ def build_worker_subagent_tool(
         deny_data_dirs=deny_data_dirs,
         allow_container_secrets=allow_container_secrets,
         permission_mode=permission_mode,
+        lsp_manager=lsp_manager,
     )
 
     async def _delegate_task(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -1886,6 +1899,8 @@ def build_worker_subagent_tool(
         use_worktree = bool(args.get("use_worktree", False))
         branch_name = str(args.get("branch_name") or "").strip()
         retry_of = str(args.get("retry_of") or "").strip()
+        if getattr(ctx, "lsp_manager", None) is not None:
+            worker.lsp_manager = ctx.lsp_manager
 
         res = await worker.execute_task(
             task=task,

@@ -2997,7 +2997,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         path: str = "",
     ) -> dict[str, Any]:
         ws = _resolve_workspace_dir(workspace)
-        report = await run_diagnostics(ws, rel_path=path.strip() or None, timeout=10.0)
+        report = await run_diagnostics(
+            ws,
+            rel_path=path.strip() or None,
+            timeout=10.0,
+            lsp_manager=get_lsp_manager(),
+            deny_data_dirs=(cfg.resolved_db_path().parent,),
+        )
         return {
             "workspace": str(ws),
             "available_providers": sorted(detect_available_providers().keys()),

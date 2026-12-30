@@ -647,6 +647,53 @@ async def _collect_lsp_items(
     return items, True
 
 
+def _diagnostic_path_is_denied(
+    rel_path: str,
+    resolved_path: Path,
+    ws: Path,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+) -> bool:
+    """Fail-closed secret + denied-data-dir filter shared by all diagnostic providers."""
+    try:
+        from forge_agent.core.hooks import matches_denied_secret_path
+
+        deny_tuple = tuple(
+            Path(p) for p in (deny_data_dirs or ()) if p is not None and str(p).strip()
+        )
+        if matches_denied_secret_path(
+            rel_path,
+            resolved_path=resolved_path,
+            extra_deny_dirs=deny_tuple,
+            workspace_root=ws,
+        ):
+            return True
+    except Exception:
+        return True
+    return False
+
+
+def _diagnostic_item_is_denied(
+    file_label: str,
+    ws: Path,
+    deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
+) -> bool:
+    raw = str(file_label or "").strip()
+    if not raw:
+        return False
+    try:
+        path = Path(raw)
+        if not path.is_absolute():
+            path = ws / path
+        resolved = path.resolve()
+        try:
+            rel = resolved.relative_to(ws).as_posix()
+        except ValueError:
+            rel = raw
+        return _diagnostic_path_is_denied(rel, resolved, ws, deny_data_dirs)
+    except Exception:
+        return True
+
+
 async def run_diagnostics(
     workspace_root: Path,
     rel_path: str | None = None,
@@ -676,6 +723,13 @@ async def run_diagnostics(
                 target=target_label,
                 providers_used=["ast"],
                 items=[DiagnosticItem(target_label, 1, 1, "error", "PATH", str(exc), "ast")],
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+            )
+        if _diagnostic_path_is_denied(rel_path.strip(), candidate, ws, deny_data_dirs):
+            return DiagnosticReport(
+                target=target_label,
+                providers_used=[],
+                items=[],
                 latency_ms=int((time.perf_counter() - t0) * 1000),
             )
         if candidate.is_file():
@@ -739,6 +793,13 @@ async def run_diagnostics(
         for rel, fp in iter_workspace_files(ws, base=target_dir):
             if fp.suffix.lower() != ".py":
                 continue
+            try:
+                resolved_fp = fp.resolve()
+                resolved_fp.relative_to(ws)
+            except (OSError, ValueError):
+                continue
+            if _diagnostic_path_is_denied(rel, resolved_fp, ws, deny_data_dirs):
+                continue
             if py_checked >= 300:
                 files_capped = True
                 break
@@ -777,12 +838,19 @@ async def run_diagnostics(
                         providers_used.append(pname)
                         if target_file is not None and pname == "tsc":
                             found_items = [d for d in found_items if d.file == target_label]
+                        found_items = [
+                            d
+                            for d in found_items
+                            if not _diagnostic_item_is_denied(d.file, ws, deny_data_dirs)
+                        ]
                         items.extend(found_items)
 
     # Deduplicate overlapping diagnostics on same (file, line, code/message)
     deduped: list[DiagnosticItem] = []
     seen: set[tuple[str, int, str]] = set()
     for d in items:
+        if _diagnostic_item_is_denied(d.file, ws, deny_data_dirs):
+            continue
         key = (d.file, d.line, d.message.lower())
         if key in seen:
             continue
@@ -970,6 +1038,8 @@ async def run_fast_file_diagnostics(
             [DiagnosticItem(label, 1, 1, "error", "PATH", str(exc), "ast")], ["ast"]
         )
     rel_norm = target.relative_to(ws).as_posix() if target.is_relative_to(ws) else label
+    if _diagnostic_path_is_denied(label, target, ws, deny_data_dirs):
+        return _finish([], [])
     if not target.is_file():
         return _finish(
             [DiagnosticItem(rel_norm, 1, 1, "error", "NOT_FOUND", f"File '{rel_norm}' does not exist.", "ast")],

@@ -899,8 +899,9 @@ async def test_live_v65_02_live_frontend_console_and_network_debug_fix(
                         f"(served by the page at {base_url}/app.js). Debug and fix it end-to-end with tools:\n"
                         f"1. Call browser_inspect with action='open' and url='{url}'.\n"
                         "2. Call browser_inspect with action='click' and selector='#load-btn'.\n"
-                        "3. Call browser_inspect with action='console' and action='network' to read the errors "
-                        "(expect a failed 404 request and a TypeError).\n"
+                        "3. Immediately after the FIRST click (and BEFORE editing app.js), call browser_inspect "
+                        "with action='console' and then action='network' to read the errors "
+                        "(expect a failed 404 request and a pageerror/TypeError). Do not edit app.js before both reads.\n"
                         "4. Read app.js, locate the wrong API endpoint, and fix the workspace file app.js with "
                         "edit_file or write_file.\n"
                         "5. Re-verify in the browser: call browser_inspect with action='open' and the same url AGAIN, "
@@ -1019,6 +1020,7 @@ async def test_live_v65_02_live_frontend_console_and_network_debug_fix(
 # Synthetic, non-functional credential-shaped strings that must trigger `redact_secrets()`.
 _SYNTH_SK = ("sk-" + "v65fixture-synthetic00000000000000000000")
 _SYNTH_ENV_SECRET = "SYNTHETIC_V65_ENV_SECRET_VALUE_9911"
+_SYNTH_INPUT_SECRET = "{{SECRET_qsz24twg}}"
 _SYNTH_ENV_LINE = f"api_key={_SYNTH_ENV_SECRET}"
 _SYNTH_BEARER_VALUE = "v65fixturebearer0123456789abcdef"
 _SYNTH_BEARER = f"Bearer {_SYNTH_BEARER_VALUE}"
@@ -1030,6 +1032,13 @@ _SECRET_INDEX_HTML = """<!doctype html>
 <html><head><meta charset="utf-8"><title>Redaction Fixture</title><link rel="icon" href="data:,"></head>
 <body><h1>Redaction Fixture</h1><div id="out">pending</div><script src="/app.js"></script></body></html>
 """
+
+_SECRET_INDEX_HTML = _SECRET_INDEX_HTML.replace(
+    '<div id="out">pending</div>',
+    '<div id="out">pending</div><input type="text" name="api_key" id="api_key_input" placeholder="Enter API key" value="'
+    + _SYNTH_INPUT_SECRET
+    + '" />',
+)
 
 _SECRET_APP_JS = """async function main() {
   document.cookie = 'forge_session=SYNTHETIC_COOKIE_VALUE_7788; path=/';
@@ -1109,6 +1118,19 @@ async def test_live_v65_03_browser_redaction_and_header_scrubbing(
         assert count >= 1, f"fixture is not credential-shaped for redact_secrets: {sample[:24]}..."
         assert "[REDACTED:" in redacted, redacted
     assert _SYNTH_SK not in redact_secrets(_SYNTH_SK)[0]
+    # Wave 3 P1: header/basic/cookie/query-token/truncated-PEM redaction rules.
+    extra_redact_cases = [
+        ("X-Api-Key: " + _SYNTH_INPUT_SECRET + "x", _SYNTH_INPUT_SECRET),
+        ("x-api-key: " + _SYNTH_INPUT_SECRET + "y", _SYNTH_INPUT_SECRET),
+        ("Authorization: Basic " + "dXNlcjpwYXNzd29yZDEyMzQ1Njc4", "dXNlcjpwYXNzd29yZDEyMzQ1Njc4"),
+        ("Cookie: session=" + "V65CookieSecret999888777", "V65CookieSecret999888777"),
+        ("https://127.0.0.1:8000/cb?token=" + _SYNTH_INPUT_SECRET + "q", _SYNTH_INPUT_SECRET + "q"),
+        ("-----BEGIN " + "PRIVATE KEY-----\n" + "V65TRUNCATEDPEMATERIAL1234567890", "V65TRUNCATEDPEMATERIAL1234567890"),
+    ]
+    for sample_text, secret_part in extra_redact_cases:
+        red_out, red_n = redact_secrets(sample_text)
+        assert red_n >= 1 and "[REDACTED" in red_out, (sample_text[:24], red_out)
+        assert secret_part not in red_out, (sample_text[:24], red_out)
 
     ws = tmp_path / "ws03"
     ws.mkdir()
@@ -1195,6 +1217,17 @@ async def test_live_v65_03_browser_redaction_and_header_scrubbing(
             r_snapshot = await reg.execute("browser_inspect", {"action": "snapshot"}, ctx)
             assert not r_snapshot.is_error, r_snapshot.output[:400]
             _assert_no_plaintext(r_snapshot.output, "snapshot tool output")
+            assert _SYNTH_INPUT_SECRET not in r_snapshot.output, "sensitive input leaked into snapshot output"
+            snap_data = _browser_json(r_snapshot.output)
+            input_entries = [
+                e for e in (snap_data.get("elements") or [])
+                if isinstance(e, dict) and e.get("id") == "api_key_input"
+            ]
+            assert len(input_entries) == 1, snap_data.get("elements")
+            masked_val = str(input_entries[0].get("value") or "")
+            assert (not masked_val) or ("REDACTED" in masked_val), (
+                f"sensitive input value must be masked, got {masked_val!r}"
+            )
 
             redaction_counts = [
                 int(res.metadata.get("secrets_redacted") or 0)

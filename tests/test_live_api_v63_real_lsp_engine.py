@@ -749,27 +749,41 @@ async def test_live_v63_04_lsp_rest_endpoints_and_real_installed_server_probe(
             )
             assert r_hover2.status_code == 200 and r_hover2.json()["backend"] == "lsp", r_hover2.text
 
-        # Real cloud LLM reviews code using the probe result + live LSP hover.
+            r_diag = await client.get(
+                "/api/workspace/diagnostics",
+                params={"workspace": str(ws), "path": ".env"},
+            )
+            assert r_diag.status_code in (200, 403), r_diag.text
+            assert "z9k4m1wq" not in r_diag.text, r_diag.text[:300]
+
+        # Real cloud LLM must discover the signature through its own tool calls (no answer pasted in prompt).
         sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
         harness = _assemble(live_llm_config, cfg, store, ws, llm, sess["id"], max_steps=10)
-        probe_summary = json.dumps({"servers": data["servers"]}, ensure_ascii=False)
         res = await asyncio.wait_for(
             harness.run(
                 session_id=sess["id"],
                 user_input=(
-                    "Workspace LSP probe result: "
-                    + probe_summary
-                    + "\nUse `code_symbols` with mode='hover', path='pricing.py', line=1, column=5, symbol='compute_total' "
-                    "to review the function. Then answer: (1) which LSP language was detected and is running, "
-                    "(2) the exact function signature, (3) whether tax_rate is applied in the return expression."
+                    "Inspect this workspace's Python code using your tools (do not guess). "
+                    "You MUST call `code_symbols` with mode='hover', path='pricing.py', line=1, column=5 "
+                    "to query live LSP hover, and may also call `code_symbols` or read_file to understand usage. "
+                    "Then answer concisely: (1) the exact function signature of compute_total including parameter "
+                    "types, (2) whether tax_rate is used in the return calculation."
                 ),
                 inline_approval_resolver=_auto_ok,
             ),
             timeout=180.0,
         )
         assert res.status == "completed", res
+        traces = store.get_traces(sess["id"])
+        tool_names = [str(t.get("name") or "") for t in traces if t.get("kind") == "tool"]
+        assert "code_symbols" in tool_names, f"model must really invoke code_symbols, got tools={tool_names}"
+        tool_outputs = [
+            str(m.get("content") or "")
+            for m in store.get_messages(sess["id"])
+            if m.get("role") == "tool"
+        ]
+        assert any("list[int]" in t and "float" in t for t in tool_outputs), tool_outputs[:3]
         ans = res.final_answer or ""
-        assert "python" in ans.lower(), ans
         assert "compute_total" in ans and "list[int]" in ans and "float" in ans and "tax_rate" in ans, ans
         assert ("sk-" + "ant-api03-V63FAKEsecretTOKEN1234567890abcd") not in ans
     finally:

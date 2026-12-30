@@ -330,6 +330,7 @@ class ParallelWorkerOrchestrator:
         permission_store: Any = None,
         deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
         allow_container_secrets: bool = False,
+        lsp_manager: Any = None,
     ) -> None:
         self.llm = llm
         self.reviewer_llm = reviewer_llm or llm
@@ -339,6 +340,7 @@ class ParallelWorkerOrchestrator:
         self.permission_store = permission_store
         self.deny_data_dirs = tuple(Path(p) for p in (deny_data_dirs or ()))
         self.allow_container_secrets = bool(allow_container_secrets)
+        self.lsp_manager = lsp_manager
         self.max_steps = max_steps
         self.max_concurrency = max(1, min(6, int(max_concurrency)))
         self.tool_output_max_chars = tool_output_max_chars
@@ -390,6 +392,9 @@ class ParallelWorkerOrchestrator:
                 session_id=eff_session_id,
                 run_id=eff_run_id,
                 record_usage=_record_worker_usage if can_record else None,
+                deny_data_dirs=self.deny_data_dirs,
+                allow_container_secrets=self.allow_container_secrets,
+                lsp_manager=self.lsp_manager,
             )
         elif parent_ctx is not None and parent_ctx.record_usage is None and can_record:
             from dataclasses import replace as _dc_replace
@@ -397,6 +402,11 @@ class ParallelWorkerOrchestrator:
             parent_ctx = _dc_replace(parent_ctx, record_usage=_record_worker_usage)
 
         outcomes_by_id: dict[str, ParallelWorkerOutcome] = {}
+        effective_lsp_manager = (
+            self.lsp_manager
+            if self.lsp_manager is not None
+            else getattr(parent_ctx, "lsp_manager", None)
+        )
 
         async def _run_one(item: ParallelWorkerTask) -> ParallelWorkerOutcome:
             # Skip if any upstream dependency failed
@@ -443,6 +453,7 @@ class ParallelWorkerOrchestrator:
                     permission_store=self.permission_store,
                     deny_data_dirs=self.deny_data_dirs,
                     allow_container_secrets=self.allow_container_secrets,
+                    lsp_manager=effective_lsp_manager,
                 )
                 raw_branch = item.branch_name.strip() or f"{batch_id}-{item.id}"
                 branch = _normalize_worktree_slug(raw_branch, max_len=49)
@@ -529,6 +540,7 @@ class ParallelWorkerOrchestrator:
                         permission_store=self.permission_store,
                         deny_data_dirs=self.deny_data_dirs,
                         allow_container_secrets=self.allow_container_secrets,
+                        lsp_manager=effective_lsp_manager,
                     )
                     async with sem:
                         rep = await reviewer.review(
@@ -578,6 +590,7 @@ def build_parallel_workers_tool(
     permission_store: Any = None,
     deny_data_dirs: tuple[Path, ...] | list[Path] | None = None,
     allow_container_secrets: bool = False,
+    lsp_manager: Any = None,
 ) -> Tool:
     """Expose `delegate_workers_parallel` for multi-worker isolated Git Worktree DAG execution."""
     orchestrator = ParallelWorkerOrchestrator(
@@ -595,6 +608,7 @@ def build_parallel_workers_tool(
         permission_store=permission_store,
         deny_data_dirs=deny_data_dirs,
         allow_container_secrets=allow_container_secrets,
+        lsp_manager=lsp_manager,
     )
 
     async def _run_parallel(args: dict[str, Any], ctx: ToolContext) -> ToolExecutionResult:
@@ -622,6 +636,8 @@ def build_parallel_workers_tool(
             )
 
         auto_review = bool(args.get("auto_review", False))
+        if getattr(ctx, "lsp_manager", None) is not None:
+            orchestrator.lsp_manager = ctx.lsp_manager
         try:
             report = await orchestrator.run_batch(
                 parsed_tasks,

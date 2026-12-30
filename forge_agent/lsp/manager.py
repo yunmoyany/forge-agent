@@ -8,6 +8,8 @@ import os
 import re
 import shutil
 import time
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]{0,119}$")
 _LSP_SUFFIXES = frozenset({".py", ".pyi", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs"})
+_BUSY_SLOT: ContextVar[object | None] = ContextVar("forge_lsp_busy_slot", default=None)
 
 
 def _ws_key(workspace_root: Path) -> str:
@@ -54,7 +57,7 @@ def _is_secret_path(
             )
         )
     except Exception:
-        return False
+        return True
 
 
 def _hover_contents_to_text(contents: Any) -> str:
@@ -85,6 +88,7 @@ class _ServerSlot:
     client: StdioLSPClient | None = None
     last_used_at: float = 0.0
     last_error: str = ""
+    busy_count: int = 0
 
 
 class LSPManager:
@@ -193,10 +197,12 @@ class LSPManager:
                 active.sort(key=lambda s: s.last_used_at or 0.0)
                 closed_any = False
                 for victim in active:
-                    if victim.lock.locked():
+                    if victim.busy_count > 0 or victim.lock.locked():
                         continue
                     # Non-blocking acquire: awaiting a busy victim's lock while holding `_evict_lock`
                     # could deadlock if that victim's in-flight request is itself inside `_ensure_client`.
+                    # `busy_count` marks slots with an active or queued request (including startup/
+                    # eviction), so we only acquire locks that are idle and already unlocked.
                     await victim.lock.acquire()
                     try:
                         if victim.client is not None and victim.client.is_alive():
@@ -232,33 +238,52 @@ class LSPManager:
         self._ensure_reaper()
         return client
 
-    async def _run_op(self, slot: _ServerSlot, operation: Any) -> Any:
-        allowed, retry_after = slot.breaker.allow_request()
-        if not allowed:
-            raise LSPUnavailableError(
-                f"LSP circuit breaker is open for {slot.spec.language} (retry in {retry_after:.1f}s)."
-            )
+    @asynccontextmanager
+    async def _slot_request(self, slot: _ServerSlot):
+        """Mark a request busy before queuing on `slot.lock`, and clear it on every exit path."""
+        slot.busy_count += 1
+        token = _BUSY_SLOT.set(slot)
         try:
-            client = await self._ensure_client(slot)
-            result = await operation(client)
-        except asyncio.CancelledError:
-            slot.breaker.release_probe()
-            raise
-        except LSPResponseError:
-            # A valid JSON-RPC error response proves the server is alive; close any half-open probe cleanly.
-            slot.breaker.record_success()
-            slot.last_used_at = time.monotonic()
-            raise
-        except Exception as exc:
-            slot.breaker.record_failure(f"{type(exc).__name__}: {exc}")
-            slot.last_error = f"{type(exc).__name__}: {exc}"
-            await self._close_slot_client(slot)
-            raise
-        else:
-            slot.breaker.record_success()
-            slot.last_used_at = time.monotonic()
-            slot.last_error = ""
-            return result
+            async with slot.lock:
+                yield
+        finally:
+            _BUSY_SLOT.reset(token)
+            slot.busy_count = max(0, slot.busy_count - 1)
+
+    async def _run_op(self, slot: _ServerSlot, operation: Any) -> Any:
+        counted_by_caller = _BUSY_SLOT.get() is slot
+        if not counted_by_caller:
+            slot.busy_count += 1
+        try:
+            allowed, retry_after = slot.breaker.allow_request()
+            if not allowed:
+                raise LSPUnavailableError(
+                    f"LSP circuit breaker is open for {slot.spec.language} (retry in {retry_after:.1f}s)."
+                )
+            try:
+                client = await self._ensure_client(slot)
+                result = await operation(client)
+            except asyncio.CancelledError:
+                slot.breaker.release_probe()
+                raise
+            except LSPResponseError:
+                # A valid JSON-RPC error response proves the server is alive; close any half-open probe cleanly.
+                slot.breaker.record_success()
+                slot.last_used_at = time.monotonic()
+                raise
+            except Exception as exc:
+                slot.breaker.record_failure(f"{type(exc).__name__}: {exc}")
+                slot.last_error = f"{type(exc).__name__}: {exc}"
+                await self._close_slot_client(slot)
+                raise
+            else:
+                slot.breaker.record_success()
+                slot.last_used_at = time.monotonic()
+                slot.last_error = ""
+                return result
+        finally:
+            if not counted_by_caller:
+                slot.busy_count = max(0, slot.busy_count - 1)
 
     def _ensure_reaper(self) -> None:
         if self._reaper_task is not None and not self._reaper_task.done():
@@ -280,15 +305,20 @@ class LSPManager:
                         continue
                     if now - slot.last_used_at < self.idle_ttl_s:
                         continue
-                    if slot.lock.locked():
+                    if slot.busy_count > 0 or slot.lock.locked():
                         continue
                     async with slot.lock:
                         if (
                             slot.client is not None
                             and slot.client.is_alive()
+                            and slot.busy_count == 0
                             and (time.monotonic() - slot.last_used_at) >= self.idle_ttl_s
                         ):
-                            await self._close_slot_client(slot)
+                            slot.busy_count += 1
+                            try:
+                                await self._close_slot_client(slot)
+                            finally:
+                                slot.busy_count = max(0, slot.busy_count - 1)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -391,8 +421,10 @@ class LSPManager:
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
         rel_norm = target.relative_to(ws_res).as_posix()
-        async with slot.lock:
-            raw = await self._run_op(slot, lambda c: self._sync_and_run(c, target, lambda cc: cc.hover(target, ln, col)))
+        async with self._slot_request(slot):
+            raw = await self._run_op(
+                slot, lambda c: self._sync_and_run(c, target, lambda cc: cc.hover(target, ln, col))
+            )
         if raw is None:
             return None
         text = _hover_contents_to_text(raw.get("contents"))
@@ -420,7 +452,7 @@ class LSPManager:
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
-        async with slot.lock:
+        async with self._slot_request(slot):
             raw = await self._run_op(
                 slot, lambda c: self._sync_and_run(c, target, lambda cc: cc.definition(target, ln, col))
             )
@@ -441,7 +473,7 @@ class LSPManager:
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
-        async with slot.lock:
+        async with self._slot_request(slot):
             raw = await self._run_op(
                 slot,
                 lambda c: self._sync_and_run(
@@ -468,7 +500,7 @@ class LSPManager:
         if not target.is_file():
             raise FileNotFoundError(f"File '{rel_path}' does not exist.")
         ws_res = Path(ws).resolve()
-        async with slot.lock:
+        async with self._slot_request(slot):
             raw = await self._run_op(
                 slot,
                 lambda c: self._sync_and_run(
@@ -572,7 +604,7 @@ class LSPManager:
                 return client.cached_diagnostics(target)
             return diags
 
-        async with slot.lock:
+        async with self._slot_request(slot):
             return await self._run_op(slot, _collect)
 
     def get_cached_workspace_diagnostics(
@@ -620,7 +652,7 @@ class LSPManager:
             return
         if slot.breaker.state == "open":
             return
-        async with slot.lock:
+        async with self._slot_request(slot):
             client = slot.client
             if client is None or not client.is_alive():
                 return
@@ -698,7 +730,7 @@ class LSPManager:
                 continue
             if lang is not None and slot.spec.language != lang:
                 continue
-            async with slot.lock:
+            async with self._slot_request(slot):
                 await self._close_slot_client(slot)
                 slot.breaker = MCPCircuitBreaker(threshold=self.breaker_threshold, cooldown_s=self.breaker_cooldown_s)
                 slot.last_error = ""
@@ -715,17 +747,33 @@ class LSPManager:
                 await asyncio.wait_for(asyncio.gather(reaper, return_exceptions=True), timeout=1.0)
             except Exception:
                 pass
+        # Snapshot clients without acquiring slot.lock: a wedged request may hold that lock
+        # forever, and shutdown must still close (or time out) every client promptly.
+        clients: list[StdioLSPClient] = []
         for slot in list(self._slots.values()):
-            async with slot.lock:
-                await self._close_slot_client(slot)
+            client = slot.client
+            slot.client = None
+            if client is not None:
+                clients.append(client)
+        self._slots.clear()
+
+        async def _close_one(client: StdioLSPClient) -> None:
+            try:
+                await asyncio.wait_for(client.close(), timeout=1.0)
+            except Exception:
+                pass
+
+        if clients:
+            await asyncio.gather(*(_close_one(c) for c in clients), return_exceptions=True)
         if self._bg_close_tasks:
             bg = list(self._bg_close_tasks)
             try:
-                await asyncio.wait_for(asyncio.gather(*bg, return_exceptions=True), timeout=2.0)
+                await asyncio.wait_for(asyncio.gather(*bg, return_exceptions=True), timeout=1.0)
             except Exception:
-                pass
+                for task in bg:
+                    if not task.done():
+                        task.cancel()
             self._bg_close_tasks.clear()
-        self._slots.clear()
 
 
 # ---------------------------------------------------------------------------

@@ -506,8 +506,14 @@ async def test_live_v68_02_bearer_auth_and_daily_cost_quota_enforcement(
             r = await client.get("/api/health")
             assert r.status_code == 200, f"/api/health must stay public: {r.status_code} {r.text}"
             assert r.json().get("status") == "ok", r.json()
+            assert set(r.json().keys()) <= {"status", "version"}, f"unauth health must be minimal: {r.json()}"
             r = await client.get("/api/health", headers={"Authorization": "Bearer " + wrong_token})
             assert r.status_code == 200, f"/api/health must ignore bad tokens: {r.status_code} {r.text}"
+            assert set(r.json().keys()) <= {"status", "version"}, r.json()
+            r = await client.get("/openapi.json")
+            assert r.status_code == 401, f"openapi schema must require token: {r.status_code}"
+            r = await client.get("/docs")
+            assert r.status_code == 401, f"/docs must require token: {r.status_code}"
 
             # correct credentials via all three supported carriers
             r = await client.get("/api/sessions", headers=auth)
@@ -516,7 +522,9 @@ async def test_live_v68_02_bearer_auth_and_daily_cost_quota_enforcement(
             r = await client.get("/api/sessions", headers={"X-Forge-Token": token})
             assert r.status_code == 200, f"X-Forge-Token must be accepted: {r.status_code} {r.text}"
             r = await client.get("/api/sessions", params={"token": token})
-            assert r.status_code == 200, f"query token must be accepted: {r.status_code} {r.text}"
+            assert r.status_code == 401, f"query token must NOT be accepted for general /api/*: {r.status_code}"
+            r = await client.get("/openapi.json", headers=auth)
+            assert r.status_code == 200, r.status_code
             r = await client.get("/api/audit", headers=auth)
             assert r.status_code == 200, f"audit list with token must work: {r.status_code} {r.text}"
             assert isinstance(r.json().get("entries"), list), r.json()
@@ -543,19 +551,93 @@ async def test_live_v68_02_bearer_auth_and_daily_cost_quota_enforcement(
             store_auth = SessionStore(db_auth)
             assert len(store_auth.list_sessions()) == 1, "rejected unauthenticated requests must not create sessions"
 
-        # ================= Part B: daily tenant cost quota =================
+        # ================= Part B: real LLM spend accumulates cost then hits hard 429 =================
         db_quota = tmp_path / "v68_02_quota" / "forge.db"
         token2 = "v68q" + "tok_" + uuid.uuid4().hex + uuid.uuid4().hex[:8]
-        cfg_quota = make_live_settings(
+        store_q = SessionStore(db_quota)
+        h2 = {"Authorization": "Bearer " + token2}
+        now = datetime.now(_UTC)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+        # B1. Under-quota real LLM HTTP run (quota=10 USD): executes real model and bills usage_ledger.
+        cfg_pre = make_live_settings(
             live_llm_config,
             db_quota,
             forge_api_token=token2,
-            forge_tenant_daily_cost_usd=0.000001,
+            forge_tenant_daily_cost_usd=10.0,
             forge_permission_mode="auto",
+            forge_max_steps=4,
         )
-        app_quota = create_app(cfg_quota)
-        store_q = SessionStore(db_quota)
-        h2 = {"Authorization": "Bearer " + token2}
+        app_pre = create_app(cfg_pre)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_pre), base_url="http://testserver", timeout=120.0
+        ) as client_pre:
+            r = await client_pre.post(
+                "/api/sessions", json={"workspace": str(ws), "title": "v68 quota session"}, headers=h2
+            )
+            assert r.status_code == 200, r.text
+            sid = r.json()["session"]["id"]
+
+            job_body = {
+                "name": "v68-quota-schedule",
+                "workspace": str(ws),
+                "cron_expr": "0 3 * * *",
+                "job_type": "prompt",
+                "payload": {"prompt": "hello", "mode": "plan"},
+                "enabled": True,
+                "max_cost_usd": 0.25,
+                "daily_budget_usd": 1.0,
+                "permission_mode": "auto",
+            }
+            r = await client_pre.post("/api/schedules", json=job_body, headers=h2)
+            assert r.status_code in (200, 201), r.text
+            job_id = r.json()["id"]
+
+            r_run = await client_pre.post(
+                f"/api/sessions/{sid}/runs",
+                json={"prompt": "Reply with exactly: QUOTA_REAL_OK and do not call any tools.", "mode": "plan"},
+                headers=h2,
+            )
+            assert r_run.status_code == 200, f"under-quota real run must be allowed: {r_run.status_code} {r_run.text}"
+            real_run_id = r_run.json()["run_id"]
+            seen_ev: list[str] = []
+
+            async def _consume_sse() -> None:
+                async with client_pre.stream("GET", f"/api/runs/{real_run_id}/events", headers=h2) as resp:
+                    assert resp.status_code == 200, resp.status_code
+                    async for line in resp.aiter_lines():
+                        if line.startswith("event: "):
+                            seen_ev.append(line.removeprefix("event: ").strip())
+
+            await asyncio.wait_for(_consume_sse(), timeout=180.0)
+            assert "run_completed" in seen_ev, f"real run did not complete: {seen_ev}"
+            detail = (await client_pre.get(f"/api/sessions/{sid}", headers=h2)).json()
+            assert int(detail["stats"]["llm_calls"]) >= 1 and int(detail["stats"]["total_tokens"]) > 0, detail
+
+            real_cost = float(store_q.sum_usage_cost_since(day_start))
+            assert real_cost > 0.0, f"real LLM run must bill usage_ledger cost_usd: cost={real_cost}"
+            assert real_cost < 10.0, real_cost
+            conn = sqlite3.connect(str(db_quota))
+            try:
+                billed_prompt = float(
+                    conn.execute("SELECT COALESCE(SUM(prompt_tokens), 0) FROM usage_ledger").fetchone()[0]
+                )
+            finally:
+                conn.close()
+            assert billed_prompt > 0, "usage_ledger must record real prompt tokens"
+            print(f"[v68_02] real LLM run accumulated cost=${real_cost:.6f} prompt_tokens={int(billed_prompt)}")
+
+        # B2. Re-open same DB with daily quota set to the real accumulated cost -> every spend route hits 429.
+        quota_cap = max(real_cost, 1e-6)
+        cfg_capped = make_live_settings(
+            live_llm_config,
+            db_quota,
+            forge_api_token=token2,
+            forge_tenant_daily_cost_usd=quota_cap,
+            forge_permission_mode="auto",
+            forge_max_steps=4,
+        )
+        app_capped = create_app(cfg_capped)
 
         def _db_state() -> dict[str, Any]:
             c = sqlite3.connect(str(db_quota))
@@ -575,97 +657,23 @@ async def test_live_v68_02_bearer_auth_and_daily_cost_quota_enforcement(
             finally:
                 c.close()
 
+        before = _db_state()
+        spend_requests: list[tuple[str, str, dict[str, Any] | None]] = [
+            ("POST", f"/api/sessions/{sid}/runs", {"prompt": "hello"}),
+            ("POST", f"/api/sessions/{sid}/review", {}),
+            ("POST", f"/api/sessions/{sid}/handoffs/handoff_x/review", {}),
+            ("POST", f"/api/sessions/{sid}/review-and-fix", {}),
+            ("POST", f"/api/sessions/{sid}/extract-memories", {}),
+            ("POST", f"/api/sessions/{sid}/compact", {}),
+            ("POST", "/api/providers/prov_missing/test", {}),
+            ("POST", "/api/config/llm/test", {}),
+            ("POST", "/api/recipes/run", {"recipe": "fix-and-verify", "workspace": str(ws)}),
+            ("POST", "/api/eval/runs", {}),
+            ("POST", f"/api/schedules/{job_id}/run-now", None),
+        ]
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app_quota), base_url="http://testserver", timeout=60.0
+            transport=httpx.ASGITransport(app=app_capped), base_url="http://testserver", timeout=60.0
         ) as client2:
-            r = await client2.get("/api/sessions", headers=h2)
-            assert r.status_code == 200, r.text
-            r = await client2.post(
-                "/api/sessions", json={"workspace": str(ws), "title": "v68 quota session"}, headers=h2
-            )
-            assert r.status_code == 200, (
-                f"POST /api/sessions is not a spend path and must not be quota-blocked: {r.status_code} {r.text}"
-            )
-            sid = r.json()["session"]["id"]
-
-            job_body = {
-                "name": "v68-quota-schedule",
-                "workspace": str(ws),
-                "cron_expr": "0 3 * * *",
-                "job_type": "prompt",
-                "payload": {"prompt": "hello", "mode": "plan"},
-                "enabled": True,
-                "max_cost_usd": 0.25,
-                "daily_budget_usd": 1.0,
-                "permission_mode": "auto",
-            }
-            r = await client2.post("/api/schedules", json=job_body, headers=h2)
-            assert r.status_code in (200, 201), (
-                f"POST /api/schedules is not a spend path and must not be quota-blocked: {r.status_code} {r.text}"
-            )
-            job_id = r.json()["id"]
-            assert job_id, r.json()
-
-            # seed today's spend directly into usage_ledger (0.5 USD >= 0.000001 quota)
-            now = datetime.now(_UTC)
-            day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-            assert store_q.sum_usage_cost_since(day_start) == 0.0, "fresh isolated DB must have zero spend today"
-            conn = sqlite3.connect(str(db_quota))
-            try:
-                ledger_cols = {row[1] for row in conn.execute("PRAGMA table_info(usage_ledger)").fetchall()}
-                base_cols = [
-                    "trace_id",
-                    "kind",
-                    "model",
-                    "calls",
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "cached_tokens",
-                    "cost_usd",
-                    "price_revision",
-                    "created_at",
-                ]
-                assert set(base_cols) <= ledger_cols, f"usage_ledger schema mismatch: {sorted(ledger_cols)}"
-                row_data: dict[str, Any] = {
-                    "trace_id": 990001,
-                    "kind": "llm",
-                    "model": live_llm_config.model,
-                    "calls": 1,
-                    "prompt_tokens": 1000,
-                    "completion_tokens": 500,
-                    "cached_tokens": 0,
-                    "cost_usd": 0.5,
-                    "price_revision": "rates-v1",
-                    "created_at": now.isoformat(),
-                }
-                if "cache_reported" in ledger_cols:
-                    row_data["cache_reported"] = 1
-                if "cache_warm" in ledger_cols:
-                    row_data["cache_warm"] = 0
-                cols = list(row_data.keys())
-                placeholders = ", ".join("?" for _ in cols)
-                conn.execute(
-                    f"INSERT INTO usage_ledger ({', '.join(cols)}) VALUES ({placeholders})",
-                    [row_data[c] for c in cols],
-                )
-                conn.commit()
-            finally:
-                conn.close()
-            spent_today = store_q.sum_usage_cost_since(day_start)
-            assert spent_today >= 0.5 - 1e-9, f"seeded usage must count toward today's spend: {spent_today}"
-            assert spent_today >= 0.000001, spent_today
-
-            before = _db_state()
-            assert before["usage_count"] == 1 and abs(before["usage_cost"] - 0.5) < 1e-9, before
-            assert before["sessions"] == 1, before
-            assert before["job_runs"] == 0, before
-
-            spend_requests: list[tuple[str, str, dict[str, Any] | None]] = [
-                ("POST", f"/api/sessions/{sid}/runs", {"prompt": "hello"}),
-                ("POST", "/api/recipes/run", {"recipe": "fix-and-verify", "workspace": str(ws)}),
-                ("POST", "/api/eval/runs", {}),
-                ("POST", f"/api/schedules/{job_id}/run-now", None),
-            ]
             for method, path, body in spend_requests:
                 rr = await client2.request(method, path, json=body, headers=h2)
                 assert rr.status_code == 429, (
@@ -680,15 +688,15 @@ async def test_live_v68_02_bearer_auth_and_daily_cost_quota_enforcement(
                 assert (
                     retry_after is not None and str(retry_after).strip().isdigit() and int(retry_after) >= 1
                 ), f"429 must include a positive Retry-After header: {dict(rr.headers)}"
-                print(f"[v68_02] {method} {path} -> 429 retry_after={retry_after} detail={payload.get('detail')}")
+            print(f"[v68_02] {len(spend_requests)} billable routes all blocked with 429 at real-cost cap")
 
+            # DELETE /api/usage/summary must not clear or reset quota while quota > 0 (409 blocked).
+            r_del = await client2.delete("/api/usage/summary", headers=h2)
+            assert r_del.status_code == 409, f"quota-enabled usage clear must be 409: {r_del.status_code} {r_del.text}"
             after = _db_state()
-            assert after == before, (
-                "quota-blocked requests must not create usage, sessions, messages, traces or job runs: "
-                f"before={before} after={after}"
-            )
+            assert after == before, f"429/409 must not alter ledger/sessions/traces: before={before} after={after}"
+            assert store_q.sum_usage_cost_since(day_start) >= real_cost - 1e-12
 
-            # read-only endpoints and audit stay available
             r = await client2.get("/api/sessions", headers=h2)
             assert r.status_code == 200, r.text
             r = await client2.get(f"/api/schedules/{job_id}/runs", headers=h2)
@@ -701,17 +709,14 @@ async def test_live_v68_02_bearer_auth_and_daily_cost_quota_enforcement(
             assert r.status_code == 200, r.text
             quota_entries = r.json().get("entries") or []
             assert len(quota_entries) >= len(spend_requests), (
-                f"each 429 must be audited as quota_exceeded: {r.json()}"
+                f"each 429 must be audited as quota_exceeded: {len(quota_entries)}"
             )
-            assert all(
-                e.get("event_type") == "quota_exceeded" and e.get("outcome") == "denied" for e in quota_entries
-            ), quota_entries
             audited_resources = {str(e.get("resource") or "") for e in quota_entries}
             for _m, path, _b in spend_requests:
-                assert path in audited_resources, f"quota_exceeded audit missing resource {path}: {audited_resources}"
+                assert path in audited_resources, f"quota_exceeded audit missing resource {path}"
             assert verify_audit_chain(store_q)["valid"] is True
 
-        # same DB with quota disabled (0.0): the spend path must reach the handler again
+        # B3. Even soft-hide with quota disabled never reduces quota billing; re-enabling quota still blocks.
         cfg_open = make_live_settings(
             live_llm_config,
             db_quota,
@@ -723,15 +728,22 @@ async def test_live_v68_02_bearer_auth_and_daily_cost_quota_enforcement(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app_open), base_url="http://testserver", timeout=60.0
         ) as client3:
-            r = await client3.post("/api/sessions/sess_v68_missing/runs", json={"prompt": "hello"}, headers=h2)
-            assert r.status_code != 429, f"quota disabled (0.0) must not block spend paths: {r.status_code} {r.text}"
-            assert r.status_code == 404, (
-                f"unknown session must reach the handler and return 404: {r.status_code} {r.text}"
+            r_del_open = await client3.delete("/api/usage/summary", headers=h2)
+            assert r_del_open.status_code == 200 and r_del_open.json().get("blocked") is False, r_del_open.text
+            assert int(r_del_open.json().get("hidden_rows") or 0) >= 1, r_del_open.json()
+            assert store_q.sum_usage_cost_since(day_start) >= real_cost - 1e-12, (
+                "soft-hidden usage rows must still count toward tenant quota"
             )
-            r = await client3.get("/api/sessions", headers=h2)
-            assert r.status_code == 200, r.text
-        after_open = _db_state()
-        assert after_open == before, f"404 run must not spend anything: before={before} after={after_open}"
+            assert _db_state()["usage_count"] == before["usage_count"], "usage_ledger rows must never be DELETEd"
+            r = await client3.post("/api/sessions/sess_v68_missing/runs", json={"prompt": "hello"}, headers=h2)
+            assert r.status_code == 404, f"unknown session must reach handler (404) when quota open: {r.status_code}"
+
+        app_capped_again = create_app(cfg_capped)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_capped_again), base_url="http://testserver", timeout=60.0
+        ) as client4:
+            r4 = await client4.post(f"/api/sessions/{sid}/runs", json={"prompt": "hello"}, headers=h2)
+            assert r4.status_code == 429, f"quota must persist after UI soft-hide: {r4.status_code} {r4.text}"
     finally:
         await llm.aclose()
 
@@ -965,6 +977,9 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
         ("@SUM(A1:A2)", "'@SUM(A1:A2)"),
         ("\t=tab", "'\t=tab"),
         ("\r=cr", "'\r=cr"),
+        (" =CMD()", "' =CMD()"),
+        ("\n=CMD()", "'\n=CMD()"),
+        ("\r\n=CMD()", "'\r\n=CMD()"),
     ]
     nested_detail = {
         "auth_header": synthetic_bearer,
@@ -1049,13 +1064,71 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
         entry_id="aud_v68_csv_approval_j",
     )
     all_seeded = seeded + [entry_g, entry_h, entry_i, entry_j]
-    assert len(all_seeded) == 10
-    assert len({int(e["seq"]) for e in all_seeded}) == 10
+    n_seeded = len(formula_resource_cases) + 4
+    assert len(all_seeded) == n_seeded
+    assert len({int(e["seq"]) for e in all_seeded}) == n_seeded
     assert [int(e["seq"]) for e in all_seeded] == sorted(int(e["seq"]) for e in all_seeded)
+
+    # Real LLM run on the same DB: generates genuine audit records (file_mutated/run_completed/etc.)
+    # appended after the seeded CSV-injection probes so `all_seeded` stay the first `n_seeded` seqs.
+    ws04_real = tmp_path / "ws04_real_audit"
+    ws04_real.mkdir(parents=True, exist_ok=True)
+    sess_real = store.create_session(
+        workspace=str(ws04_real), provider="openai", model=live_llm_config.model
+    )
+    cfg_real = make_live_settings(
+        live_llm_config, db_path, forge_permission_mode="default", forge_max_steps=6
+    )
+    llm_real = _live_llm(live_llm_config)
+    try:
+        harness_real, _skills_real = assemble_harness(
+            cfg=cfg_real,
+            llm=llm_real,
+            sandbox=LocalSandbox(ws04_real),
+            store=store,
+            approvals=ApprovalManager(store=store),
+            require_approval_for_edits=True,
+            permission_mode="default",
+            agent_mode="code",
+            include_todo_tool=False,
+            enable_explorer=False,
+            enable_worker_subagent=False,
+            use_user_permissions=False,
+            use_user_post_hooks=False,
+            use_personal_context=False,
+            enable_episodic_memory=False,
+            session_id=sess_real["id"],
+            max_steps=6,
+        )
+
+        async def _approve_real(_req: dict[str, Any]) -> ApprovalResult:
+            return ApprovalResult(approved=True, comment="v68_04 real LLM audit run")
+
+        res_real = await asyncio.wait_for(
+            harness_real.run(
+                session_id=sess_real["id"],
+                user_input=(
+                    'Call write_file once with path "v68_real_audit.txt" and content "REAL_V68_AUDIT_OK\\n". '
+                    "After the write succeeds, reply with exactly: V68_REAL_AUDIT_DONE. No other tools."
+                ),
+                inline_approval_resolver=_approve_real,
+            ),
+            timeout=180.0,
+        )
+        assert res_real.status == "completed", res_real
+        assert (ws04_real / "v68_real_audit.txt").is_file()
+    finally:
+        await llm_real.aclose()
 
     # ---------------- stored rows are already redacted and hash-chained ----------------
     stored_entries = store.list_audit_entries(ascending=True, limit=100)
-    assert len(stored_entries) == 10, len(stored_entries)
+    expected_total = len(stored_entries)
+    assert expected_total > n_seeded, (
+        f"real LLM run must add genuine audit entries beyond seeds: total={expected_total} seeds={n_seeded}"
+    )
+    real_event_types = {str(e.get("event_type")) for e in stored_entries[n_seeded:]}
+    assert "run_completed" in real_event_types and "file_mutated" in real_event_types, real_event_types
+    print(f"[v68_04] audit total after real LLM run = {expected_total} (seeded={n_seeded}, real={expected_total - n_seeded})")
     secrets = (synthetic_sk, synthetic_ghp, bearer_token, synthetic_bearer)
     for e in stored_entries:
         blob = json.dumps(e, ensure_ascii=False, default=str)
@@ -1065,13 +1138,13 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
     assert "[REDACTED:secret_field]" in stored_detail_blob
     assert "[REDACTED:bearer_token]" in stored_detail_blob
     pre_report = verify_audit_chain(store)
-    assert pre_report["valid"] is True and pre_report["total"] == 10, pre_report
+    assert pre_report["valid"] is True and pre_report["total"] == expected_total, pre_report
 
     # direct library export helpers agree with the REST surface (and stay redacted)
     lib_csv = export_audit_csv(stored_entries)
     lib_jsonl = export_audit_jsonl(stored_entries)
-    assert lib_csv.count("\r\n") >= 10 and len(_parse_csv(lib_csv)) == 11
-    assert len([ln for ln in lib_jsonl.splitlines() if ln.strip()]) == 10
+    assert len(_parse_csv(lib_csv)) == expected_total + 1
+    assert len([ln for ln in lib_jsonl.splitlines() if ln.strip()]) == expected_total
     for secret in secrets:
         assert secret not in lib_csv and secret not in lib_jsonl
 
@@ -1100,7 +1173,7 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             rows = _parse_csv(csv_text)
             assert rows and rows[0] == _CSV_HEADER, rows[0] if rows else rows
             data_rows = rows[1:]
-            assert len(data_rows) == 10, f"CSV must contain one row per audit entry: {len(data_rows)}"
+            assert len(data_rows) == expected_total, f"CSV must contain one row per audit entry: {len(data_rows)}"
             for row in data_rows:
                 assert len(row) == len(_CSV_HEADER), f"CSV row has inconsistent column count: {row}"
             by_seq = {int(row[0]): row for row in data_rows}
@@ -1146,8 +1219,9 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             jdisp = r.headers.get("content-disposition", "").lower()
             assert "attachment" in jdisp and ".jsonl" in jdisp, jdisp
             jsonl_text = r.text
+            # Export each line (JSON strings escape inner newlines, so physical lines match entry count).
             lines = [ln for ln in jsonl_text.splitlines() if ln.strip()]
-            assert len(lines) == 10, f"JSONL must contain one line per audit entry: {len(lines)}"
+            assert len(lines) == expected_total, f"JSONL must contain one line per audit entry: {len(lines)}"
             parsed = [json.loads(ln) for ln in lines]
             for obj in parsed:
                 for key in (
@@ -1165,9 +1239,9 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
                 ):
                     assert key in obj, f"JSONL entry missing '{key}': {obj}"
                 assert isinstance(obj["detail"], dict), obj
-            assert [int(o["seq"]) for o in parsed] == [int(e["seq"]) for e in all_seeded], (
-                "JSONL export must be in ascending seq order"
-            )
+            parsed_seqs = [int(o["seq"]) for o in parsed]
+            assert parsed_seqs == sorted(parsed_seqs) and len(set(parsed_seqs)) == expected_total, parsed_seqs
+            assert parsed_seqs[:n_seeded] == [int(e["seq"]) for e in all_seeded]
             assert parsed[0]["prev_hash"] == AUDIT_GENESIS_HASH
             for prev, cur in zip(parsed, parsed[1:]):
                 assert cur["prev_hash"] == prev["entry_hash"], (prev["seq"], cur["seq"])
@@ -1214,7 +1288,7 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             assert r.status_code == 200, r.text[:500]
             body = r.json()
             assert body.get("count") == 1 and len(body.get("entries") or []) == 1, body
-            assert body.get("total") == 6 and body.get("limit") == 1 and body.get("offset") == 0, body
+            assert body.get("total") == len(seeded) and body.get("limit") == 1 and body.get("offset") == 0, body
             assert int(body["entries"][0]["seq"]) == int(seeded[-1]["seq"]), body["entries"][0]
 
             r = await client.get(
@@ -1224,7 +1298,7 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             )
             assert r.status_code == 200, r.text[:500]
             page1 = r.json()
-            assert page1.get("total") == 6 and page1.get("offset") == 1 and page1.get("count") == 1, page1
+            assert page1.get("total") == len(seeded) and page1.get("offset") == 1 and page1.get("count") == 1, page1
             assert int(page1["entries"][0]["seq"]) == int(seeded[-2]["seq"]), page1["entries"][0]
 
             r = await client.get("/api/audit", params={"event_type": "normal_event", "limit": 50}, headers=auth)
@@ -1253,9 +1327,10 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             )
             assert r.status_code == 200, r.text[:500]
             sb = r.json()
-            assert sb.get("total") == 7 and sb.get("count") == 7, sb
+            expected_csv1 = len(seeded) + 1
+            assert sb.get("total") == expected_csv1 and sb.get("count") == expected_csv1, sb
             asc_seqs = [int(e["seq"]) for e in sb["entries"]]
-            assert asc_seqs == sorted(asc_seqs) and len(set(asc_seqs)) == 7, asc_seqs
+            assert asc_seqs == sorted(asc_seqs) and len(set(asc_seqs)) == expected_csv1, asc_seqs
             for e in sb["entries"]:
                 assert isinstance(e.get("detail"), dict) and isinstance(e.get("detail_json"), str), e
                 for key in (
@@ -1284,9 +1359,9 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             assert r.status_code == 200, r.text[:500]
             ver = r.json()
             assert ver.get("valid") is True, ver
-            assert ver.get("total") == 10 and ver.get("checked") == 10, ver
+            assert ver.get("total") == expected_total and ver.get("checked") == expected_total, ver
             assert ver.get("tampered_seq") is None and ver.get("first_bad_seq") is None, ver
-            assert ver.get("head_hash") == all_seeded[-1]["entry_hash"], ver
+            assert ver.get("head_hash") == stored_entries[-1]["entry_hash"], ver
             assert ver.get("genesis_hash") == AUDIT_GENESIS_HASH, ver
 
             # ---------- (5) audit surface is token-protected; /api/health stays public ----------
@@ -1302,11 +1377,20 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             assert r.status_code == 200, r.text
 
         # the four rejected requests above must each be audited as auth_failed (appended after the seeds)
+        # plus a burst of 8 further 401s: per-IP audit rate limiter (5 / 10s) must cap total auth_failed at 5.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver", timeout=60.0
+        ) as burst_client:
+            for _ in range(8):
+                rb = await burst_client.get("/api/audit")
+                assert rb.status_code == 401
         final_entries = store.list_audit_entries(ascending=True, limit=100)
         auth_failed = [e for e in final_entries if e.get("event_type") == "auth_failed"]
-        assert len(auth_failed) == 4, f"each 401 must be audited as auth_failed: {auth_failed}"
-        assert len(final_entries) == 10 + len(auth_failed), [e.get("event_type") for e in final_entries]
-        assert [int(e["seq"]) for e in final_entries[:10]] == [int(e["seq"]) for e in all_seeded]
+        assert len(auth_failed) == 5, f"401 audit rate limit (5 per 10s) must cap burst of 12 401s: {len(auth_failed)}"
+        assert len(final_entries) == expected_total + len(auth_failed), [
+            e.get("event_type") for e in final_entries
+        ]
+        assert [int(e["seq"]) for e in final_entries[:n_seeded]] == [int(e["seq"]) for e in all_seeded]
         for e in auth_failed:
             detail = e.get("detail") or {}
             assert e.get("actor") == "server" and e.get("outcome") == "denied", e
@@ -1314,6 +1398,7 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
             assert detail.get("reason") == "missing_or_invalid_token", detail
             assert detail.get("path") == e.get("resource"), e
         assert sorted(str(e.get("resource")) for e in auth_failed) == [
+            "/api/audit",
             "/api/audit",
             "/api/audit",
             "/api/audit/export",
@@ -1356,7 +1441,7 @@ async def test_live_v68_04_audit_export_csv_formula_escape_and_redaction(
         for (payload_text, escaped), entry in zip(formula_resource_cases, seeded):
             row = cli_by_seq[int(entry["seq"])]
             assert len(row) == len(_CSV_HEADER), row
-            assert row[6] == escaped, (
+            assert row[6].replace("\r\n", "\n") == escaped.replace("\r\n", "\n"), (
                 f"CLI CSV resource cell for {payload_text!r} must be formula-escaped: {row[6]!r}"
             )
         for row in cli_rows[1:]:

@@ -222,6 +222,7 @@ def assemble_harness(
                 permission_store=subagent_perm_store,
                 deny_data_dirs=(data_dir,),
                 allow_container_secrets=allow_container_secrets,
+                lsp_manager=lsp_manager,
             )
         )
         if enable_worker_subagent:
@@ -240,6 +241,7 @@ def assemble_harness(
                     permission_store=subagent_perm_store,
                     deny_data_dirs=(data_dir,),
                     allow_container_secrets=allow_container_secrets,
+                    lsp_manager=lsp_manager,
                 )
             )
             registry.register(
@@ -258,6 +260,7 @@ def assemble_harness(
                     permission_store=subagent_perm_store,
                     deny_data_dirs=(data_dir,),
                     allow_container_secrets=allow_container_secrets,
+                    lsp_manager=lsp_manager,
                 )
             )
 

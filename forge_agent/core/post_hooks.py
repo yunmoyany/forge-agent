@@ -631,18 +631,38 @@ class PostToolHookRunner:
             return "security policy is unavailable"
         try:
             decision = self.security_hook.evaluate("run_bash", {"command": command})
+            # Defense in depth: also evaluate a quote-collapsed variant (e.g. c'u'rl -> curl)
+            # and combine with the stricter outcome for permission purposes. Execution still
+            # uses the original command string.
+            norm_cmd = command.replace('"', "").replace("'", "")
+            norm_action_val = ""
+            if norm_cmd != command:
+                norm_decision = self.security_hook.evaluate("run_bash", {"command": norm_cmd})
+                norm_action_val = str(
+                    getattr(getattr(norm_decision, "action", None), "value", getattr(norm_decision, "action", None)) or ""
+                ).lower()
         except Exception as exc:
             return f"security policy evaluation failed ({type(exc).__name__})"
         action = getattr(decision, "action", None)
         action_val = str(getattr(action, "value", action) or "").lower()
-        if action_val == "allow":
+        effective = action_val
+        rank = {"allow": 0, "require_approval": 1, "deny": 2}
+        if norm_action_val in rank and rank.get(effective, 0) < rank[norm_action_val]:
+            effective = norm_action_val
+        if effective == "allow":
             return None
         # Explicitly user-configured workspace hooks are already trusted local
         # configuration. In non-strict modes, SecurityPolicyHook returning
         # REQUIRE_APPROVAL (e.g. `python -c` verification commands in auto mode)
         # may run unattended; DENY/unknown/errors still block. Plugin hooks and
         # strict mode remain ALLOW-only.
-        if action_val == "require_approval" and self._is_workspace_trusted_hook(hook):
+        # A quote-collapsed variant escalating an apparent ALLOW is never auto-trusted.
+        norm_escalated_from_allow = action_val == "allow" and effective != "allow"
+        if (
+            effective == "require_approval"
+            and not norm_escalated_from_allow
+            and self._is_workspace_trusted_hook(hook)
+        ):
             mode = str(getattr(self.security_hook, "permission_mode", "") or "").strip().lower()
             if mode in {"auto", "default"}:
                 return None

@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 from forge_agent import __version__
@@ -140,15 +140,37 @@ def uri_to_path(uri: str) -> Path | None:
         parsed = urlparse(uri)
         if parsed.scheme.lower() != "file":
             return None
-        raw = unquote(parsed.path)
+        # `urllib.request.url2pathname` already percent-decodes once on both Windows
+        # (nturl2path) and POSIX (urllib.parse.unquote). Decoding a second time here
+        # would turn a literal `%20` in a filename (encoded as `%2520`) into a space.
+        path_part = parsed.path
         if parsed.netloc and parsed.netloc.lower() not in {"", "localhost"}:
-            raw = f"//{parsed.netloc}{raw}"
-        local = url2pathname(raw)
-        if os.name == "nt" and re.match(r"^[\\/][A-Za-z]:", local):
-            local = local[1:]
+            path_part = f"//{parsed.netloc}{path_part}"
+        local = url2pathname(path_part)
+        if os.name == "nt":
+            if re.match(r"^[\\/][A-Za-z]:", local):
+                local = local[1:]
+            if re.match(r"^[a-z]:", local):
+                local = local[0].upper() + local[1:]
         return Path(local)
     except Exception:
         return None
+
+
+def _canonical_uri(uri: str) -> str:
+    """Normalize `file://` URIs for cache keys (Windows drive case + percent-encoding)."""
+    if not isinstance(uri, str) or not uri:
+        return uri
+    try:
+        parsed = urlparse(uri)
+        if parsed.scheme.lower() != "file":
+            return uri
+        path = uri_to_path(uri)
+        if path is None:
+            return uri
+        return path_to_uri(path)
+    except Exception:
+        return uri
 
 
 def language_id_for_path(path: Path) -> str:
@@ -257,6 +279,11 @@ class StdioLSPClient:
                 limit=1024 * 1024,
                 **popen_kwargs,
             )
+        except OSError as exc:
+            raise LSPUnavailableError(
+                f"Failed to start LSP server '{self.spec.command}': {exc}"
+            ) from exc
+        try:
             self._win_job = attach_windows_process_job(self._proc.pid)
             self._alive = True
             self._closing = False
@@ -398,14 +425,18 @@ class StdioLSPClient:
             self._wake_diag_waiters()
 
     def _wake_diag_waiters(self) -> None:
-        """Resolve every pending `publishDiagnostics` waiter immediately so callers never hang after close/crash."""
+        """Fail every pending diagnostics waiter immediately so a crash cannot masquerade as zero diagnostics."""
         waiters_map = self._diag_waiters
         self._diag_waiters = {}
+        exc = LSPError("LSP server connection closed before diagnostics arrived")
         for waiters in waiters_map.values():
             for fut in waiters:
                 if not fut.done():
                     try:
-                        fut.set_result([])
+                        fut.set_exception(exc)
+                        # Mark the exception retrieved; awaiting the future still raises it.
+                        if not fut.cancelled():
+                            fut.exception()
                     except Exception:
                         pass
 
@@ -499,7 +530,7 @@ class StdioLSPClient:
 
     def _handle_notification(self, method: str, params: dict[str, Any]) -> None:
         if method == "textDocument/publishDiagnostics" and isinstance(params, dict):
-            uri = str(params.get("uri") or "")
+            uri = _canonical_uri(str(params.get("uri") or ""))
             if not uri:
                 return
             diags = params.get("diagnostics")
@@ -518,7 +549,7 @@ class StdioLSPClient:
     # ------------------------------------------------------------------ document sync
     async def sync_document(self, file_path: Path, text: str) -> bool:
         """Open/update a document and send `didSave`; returns True when a new version was sent."""
-        uri = path_to_uri(file_path)
+        uri = _canonical_uri(path_to_uri(file_path))
         if uri in self._doc_versions and self._doc_texts.get(uri) == text:
             return False
         language_id = language_id_for_path(file_path)
@@ -616,23 +647,25 @@ class StdioLSPClient:
 
     # ------------------------------------------------------------------ diagnostics cache
     def diagnostics_seq(self, file_path: Path) -> int:
-        return self._diagnostics_seq.get(path_to_uri(file_path), 0)
+        return self._diagnostics_seq.get(_canonical_uri(path_to_uri(file_path)), 0)
 
     def cached_diagnostics(self, file_path: Path) -> list[dict[str, Any]]:
-        uri = path_to_uri(file_path)
+        uri = _canonical_uri(path_to_uri(file_path))
         return [dict(d) for d in self._diagnostics_by_uri.get(uri, [])]
 
     def document_version(self, file_path: Path) -> int | None:
-        return self._doc_versions.get(path_to_uri(file_path))
+        return self._doc_versions.get(_canonical_uri(path_to_uri(file_path)))
 
     def published_version(self, file_path: Path) -> int | None:
-        return self._published_versions.get(path_to_uri(file_path))
+        return self._published_versions.get(_canonical_uri(path_to_uri(file_path)))
 
     async def wait_for_diagnostics(
         self, file_path: Path, *, after_seq: int = 0, timeout_s: float = 0.8
     ) -> list[dict[str, Any]] | None:
         """Wait for the next `publishDiagnostics` for this file; returns None on timeout."""
-        uri = path_to_uri(file_path)
+        if not self.is_alive():
+            raise LSPError("LSP server connection closed before diagnostics arrived")
+        uri = _canonical_uri(path_to_uri(file_path))
         if self._diagnostics_seq.get(uri, 0) > after_seq:
             return self.cached_diagnostics(file_path)
         loop = asyncio.get_running_loop()
@@ -648,3 +681,8 @@ class StdioLSPClient:
                 waiters.remove(fut)
             if waiters is not None and not waiters:
                 self._diag_waiters.pop(uri, None)
+            if fut.done() and not fut.cancelled():
+                try:
+                    fut.exception()
+                except Exception:
+                    pass

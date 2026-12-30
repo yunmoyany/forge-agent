@@ -429,6 +429,20 @@ async def test_live_v64_04_index_rest_endpoints_and_permission_guards(
     monkeypatch.setenv("FORGE_INDEX_DIR", str(tmp_path / "indexes"))
     ws = tmp_path / "repo04"
     _build_ledger_repo(ws, consumer_count=6)
+    # Low-PageRank leaf file (no inbound refs) with a distinctive symbol for precise recall check.
+    (ws / "leaf_quarantine_isolated.py").write_text(
+        "def quarantine_backoff_retry_leaf(attempt: int = 1, backoff_seconds: float = 2.5) -> float:\n"
+        '    """Isolated quarantine backoff leaf with no inbound references."""\n'
+        "    return float(attempt) * backoff_seconds\n",
+        encoding="utf-8",
+    )
+    synth_default_token = "sk-" + "v64sigredact" + "0" * 24
+    (ws / "token_client.py").write_text(
+        f'def build_token_client(endpoint: str, api_key: str = "{synth_default_token}") -> str:\n'
+        '    """Build a client descriptor for token authentication."""\n'
+        "    return endpoint\n",
+        encoding="utf-8",
+    )
     (tmp_path / "outside04.py").write_text("def outside04():\n    return 'OUTSIDE04_MARKER'\n", encoding="utf-8")
     cfg = make_live_settings(
         live_llm_config,
@@ -467,10 +481,36 @@ async def test_live_v64_04_index_rest_endpoints_and_permission_guards(
 
         r_scoped = await client.get(
             "/api/workspace/search/semantic",
-            params={"workspace": str(ws), "q": "invoice", "top_k": 5, "path": "isolated_00.py"},
+            params={"workspace": str(ws), "q": "format_banner_00", "top_k": 5, "path": "isolated_00.py"},
         )
         assert r_scoped.status_code == 200, r_scoped.text
-        assert all(h["rel_path"] == "isolated_00.py" for h in r_scoped.json()["hits"])
+        scoped_hits = r_scoped.json()["hits"]
+        assert len(scoped_hits) >= 1, f"path-scoped search must not be empty: {r_scoped.json()}"
+        assert all(h["rel_path"] == "isolated_00.py" for h in scoped_hits), scoped_hits
+
+        # Low-PageRank leaf file must still be precisely recalled by exact symbol query.
+        r_leaf = await client.get(
+            "/api/workspace/search/semantic",
+            params={"workspace": str(ws), "q": "quarantine_backoff_retry_leaf", "top_k": 10},
+        )
+        assert r_leaf.status_code == 200, r_leaf.text
+        leaf_hits = r_leaf.json()["hits"]
+        assert len(leaf_hits) >= 1, "leaf search returned no hits"
+        leaf_paths = [h["rel_path"] for h in leaf_hits]
+        assert "leaf_quarantine_isolated.py" in leaf_paths, leaf_paths
+
+        # Signature secret redaction: default credential is masked in API hits and absent in raw DB.
+        r_sig = await client.get(
+            "/api/workspace/search/semantic",
+            params={"workspace": str(ws), "q": "build_token_client", "top_k": 10},
+        )
+        assert r_sig.status_code == 200, r_sig.text
+        sig_hits = [h for h in r_sig.json()["hits"] if h["rel_path"] == "token_client.py"]
+        assert len(sig_hits) >= 1, r_sig.json()["hits"]
+        assert any("build_token_client" in str(h.get("signature") or "") for h in sig_hits), sig_hits
+        assert synth_default_token not in json.dumps(r_sig.json()), "signature leaked default API key"
+        assert any("[REDACTED:" in str(h.get("signature") or "") for h in sig_hits), sig_hits
+        assert synth_default_token.encode() not in db_path.read_bytes(), "index DB stored plaintext key"
 
         r_escape = await client.get(
             "/api/workspace/search/semantic",
@@ -513,21 +553,29 @@ async def test_live_v64_04_index_rest_endpoints_and_permission_guards(
     sess = store.create_session(workspace=str(ws), provider="openai", model=live_llm_config.model)
     harness = _assemble(cfg, store, ws, llm, sess["id"], max_steps=8)
     try:
-        hit_summary = json.dumps(search_data["hits"][:3], ensure_ascii=False)
         res = await asyncio.wait_for(
             harness.run(
                 session_id=sess["id"],
                 user_input=(
-                    "Semantic search hits: "
-                    + hit_summary
-                    + "\nBased on these hits, answer which file and function implement approval timeout expiry. "
-                    "You may also call codebase_search to confirm."
+                    "Use the `codebase_search` tool (mandatory first step; do not answer without calling it) "
+                    "to find which file and function in this workspace implement approval timeout expiry "
+                    "(the state machine that expires a pending approval). You may read the file afterwards "
+                    "to confirm. Then answer with the exact file name and function name."
                 ),
                 inline_approval_resolver=_auto_ok,
             ),
             timeout=180.0,
         )
         assert res.status == "completed", res
+        traces = store.get_traces(sess["id"])
+        tool_names = [str(t.get("name") or "") for t in traces if t.get("kind") == "tool"]
+        assert "codebase_search" in tool_names, f"codebase_search was not invoked: {tool_names}"
+        tool_texts = [
+            str(m.get("content") or "")
+            for m in store.get_messages(sess["id"])
+            if m.get("role") == "tool"
+        ]
+        assert any("core_ledger.py" in t for t in tool_texts), tool_texts[:3]
         ans = res.final_answer or ""
         assert "core_ledger.py" in ans and "approval_state_machine" in ans, ans
     finally:

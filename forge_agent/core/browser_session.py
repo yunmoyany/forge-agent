@@ -27,6 +27,7 @@ import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -62,6 +63,20 @@ _MAX_SELECTOR_CHARS = 500
 _DEFAULT_TIMEOUT_MS = 5000
 _MIN_TIMEOUT_MS = 250
 _MAX_TIMEOUT_MS = 30000
+_MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
+_SHOT_COUNTS_FILENAME = ".counts.json"
+_SHOT_COUNTS_LOCK = threading.RLock()
+_SENSITIVE_INPUT_RE = re.compile(
+    r"(?:"
+    r"password|passwd|passcode|passphrase|pass[_\- ]?word|pass[_\- ]?wd|(?<![a-z])pwd(?![a-z])|"
+    r"token|secret|api[_\- ]?key|apikey|credential|private[_\- ]?key|access[_\- ]?key|secret[_\- ]?key|"
+    r"authorization|auth[_\- ]?(?:key|token|code|secret)|(?<![a-z])auth(?![a-z])|"
+    r"session[_\- ]?(?:id|key|token)?|cookie|"
+    r"(?<![a-z])otp(?![a-z])|(?<![a-z])pin(?![a-z])|"
+    r"cvv|cvc|credit[_\- ]?card|card[_\- ]?number|social[_\- ]?security"
+    r")",
+    re.IGNORECASE,
+)
 
 _INSTALL_HINT = (
     "Interactive browser support requires Playwright. Install it with: "
@@ -106,8 +121,16 @@ _SNAPSHOT_JS = r"""
     const rawText = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ');
     const label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
     let value = '';
-    if (el.value !== undefined && el.type !== 'password' && tag !== 'button') {
-      value = String(el.value || '');
+    let value_redacted = false;
+    if (el.value !== undefined && tag !== 'button') {
+      if (el.type === 'password') {
+        if (String(el.value || '').length > 0) {
+          value = '[REDACTED:sensitive_input]';
+          value_redacted = true;
+        }
+      } else {
+        value = String(el.value || '');
+      }
     }
     out.push({
       tag: tag.slice(0, 30),
@@ -118,8 +141,11 @@ _SNAPSHOT_JS = r"""
       role: role.slice(0, 50),
       type: (el.getAttribute('type') || '').slice(0, 50),
       placeholder: (el.getAttribute('placeholder') || '').slice(0, 100),
+      aria_label: (el.getAttribute('aria-label') || '').slice(0, 100),
+      autocomplete: (el.getAttribute('autocomplete') || '').slice(0, 50),
       href: tag === 'a' ? (el.getAttribute('href') || '').slice(0, 200) : '',
       value: value.slice(0, 120),
+      value_redacted: value_redacted,
       disabled: !!el.disabled,
     });
     if (out.length >= 200) break;
@@ -218,6 +244,129 @@ def _png_dimensions(raw: bytes) -> tuple[int, int]:
         width, height = struct.unpack(">II", raw[16:24])
         return int(width), int(height)
     return 0, 0
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return True when ``path`` is a symlink, Windows junction or reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    try:
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            if getattr(st, "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _prepare_browser_shots_dir(workspace_root: Path) -> tuple[Path | None, str | None]:
+    """Validate the ``.forge/browser_shots`` chain and create it safely.
+
+    Symlinks/junctions are refused at every path component we own so a crafted
+    workspace cannot redirect screenshot or counter writes outside the
+    workspace.  The final resolved path must also stay inside the workspace.
+    """
+    try:
+        ws = Path(workspace_root).resolve(strict=True)
+    except OSError as exc:
+        return None, f"Screenshot workspace is not accessible: {exc}"
+    forge_dir = ws / ".forge"
+    shots_dir = forge_dir / "browser_shots"
+    expected_forge = ws / ".forge"
+    expected_shots = expected_forge / "browser_shots"
+    for candidate, expected, label in (
+        (forge_dir, expected_forge, ".forge"),
+        (shots_dir, expected_shots, "browser_shots"),
+    ):
+        if os.path.lexists(candidate):
+            if _is_link_or_junction(candidate):
+                return None, f"Screenshot directory escapes the workspace (symlink/junction: {label})"
+            if not candidate.is_dir():
+                return None, f"Screenshot path is not a directory: {label}"
+        try:
+            resolved = candidate.resolve(strict=False)
+        except OSError as exc:
+            return None, f"Cannot resolve screenshot directory {label}: {exc}"
+        if resolved != expected or not resolved.is_relative_to(ws):
+            return None, f"Screenshot directory escapes the workspace ({label})"
+    try:
+        shots_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return None, f"Cannot create screenshot directory: {exc}"
+    # Re-verify after creation to close check-then-create races.
+    for candidate, expected, label in (
+        (forge_dir, expected_forge, ".forge"),
+        (shots_dir, expected_shots, "browser_shots"),
+    ):
+        if _is_link_or_junction(candidate):
+            return None, f"Screenshot directory escapes the workspace (symlink/junction: {label})"
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            return None, f"Cannot verify screenshot directory {label}: {exc}"
+        if resolved != expected or not resolved.is_relative_to(ws):
+            return None, f"Screenshot directory escapes the workspace ({label})"
+    return shots_dir, None
+
+
+def _shot_counts_path(shots_dir: Path) -> tuple[Path | None, str | None]:
+    path = shots_dir / _SHOT_COUNTS_FILENAME
+    if os.path.lexists(path) and _is_link_or_junction(path):
+        return None, "Screenshot counts file is a symlink/junction; refusing to use it"
+    if os.path.lexists(path) and not path.is_file():
+        return None, "Screenshot counts path is not a regular file"
+    return path, None
+
+
+def _read_shot_counts(counts_path: Path) -> dict[str, int]:
+    if not counts_path.exists():
+        return {}
+    try:
+        data = json.loads(counts_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    counts: dict[str, int] = {}
+    for key, value in data.items():
+        if isinstance(key, str):
+            try:
+                counts[key] = max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+    return counts
+
+
+def _write_shot_counts(counts_path: Path, counts: dict[str, int]) -> None:
+    tmp = counts_path.with_name(f"{counts_path.name}.{os.getpid()}.tmp")
+    if os.path.lexists(tmp) and _is_link_or_junction(tmp):
+        raise OSError("Screenshot counts temporary path is a symlink/junction")
+    try:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        payload = json.dumps(counts, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        with open(tmp, "xb") as handle:
+            handle.write(payload)
+        if os.path.lexists(counts_path) and _is_link_or_junction(counts_path):
+            raise OSError("Screenshot counts file became a symlink before commit")
+        os.replace(tmp, counts_path)
+    except Exception:
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _find_driver_proc(pw_obj: Any) -> Any:
@@ -404,8 +553,42 @@ def _scrubbed_browser_env(extra: dict[str, str] | None = None) -> dict[str, str]
     return env
 
 
+async def _await_cleanup(awaitable: Any) -> bool:
+    """Run a cleanup awaitable to completion even when the caller is cancelled.
+
+    The awaitable runs in its own shielded task; cancellation of the caller is
+    observed and reported via the return value (``True`` when cancelled) so the
+    caller can re-raise ``CancelledError`` only after the cleanup finished.
+    Cleanup exceptions are consumed.  This prevents cancellation from leaving
+    a half-closed context/browser while holding a manager lock.
+    """
+    task: asyncio.Future[Any] = asyncio.ensure_future(awaitable)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+            continue
+        except BaseException:
+            break
+    if task.done() and not task.cancelled():
+        try:
+            task.exception()
+        except BaseException:
+            pass
+    return cancelled
+
+
 async def _start_playwright_scrubbed() -> Any:
-    """Start Playwright with a scrubbed environment for its Node driver."""
+    """Start Playwright with a scrubbed environment for its Node driver.
+
+    Playwright's transport resolves ``get_driver_env`` when spawning the Node
+    driver.  We temporarily install a scrubbed factory on the transport module
+    and restore it once the driver is up.  Global ``os.environ`` is never
+    cleared or mutated, so cancellation or concurrent tasks cannot observe a
+    half-scrubbed process environment.
+    """
     try:
         from playwright.async_api import async_playwright
     except Exception as exc:
@@ -435,21 +618,17 @@ async def _start_playwright_scrubbed() -> Any:
         transport_mod = None
         original_env_fn = None
 
-    saved_env: dict[str, str] | None = None
     start_task: asyncio.Future[Any] | None = None
     try:
-        if not patched:
-            saved_env = dict(os.environ)
-            scrubbed = _scrubbed_browser_env()
-            os.environ.clear()
-            os.environ.update(scrubbed)
         manager = async_playwright()
         start_task = asyncio.ensure_future(manager.start())
         return await asyncio.shield(start_task)
     except BaseException:
         # Cancellation while the driver is starting must not leak it: let startup
         # settle, then stop/force-kill the freshly created driver before re-raising.
-        if start_task is not None:
+        async def _cleanup_failed_start() -> None:
+            if start_task is None:
+                return
             try:
                 if not start_task.done():
                     await asyncio.wait_for(asyncio.shield(start_task), timeout=10.0)
@@ -477,6 +656,8 @@ async def _start_playwright_scrubbed() -> Any:
                             pass
             except BaseException:
                 pass
+
+        await _await_cleanup(_cleanup_failed_start())
         raise
     finally:
         if patched and transport_mod is not None and original_env_fn is not None:
@@ -484,9 +665,6 @@ async def _start_playwright_scrubbed() -> Any:
                 transport_mod.get_driver_env = original_env_fn
             except Exception:
                 pass
-        if saved_env is not None:
-            os.environ.clear()
-            os.environ.update(saved_env)
 
 
 class BrowserSession:
@@ -501,6 +679,7 @@ class BrowserSession:
         console_limit: int = 200,
         network_limit: int = 100,
         max_screenshots: int = 10,
+        max_screenshot_bytes: int | None = None,
     ) -> None:
         self.session_id = str(session_id)
         self.workspace_root = Path(workspace_root).resolve()
@@ -508,6 +687,11 @@ class BrowserSession:
         self.console_limit = max(1, int(console_limit))
         self.network_limit = max(1, int(network_limit))
         self.max_screenshots = max(0, int(max_screenshots))
+        self.max_screenshot_bytes = (
+            _MAX_SCREENSHOT_BYTES
+            if max_screenshot_bytes is None
+            else max(0, int(max_screenshot_bytes))
+        )
         self.console_entries: deque[dict[str, Any]] = deque(maxlen=self.console_limit)
         self.network_entries: deque[dict[str, Any]] = deque(maxlen=self.network_limit)
         self.context: Any = None
@@ -541,6 +725,42 @@ class BrowserSession:
     def _require_open(self) -> None:
         if self.closed or self.page is None or self.origin is None:
             raise _ActionError("Browser session has no open page; call action='open' first")
+
+    def _assert_page_url_allowed(self, action: str) -> None:
+        """Reject an action when the live page already escaped the allowed origin.
+
+        A delayed meta refresh or script navigation (e.g. ``location='data:...'``)
+        can move the page off-origin after ``open`` succeeded.  Every
+        interaction/read action re-checks the live URL before touching the page.
+        """
+        if self._page_url_allowed():
+            return
+        bad_url = self._safe_url()
+        self.blocked_requests += 1
+        raise _ActionError(
+            f"Blocked {action}: current page URL left the allowed local origin "
+            f"(origin_escape: {bad_url or 'unknown'})"
+        )
+
+    def _is_sensitive_input(self, item: dict[str, Any]) -> bool:
+        """Return True when element metadata indicates a credential-like field."""
+        for key in (
+            "name",
+            "id",
+            "placeholder",
+            "type",
+            "aria_label",
+            "aria-label",
+            "ariaLabel",
+            "autocomplete",
+        ):
+            raw = item.get(key)
+            if raw is None:
+                continue
+            text = str(raw)
+            if text and _SENSITIVE_INPUT_RE.search(text):
+                return True
+        return False
 
     def _validate_selector(self, selector: str) -> str:
         if not isinstance(selector, str):
@@ -601,10 +821,15 @@ class BrowserSession:
         self.context = None
         self.page = None
         if ctx is not None:
-            try:
-                await asyncio.wait_for(ctx.close(), timeout=5.0)
-            except BaseException:
-                pass
+            async def _close_ctx() -> None:
+                try:
+                    await asyncio.wait_for(ctx.close(), timeout=5.0)
+                except BaseException:
+                    pass
+
+            cancelled = await _await_cleanup(_close_ctx())
+            if cancelled:
+                raise asyncio.CancelledError()
 
     # ------------------------------------------------------------- event hooks
     def _on_console(self, msg: Any) -> None:
@@ -793,17 +1018,26 @@ class BrowserSession:
         page, ctx = self.page, self.context
         self.page = None
         self.context = None
+        cancelled = False
         if page is not None:
-            try:
-                if not page.is_closed():
-                    await asyncio.wait_for(page.close(), timeout=3.0)
-            except BaseException:
-                pass
+            async def _close_page() -> None:
+                try:
+                    if not page.is_closed():
+                        await asyncio.wait_for(page.close(), timeout=3.0)
+                except BaseException:
+                    pass
+
+            cancelled = await _await_cleanup(_close_page()) or cancelled
         if ctx is not None:
-            try:
-                await asyncio.wait_for(ctx.close(), timeout=5.0)
-            except BaseException:
-                pass
+            async def _close_ctx() -> None:
+                try:
+                    await asyncio.wait_for(ctx.close(), timeout=5.0)
+                except BaseException:
+                    pass
+
+            cancelled = await _await_cleanup(_close_ctx()) or cancelled
+        if cancelled:
+            raise asyncio.CancelledError()
 
     # -------------------------------------------------------------------- actions
     async def dispatch(
@@ -925,7 +1159,7 @@ class BrowserSession:
         self, action: str, selector: str, console_seq: int, network_seq: int
     ) -> dict[str, Any]:
         new_console = [
-            str(e.get("text", ""))
+            f"[{e.get('type', 'log')}] {e.get('text', '')}"
             for e in self.console_entries
             if int(e.get("seq", 0)) > console_seq and e.get("type") in {"error", "pageerror"}
         ]
@@ -948,13 +1182,20 @@ class BrowserSession:
     async def _do_click(self, selector: str, timeout: int) -> dict[str, Any]:
         sel = self._validate_selector(selector)
         self._require_open()
+        self._assert_page_url_allowed("click")
         self._timeout_ms = timeout
         # Reached only after the approval layer allowed this interaction.
         self._allow_mutations = True
         cseq, nseq = self._console_seq, self._network_seq
         try:
             await self.page.locator(sel).click(timeout=timeout)
-            await self.page.wait_for_timeout(200)
+            # Give async click handlers (fetch -> json -> render/throw) a bounded window
+            # to settle so console/network capture does not race fast LLM tool loops.
+            try:
+                await self.page.wait_for_load_state("networkidle", timeout=1500)
+            except Exception:
+                pass
+            await self.page.wait_for_timeout(250)
             await self._verify_after_interaction("click")
             return self._interaction_result("click", sel, cseq, nseq)
         finally:
@@ -963,6 +1204,7 @@ class BrowserSession:
     async def _do_fill(self, selector: str, text: str, timeout: int) -> dict[str, Any]:
         sel = self._validate_selector(selector)
         self._require_open()
+        self._assert_page_url_allowed("fill")
         self._timeout_ms = timeout
         value = "" if text is None else str(text)
         if len(value) > 20000:
@@ -980,6 +1222,7 @@ class BrowserSession:
 
     async def _do_snapshot(self, timeout: int) -> dict[str, Any]:
         self._require_open()
+        self._assert_page_url_allowed("snapshot")
         self._timeout_ms = timeout
         try:
             raw_elements = await self.page.evaluate(_SNAPSHOT_JS)
@@ -1013,6 +1256,7 @@ class BrowserSession:
             "value": 120,
         }
         elements: list[dict[str, Any]] = []
+        masked_inputs = 0
         for item in raw_elements[:MAX_SNAPSHOT_ELEMENTS]:
             if not isinstance(item, dict):
                 continue
@@ -1024,6 +1268,11 @@ class BrowserSession:
                 cleaned = self._redact_record(str(raw_val)[: limits[field]])
                 entry[field] = cleaned
             entry["disabled"] = bool(item.get("disabled", False))
+            if entry["value"] and (item.get("value_redacted") or self._is_sensitive_input(item)):
+                if item.get("value_redacted") or not entry["value"].startswith("[REDACTED:"):
+                    self.secrets_redacted_total += 1
+                entry["value"] = "[REDACTED:sensitive_input]"
+                masked_inputs += 1
             elements.append(entry)
 
         url = self._safe_url()
@@ -1071,6 +1320,7 @@ class BrowserSession:
                 "elements": kept,
                 "element_count": total,
                 "truncated": truncated,
+                "sensitive_inputs_masked": masked_inputs,
             }
         )
         return result
@@ -1101,66 +1351,148 @@ class BrowserSession:
 
     async def _do_screenshot(self, timeout: int, full_page: bool) -> dict[str, Any]:
         self._require_open()
-        if self._shot_count >= self.max_screenshots:
-            return self._fail(
-                "screenshot",
-                f"Screenshot limit reached ({self.max_screenshots} per session)",
-            )
+        self._assert_page_url_allowed("screenshot")
+        ws = self.workspace_root
+        key = str(self.session_id)
+        with _SHOT_COUNTS_LOCK:
+            shots_dir, dir_error = _prepare_browser_shots_dir(ws)
+            if shots_dir is None:
+                return self._fail(
+                    "screenshot",
+                    dir_error or "Screenshot directory escapes the workspace",
+                )
+            counts_path, counts_error = _shot_counts_path(shots_dir)
+            if counts_path is None:
+                return self._fail(
+                    "screenshot",
+                    counts_error or "Invalid screenshot counts file",
+                )
+            counts = _read_shot_counts(counts_path)
+            current_count = int(counts.get(key, 0))
+            self._shot_count = current_count
+            if current_count >= self.max_screenshots:
+                return self._fail(
+                    "screenshot",
+                    f"Screenshot limit reached ({self.max_screenshots} per session)",
+                )
         self._timeout_ms = timeout
-        raw = await self.page.screenshot(
+        page = self.page
+        raw = await page.screenshot(
             full_page=bool(full_page), timeout=timeout, animations="disabled"
         )
         if not isinstance(raw, (bytes, bytearray)):
             raise _ActionError("screenshot did not return PNG bytes")
         raw = bytes(raw)
+        if len(raw) > self.max_screenshot_bytes:
+            return self._fail(
+                "screenshot",
+                f"Screenshot exceeds maximum size ({len(raw)} bytes > "
+                f"{self.max_screenshot_bytes} bytes)",
+            )
         width, height = _png_dimensions(raw)
-        ws = self.workspace_root
-        shots_dir = (ws / ".forge" / "browser_shots").resolve()
-        try:
-            inside = shots_dir.is_relative_to(ws)
-        except Exception:
-            inside = False
-        if not inside:
-            return self._fail("screenshot", "Screenshot directory escapes the workspace")
-        try:
-            shots_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            return self._fail("screenshot", f"Cannot create screenshot directory: {exc}")
-        safe_id = _sanitize_identifier(self.session_id)
-        stamp = int(time.time() * 1000)
-        target = shots_dir / f"{safe_id}_{stamp}.png"
-        attempts = 0
-        while target.exists() and attempts < 100:
-            stamp += 1
-            attempts += 1
-            target = shots_dir / f"{safe_id}_{stamp}.png"
-        tmp = target.with_name(target.name + ".tmp")
-        try:
-            tmp.write_bytes(raw)
-            os.replace(tmp, target)
-        except OSError as exc:
-            try:
-                if tmp.exists():
+        with _SHOT_COUNTS_LOCK:
+            # The page could have escaped while page.screenshot() was awaiting;
+            # re-check before committing anything to disk.
+            if not self._page_url_allowed():
+                self.blocked_requests += 1
+                return self._fail(
+                    "screenshot",
+                    "Blocked screenshot: current page URL left the allowed local origin "
+                    f"(origin_escape: {self._safe_url() or 'unknown'})",
+                )
+            shots_dir, dir_error = _prepare_browser_shots_dir(ws)
+            if shots_dir is None:
+                return self._fail(
+                    "screenshot",
+                    dir_error or "Screenshot directory escapes the workspace",
+                )
+            counts_path, counts_error = _shot_counts_path(shots_dir)
+            if counts_path is None:
+                return self._fail(
+                    "screenshot",
+                    counts_error or "Invalid screenshot counts file",
+                )
+            counts = _read_shot_counts(counts_path)
+            current_count = int(counts.get(key, 0))
+            self._shot_count = current_count
+            if current_count >= self.max_screenshots:
+                return self._fail(
+                    "screenshot",
+                    f"Screenshot limit reached ({self.max_screenshots} per session)",
+                )
+            safe_id = _sanitize_identifier(self.session_id)
+            stamp = int(time.time() * 1000)
+            target: Path | None = None
+            attempts = 0
+            while attempts < 100:
+                candidate = shots_dir / f"{safe_id}_{stamp}.png"
+                if os.path.lexists(candidate):
+                    if _is_link_or_junction(candidate):
+                        return self._fail(
+                            "screenshot",
+                            "Screenshot target is a symlink/junction; refusing to overwrite",
+                        )
+                    stamp += 1
+                    attempts += 1
+                    continue
+                target = candidate
+                break
+            if target is None:
+                return self._fail("screenshot", "Cannot allocate a unique screenshot filename")
+            tmp = target.with_name(target.name + ".tmp")
+            if os.path.lexists(tmp):
+                if _is_link_or_junction(tmp):
+                    return self._fail(
+                        "screenshot",
+                        "Screenshot temporary path is a symlink/junction; refusing to write",
+                    )
+                try:
                     tmp.unlink()
-            except OSError:
-                pass
-            return self._fail("screenshot", f"Cannot write screenshot: {exc}")
-        self._shot_count += 1
-        digest = hashlib.sha256(raw).hexdigest()
-        rel_path = target.relative_to(ws).as_posix()
-        result = self._base("screenshot")
-        result.update(
-            {
-                "path": rel_path,
-                "width": width,
-                "height": height,
-                "sha256": digest,
-                "bytes": len(raw),
-                "full_page": bool(full_page),
-                "screenshot_count": self._shot_count,
-            }
-        )
-        return result
+                except OSError as exc:
+                    return self._fail("screenshot", f"Cannot prepare screenshot temp file: {exc}")
+            try:
+                with open(tmp, "xb") as handle:
+                    handle.write(raw)
+                if os.path.lexists(target) and _is_link_or_junction(target):
+                    raise OSError("Screenshot target became a symlink before commit")
+                os.replace(tmp, target)
+            except OSError as exc:
+                try:
+                    if os.path.lexists(tmp):
+                        tmp.unlink()
+                except OSError:
+                    pass
+                return self._fail("screenshot", f"Cannot write screenshot: {exc}")
+            new_count = current_count + 1
+            counts[key] = new_count
+            try:
+                _write_shot_counts(counts_path, counts)
+            except OSError as exc:
+                try:
+                    if os.path.lexists(target) and not _is_link_or_junction(target):
+                        target.unlink()
+                except OSError:
+                    pass
+                return self._fail("screenshot", f"Cannot persist screenshot count: {exc}")
+            self._shot_count = new_count
+            digest = hashlib.sha256(raw).hexdigest()
+            try:
+                rel_path = target.relative_to(ws).as_posix()
+            except ValueError:
+                return self._fail("screenshot", "Screenshot directory escapes the workspace")
+            result = self._base("screenshot")
+            result.update(
+                {
+                    "path": rel_path,
+                    "width": width,
+                    "height": height,
+                    "sha256": digest,
+                    "bytes": len(raw),
+                    "full_page": bool(full_page),
+                    "screenshot_count": new_count,
+                }
+            )
+            return result
 
 
 class BrowserSessionManager:
@@ -1172,12 +1504,18 @@ class BrowserSessionManager:
         max_browser_contexts: int = 2,
         idle_ttl_s: float = 180.0,
         max_screenshots: int = 10,
+        max_screenshot_bytes: int | None = None,
         console_limit: int = 200,
         network_limit: int = 100,
     ) -> None:
         self.max_browser_contexts = max(1, int(max_browser_contexts))
         self.idle_ttl_s = max(1.0, float(idle_ttl_s))
         self.max_screenshots = max(0, int(max_screenshots))
+        self.max_screenshot_bytes = (
+            _MAX_SCREENSHOT_BYTES
+            if max_screenshot_bytes is None
+            else max(0, int(max_screenshot_bytes))
+        )
         self.console_limit = max(1, int(console_limit))
         self.network_limit = max(1, int(network_limit))
         self._sessions: dict[str, BrowserSession] = {}
@@ -1251,6 +1589,7 @@ class BrowserSessionManager:
             "max_browser_contexts": self.max_browser_contexts,
             "idle_ttl_s": self.idle_ttl_s,
             "max_screenshots": self.max_screenshots,
+            "max_screenshot_bytes": self.max_screenshot_bytes,
             "console_limit": self.console_limit,
             "network_limit": self.network_limit,
         }
@@ -1284,6 +1623,9 @@ class BrowserSessionManager:
                 "--no-proxy-server",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--dns-prefetch-disable",
+                "--disable-background-networking",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             ]
             if sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0:
                 args.append("--no-sandbox")
@@ -1293,7 +1635,7 @@ class BrowserSessionManager:
                 env=_scrubbed_browser_env(),
             )
         except BaseException as exc:
-            await self._shutdown_browser_locked()
+            await _await_cleanup(self._shutdown_browser_locked())
             text = str(exc).lower()
             if isinstance(exc, Exception) and (
                 "executable doesn't exist" in text or "playwright install" in text
@@ -1315,41 +1657,47 @@ class BrowserSessionManager:
         descendants = (
             _list_descendant_pids(getattr(proc, "pid", None)) if proc is not None else []
         )
-        try:
-            # Playwright's browser.close() can stall for several seconds on Windows,
-            # and pw.stop() blocks while Chromium is still open.  Give the driver a
-            # very short graceful window, then terminate every recorded descendant
-            # and the driver itself so no orphan Chromium survives.
-            if job is not None:
-                try:
-                    job.close()
-                except Exception:
-                    pass
-            if pw is not None:
-                try:
-                    await asyncio.wait_for(pw.stop(), timeout=0.4)
-                except BaseException:
-                    pass
-            _force_kill_sync(proc, descendants)
-            if proc is not None:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=0.8)
-                except BaseException:
-                    pass
-                try:
-                    await asyncio.wait_for(kill_process_tree(proc, job=None), timeout=0.8)
-                except BaseException:
-                    pass
-            elif descendants:
-                _force_kill_sync(None, descendants)
-        finally:
-            # Second sweep: anything spawned while the driver was stopping.
-            _force_kill_sync(proc, descendants)
-            if proc is not None:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=0.5)
-                except BaseException:
-                    pass
+
+        async def _stop_all() -> None:
+            try:
+                # Playwright's browser.close() can stall for several seconds on Windows,
+                # and pw.stop() blocks while Chromium is still open.  Give the driver a
+                # very short graceful window, then terminate every recorded descendant
+                # and the driver itself so no orphan Chromium survives.
+                if job is not None:
+                    try:
+                        job.close()
+                    except Exception:
+                        pass
+                if pw is not None:
+                    try:
+                        await asyncio.wait_for(pw.stop(), timeout=0.4)
+                    except BaseException:
+                        pass
+                _force_kill_sync(proc, descendants)
+                if proc is not None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=0.8)
+                    except BaseException:
+                        pass
+                    try:
+                        await asyncio.wait_for(kill_process_tree(proc, job=None), timeout=0.8)
+                    except BaseException:
+                        pass
+                elif descendants:
+                    _force_kill_sync(None, descendants)
+            finally:
+                # Second sweep: anything spawned while the driver was stopping.
+                _force_kill_sync(proc, descendants)
+                if proc is not None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    except BaseException:
+                        pass
+
+        cancelled = await _await_cleanup(_stop_all())
+        if cancelled:
+            raise asyncio.CancelledError()
 
     async def _evict_locked(self, keep_key: str) -> None:
         while len(self._sessions) >= self.max_browser_contexts:
@@ -1363,10 +1711,9 @@ class BrowserSessionManager:
             _, victim_key = min(candidates)
             victim = self._sessions.pop(victim_key, None)
             if victim is not None:
-                try:
-                    await victim.close()
-                except BaseException:
-                    pass
+                cancelled = await _await_cleanup(victim.close())
+                if cancelled:
+                    raise asyncio.CancelledError()
 
     async def _cleanup_session_locked(
         self, key: str, session: BrowserSession | None
@@ -1374,7 +1721,8 @@ class BrowserSessionManager:
         """Drop a cancelled/failed execution's session and stop an idle browser.
 
         Caller holds the per-key lock so no concurrent execute for ``key`` can
-        observe the half-open session.
+        observe the half-open session.  Context/browser cleanup is shielded and
+        runs without holding the global lock across slow awaits.
         """
         global_lock = self._global_lock
         if global_lock is None:
@@ -1383,12 +1731,18 @@ class BrowserSessionManager:
             if session is not None:
                 if self._sessions.get(key) is session:
                     self._sessions.pop(key, None)
-                try:
-                    await session.close()
-                except BaseException:
-                    pass
-            if not self._sessions and self._browser is not None:
-                await self._shutdown_browser_locked()
+            else:
+                current = self._sessions.get(key)
+                if current is not None and current.closed:
+                    self._sessions.pop(key, None)
+                    session = current
+        if session is not None:
+            await _await_cleanup(session.close())
+        async with global_lock:
+            if not self._sessions and (
+                self._browser is not None or self._playwright is not None
+            ):
+                await _await_cleanup(self._shutdown_browser_locked())
 
     async def _create_session(self, key: str, ws: Path) -> BrowserSession:
         lock = self._global_lock
@@ -1399,10 +1753,9 @@ class BrowserSessionManager:
                 return existing
             if existing is not None:
                 self._sessions.pop(key, None)
-                try:
-                    await existing.close()
-                except BaseException:
-                    pass
+                cancelled = await _await_cleanup(existing.close())
+                if cancelled:
+                    raise asyncio.CancelledError()
             await self._evict_locked(keep_key=key)
             browser = await self._ensure_browser_locked()
             context = None
@@ -1421,14 +1774,18 @@ class BrowserSessionManager:
                     console_limit=self.console_limit,
                     network_limit=self.network_limit,
                     max_screenshots=self.max_screenshots,
+                    max_screenshot_bytes=self.max_screenshot_bytes,
                 )
                 await session.attach(context, page)
             except BaseException:
                 if context is not None:
-                    try:
-                        await asyncio.wait_for(context.close(), timeout=5.0)
-                    except BaseException:
-                        pass
+                    async def _close_failed_context() -> None:
+                        try:
+                            await asyncio.wait_for(context.close(), timeout=5.0)
+                        except BaseException:
+                            pass
+
+                    await _await_cleanup(_close_failed_context())
                 raise
             self._sessions[key] = session
             self._ensure_reaper()
@@ -1477,16 +1834,17 @@ class BrowserSessionManager:
                     expired.append(session)
         pending_cancel: BaseException | None = None
         for session in expired:
-            try:
-                await session.close()
-            except asyncio.CancelledError as exc:
-                pending_cancel = pending_cancel or exc
-            except BaseException:
-                pass
+            cancelled = await _await_cleanup(session.close())
+            if cancelled and pending_cancel is None:
+                pending_cancel = asyncio.CancelledError()
         try:
             async with lock:
-                if not self._sessions and self._browser is not None:
-                    await self._shutdown_browser_locked()
+                if not self._sessions and (
+                    self._browser is not None or self._playwright is not None
+                ):
+                    cancelled = await _await_cleanup(self._shutdown_browser_locked())
+                    if cancelled and pending_cancel is None:
+                        pending_cancel = asyncio.CancelledError()
         except asyncio.CancelledError as exc:
             pending_cancel = pending_cancel or exc
         except BaseException:
@@ -1570,6 +1928,7 @@ class BrowserSessionManager:
         total = 0
         blocked = 0
         closed = False
+        cancelled = False
         async with lock:
             global_lock = self._global_lock
             session: BrowserSession | None = None
@@ -1579,16 +1938,19 @@ class BrowserSessionManager:
             if session is not None:
                 total = session.secrets_redacted_total
                 blocked = session.blocked_requests
-                try:
-                    await session.close()
-                except BaseException:
-                    pass
+                cancelled = await _await_cleanup(session.close()) or cancelled
                 closed = True
             if global_lock is not None:
                 async with global_lock:
-                    if not self._sessions and self._browser is not None:
-                        await self._shutdown_browser_locked()
+                    if not self._sessions and (
+                        self._browser is not None or self._playwright is not None
+                    ):
+                        cancelled = (
+                            await _await_cleanup(self._shutdown_browser_locked()) or cancelled
+                        )
         self._prune_key_lock(key)
+        if cancelled:
+            raise asyncio.CancelledError()
         return {
             "ok": True,
             "action": "close",
@@ -1612,21 +1974,25 @@ class BrowserSessionManager:
         key = str(session_key or "default")
         lock = self._get_session_lock(key)
         session: BrowserSession | None = None
+        cancelled = False
         async with lock:
             global_lock = self._global_lock
             if global_lock is not None:
                 async with global_lock:
                     session = self._sessions.pop(key, None)
             if session is not None:
-                try:
-                    await session.close()
-                except BaseException:
-                    pass
+                cancelled = await _await_cleanup(session.close()) or cancelled
             if global_lock is not None:
                 async with global_lock:
-                    if not self._sessions and self._browser is not None:
-                        await self._shutdown_browser_locked()
+                    if not self._sessions and (
+                        self._browser is not None or self._playwright is not None
+                    ):
+                        cancelled = (
+                            await _await_cleanup(self._shutdown_browser_locked()) or cancelled
+                        )
         self._prune_key_lock(key)
+        if cancelled:
+            raise asyncio.CancelledError()
         return session is not None
 
     async def close_all(self) -> None:
@@ -1641,10 +2007,13 @@ class BrowserSessionManager:
             self._abandon_previous_loop_sync()
             return
         reaper, self._reaper_task = self._reaper_task, None
+        cancelled = False
         if reaper is not None and not reaper.done():
             reaper.cancel()
             try:
                 await asyncio.gather(reaper, return_exceptions=True)
+            except asyncio.CancelledError:
+                cancelled = True
             except BaseException:
                 pass
         lock = self._global_lock
@@ -1655,11 +2024,12 @@ class BrowserSessionManager:
                     self._sessions.clear()
                     self._key_locks.clear()
                     for session in sessions:
-                        try:
-                            await session.close()
-                        except BaseException:
-                            pass
-                    await self._shutdown_browser_locked()
+                        cancelled = (
+                            await _await_cleanup(session.close()) or cancelled
+                        )
+                    cancelled = (
+                        await _await_cleanup(self._shutdown_browser_locked()) or cancelled
+                    )
         except BaseException:
             pw, job = self._playwright, self._driver_job
             self._playwright = None
@@ -1675,6 +2045,8 @@ class BrowserSessionManager:
                 descendants = _list_descendant_pids(getattr(proc, "pid", None))
                 _force_kill_sync(proc, descendants)
             raise
+        if cancelled:
+            raise asyncio.CancelledError()
 
 
 _manager = BrowserSessionManager()

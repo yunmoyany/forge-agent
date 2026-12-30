@@ -853,14 +853,14 @@ async def test_live_v67_04_schedule_cli_and_rest_api_end_to_end(
 
         r = await client.patch(
             f"/api/schedules/{job_id}",
-            json={"name": "rest-v67-renamed", "cron_expr": "*/15 * * * *"},
+            json={"name": "rest-v67-renamed", "cron_expr": "0 4 * * *"},
         )
         assert r.status_code == 200, r.text
         patched = r.json()
         assert patched.get("name") == "rest-v67-renamed", patched
-        assert patched.get("cron_expr") == "*/15 * * * *", patched
+        assert patched.get("cron_expr") == "0 4 * * *", patched
         patched_next = _parse_iso(patched.get("next_run_at"))
-        assert patched_next.minute % 15 == 0 and patched_next.second == 0, patched_next
+        assert patched_next.hour == 4 and patched_next.minute == 0 and patched_next.second == 0, patched_next
         assert patched_next != created_next, (created_next, patched_next)
         assert patched_next > datetime.now(_UTC) - timedelta(seconds=5), patched_next
 
@@ -878,6 +878,38 @@ async def test_live_v67_04_schedule_cli_and_rest_api_end_to_end(
         assert "V67_REST_OK" in rest_summary, f"live model reply missing from run summary: {rest_summary[:600]}"
         rest_run_id = rest_run.get("id")
         assert isinstance(rest_run_id, str) and rest_run_id.strip(), rest_run
+
+        # GET /api/schedules surfaces the latest run (cost/tokens/summary/error) without extra calls.
+        r_last = await client.get("/api/schedules")
+        assert r_last.status_code == 200, r_last.text
+        listed_rest = next(j for j in r_last.json()["schedules"] if j["id"] == job_id)
+        lr = listed_rest.get("last_run")
+        assert isinstance(lr, dict) and lr.get("status") == "completed", listed_rest
+        assert float(lr.get("cost_usd") or 0.0) > 0.0 and int(lr.get("total_tokens") or 0) > 0, lr
+        assert "V67_REST_OK" in str(lr.get("summary") or "") and "error" in lr, lr
+
+        # DB-side CHECK must refuse permission_mode='turbo' even on direct SQL insert.
+        import sqlite3 as _sqlite3
+        conn_t = _sqlite3.connect(str(db_path))
+        try:
+            row_cols = [r[1] for r in conn_t.execute("PRAGMA table_info(scheduled_jobs)").fetchall()]
+            src_row = conn_t.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+            assert src_row is not None
+            turbo_row = dict(zip(row_cols, src_row))
+            turbo_row["id"] = "job_sql_turbo_probe"
+            turbo_row["permission_mode"] = "turbo"
+            cols = list(turbo_row.keys())
+            try:
+                conn_t.execute(
+                    f"INSERT INTO scheduled_jobs ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                    [turbo_row[c] for c in cols],
+                )
+                conn_t.commit()
+                raise AssertionError("SQL INSERT with permission_mode='turbo' must be rejected")
+            except _sqlite3.IntegrityError:
+                conn_t.rollback()
+        finally:
+            conn_t.close()
 
         r = await client.get(f"/api/schedules/{job_id}/runs?limit=20")
         assert r.status_code == 200, r.text
@@ -1054,3 +1086,100 @@ async def test_live_v67_04_schedule_cli_and_rest_api_end_to_end(
         r = await client.get("/api/schedules")
         assert r.status_code == 200, r.text
         assert r.json() == {"schedules": [], "count": 0}, r.json()
+
+        # P0/P1 regression: FORGE_SCHEDULER_ALLOWED_ROOTS is exclusive and cannot be bypassed via /api/sessions.
+        outside_ws = tmp_path / "outside_schedule_root"
+        outside_ws.mkdir(exist_ok=True)
+        monkeypatch.setenv("FORGE_SCHEDULER_ALLOWED_ROOTS", str(ws))
+        try:
+            r_sess_out = await client.post("/api/sessions", json={"workspace": str(outside_ws)})
+            assert r_sess_out.status_code in (200, 201), r_sess_out.text
+            r_bypass_sched = await client.post(
+                "/api/schedules",
+                json={
+                    "name": "session-bypass-attempt",
+                    "workspace": str(outside_ws),
+                    "cron_expr": "0 3 * * *",
+                    "job_type": "prompt",
+                    "payload": {"prompt": "hi"},
+                    "permission_mode": "auto",
+                    "max_cost_usd": 0.5,
+                    "daily_budget_usd": 1.0,
+                },
+            )
+            assert r_bypass_sched.status_code in (400, 403), (
+                f"schedule workspace must not follow /api/sessions workspaces: {r_bypass_sched.status_code} {r_bypass_sched.text}"
+            )
+            r_turbo_rest = await client.post(
+                "/api/schedules",
+                json={
+                    "name": "rest-turbo-forbidden",
+                    "workspace": str(ws),
+                    "cron_expr": "0 3 * * *",
+                    "job_type": "prompt",
+                    "payload": {"prompt": "hi"},
+                    "permission_mode": "turbo",
+                    "max_cost_usd": 0.5,
+                    "daily_budget_usd": 1.0,
+                },
+            )
+            assert r_turbo_rest.status_code == 400, r_turbo_rest.text
+        finally:
+            monkeypatch.delenv("FORGE_SCHEDULER_ALLOWED_ROOTS", raising=False)
+
+        # P0 regression: scheduled recipe job runs under its explicit permission_mode (never escalates to turbo).
+        recipe_dir = ws / ".forge" / "recipes"
+        recipe_dir.mkdir(parents=True, exist_ok=True)
+        (recipe_dir / "sched_auto_probe.yaml").write_text(
+            "name: sched-auto-probe\n"
+            "steps:\n"
+            "  - id: say_ok\n"
+            "    mode: code\n"
+            "    max_steps: 3\n"
+            "    verify_cmd: \"python --version\"\n"
+            "    prompt: \"Reply with exactly: SCHED_RECIPE_AUTO_OK without calling any tools.\"\n",
+            encoding="utf-8",
+        )
+        r_rec_job = await client.post(
+            "/api/schedules",
+            json={
+                "name": "sched-recipe-auto",
+                "workspace": str(ws),
+                "cron_expr": "0 3 * * *",
+                "job_type": "recipe",
+                "payload": {"recipe": "sched-auto-probe"},
+                "permission_mode": "auto",
+                "max_cost_usd": 1.0,
+                "daily_budget_usd": 5.0,
+            },
+        )
+        assert r_rec_job.status_code in (200, 201), r_rec_job.text
+        rec_job_id = r_rec_job.json()["id"]
+        assert r_rec_job.json()["permission_mode"] == "auto"
+        r_rec_run = await asyncio.wait_for(
+            client.post(f"/api/schedules/{rec_job_id}/run-now"), timeout=180.0
+        )
+        assert r_rec_run.status_code == 200, r_rec_run.text
+        rec_run_body = r_rec_run.json()
+        assert rec_run_body.get("status") == "completed", rec_run_body
+        job_after = (await client.get(f"/api/schedules/{rec_job_id}")).json()
+        assert job_after.get("permission_mode") == "auto", job_after
+
+        # Explicit turbo mode to run_recipe is rejected outright, and explicit auto mode fails closed on REQUIRE_APPROVAL.
+        from forge_agent.core.recipes import parse_recipe_yaml, run_recipe
+        from forge_agent.sandbox.local import LocalSandbox as _LocalSandbox
+        spec_probe = parse_recipe_yaml(
+            "name: turbo-direct-probe\nsteps:\n  - id: s1\n    prompt: \"Say OK\"\n"
+        )
+        with pytest.raises(ValueError):
+            await run_recipe(
+                spec_probe,
+                params=None,
+                cfg=cfg,
+                llm=None,  # type: ignore[arg-type]  # permission_mode validation runs before llm use
+                sandbox=_LocalSandbox(ws),
+                store=SessionStore(tmp_path / "turbo_direct.db"),
+                permission_mode="turbo",
+            )
+        store_del_rec = await client.delete(f"/api/schedules/{rec_job_id}")
+        assert store_del_rec.status_code == 200
